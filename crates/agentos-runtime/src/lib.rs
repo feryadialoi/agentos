@@ -11,7 +11,7 @@ mod executor;
 
 pub use compaction::{
     CompactError, ContextCompactor, NoCompaction, SlidingWindowCompactor, SummarizingCompactor,
-    droppable_prefix, pairing_is_intact,
+    droppable_prefix, pairing_is_intact, resume_safe_tail,
 };
 pub use error::AgentError;
 pub use executor::{ExecutionConfig, Executor, RunResult};

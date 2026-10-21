@@ -27,6 +27,17 @@ pub struct ResolvedConfig {
     pub mcp_servers: std::collections::BTreeMap<String, agentos::config::McpServerEntry>,
     pub compaction: Option<String>,
     pub compaction_soft_tokens: Option<u64>,
+    /// Subagent runtime; `None` when `[agents]` is empty or disabled.
+    pub agents: Option<AgentsRuntime>,
+}
+
+/// Runtime-level agent registry knobs pulled out of `[agents]`.
+#[derive(Debug, Clone, Default)]
+pub struct AgentsRuntime {
+    pub max_concurrent: usize,
+    pub max_depth: u8,
+    /// Spec name → entry.
+    pub specs: std::collections::BTreeMap<String, agentos::config::AgentEntry>,
 }
 
 impl ResolvedConfig {
@@ -111,6 +122,18 @@ impl ResolvedConfig {
             mcp_servers: config.mcp.and_then(|m| m.servers).unwrap_or_default(),
             compaction: config.context.as_ref().and_then(|c| c.compaction.clone()),
             compaction_soft_tokens: config.context.as_ref().and_then(|c| c.soft_tokens),
+            agents: config.agents.as_ref().and_then(|a| {
+                let specs = a.list.clone().unwrap_or_default();
+                // Present-but-empty or explicitly disabled -> no runtime.
+                if specs.is_empty() || a.enabled == Some(false) {
+                    return None;
+                }
+                Some(AgentsRuntime {
+                    max_concurrent: a.max_concurrent.unwrap_or(4),
+                    max_depth: a.max_depth.unwrap_or(2),
+                    specs,
+                })
+            }),
         })
     }
 }

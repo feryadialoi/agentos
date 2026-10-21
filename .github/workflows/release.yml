@@ -1,0 +1,41 @@
+name: Release
+
+# Builds release binaries for the CLI on tagged pushes and attaches them
+# to the GitHub release. Changelog draft comes from conventional commit
+# subjects since the tag.
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            binary: agentos
+            asset: agentos-${{ github.ref_name }}-aarch64-apple-darwin.tar.gz
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            binary: agentos
+            asset: agentos-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }} -p agentos-cli
+      - name: Package
+        run: |
+          cd target/${{ matrix.target }}/release
+          tar czf ../../../../${{ matrix.asset }} ${{ matrix.binary }}
+      - name: Upload to release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.asset }}
+          generate_release_notes: true

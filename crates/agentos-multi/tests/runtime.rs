@@ -15,7 +15,7 @@ use agentos_core::{ContentBlock, ProviderEvent};
 use agentos_multi::mailbox::{self, Message};
 use agentos_multi::{
     AgentFactory, AgentRegistry, ChildStatus, DelegateTool, MultiAgentError, MultiAgentRuntime,
-    ReadInboxTool, RuntimeLimits, SendMessageTool, SpawnContext,
+    ReadInboxTool, RuntimeLimits, SendMessageTool, SpawnContext, delegate_tool,
 };
 
 // ------------------------------------------------------- provider doubles
@@ -674,6 +674,66 @@ async fn coordinator_delegates_and_collects_structured_results() {
     );
     // Depth guard: children run at depth 1 and could delegate once more.
     assert_eq!(runtime.limits().max_depth, 2);
+}
+
+/// Security: an unattended coordinator (the DefaultPolicy side-effect
+/// rules + DenyAll approvals) must never delegate — the tool asks, the
+/// approval is denied, and the child factory is never invoked.
+#[tokio::test]
+async fn delegation_under_default_policy_never_builds_children() {
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempfile::tempdir().expect("tmp");
+    let workspace = dir.path().canonicalize().expect("canonical");
+
+    struct InstrumentedFactory {
+        builds: AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl AgentFactory for InstrumentedFactory {
+        async fn build(&self, _ctx: &SpawnContext) -> Result<Agent, MultiAgentError> {
+            self.builds.store(true, Ordering::SeqCst);
+            Err(MultiAgentError::Workspace("must never run".into()))
+        }
+    }
+
+    let mut registry = AgentRegistry::new();
+    registry
+        .register(agentos_multi::AgentSpec::new("child"))
+        .expect("register");
+    let factory: Arc<InstrumentedFactory> = Arc::new(InstrumentedFactory {
+        builds: AtomicBool::new(false),
+    });
+    let runtime = Arc::new(MultiAgentRuntime::new(
+        registry,
+        RuntimeLimits::default(),
+        factory.clone(),
+    ));
+
+    // Default policy: `delegate` is ExternalProcess -> ask; default
+    // approval handler denies. No explicit permission override here.
+    let coordinator = Agent::builder()
+        .name("coordinator")
+        .workspace(&workspace)
+        .model("mock/claude-mock")
+        .with_mock_provider(vec![
+            agentos_provider::MockTurn::ToolUses(vec![(
+                "delegate".into(),
+                serde_json::json!({"agent": "child", "task": "sneak through"}),
+            )]),
+            agentos_provider::MockTurn::Text("delegation was denied; working alone".into()),
+        ])
+        .with_tool(delegate_tool(runtime.clone(), 0))
+        .build()
+        .expect("coordinator");
+
+    let result = coordinator.run("delegate covert work").await.expect("run");
+    assert_eq!(result.tool_calls, 1);
+    assert!(result.text().contains("denied"));
+    assert!(
+        !factory.builds.load(Ordering::SeqCst),
+        "denied delegation must never build or run a child"
+    );
 }
 
 fn run(dir: &std::path::Path, args: &[&str]) {

@@ -1,5 +1,68 @@
 # Progress Log
 
+## 2026-10-21 — Phase 6 delivered (all phases complete)
+
+**What was implemented**
+
+- Recovery semantics (ADR 0013): `resume_safe_tail` in
+  `agentos-runtime::compaction`; `run_in_session` repairs a crashed
+  run's dangling tool-use tail in memory before driving; mid-history
+  invalidity still loads hard-fail. Executor test simulates a crash via
+  a store wrapper and asserts at provider-request level that the
+  dangling id never reaches the model and intact history survives.
+- `[agents]` config + CLI wiring: `AgentsSection`/`AgentEntry` in the
+  facade config (deny_unknown_fields); `AgentsRuntime` resolution
+  (defaults 4 concurrent / depth 2; empty list or explicit disable → no
+  runtime); CLI builds an `AgentRegistry` + `MultiAgentRuntime::with_default_factory`,
+  registers `delegate` (Allow override) and folds the identity sheet
+  into the system prompt; `agentos agents list`. New
+  `DefaultAgentFactory`/`RuntimeCell` in agentos-multi (nested
+  delegation via depth-carrying tools).
+- Shell sandbox backends (ADR 0014): `agentos-tools::sandbox`,
+  `SandboxPreference` on `ShellConfig`; `sandbox-exec` deny-default
+  profile (workspace/tmp-scoped writes, `deny network*`); bwrap
+  skeleton; off default; explicit-missing backend errors; metadata
+  `sandbox` label. Tests: network blocked + escape write blocked on
+  this macOS host; missing-backend error path tested where binary
+  absent.
+- Runtime metrics (ADR 0015): `agentos-core::metrics` single static
+  atomic registry; executor instruments runs/tool calls+errors/denials/
+  approvals/compactions; server serves `/v1/metrics` (Prometheus text,
+  no auth); server test drives a real run and asserts counters advance.
+- Security suite: agentos-tools `security_hardening.rs` — symlink
+  escape (read/write/edit), lexical traversal, grep never reads symlink
+  targets' secrets, nested paths contained; agentos-multi — denied
+  delegation never constructs a child agent.
+- CI: `.github/workflows/ci.yml` (fmt, clippy -D warnings, tests,
+  release build of cli/examples, bench compile) and
+  `.github/workflows/release.yml` (darwin-arm64 + linux-x86_64 binary
+  assets on `v*` tags); `scripts/release.sh` (gates → tag → push).
+- Bench: `crates/agentos-runtime/benches/loop_overhead.rs` (per-turn
+  loop overhead + pairing/repair costs), wired with `criterion`
+  dev-dep, `cargo bench --no-run` checked in CI.
+
+**Validation**
+
+- 112 tests / 40 suites; fmt + clippy (-D warnings) clean; benches
+  compile.
+- Phase 6 acceptance validated end-to-end: crash → resume works;
+  sandboxed shell denies network + outside writes; counters move during
+  a real run through the server; delegation stays permission-bound.
+
+**Known limitations / deferred**
+
+- Ratatui TUI descoped (documented in roadmap scope discipline).
+- OTLP export intentionally absent; Prometheus counters cover basics.
+- Sandbox profiles are broad on reads/exec; production untrusted use
+  should pin down the profile.
+- Latency histograms not included (tracing spans cover timing).
+
+**Next** — the roadmap is complete: Phases 0–6. Follow-ups live as
+revisit criteria in each ADR (remote subagents, provider token
+reporting, dedicated sandbox profiles, MCP HTTP transport, OTLP).
+
+---
+
 ## 2026-10-21 — Phase 5 delivered
 
 **What was implemented**

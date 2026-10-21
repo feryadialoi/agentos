@@ -436,6 +436,144 @@ async fn session_persistence_and_resume() {
 }
 
 #[tokio::test]
+async fn resumed_session_after_crash_repairs_dangling_tool_pair() {
+    use agentos_core::ids::SessionId;
+    use agentos_session::{SessionError, SessionStore, memory::MemoryStore};
+
+    struct CrashyHistory {
+        base: Arc<dyn SessionStore>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionStore for CrashyHistory {
+        async fn create_session(&self, title: &str) -> Result<SessionId, SessionError> {
+            self.base.create_session(title).await
+        }
+        async fn get_session(
+            &self,
+            id: SessionId,
+        ) -> Result<agentos_session::SessionSummary, SessionError> {
+            self.base.get_session(id).await
+        }
+        async fn list_sessions(
+            &self,
+        ) -> Result<Vec<agentos_session::SessionSummary>, SessionError> {
+            self.base.list_sessions().await
+        }
+        async fn append_message(
+            &self,
+            session: SessionId,
+            message: &Message,
+        ) -> Result<u32, SessionError> {
+            self.base.append_message(session, message).await
+        }
+        // Simulates a crash mid-run: the last persisted assistant turn
+        // contains a tool-use whose result was never persisted.
+        async fn load_messages(&self, _session: SessionId) -> Result<Vec<Message>, SessionError> {
+            Ok(vec![
+                Message::user_text("earlier question"),
+                Message::assistant(vec![ContentBlock::Text {
+                    text: "earlier answer".into(),
+                }]),
+                Message::assistant(vec![ContentBlock::ToolUse {
+                    id: "call_dangling".into(),
+                    name: "read_file".into(),
+                    input: serde_json::json!({"path": "README.md"}),
+                }]),
+            ])
+        }
+        async fn record_run(&self, run: &agentos_session::RunSummary) -> Result<(), SessionError> {
+            self.base.record_run(run).await
+        }
+        async fn list_runs(
+            &self,
+            session: SessionId,
+        ) -> Result<Vec<agentos_session::RunSummary>, SessionError> {
+            self.base.list_runs(session).await
+        }
+    }
+
+    // Capture the requests the provider receives so the test can assert
+    // the dangling tool-use was trimmed before the model was called.
+    use agentos_core::provider::ProviderError;
+    struct RecordingProvider {
+        captured: std::sync::Mutex<Vec<agentos_core::model::ModelRequest>>,
+    }
+    #[async_trait::async_trait]
+    impl Provider for RecordingProvider {
+        fn name(&self) -> &str {
+            "mock"
+        }
+        async fn complete_stream(
+            &self,
+            request: agentos_core::model::ModelRequest,
+        ) -> Result<agentos_core::provider::ModelStream, ProviderError> {
+            self.captured
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(request);
+            let response = agentos_core::model::ModelResponse {
+                content: vec![ContentBlock::Text {
+                    text: "recovered".into(),
+                }],
+                stop_reason: agentos_core::model::StopReason::EndTurn,
+                usage: agentos_core::Usage::default(),
+            };
+            Ok(Box::pin(futures::stream::iter([Ok(
+                agentos_core::model::ProviderEvent::Completed(Box::new(response)),
+            )])))
+        }
+    }
+
+    let recorder = Arc::new(RecordingProvider {
+        captured: std::sync::Mutex::new(Vec::new()),
+    });
+    let provider: Arc<dyn Provider> = recorder.clone();
+
+    let (_dir, registry, root) = workspace_with_readme();
+    let store: Arc<dyn SessionStore> = Arc::new(CrashyHistory {
+        base: Arc::new(MemoryStore::new()),
+    });
+    let session = store
+        .create_session("crash recovery")
+        .await
+        .expect("session");
+    let executor = Executor::new(
+        provider.clone(),
+        registry,
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        std::fs::canonicalize(&root).expect("canonicalize"),
+        None,
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig::default(),
+        Some(store.clone()),
+        None,
+    );
+
+    let result = executor
+        .run_in_session(session, "continue", CancellationToken::new(), None)
+        .await
+        .expect("resume succeeds despite dangling pair");
+    assert_eq!(result.text(), "recovered");
+
+    let seen = match recorder.captured.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let last_seen = seen.last().expect("provider was called");
+    assert!(
+        last_seen.messages.iter().all(|m| !m
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolUse { id, .. } if id == "call_dangling"))),
+        "dangling tool-use must not reach the model"
+    );
+    // Intact history survives: earlier question + answer + new user input.
+    assert_eq!(last_seen.messages.len(), 3);
+}
+
+#[tokio::test]
 async fn context_budget_guard_fails_fast() {
     let (_dir, registry, root) = workspace_with_readme();
     let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![MockTurn::Text(

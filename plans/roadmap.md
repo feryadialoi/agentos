@@ -173,10 +173,44 @@ children work in their own checkout that is fully removed afterwards.
 Deferred to Phase 6: `[agents]` config section + CLI wiring of the
 registry/factory, remote daemonized subagents.
 
-## Phase 6 — Production Hardening — NOT_STARTED
+## Phase 6 — Production Hardening — COMPLETED
 
-Scope: recovery semantics for interrupted runs, sandbox backends
-(SEATMEAL/bubblewrap or equivalents), security test suite expansion,
-Criterion benchmarks, profiling, docs completion, release pipeline.
+Delivered:
 
-Acceptance: documented, tested, reproducible, contributor-ready.
+- **`[agents]` config + CLI/SDK wiring** (deferred from Phase 5):
+  `[agents]` (enabled / max_concurrent / max_depth / list.<name>{model,
+  system, tools, max_turns, isolation}) resolved into the CLI's agent
+  assembly; `agentos agents list`; `MultiAgentRuntime::with_default_factory`
+  + `DefaultAgentFactory` (default toolset, spec overrides, nested
+  delegation at controlled depth).
+- **Recovery semantics** (ADR 0013): `resume_safe_tail` trims a crashed
+  run's dangling tool-use pair so resumes always deliver a provider-valid
+  conversation; mid-history corruption still fails hard; tested with a
+  crash-simulating store + capture provider.
+- **Shell sandbox backends** (ADR 0014, experimental): `SandboxPreference`
+  (off/auto/seatbelt/bubblewrap) on `ShellConfig`; seatbelt profile
+  validated (network denied, escape writes fail); explicit-missing
+  backend errors instead of silent fallback; `sandbox` label in tool
+  metadata.
+- **Runtime metrics** (ADR 0015): lock-free counters in `agentos-core`
+  instrumented from the executor; `/v1/metrics` Prometheus exposition on
+  the server (`/v1/health`-style, no auth); counter advance covered by a
+  live-run server test.
+- **Security suite expansion**: symlink/traversal escape attempts for
+  read/write/edit/grep/list tested against the containment layer
+  (`security_hardening.rs`); delegation proven never to build children
+  when the default permission engine denies it.
+- **Benchmark**: criterion bench `executor/64_text_turns`,
+  `pairing/*` (compiled in CI via `cargo bench --no-run`).
+- **Release pipeline**: GitHub Actions CI (fmt/clippy/test + bench
+  compile) and release workflow (two-target binary builds on tags);
+  `scripts/release.sh` gates + tags.
+
+Acceptance criterion (validated): full workspace gates stay green with
+all of the above; a crashed run resumes (repair path asserted at the
+provider-request level); shell commands run sandboxed with network and
+out-of-workspace writes denied; counters move during real runs.
+
+Scope discipline: Ratatui TUI is descoped (REPL is the CLI surface; a
+TUI is reconsidered post-1.0); OTLP export stays out until an operator
+asks; sandbox profiles are experimental defaults — tighten on demand.

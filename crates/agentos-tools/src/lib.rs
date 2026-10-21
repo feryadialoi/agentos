@@ -19,6 +19,7 @@ pub mod grep;
 pub mod list_files;
 pub mod read_file;
 pub mod registry;
+pub mod sandbox;
 pub mod shell;
 pub mod trunc;
 pub mod write_file;
@@ -30,6 +31,7 @@ pub use grep::GrepTool;
 pub use list_files::ListFilesTool;
 pub use read_file::ReadFileTool;
 pub use registry::{ToolRegistry, validate_arguments};
+pub use sandbox::SandboxPreference;
 #[cfg(unix)]
-pub use shell::ShellTool;
+pub use shell::{ShellConfig, ShellTool};
 pub use write_file::WriteFileTool;

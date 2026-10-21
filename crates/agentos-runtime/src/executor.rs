@@ -298,6 +298,19 @@ impl Executor {
             .load_messages(session_id)
             .await
             .map_err(|e| AgentError::Internal(format!("loading session: {e}")))?;
+        // Recovery semantics (ADR 0013): a run interrupted between
+        // persisting an assistant tool-use and its result leaves a
+        // dangling pair at the tail; providers reject that on resume.
+        // Trim to the last intact boundary instead of failing.
+        let mut history = history;
+        let dropped = crate::compaction::resume_safe_tail(&mut history);
+        if dropped > 0 {
+            tracing::warn!(
+                session = %session_id,
+                dropped,
+                "dropped tail messages from an interrupted run to restore tool-use pairing"
+            );
+        }
         self.drive(
             Some(SessionHandle {
                 store,
@@ -324,6 +337,7 @@ impl Executor {
         let mut state = AgentState::Created;
 
         transition(&mut state, &events, run_id, AgentState::Ready).await?;
+        agentos_core::metrics::global().run_started();
         emit(
             &events,
             AgentEvent::RunStarted {
@@ -385,6 +399,7 @@ impl Executor {
                 if let Some(handle) = &session {
                     handle.record(&summary).await;
                 }
+                agentos_core::metrics::global().run_completed();
                 emit(
                     &events,
                     AgentEvent::RunCompleted {
@@ -414,9 +429,12 @@ impl Executor {
                 if let Some(handle) = &session {
                     handle.record(&summary).await;
                 }
+                let metrics = agentos_core::metrics::global();
                 if err.is_cancellation() {
+                    metrics.run_cancelled();
                     emit(&events, AgentEvent::RunCancelled { run_id }).await;
                 } else {
+                    metrics.run_failed();
                     emit(
                         &events,
                         AgentEvent::RunFailed {
@@ -473,6 +491,7 @@ impl Executor {
                             ));
                         }
                         let after = estimate_conversation(&compacted, self.system.as_deref());
+                        agentos_core::metrics::global().compaction();
                         tracing::info!(
                             dropped = messages.len().saturating_sub(compacted.len()),
                             before = estimate,
@@ -619,9 +638,13 @@ impl Executor {
             let decision = self.permission.evaluate(&request).await;
             let clearance = match decision {
                 Decision::Allow => Clearance::Run,
-                Decision::Deny => Clearance::Denied("denied by permission policy".into()),
+                Decision::Deny => {
+                    agentos_core::metrics::global().denied();
+                    Clearance::Denied("denied by permission policy".into())
+                }
                 Decision::Ask => {
                     transition(state, events, run_id, AgentState::WaitingForApproval).await?;
+                    agentos_core::metrics::global().approval_requested();
                     emit(
                         events,
                         AgentEvent::ToolApprovalRequested {
@@ -641,6 +664,7 @@ impl Executor {
                     if approved {
                         Clearance::Run
                     } else {
+                        agentos_core::metrics::global().approval_denied();
                         Clearance::Denied("denied by user".into())
                     }
                 }
@@ -726,6 +750,7 @@ impl Executor {
 
         match outcome {
             Ok(output) => {
+                agentos_core::metrics::global().tool_call(false);
                 emit(
                     events,
                     AgentEvent::ToolExecutionCompleted {
@@ -743,6 +768,7 @@ impl Executor {
             }
             Err(err) => {
                 tracing::warn!(tool = %name, error = %err, "tool execution failed");
+                agentos_core::metrics::global().tool_call(true);
                 emit(
                     events,
                     AgentEvent::ToolExecutionFailed {

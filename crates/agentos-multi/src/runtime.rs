@@ -104,6 +104,19 @@ impl MultiAgentRuntime {
         &self.limits
     }
 
+    /// Constructs a runtime over the production [`DefaultAgentFactory`]
+    /// (default toolset; nested delegation enabled), linking the runtime
+    /// handle into the factory.
+    pub fn with_default_factory(
+        registry: AgentRegistry,
+        limits: RuntimeLimits,
+    ) -> (Arc<Self>, Arc<crate::factory::DefaultAgentFactory>) {
+        let factory = Arc::new(crate::factory::DefaultAgentFactory::new());
+        let runtime = Arc::new(Self::new(registry, limits, factory.clone()));
+        factory.set_runtime(runtime.clone());
+        (runtime, factory)
+    }
+
     /// Keeps a detached child's handle so its outcome can be collected
     /// later (used by the `delegate_status` tool).
     pub fn track_detached(&self, child: mailbox::DetachedChild) {

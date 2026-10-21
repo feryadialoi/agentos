@@ -21,6 +21,8 @@ use tokio::process::Command;
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 
 use crate::fs_safety::{canonical_workspace, resolve_in_workspace};
+use crate::sandbox;
+use crate::sandbox::SandboxPreference;
 use crate::trunc::truncate_bytes;
 
 /// Behavior knobs for the shell tool.
@@ -31,6 +33,8 @@ pub struct ShellConfig {
     pub max_output_bytes: usize,
     /// Additional environment variable names inherited by commands.
     pub env_passthrough: Vec<String>,
+    /// Sandbox backend (ADR 0014). Default off: unchanged behavior.
+    pub sandbox: SandboxPreference,
 }
 
 impl Default for ShellConfig {
@@ -40,6 +44,7 @@ impl Default for ShellConfig {
             max_timeout: Duration::from_secs(600),
             max_output_bytes: 64 * 1024,
             env_passthrough: Vec::new(),
+            sandbox: SandboxPreference::Off,
         }
     }
 }
@@ -127,8 +132,20 @@ impl Tool for ShellTool {
             .unwrap_or(self.config.default_timeout);
         let timeout = requested.clamp(Duration::from_secs(1), self.config.max_timeout);
 
-        let mut command = Command::new("sh");
-        command
+        let mut outer =
+            match sandbox::prepare(self.config.sandbox, &cwd).map_err(ToolError::Execution)? {
+                Some((program, args)) => {
+                    let mut cmd = Command::new(&program);
+                    for argument in &args {
+                        cmd.arg(argument);
+                    }
+                    // Inside the sandbox, run the same sh shell.
+                    cmd.arg("sh");
+                    cmd
+                }
+                None => Command::new("sh"),
+            };
+        outer
             .arg("-c")
             .arg(&parsed.command)
             .current_dir(&cwd)
@@ -138,9 +155,9 @@ impl Tool for ShellTool {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         // New process group so timeout/cancellation can kill the whole tree.
-        command.process_group(0);
+        outer.process_group(0);
 
-        let mut child = command
+        let mut child = outer
             .spawn()
             .map_err(|e| ToolError::Execution(format!("failed to spawn command: {e}")))?;
         let pid = child
@@ -196,6 +213,7 @@ impl Tool for ShellTool {
             "duration_ms": duration_ms,
             "stdout_truncated": out_truncated,
             "stderr_truncated": err_truncated,
+            "sandbox": self.config.sandbox.as_str(),
         });
 
         if status.success() {

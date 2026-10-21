@@ -67,6 +67,7 @@ pub struct Config {
     pub context: Option<ContextSection>,
     pub skills: Option<SkillsSection>,
     pub mcp: Option<McpSection>,
+    pub agents: Option<AgentsSection>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -138,6 +139,41 @@ pub struct McpServerEntry {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: std::collections::HashMap<String, String>,
+}
+
+/// The `[agents]` section: subagent identities available for delegation.
+///
+/// ```toml
+/// [agents]
+/// max_concurrent = 4
+/// max_depth = 2
+///
+/// [agents.list.explorer]
+/// model = "claude-haiku-4-5"
+/// system = "You explore code and report facts tersely."
+/// max_turns = 16
+/// isolation = "shared"        # or "git_worktree"
+/// ```
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AgentsSection {
+    /// Defaults to true when `agents.list` is non-empty.
+    pub enabled: Option<bool>,
+    pub max_concurrent: Option<usize>,
+    pub max_depth: Option<u8>,
+    /// Identity name → entry.
+    pub list: Option<std::collections::BTreeMap<String, AgentEntry>>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AgentEntry {
+    pub model: Option<String>,
+    pub system: Option<String>,
+    pub tools: Option<Vec<String>>,
+    pub max_turns: Option<u32>,
+    /// `shared` (default) or `git_worktree`.
+    pub isolation: Option<String>,
 }
 
 /// Parse/serialization errors surfaced by [`Config::from_str`]-style loaders.

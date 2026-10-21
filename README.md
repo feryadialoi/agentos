@@ -20,7 +20,7 @@ Phase 1 complete — see [`plans/progress.md`](plans/progress.md) and the
 | Phase 3 — SDK and server | ✅ done |
 | Phase 4 — extensibility | ✅ done (OTLP export + CLI polish → Phase 6) |
 | Phase 5 — multi-agent runtime | ✅ done ([agents] config + CLI wiring → Phase 6) |
-| Phase 6 — production hardening | not started |
+| Phase 6 — production hardening | ✅ done (Ratatui TUI descoped; OTLP export on demand) |
 
 ## Quickstart
 
@@ -110,12 +110,14 @@ curl -s localhost:8089/v1/health
 curl -s -X POST localhost:8089/v1/sessions -H 'authorization: Bearer '$SECRET -H 'content-type: application/json' -d '{"title":"demo"}'
 curl -s -X POST localhost:8089/v1/sessions/{id}/runs -H 'authorization: Bearer '$SECRET -H 'content-type: application/json' -d '{"prompt":"Explain this repo"}'
 curl -s localhost:8089/v1/runs/{id}/events    # SSE stream
+curl -s localhost:8089/v1/metrics             # Prometheus counters
 ```
 
 Endpoints: `POST/GET /v1/sessions`, `GET /v1/sessions/{id}`,
 `POST /v1/sessions/{id}/runs`, `GET /v1/runs/{id}`,
 `POST /v1/runs/{id}/cancel`, `GET /v1/runs/{id}/events` (SSE),
-`GET /v1/models`, `GET /v1/tools`, `GET /v1/health`.
+`GET /v1/models`, `GET /v1/tools`, `GET /v1/health`,
+`GET /v1/metrics` (Prometheus text, no auth).
 
 ```rust
 // Register a custom provider and use it by prefix
@@ -128,6 +130,32 @@ builder = builder.with_tool(Arc::new(DeployTool::new()));
 // Permission override: never ask, never run
 builder = builder.permission("shell", Decision::Deny);
 ```
+
+### Subagents and sandboxing
+
+```toml
+# agentos.toml
+[agents]
+max_concurrent = 4
+max_depth = 2
+
+[agents.list.explorer]
+model = "anthropic/claude-haiku-4-5"
+system = "Explore code; report facts tersely."
+
+[agents.list.reviewer]
+isolation = "git_worktree"   # each run gets a throwaway worktree
+```
+
+```shell
+# shell tool under the OS sandbox (network denied, writes bounded to the
+# workspace + temp dirs; macOS seatbelt, Linux bubblewrap)
+curl -s localhost:8089/v1/metrics | grep agentos_runs_completed_total
+```
+
+Delegation, message tools and MCP tools all flow through the same
+permission engine; an unattended agent never delegates or spawns unless
+the operator allows it.
 
 ## Architecture
 

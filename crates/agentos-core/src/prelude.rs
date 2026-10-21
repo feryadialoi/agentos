@@ -3,6 +3,7 @@
 pub use crate::events::{AgentEvent, ToolCallView};
 pub use crate::ids::{MessageId, RunId, SessionId, ToolCallId};
 pub use crate::message::{ContentBlock, Message, Role};
+pub use crate::metrics::{MetricSnapshot, Metrics};
 pub use crate::model::{
     ModelRequest, ModelResponse, ProviderEvent, StopReason, ToolDefinition, Usage,
 };

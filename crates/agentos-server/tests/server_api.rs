@@ -114,6 +114,74 @@ async fn health_reports_ok() {
 }
 
 #[tokio::test]
+async fn metrics_expose_prometheus_counters_after_a_run() {
+    let (base, _dir) = spawn_server(None, false).await;
+    let client = reqwest::Client::new();
+
+    // Baseline snapshot text.
+    let before = reqwest::get(format!("{base}/v1/metrics"))
+        .await
+        .expect("metrics")
+        .text()
+        .await
+        .expect("text");
+    assert!(before.contains("agentos_runs_started_total"));
+
+    // Create session + run.
+    let response = client
+        .post(format!("{base}/v1/sessions"))
+        .json(&serde_json::json!({"title": "metrics"}))
+        .send()
+        .await
+        .expect("create");
+    let session: serde_json::Value = response.json().await.expect("json");
+    let session_id = session["id"].as_str().expect("id").to_owned();
+    let response = client
+        .post(format!("{base}/v1/sessions/{session_id}/runs"))
+        .json(&serde_json::json!({"prompt": "explain the repo"}))
+        .send()
+        .await
+        .expect("start run");
+    let run: serde_json::Value = response.json().await.expect("json");
+    let run_id = run["id"].as_str().expect("run id").to_owned();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let body: serde_json::Value = client
+            .get(format!("{base}/v1/runs/{run_id}"))
+            .send()
+            .await
+            .expect("status")
+            .json()
+            .await
+            .expect("json");
+        if body["status"] != "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let after = reqwest::get(format!("{base}/v1/metrics"))
+        .await
+        .expect("metrics")
+        .text()
+        .await
+        .expect("text");
+    // Counters advanced: a run and a tool call got counted.
+    let extract = |text: &str, needle: &str| -> u64 {
+        text.lines()
+            .find(|line| line.starts_with(needle) && !line.starts_with('#'))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    };
+    let before_runs = extract(&before, "agentos_runs_completed_total");
+    let after_runs = extract(&after, "agentos_runs_completed_total");
+    let after_tools = extract(&after, "agentos_tool_calls_total");
+    assert!(after_runs > before_runs, "run counter must advance");
+    assert!(after_tools >= 1, "tool call counter must advance: {after}");
+}
+
+#[tokio::test]
 async fn session_then_run_lifecycle() {
     let (base, _dir) = spawn_server(None, false).await;
     let client = reqwest::Client::new();

@@ -208,8 +208,6 @@ impl ContextCompactor for SummarizingCompactor {
 }
 
 /// Validates tool-use/result pairing invariants of a conversation.
-///
-/// Panics (test-facing); integration code should use the `Result` variant.
 pub fn pairing_is_intact(messages: &[Message]) -> bool {
     let mut open: std::collections::HashSet<String> = std::collections::HashSet::new();
     for message in messages {
@@ -226,4 +224,21 @@ pub fn pairing_is_intact(messages: &[Message]) -> bool {
         }
     }
     open.is_empty()
+}
+
+/// Repairs a persisted conversation loaded mid-run (interrupted/crashed):
+/// pops trailing messages until tool-use/result pairing is intact again,
+/// returning the number of messages dropped.
+///
+/// A crash between persisting an assistant tool-use block and its tool
+/// result leaves a dangling `ToolUse` at the tail, which providers reject
+/// on resume; trimming those partial trailing messages restores a valid
+/// resume point without touching any intact history.
+pub fn resume_safe_tail(messages: &mut Vec<Message>) -> usize {
+    let mut dropped = 0;
+    while !messages.is_empty() && !pairing_is_intact(messages) {
+        messages.pop();
+        dropped += 1;
+    }
+    dropped
 }

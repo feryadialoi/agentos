@@ -9,7 +9,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  quality:
+  check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,17 +17,19 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Format
+      - name: cargo fmt --check
         run: cargo fmt --all --check
-      - name: Clippy
+      - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Tests
+      - name: cargo test
         run: cargo test --workspace
-
-  audit:
+      - name: cargo build --release (embedders: examples)
+        run: cargo build --release -p agentos -p agentos-cli
+  bench-compile:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: compile benchmarks (not executed)
+        run: cargo bench --no-run

@@ -68,6 +68,8 @@ enum Command {
     },
     /// Connect to configured MCP servers and list their tools.
     Mcp,
+    /// List registered subagent identities from the [agents] config.
+    AgentsList,
     /// Serve the HTTP control API.
     Serve {
         #[arg(long)]
@@ -186,6 +188,7 @@ async fn main() -> Result<()> {
         }
         Some(Command::Session { command }) => session_command(command).await,
         Some(Command::Mcp) => mcp_list().await,
+        Some(Command::AgentsList) => agents_list().await,
         Some(Command::Serve {
             host,
             port,
@@ -302,7 +305,6 @@ async fn build_agent_builder(
         system_suffix.push_str(&skill_tool.summary_for_prompt());
         builder = builder.with_tool(skill_tool);
     }
-
     // MCP servers: connect eagerly; failures degrade to a warning so one
     // broken server never blocks the agent.
     for (name, entry) in &resolved.mcp_servers {
@@ -336,7 +338,51 @@ async fn build_agent_builder(
         }
     }
 
-    // Extended system prompt with the skills catalog.
+    // Extended system prompt: base + skills catalog + subagent identity
+    // sheet, assembled once.
+
+    // Multi-agent: when `[agents]` configures identities, the coordinator
+    // gets the `delegate` tool and an identity overview in its prompt.
+    // A shared runtime runs children under the same policy engine.
+    if let Some(agents) = &resolved.agents {
+        let mut registry = agentos_multi::AgentRegistry::new();
+        for (name, entry) in &agents.specs {
+            let mut spec = agentos_multi::AgentSpec::new(name.clone());
+            if let Some(model) = &entry.model {
+                spec = spec.model(model.clone());
+            }
+            if let Some(system) = &entry.system {
+                spec = spec.system(system.clone());
+            }
+            if let Some(turns) = entry.max_turns {
+                spec = spec.max_turns(turns);
+            }
+            if entry.isolation.as_deref() == Some("git_worktree") {
+                spec = spec.git_worktree();
+            }
+            for tool in entry.tools.iter().flatten() {
+                spec = spec.tool(tool.clone());
+            }
+            if let Err(e) = registry.register(spec) {
+                tracing::warn!("agent identity {name}: {e}");
+            }
+        }
+        let (runtime, _) = agentos_multi::MultiAgentRuntime::with_default_factory(
+            registry,
+            agentos_multi::RuntimeLimits {
+                max_concurrent: agents.max_concurrent,
+                max_depth: agents.max_depth,
+            },
+        );
+        builder = builder
+            .with_tool(agentos_multi::delegate_tool(runtime.clone(), 0))
+            .permission("delegate", Decision::Allow);
+        system_suffix.push_str("\nRegistered subagents (delegate independent work to them):\n");
+        for name in runtime.registry().names() {
+            system_suffix.push_str(&format!("- {name}\n"));
+        }
+    }
+
     if !system_suffix.is_empty() {
         let base = format!(
             "You are {}, a coding agent working inside the workspace at {}.\n\
@@ -345,7 +391,7 @@ async fn build_agent_builder(
             resolved.agent_name,
             resolved.workspace.display()
         );
-        builder = builder.system_prompt(format!("{base}\n\n{system_suffix}"));
+        builder = builder.system_prompt(format!("{base}\n{system_suffix}"));
     }
 
     let interactive: Arc<dyn ApprovalHandler> = Arc::new(InteractiveApproval);
@@ -558,6 +604,42 @@ async fn shutdown_signal() {
         _ = ctrl_c => {}
         _ = terminate => {}
     }
+}
+
+async fn agents_list() -> Result<()> {
+    let resolved =
+        ResolvedConfig::resolve(None, None, None, false, false).map_err(|e| anyhow::anyhow!(e))?;
+    match resolved.agents {
+        None => {
+            println!("no subagent identities configured ([agents] in agentos.toml)");
+        }
+        Some(agents) => {
+            println!(
+                "runtime limits: max_concurrent={}, max_depth={}",
+                agents.max_concurrent, agents.max_depth
+            );
+            for (name, entry) in &agents.specs {
+                println!(
+                    "- {name}{}{}{}",
+                    entry
+                        .model
+                        .as_deref()
+                        .map(|m| format!(" | model={m}"))
+                        .unwrap_or_default(),
+                    entry
+                        .isolation
+                        .as_deref()
+                        .map(|i| format!(" | isolation={i}"))
+                        .unwrap_or_default(),
+                    entry
+                        .max_turns
+                        .map(|t| format!(" | max_turns={t}"))
+                        .unwrap_or_default(),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn mcp_list() -> Result<()> {

@@ -11,6 +11,7 @@
 pub mod events;
 pub mod ids;
 pub mod message;
+pub mod metrics;
 pub mod model;
 pub mod permission;
 pub mod prelude;

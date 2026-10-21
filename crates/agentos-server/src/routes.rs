@@ -20,6 +20,7 @@ use crate::state::ServerState;
 pub fn router(state: Arc<ServerState>) -> Router {
     Router::new()
         .route("/v1/health", get(health))
+        .route("/v1/metrics", get(metrics))
         .route("/v1/models", get(models))
         .route("/v1/tools", get(tools))
         .route("/v1/sessions", post(create_session).get(list_sessions))
@@ -57,6 +58,21 @@ async fn health(State(_state): State<Arc<ServerState>>) -> Json<HealthDto> {
         status: "ok".into(),
         version: env!("CARGO_PKG_VERSION").into(),
     })
+}
+
+/// Prometheus text exposition of the process-wide runtime counters.
+/// Like `/v1/health`, this needs no bearer token (observability is not
+/// authoritative state).
+async fn metrics(State(_state): State<Arc<ServerState>>) -> Response {
+    (
+        axum::http::StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        agentos_core::metrics::global().render_prometheus(),
+    )
+        .into_response()
 }
 
 async fn models(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {

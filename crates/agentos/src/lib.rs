@@ -1,0 +1,192 @@
+//! AgentOS — a Rust-native coding agent SDK.
+//!
+//! Build agents that inspect and modify repositories under explicit
+//! permission control:
+//!
+//! ```no_run
+//! use agentos::prelude::*;
+//!
+//! #[tokio::main]
+//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let agent = Agent::builder()
+//!         .name("coding-agent")
+//!         .model("anthropic/claude-sonnet-4-5")
+//!         .workspace("./")
+//!         .with_default_tools()
+//!         .build()?;
+//!
+//!     let result = agent
+//!         .run("Inspect this repository and explain its architecture")
+//!         .await?;
+//!     println!("{}", result.text());
+//!     Ok(())
+//! }
+//! ```
+//!
+//! The crate is a facade over [`agentos_core`] (contracts),
+//! [`agentos_provider`] (model providers), [`agentos_tools`] (built-in
+//! tools) and [`agentos_runtime`] (the execution loop). All building blocks
+//! are public and re-exported here so custom tools, providers and policies
+//! can be composed from the same vocabulary the runtime uses.
+
+pub mod builder;
+pub mod policies;
+
+use std::sync::Arc;
+
+pub use agentos_core::prelude::*;
+pub use agentos_runtime::{AgentError, ExecutionConfig, RunResult};
+pub use agentos_tools::ToolRegistry;
+
+pub use crate::builder::AgentBuilder;
+
+/// The embedding surface: run or stream agents from Rust code.
+#[derive(Clone)]
+pub struct Agent {
+    executor: Arc<agentos_runtime::Executor>,
+    name: String,
+    model: String,
+    workspace: std::path::PathBuf,
+}
+
+impl Agent {
+    /// Starts a builder for an agent.
+    pub fn builder() -> AgentBuilder {
+        AgentBuilder::default()
+    }
+
+    /// Agent display name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Resolved model identifier (for example `claude-sonnet-4-5`).
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// Canonical workspace root.
+    pub fn workspace(&self) -> &std::path::Path {
+        &self.workspace
+    }
+
+    /// Runs the agent to completion and returns the final result.
+    ///
+    /// No events are emitted to observers; use [`Agent::stream`] for
+    /// observable runs.
+    pub async fn run(&self, prompt: &str) -> Result<RunResult, AgentError> {
+        self.executor
+            .run(prompt, tokio_util::sync::CancellationToken::new(), None)
+            .await
+    }
+
+    /// Runs the agent and yields every runtime event as it happens.
+    ///
+    /// The stream owns the run: dropping it cancels execution. After (or
+    /// while) consuming events, call [`EventStream::result`] for the run
+    /// outcome. Note that [`EventStream::result`] closes the event channel,
+    /// so an unconsumed event backlog does not block the run from finishing.
+    pub async fn stream(&self, prompt: &str) -> Result<EventStream, AgentError> {
+        let (sender, receiver) = tokio::sync::mpsc::channel::<AgentEvent>(256);
+        let token = tokio_util::sync::CancellationToken::new();
+        let run_token = token.clone();
+        let executor = self.executor.clone();
+        let prompt = prompt.to_owned();
+
+        let handle =
+            tokio::spawn(async move { executor.run(&prompt, run_token, Some(sender)).await });
+
+        Ok(EventStream {
+            inner: Some(StreamInner {
+                receiver,
+                handle,
+                token,
+            }),
+        })
+    }
+}
+
+/// An observable agent run: a stream of [`AgentEvent`] plus the eventual
+/// [`RunResult`].
+///
+/// Dropping the stream cancels the run.
+pub struct EventStream {
+    inner: Option<StreamInner>,
+}
+
+struct StreamInner {
+    receiver: tokio::sync::mpsc::Receiver<AgentEvent>,
+    handle: tokio::task::JoinHandle<Result<RunResult, AgentError>>,
+    token: tokio_util::sync::CancellationToken,
+}
+
+impl Drop for EventStream {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            // Nobody is watching anymore; cancel the run instead of letting
+            // it continue unobserved.
+            inner.token.cancel();
+        }
+    }
+}
+
+impl EventStream {
+    /// Waits for the run to finish and returns its outcome.
+    ///
+    /// The event channel is closed first so an unconsumed backlog does not
+    /// block the run from finishing.
+    pub async fn result(mut self) -> Result<RunResult, AgentError> {
+        let mut inner = match self.inner.take() {
+            Some(inner) => inner,
+            None => return Err(AgentError::Internal("event stream already consumed".into())),
+        };
+        inner.receiver.close();
+        match inner.handle.await {
+            Ok(result) => result,
+            Err(join) => Err(AgentError::Internal(format!("run task failed: {join}"))),
+        }
+    }
+
+    /// Cancels the run cooperatively.
+    pub fn cancel(&self) {
+        if let Some(inner) = self.inner.as_ref() {
+            inner.token.cancel();
+        }
+    }
+}
+
+impl futures::Stream for EventStream {
+    type Item = AgentEvent;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        match this.inner.as_mut() {
+            Some(inner) => inner.receiver.poll_recv(cx),
+            None => std::task::Poll::Ready(None),
+        }
+    }
+}
+
+/// Re-exports for building custom integrations.
+pub mod prelude {
+    pub use crate::Agent;
+    pub use crate::AgentBuilder;
+    pub use crate::EventStream;
+    pub use crate::RunResult;
+    pub use agentos_core::permission::{
+        ApprovalHandler, Decision, PermissionPolicy, PermissionRequest,
+    };
+    pub use agentos_core::provider::{Provider, ProviderError};
+    pub use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
+    pub use agentos_core::{AgentEvent, ContentBlock, Message, Usage};
+    pub use agentos_provider::MockProvider;
+    pub use agentos_provider::MockTurn;
+    pub use agentos_provider::RetryingProvider;
+    pub use agentos_runtime::AgentError;
+    pub use agentos_tools::ReadFileTool;
+    pub use agentos_tools::ShellTool;
+    pub use agentos_tools::ToolRegistry;
+}

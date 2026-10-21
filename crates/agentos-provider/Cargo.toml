@@ -1,0 +1,23 @@
+[package]
+name = "agentos-provider"
+description = "LLM provider implementations for AgentOS: Anthropic streaming client, retry wrapper, and a deterministic mock provider."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+agentos-core.workspace = true
+async-trait.workspace = true
+bytes = "1"
+futures.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

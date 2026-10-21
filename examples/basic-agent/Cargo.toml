@@ -1,0 +1,15 @@
+[package]
+name = "basic-agent"
+description = "Minimal AgentOS example: build an agent and inspect a repository."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+agentos.workspace = true
+anyhow.workspace = true
+futures.workspace = true
+tokio.workspace = true

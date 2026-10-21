@@ -1,0 +1,12 @@
+//! AgentOS execution engine.
+//!
+//! The [`Executor`] drives the model-tool-model loop: it assembles requests,
+//! streams model responses, validates and executes tool calls under the
+//! configured permission policy, and feeds results back to the model until
+//! the turn completes, the turn limit is reached, or execution is cancelled.
+
+mod error;
+mod executor;
+
+pub use error::AgentError;
+pub use executor::{ExecutionConfig, Executor, RunResult};

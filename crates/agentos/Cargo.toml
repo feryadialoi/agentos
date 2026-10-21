@@ -1,0 +1,24 @@
+[package]
+name = "agentos"
+description = "AgentOS SDK facade: embed a Rust-native coding agent in your application."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+agentos-core.workspace = true
+agentos-provider.workspace = true
+agentos-runtime.workspace = true
+agentos-tools.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

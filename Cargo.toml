@@ -1,0 +1,49 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/agentos-core",
+    "crates/agentos-provider",
+    "crates/agentos-tools",
+    "crates/agentos-runtime",
+    "crates/agentos",
+    "crates/agentos-cli",
+    "examples/basic-agent",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/agentos-rs/agentos"
+rust-version = "1.85"
+
+[workspace.dependencies]
+agentos-core = { path = "crates/agentos-core" }
+agentos-provider = { path = "crates/agentos-provider" }
+agentos-tools = { path = "crates/agentos-tools" }
+agentos-runtime = { path = "crates/agentos-runtime" }
+agentos = { path = "crates/agentos" }
+
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tokio-stream = "0.1"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-trait = "0.1"
+thiserror = "2"
+anyhow = "1"
+uuid = { version = "1", features = ["v7", "serde"] }
+schemars = "1"
+jsonschema = "0.59"
+walkdir = "2"
+libc = "0.2"
+reqwest = { version = "0.12", features = ["json", "stream"] }
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

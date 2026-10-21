@@ -1,0 +1,24 @@
+[package]
+name = "agentos-runtime"
+description = "AgentOS execution engine: the model-tool-model loop, permission enforcement, concurrency, and cancellation."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+agentos-core.workspace = true
+agentos-tools.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+agentos-provider.workspace = true
+async-trait.workspace = true
+tempfile.workspace = true
+tokio-util.workspace = true

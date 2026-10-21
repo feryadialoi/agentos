@@ -1,0 +1,93 @@
+//! Typed runtime events emitted during agent execution.
+//!
+//! Events are observational: consumers subscribe to them through a bounded
+//! channel and must tolerate loss (dropped consumer) without corrupting the
+//! run. Durable lifecycle recording is a separate concern handled by
+//! session persistence.
+
+use serde::Serialize;
+
+use crate::ids::RunId;
+use crate::model::Usage;
+use crate::state::AgentState;
+
+/// A snapshot of a model-requested tool call, used in events.
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolCallView {
+    pub id: String,
+    pub tool: String,
+    pub input: serde_json::Value,
+}
+
+impl ToolCallView {
+    /// Builds a view from tool-use fields.
+    pub fn new(id: impl Into<String>, tool: impl Into<String>, input: serde_json::Value) -> Self {
+        Self {
+            id: id.into(),
+            tool: tool.into(),
+            input,
+        }
+    }
+}
+
+/// Runtime events describing agent execution.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEvent {
+    RunStarted {
+        run_id: RunId,
+        model: String,
+    },
+    RunStateEntered {
+        run_id: RunId,
+        state: AgentState,
+    },
+    TurnStarted {
+        index: u32,
+    },
+    ModelRequestStarted {
+        model: String,
+    },
+    ModelResponseChunk {
+        text: String,
+    },
+    ToolCallRequested {
+        call: ToolCallView,
+    },
+    ToolApprovalRequested {
+        call: ToolCallView,
+    },
+    ToolCallResolved {
+        call_id: String,
+        approved: bool,
+    },
+    ToolExecutionStarted {
+        call_id: String,
+        tool: String,
+    },
+    ToolExecutionCompleted {
+        call_id: String,
+        duration_ms: u64,
+        output_bytes: usize,
+    },
+    ToolExecutionFailed {
+        call_id: String,
+        error: String,
+    },
+    TurnCompleted {
+        index: u32,
+        usage: Usage,
+    },
+    RunCompleted {
+        run_id: RunId,
+        usage: Usage,
+        turns: u32,
+    },
+    RunFailed {
+        run_id: RunId,
+        error: String,
+    },
+    RunCancelled {
+        run_id: RunId,
+    },
+}

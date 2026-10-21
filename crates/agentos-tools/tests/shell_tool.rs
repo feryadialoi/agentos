@@ -1,0 +1,157 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agentos_core::tool::{Tool, ToolContext, ToolError};
+use agentos_tools::ShellTool;
+use agentos_tools::shell::ShellConfig;
+use tokio_util::sync::CancellationToken;
+
+fn ctx() -> ToolContext {
+    ToolContext {
+        workspace: PathBuf::default(),
+        cancellation: CancellationToken::new(),
+    }
+}
+
+#[tokio::test]
+async fn shell_runs_command_and_captures_output() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tool = ShellTool::new(dir.path()).expect("tool");
+    let out = tool
+        .execute(&serde_json::json!({"command": "echo hello-shell"}), &ctx())
+        .await
+        .expect("execute");
+    assert!(out.content.contains("hello-shell"));
+    assert!(out.content.contains("exit_code: 0"));
+}
+
+#[tokio::test]
+async fn shell_reports_nonzero_exit_as_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tool = ShellTool::new(dir.path()).expect("tool");
+    let err = tool
+        .execute(
+            &serde_json::json!({"command": "echo bad >&2; exit 3"}),
+            &ctx(),
+        )
+        .await
+        .expect_err("non-zero exit must be an error");
+    match err {
+        ToolError::Execution(msg) => {
+            assert!(msg.contains("exit code 3"));
+            assert!(msg.contains("bad"));
+        }
+        other => panic!("expected Execution error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn shell_rejects_cwd_outside_workspace() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tool = ShellTool::new(dir.path()).expect("tool");
+    let err = tool
+        .execute(
+            &serde_json::json!({"command": "echo hi", "cwd": "../../tmp"}),
+            &ctx(),
+        )
+        .await
+        .expect_err("cwd escape must be rejected");
+    assert!(matches!(err, ToolError::Execution(ref m) if m.contains("escapes workspace")));
+}
+
+#[tokio::test]
+async fn shell_filters_environment() {
+    // Edition 2024 makes env mutation unsafe; tests are single-threaded here.
+    unsafe { std::env::set_var("AGENTOS_TEST_SECRET", "hunter2") };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tool = ShellTool::with_config(
+        dir.path(),
+        ShellConfig {
+            env_passthrough: vec!["AGENTOS_TEST_ALLOWED".into()],
+            ..ShellConfig::default()
+        },
+    )
+    .expect("tool");
+    unsafe { std::env::set_var("AGENTOS_TEST_ALLOWED", "ok") };
+
+    let out = tool
+        .execute(
+            &serde_json::json!({"command": "echo \"s=$AGENTOS_TEST_SECRET a=$AGENTOS_TEST_ALLOWED\""}),
+            &ctx(),
+        )
+        .await
+        .expect("execute");
+    assert!(
+        out.content.contains("s= a="),
+        "secret must be filtered: {}",
+        out.content
+    );
+    assert!(
+        out.content.contains("a=ok"),
+        "passthrough must be inherited: {}",
+        out.content
+    );
+}
+
+#[tokio::test]
+async fn shell_kills_on_timeout() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tool = ShellTool::with_config(
+        dir.path(),
+        ShellConfig {
+            default_timeout: Duration::from_secs(1),
+            ..ShellConfig::default()
+        },
+    )
+    .expect("tool");
+    let started = std::time::Instant::now();
+    let err = tool
+        .execute(&serde_json::json!({"command": "sleep 30"}), &ctx())
+        .await
+        .expect_err("must time out");
+    assert!(matches!(err, ToolError::Timeout(_)));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "timeout should not wait for the full sleep"
+    );
+}
+
+#[tokio::test]
+async fn shell_respects_cancellation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tool = Arc::new(ShellTool::new(dir.path()).expect("tool"));
+    let token = CancellationToken::new();
+    let ctx = ToolContext {
+        workspace: PathBuf::default(),
+        cancellation: token.clone(),
+    };
+    let handle = tokio::spawn(async move {
+        tool.execute(&serde_json::json!({"command": "sleep 30"}), &ctx)
+            .await
+    });
+    token.cancel();
+    let err = handle.await.expect("join").expect_err("must be cancelled");
+    assert!(matches!(err, ToolError::Cancelled));
+}
+
+#[tokio::test]
+async fn shell_output_truncated() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tool = ShellTool::with_config(
+        dir.path(),
+        ShellConfig {
+            max_output_bytes: 64,
+            ..ShellConfig::default()
+        },
+    )
+    .expect("tool");
+    let out = tool
+        .execute(
+            &serde_json::json!({"command": "printf '%0.sX' $(seq 1 1000)"}),
+            &ctx(),
+        )
+        .await
+        .expect("execute");
+    assert!(out.content.contains("truncated"));
+}

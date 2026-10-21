@@ -142,14 +142,36 @@ production hardening; `tracing` instrumentation points already exist at
 tool execution, compaction, retries, and MCP connections. The remaining
 Phase 4 scope (CLI polish/Ratatui) also lands with Phase 6.
 
-## Phase 5 — Multi-Agent Runtime — NOT_STARTED
+## Phase 5 — Multi-Agent Runtime — COMPLETED
 
-Scope: agent registry with identities, spawn/delegate/await lifecycle,
-inbox/outbox messaging with bounded queues, parent-child cancellation,
-concurrency + depth + budget limits, git-worktree isolation.
+Delivered:
 
-Acceptance: a coordinator delegates independent repository tasks, collects
-structured results, and produces a reviewable outcome.
+- `agentos-multi`: agent registry with identities (`AgentSpec`/`AgentRegistry`),
+  factory-based construction (`AgentFactory` + `SpawnContext`), and the
+  `MultiAgentRuntime` spawn/delegate/collect lifecycle (ADR 0012).
+- Model-loop tools: `delegate` (depth-carrying, `wait: true|false`),
+  `delegate_status` for detached children, `send_message`/`read_inbox`
+  bounded inbox/outbox messaging, all classified through the standard
+  permission engine.
+- Limits: concurrency semaphore (peak-shown capped in test), delegation
+  depth, per-child turn budgets; parent→child cancellation propagation.
+- Git-worktree isolation per child run (created at spawn, removed at
+  outcome; worktree use in a non-repo fails with a clear error).
+- Session ids surfaced in `ChildOutcome` so parents can inspect child
+  conversations.
+
+**Acceptance criterion (validated):** a coordinator delegates two
+independent tasks in a single model turn under `Decision::Allow`, both
+child outcomes (structured: status/text/turns/usage/outbox) persist as
+`ToolResult` blocks in the coordinator's durable session, and the
+coordinator produces a reviewable summary; a second-level delegation
+attempt beyond `max_depth` is refused as a tool error; five concurrent
+delegations with `max_concurrent: 2` never exceed two simultaneous model
+requests; cancelling a parent cancels a blocked child; worktree-isolated
+children work in their own checkout that is fully removed afterwards.
+
+Deferred to Phase 6: `[agents]` config section + CLI wiring of the
+registry/factory, remote daemonized subagents.
 
 ## Phase 6 — Production Hardening — NOT_STARTED
 

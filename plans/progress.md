@@ -1,5 +1,76 @@
 # Progress Log
 
+## 2026-10-21 — Phase 5 delivered
+
+**What was implemented**
+
+- `agentos-multi` crate (ADR 0012, Jev-assessed 0.84):
+  - `AgentSpec`/`AgentRegistry`: identity = name + model/system/turn
+    overrides + tool hints + `Isolation` (Shared | GitWorktree); names
+    unique, empty rejected.
+  - `AgentFactory` + `SpawnContext`: behavior-agnostic child
+    construction (spec, resolved workspace, depth, parent-derived cancel
+    token, `ChildMailbox`); runtime never hardcodes provider/tool setup.
+  - `MultiAgentRuntime`: `delegate` (blocking), `spawn_detached`
+    (tokio::spawn + tracked handle), `spawn_and_collect`, `send_to`/
+    `collect_detached`; shared semaphore for `max_concurrent` (acquire
+    races parent cancellation); `max_depth` enforced before any build
+    (child depth = parent + 1; nested runs get `DelegateTool::at_depth`
+    instances from their factories).
+  - Mailboxes: bounded 64-entry inbox/outbox per child run
+    (`inbox_pair`/`outbox_pair`); pre-build mail is seeded into the
+    context (`ChildMailbox::take_inbound_receiver` for the factory);
+    dead/saturated inboxes fail fast (`InboxFull`, never unbounded
+    growth); child `send_message` reaches the delegator via
+    `ChildOutcome.outbox`.
+  - Cancellation: child token derives from the delegating run; a
+    hanging child provider stream is interrupted by the executor's
+    cancel gates → outcome `Cancelled`.
+  - Isolation: `git worktree add --detach .agentos/worktrees/<name>-<uuid> HEAD`
+    at spawn; deterministic coverage `<name>-<uuid>` at outcome; non-repo
+    parent → `Failed` outcome with clear git error; parent checkout
+    untouched (validated).
+  - Model tools: `delegate` (wait true/false), `delegate_status`
+    (collect-by-id), `send_message`, `read_inbox`; delegate is
+    `ExternalProcess`, message tools read-only; all pass through the
+    permission engine.
+- `ChildOutcome` (serde): status Completed/Failed/Cancelled, text,
+  turns, tool_calls, usage, `session_id` (for parent-side inspection of
+  child conversations), outbox messages.
+
+**Validation**
+
+- Coordinator acceptance: two independent delegations in ONE model turn
+  under `Decision::Allow`; structured outcomes persisted as ToolResult
+  blocks in the coordinator session (explorer + reviewer texts found,
+  status "completed"); reviewable summary delivered. Depth limit, peak
+  concurrency (peak == 2 over five delegates), parent cancellation →
+  child Cancelled, worktree isolation + cleanup, non-repo rejection,
+  mailbox bounded/dead paths, registry uniqueness — all green.
+- 9 new tests in agentos-multi; full workspace gates to follow.
+
+**Known limitations / deferred**
+
+- `[agents]` config section + CLI wiring of registry/factory → Phase 6.
+- Detached children the parent forgets to collect: outcome only memoized
+  inside the runtime handle map.
+- No process/network sandboxing of children (Phase 6 sandbox backends);
+  worktree isolation is filesystem-only.
+- Factory deshadowing: mail seeded after the child built AND not read by
+  the child before finishing is lost unless a `ReadInboxTool` was
+  installed (documented in the crate docs).
+
+**Risks**
+
+- Recursive delegation latency stacks provider calls; depth + turn
+  budgets bound it, but coordinator prompts should make children small.
+
+**Next** — Phase 6: recovery semantics for interrupted runs, sandbox
+backends, OTLP/metrics export, security suite expansion, `[agents]`
+config + CLI wiring, release pipeline.
+
+---
+
 ## 2026-10-21 — Phase 4 delivered
 
 **What was implemented**

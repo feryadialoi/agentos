@@ -81,6 +81,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentos-multi"
+version = "0.1.0"
+dependencies = [
+ "agentos",
+ "agentos-core",
+ "agentos-provider",
+ "agentos-runtime",
+ "async-trait",
+ "futures",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "agentos-provider"
 version = "0.1.0"
 dependencies = [

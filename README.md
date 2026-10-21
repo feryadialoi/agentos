@@ -19,7 +19,7 @@ Phase 1 complete — see [`plans/progress.md`](plans/progress.md) and the
 | Phase 2 — coding agent capabilities | ✅ done |
 | Phase 3 — SDK and server | ✅ done |
 | Phase 4 — extensibility | ✅ done (OTLP export + CLI polish → Phase 6) |
-| Phase 5 — multi-agent runtime | not started |
+| Phase 5 — multi-agent runtime | ✅ done ([agents] config + CLI wiring → Phase 6) |
 | Phase 6 — production hardening | not started |
 
 ## Quickstart
@@ -140,6 +140,8 @@ crates/
   agentos-session    durable session persistence (memory + SQLite backends)
   agentos-skills     SKILL.md discovery + progressive loading (untrusted)
   agentos-mcp        Model Context Protocol client (stdio) under permissions
+  agentos-multi      multi-agent runtime: registry, delegate, mailboxes,
+                     worktree isolation
   agentos-tools      read/write/edit/list/grep/glob/git/shell with containment
   agentos-runtime    the model-tool-model loop, compaction, context budgeting
   agentos            SDK facade (Agent::builder, policies, config)

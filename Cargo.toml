@@ -8,6 +8,7 @@ members = [
     "crates/agentos-session",
     "crates/agentos-skills",
     "crates/agentos-mcp",
+    "crates/agentos-multi",
     "crates/agentos",
     "crates/agentos-server",
     "crates/agentos-cli",
@@ -30,6 +31,7 @@ agentos-runtime = { path = "crates/agentos-runtime" }
 agentos-session = { path = "crates/agentos-session" }
 agentos-skills = { path = "crates/agentos-skills" }
 agentos-mcp = { path = "crates/agentos-mcp" }
+agentos-multi = { path = "crates/agentos-multi" }
 agentos = { path = "crates/agentos" }
 agentos-server = { path = "crates/agentos-server" }
 

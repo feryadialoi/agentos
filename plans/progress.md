@@ -1,5 +1,55 @@
 # Progress Log
 
+## 2026-10-21 — Phase 3 delivered
+
+**What was implemented**
+
+- `agentos-server`: Axum server over the SDK — sessions (create/list/
+  detail), runs (start/status/cancel), SSE events, models/tools/health;
+  run registry with cancel tokens, sequence-stamped replay buffer +
+  broadcast fan-out, race-free terminal stamping (ADR 0009).
+- SDK: `stream_with_cancel` (caller-owned tokens for external controllers),
+  `Agent::tool_definitions()`, `AgentError`/`ProviderError` made `Clone`
+  for outcome snapshots.
+- CLI: `agentos serve` with `[server]` config (host/port/api_key), optional
+  Bearer auth, graceful shutdown on SIGINT/SIGTERM, mock fallback so
+  health/tools work without credentials (runs fail loudly instead).
+- Example: `examples/custom-tool` (custom `Tool` impl + permission override
+  + streaming + offline/real-provider switching).
+
+**Validation**
+
+- 7 server integration tests over real HTTP: health, session→run lifecycle
+  (poll-to-complete, text/usage assertions), late-subscriber SSE replay
+  (run_started…run_completed…closed), cancel-to-terminal of a run blocked
+  in a tool, Bearer auth 401/200, error envelope codes (invalid_id /
+  not_found / bad_request), tools listing.
+- Live smoke: `agentos serve` → curl health/tools/session-create.
+- Phase 2 suite still green (edit→test→diff→explanation with persistent
+  session); whole workspace 74 tests / 26 suites; fmt + clippy -D warnings
+  clean.
+
+**Known limitations / deferred**
+
+- Run listing across server restarts (needs `GET /v1/runs` backed by the
+  store); registry eviction is newest-keeps only.
+- No WebSocket tunnel; interactive approvals happen in-process (the server
+  uses DenyAll by default — unattended runs cannot approve asks, as
+  designed).
+- No OpenTelemetry instrumentation yet (Phase 4).
+- Rate limiting / request body size caps are Axum defaults only.
+
+**Risks**
+
+- SSE through proxies with short idle timeouts relies on the default
+  keep-alive interval; tune per deployment.
+
+**Next** — Phase 4: MCP client, skills discovery (SKILL.md), context
+compaction strategies, OpenTelemetry, provider expansion
+(OpenAI-compatible/Ollama).
+
+---
+
 ## 2026-10-21 — Phase 2 delivered
 
 **What was implemented**

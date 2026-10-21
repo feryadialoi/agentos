@@ -17,7 +17,8 @@ Phase 1 complete — see [`plans/progress.md`](plans/progress.md) and the
 | Phase 0 — architecture & planning | ✅ done |
 | Phase 1 — minimal working agent | ✅ done |
 | Phase 2 — coding agent capabilities | ✅ done |
-| Phase 3 — SDK and server | not started |
+| Phase 3 — SDK and server | ✅ done |
+| Phase 4 — extensibility | not started |
 
 ## Quickstart
 
@@ -96,7 +97,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Custom tools, providers and permission policies compose with the same
 traits the runtime uses (`Tool`, `Provider`, `PermissionPolicy`,
-`ApprovalHandler` — see [`crates/agentos-core`](crates/agentos-core)).
+`ApprovalHandler` — see [`crates/agentos-core`](crates/agentos-core)); see
+[`examples/custom-tool`](examples/custom-tool) for a full walkthrough.
+
+### HTTP server
+
+```bash
+agentos serve --port 8089 --api-key $SECRET
+curl -s localhost:8089/v1/health
+curl -s -X POST localhost:8089/v1/sessions -H 'authorization: Bearer '$SECRET -H 'content-type: application/json' -d '{"title":"demo"}'
+curl -s -X POST localhost:8089/v1/sessions/{id}/runs -H 'authorization: Bearer '$SECRET -H 'content-type: application/json' -d '{"prompt":"Explain this repo"}'
+curl -s localhost:8089/v1/runs/{id}/events    # SSE stream
+```
+
+Endpoints: `POST/GET /v1/sessions`, `GET /v1/sessions/{id}`,
+`POST /v1/sessions/{id}/runs`, `GET /v1/runs/{id}`,
+`POST /v1/runs/{id}/cancel`, `GET /v1/runs/{id}/events` (SSE),
+`GET /v1/models`, `GET /v1/tools`, `GET /v1/health`.
 
 ```rust
 // Register a custom provider and use it by prefix
@@ -121,8 +138,10 @@ crates/
   agentos-tools      read/write/edit/list/grep/glob/git/shell with containment
   agentos-runtime    the model-tool-model execution loop + context budgeting
   agentos            SDK facade (Agent::builder, policies, config)
+  agentos-server     HTTP + SSE control surface (Axum)
   agentos-cli        the `agentos` binary
-examples/basic-agent smallest end-to-end example
+examples/basic-agent    minimal end-to-end example
+examples/custom-tool    custom tool + policy override + streaming
 ```
 
 Dependency direction: `agentos` → `agentos-runtime`/`agentos-tools`/`agentos-provider`

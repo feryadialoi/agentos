@@ -1,0 +1,35 @@
+[package]
+name = "agentos-server"
+description = "HTTP control surface for AgentOS: programmatic session/run management with SSE event streaming."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+agentos.workspace = true
+agentos-core.workspace = true
+agentos-runtime.workspace = true
+agentos-session.workspace = true
+agentos-tools.workspace = true
+
+axum.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tempfile.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tokio-stream.workspace = true
+uuid.workspace = true

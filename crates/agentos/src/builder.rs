@@ -317,9 +317,10 @@ impl AgentBuilder {
             .system
             .unwrap_or_else(|| default_system_prompt(&self.name, &workspace));
 
+        let registry = Arc::new(registry);
         let executor = agentos_runtime::Executor::new(
             provider,
-            Arc::new(registry),
+            registry.clone(),
             policy,
             approval,
             workspace.clone(),
@@ -340,6 +341,7 @@ impl AgentBuilder {
             name: self.name,
             model,
             workspace,
+            tool_registry: registry,
         })
     }
 

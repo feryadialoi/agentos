@@ -49,6 +49,8 @@ pub mod session {
 
 pub use crate::builder::AgentBuilder;
 pub use crate::config::Config;
+pub use agentos_provider::MockProvider;
+pub use agentos_provider::MockTurn;
 
 /// The embedding surface: run or stream agents from Rust code.
 #[derive(Clone)]
@@ -57,6 +59,7 @@ pub struct Agent {
     name: String,
     model: String,
     workspace: std::path::PathBuf,
+    tool_registry: Arc<ToolRegistry>,
 }
 
 impl Agent {
@@ -78,6 +81,11 @@ impl Agent {
     /// Canonical workspace root.
     pub fn workspace(&self) -> &std::path::Path {
         &self.workspace
+    }
+
+    /// LLM-facing definitions of the agent's registered tools.
+    pub fn tool_definitions(&self) -> Vec<agentos_core::model::ToolDefinition> {
+        self.tool_registry.definitions()
     }
 
     /// Runs the agent to completion and returns the final result.
@@ -113,25 +121,19 @@ impl Agent {
         session: SessionId,
         prompt: &str,
     ) -> Result<EventStream, AgentError> {
-        let (sender, receiver) = tokio::sync::mpsc::channel::<AgentEvent>(256);
         let token = tokio_util::sync::CancellationToken::new();
-        let run_token = token.clone();
-        let executor = self.executor.clone();
-        let prompt = prompt.to_owned();
+        Ok(self.stream_inner(Some(session), prompt, token))
+    }
 
-        let handle = tokio::spawn(async move {
-            executor
-                .run_in_session(session, &prompt, run_token, Some(sender))
-                .await
-        });
-
-        Ok(EventStream {
-            inner: Some(StreamInner {
-                receiver,
-                handle,
-                token,
-            }),
-        })
+    /// Like [`Agent::stream_resuming`], with a caller-owned cancel token so
+    /// external controllers (e.g. the HTTP server) can cancel the run.
+    pub fn stream_with_cancel(
+        &self,
+        session: Option<SessionId>,
+        prompt: &str,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<EventStream, AgentError> {
+        Ok(self.stream_inner(session, prompt, cancel))
     }
 
     /// Runs the agent and yields every runtime event as it happens.
@@ -141,22 +143,39 @@ impl Agent {
     /// outcome. Note that [`EventStream::result`] closes the event channel,
     /// so an unconsumed event backlog does not block the run from finishing.
     pub async fn stream(&self, prompt: &str) -> Result<EventStream, AgentError> {
-        let (sender, receiver) = tokio::sync::mpsc::channel::<AgentEvent>(256);
         let token = tokio_util::sync::CancellationToken::new();
-        let run_token = token.clone();
+        Ok(self.stream_inner(None, prompt, token))
+    }
+
+    fn stream_inner(
+        &self,
+        session: Option<SessionId>,
+        prompt: &str,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> EventStream {
+        let (sender, receiver) = tokio::sync::mpsc::channel::<AgentEvent>(256);
+        let run_token = cancel.clone();
         let executor = self.executor.clone();
         let prompt = prompt.to_owned();
 
-        let handle =
-            tokio::spawn(async move { executor.run(&prompt, run_token, Some(sender)).await });
+        let handle = tokio::spawn(async move {
+            match session {
+                Some(session) => {
+                    executor
+                        .run_in_session(session, &prompt, run_token, Some(sender))
+                        .await
+                }
+                None => executor.run(&prompt, run_token, Some(sender)).await,
+            }
+        });
 
-        Ok(EventStream {
+        EventStream {
             inner: Some(StreamInner {
                 receiver,
                 handle,
-                token,
+                token: cancel,
             }),
-        })
+        }
     }
 }
 

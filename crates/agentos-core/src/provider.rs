@@ -11,7 +11,7 @@ use crate::model::{ModelRequest, ProviderEvent};
 pub type ModelStream = Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderError>> + Send>>;
 
 /// Errors raised while invoking or streaming from a model provider.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum ProviderError {
     #[error("authentication failed: {0}")]
     Auth(String),

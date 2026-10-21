@@ -7,8 +7,10 @@ members = [
     "crates/agentos-runtime",
     "crates/agentos-session",
     "crates/agentos",
+    "crates/agentos-server",
     "crates/agentos-cli",
     "examples/basic-agent",
+    "examples/custom-tool",
 ]
 
 [workspace.package]
@@ -25,6 +27,7 @@ agentos-tools = { path = "crates/agentos-tools" }
 agentos-runtime = { path = "crates/agentos-runtime" }
 agentos-session = { path = "crates/agentos-session" }
 agentos = { path = "crates/agentos" }
+agentos-server = { path = "crates/agentos-server" }
 
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -49,6 +52,7 @@ regex = "1"
 glob = "0.3"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
 toml = "1"
+axum = { version = "0.8", features = ["json"] }
 
 [profile.release]
 lto = "thin"

@@ -35,6 +35,11 @@ use std::path::Path;
 /// [sessions]
 /// enabled = true
 /// db = ".agentos/sessions.sqlite3"
+///
+/// [server]
+/// host = "127.0.0.1"
+/// port = 8089
+/// api_key = "secret"           # prefer the AGENTOS_API_KEY env over files
 /// ```
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -45,6 +50,7 @@ pub struct Config {
     pub workspace: Option<WorkspaceSection>,
     pub permissions: Option<PermissionsSection>,
     pub sessions: Option<SessionsSection>,
+    pub server: Option<ServerSection>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -79,6 +85,14 @@ pub struct PermissionsSection {
 pub struct SessionsSection {
     pub enabled: Option<bool>,
     pub db: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ServerSection {
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub api_key: Option<String>,
 }
 
 /// Parse/serialization errors surfaced by [`Config::from_str`]-style loaders.

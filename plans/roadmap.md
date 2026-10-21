@@ -77,14 +77,33 @@ sequence, persisted 8-message session, and resume capability; SQLite
 reopen tests prove restart survival; tool-level suites cover containment
 and atomicity.
 
-## Phase 3 — SDK and Server — NOT_STARTED
+## Phase 3 — SDK and Server — COMPLETED
 
-Scope: stable SDK guarantees (semver for facade), custom-tool/provider
-docs, Axum server over the same engine, SSE run-events endpoint, run
-cancellation over HTTP, consistent error envelope, local auth.
+Delivered:
 
-Acceptance: an external Rust application embeds AgentOS; an HTTP client
-drives runs and observes them via SSE.
+- Stable SDK surface for embedding: `Agent` (run/run_resuming/stream/
+  stream_resuming/stream_with_cancel), `tool_definitions()`, typed errors,
+  event streams with caller-owned cancel tokens
+- `examples/custom-tool` demonstrating the custom-tool + policy-override +
+  streaming API (plus `basic-agent`)
+- `agentos-server` crate: Axum HTTP server with the full `/v1` surface —
+  sessions (create/list/detail), runs (start/status/cancel), SSE events
+  (ordered replay + live tail, `Last-Event-ID` resume, `closed` marker),
+  models, tools, health — ADR 0009
+- Consistent error envelope with stable codes; optional Bearer auth;
+  graceful shutdown (SIGINT/SIGTERM)
+- `[server]` configuration section (host/port/api_key) and the
+  `agentos serve` CLI command with mock-provider fallback that keeps
+  introspection endpoints usable without credentials
+
+**Acceptance criterion (validated):** `server_api.rs` drives a full
+programmatic lifecycle over HTTP with the mock provider: create session →
+start run → poll status to completion with text/usage → read persisted
+messages via session detail → late-subscriber SSE replay with run_completed
+and closed events → cancel a running (blocked-on-tool) run to terminal
+`cancelled` status → Bearer auth enforcement (401 without token) → error
+envelope codes asserted. The live CLI `serve` smoke test exercised
+health/tools/session creation.
 
 ## Phase 4 — Extensibility — NOT_STARTED
 

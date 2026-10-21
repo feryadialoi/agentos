@@ -66,6 +66,17 @@ enum Command {
         #[command(subcommand)]
         command: SessionCommand,
     },
+    /// Serve the HTTP control API.
+    Serve {
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        port: Option<u16>,
+        /// Bearer token for API access (falls back to AGENTOS_API_KEY /
+        /// config `[server].api_key`).
+        #[arg(long)]
+        api_key: Option<String>,
+    },
     /// Check that the environment is ready.
     Doctor,
 }
@@ -172,6 +183,11 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(Command::Session { command }) => session_command(command).await,
+        Some(Command::Serve {
+            host,
+            port,
+            api_key,
+        }) => serve(host, port, api_key).await,
         Some(Command::Doctor) => doctor().await,
         None if cli.session.is_some() => {
             // `agentos --session <id>` continues a session in the REPL.
@@ -213,6 +229,18 @@ async fn build_agent(
     resolved: &ResolvedConfig,
     store: Option<Arc<dyn SessionStore>>,
 ) -> Result<Agent> {
+    build_agent_builder(resolved, store)
+        .await
+        .build()
+        .context("building agent")
+}
+
+/// Assembles the agent builder from resolved configuration (open-ended so
+/// `serve` can compose on top with a mock fallback).
+async fn build_agent_builder(
+    resolved: &ResolvedConfig,
+    store: Option<Arc<dyn SessionStore>>,
+) -> AgentBuilder {
     let mut builder = Agent::builder().name(&resolved.agent_name);
 
     let model = resolved
@@ -252,8 +280,7 @@ async fn build_agent(
     }
     // Generous context budget: fail fast before provider-side overflow.
     builder = builder.max_context_tokens(160_000);
-
-    builder.build().context("building agent")
+    builder
 }
 
 fn default_tool_names() -> Vec<&'static str> {
@@ -342,6 +369,113 @@ async fn print_event_stream(mut stream: EventStream) -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn serve(
+    host: Option<String>,
+    port: Option<u16>,
+    api_key_flag: Option<String>,
+) -> Result<()> {
+    use agentos_server::{ServerConfig, ServerState};
+
+    // The server requires durable sessions so run events and session
+    // detail are always available.
+    let resolved =
+        ResolvedConfig::resolve(None, None, None, false, false).map_err(|e| anyhow::anyhow!(e))?;
+    let store = open_session_store(&resolved)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("the server requires sessions; enable [sessions]"))?;
+
+    // Without credentials the server still starts (health/tools/models
+    // work); runs will fail clearly until a key is configured.
+    let has_key = std::env::var("ANTHROPIC_API_KEY")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let mut resolved_for_agent = resolved.clone();
+    let fallback_mock = resolved_for_agent.model.is_none() && !has_key;
+    if fallback_mock {
+        eprintln!(
+            "warning: ANTHROPIC_API_KEY not set — runs will fail; \
+             health/tools endpoints still work"
+        );
+        resolved_for_agent.model = Some("mock/server".into());
+    }
+
+    let agent = if fallback_mock {
+        build_agent_builder(&resolved_for_agent, Some(store.clone()))
+            .await
+            .with_mock_provider(vec![])
+            .build()
+            .context("building agent")?
+    } else {
+        build_agent(&resolved_for_agent, Some(store.clone())).await?
+    };
+
+    let api_key = api_key_flag
+        .or_else(|| std::env::var("AGENTOS_API_KEY").ok())
+        .or_else(|| {
+            agentos::Config::load(&resolved.workspace)
+                .ok()
+                .and_then(|c| c.server.and_then(|s| s.api_key))
+        });
+    if api_key.is_none() {
+        eprintln!(
+            "warning: no api key configured — the server accepts unauthenticated local requests"
+        );
+    }
+
+    let host = host
+        .or_else(|| {
+            agentos::Config::load(&resolved.workspace)
+                .ok()
+                .and_then(|c| c.server.and_then(|s| s.host))
+        })
+        .unwrap_or_else(|| "127.0.0.1".into());
+    let port = port
+        .or_else(|| {
+            agentos::Config::load(&resolved.workspace)
+                .ok()
+                .and_then(|c| c.server.and_then(|s| s.port))
+        })
+        .unwrap_or(8089);
+
+    let state = Arc::new(ServerState::new(ServerConfig {
+        agent,
+        store,
+        api_key,
+    }));
+    let app = agentos_server::routes::router(state);
+
+    let listener = tokio::net::TcpListener::bind((host.as_str(), port))
+        .await
+        .with_context(|| format!("binding {host}:{port}"))?;
+    println!("agentos server listening on http://{host}:{port}");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("server loop")?;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 async fn session_command(command: SessionCommand) -> Result<()> {

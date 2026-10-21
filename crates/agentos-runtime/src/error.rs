@@ -3,7 +3,7 @@
 use agentos_core::provider::ProviderError;
 
 /// Errors raised during agent execution.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum AgentError {
     #[error("provider error: {0}")]
     Provider(#[from] ProviderError),

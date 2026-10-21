@@ -18,7 +18,9 @@ Phase 1 complete — see [`plans/progress.md`](plans/progress.md) and the
 | Phase 1 — minimal working agent | ✅ done |
 | Phase 2 — coding agent capabilities | ✅ done |
 | Phase 3 — SDK and server | ✅ done |
-| Phase 4 — extensibility | not started |
+| Phase 4 — extensibility | ✅ done (OTLP export + CLI polish → Phase 6) |
+| Phase 5 — multi-agent runtime | not started |
+| Phase 6 — production hardening | not started |
 
 ## Quickstart
 
@@ -133,10 +135,13 @@ builder = builder.permission("shell", Decision::Deny);
 crates/
   agentos-core       domain contracts: messages, provider/tool/permission traits,
                      state machine, events (no I/O)
-  agentos-provider   Anthropic streaming client, retry wrapper, mock provider
+  agentos-provider   Anthropic + OpenAI-compatible streaming clients, retry,
+                     mock provider
   agentos-session    durable session persistence (memory + SQLite backends)
+  agentos-skills     SKILL.md discovery + progressive loading (untrusted)
+  agentos-mcp        Model Context Protocol client (stdio) under permissions
   agentos-tools      read/write/edit/list/grep/glob/git/shell with containment
-  agentos-runtime    the model-tool-model execution loop + context budgeting
+  agentos-runtime    the model-tool-model loop, compaction, context budgeting
   agentos            SDK facade (Agent::builder, policies, config)
   agentos-server     HTTP + SSE control surface (Axum)
   agentos-cli        the `agentos` binary

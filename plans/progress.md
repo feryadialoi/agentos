@@ -1,5 +1,61 @@
 # Progress Log
 
+## 2026-10-21 — Phase 4 delivered
+
+**What was implemented**
+
+- Compaction (`agentos-runtime`): `ContextCompactor` trait, `NoCompaction`,
+  `SlidingWindowCompactor`, `SummarizingCompactor`; pairing-safe
+  `droppable_prefix` + `pairing_is_intact`; executor trigger on soft
+  threshold, `ContextCompacted` event, post-compaction hard-guard
+  re-measure (ADR 0010). Jev-assessed (0.82).
+- Skills (`agentos-skills`): SKILL.md parse/discover/load (workspace >
+  global precedence), `LoadSkillTool` (read-only, progressive loading),
+  orchestrator-injected catalog (ADR 0011).
+- MCP (`agentos-mcp`): stdio JSON-RPC client (initialize, tools/list,
+  tools/call, per-call timeout), `McpToolAdapter` with qualified names and
+  ExternalProcess classification, in-tree `fake-mcp-server` test binary
+  (ADR 0011).
+- OpenAI-compatible provider: streaming Chat Completions dialect with
+  tool_calls delta assembly, usage mapping, shared error taxonomy —
+  usable for Ollama via `base_url`; frame-level tests.
+- Config `[context]`/`[skills]`/`[mcp.servers]` sections; CLI assembly
+  wires skills + MCP into every agent; `agentos mcp list` command.
+
+**Validation**
+
+- Phase 4 acceptance tests: MCP tool executes in the full loop under an
+  explicit operator allow (result persisted to the session); DenyAll
+  default never executes an MCP tool and the model continues after the
+  denial; skills load progressively through the loop and injected
+  malicious skill text could not bypass the permission engine (probe tool
+  denied and never executed). Compaction tests prove pairing survives
+  window/summary strategies; OpenAI frames validated (text, tool_calls,
+  usage, error mapping).
+- 90 tests / 35 suites; `cargo fmt --all --check` and
+  `cargo clippy --workspace --all-targets -- -D warnings` clean.
+
+**Known limitations / deferred**
+
+- OTLP/metrics export deferred to Phase 6 (tracing spans are in place).
+- MCP calls serialize per server connection; Streamable HTTP transport and
+  MCP server capability deferred (revisit criteria in ADR 0011).
+- CLI polish/Ratatui deferred to Phase 6.
+- SummarizingCompactor uses the agent's own provider for summaries; a
+  dedicated cheap summarizer model is a config follow-up.
+
+**Risks**
+
+- Untrusted content scenarios beyond skill text/tool responses (repo
+  instructions, future RAG) remain an evaluation problem, not a solved
+  one — containment + permissions bound blast radius only.
+
+**Next** — Phase 5: agent registry with identities, spawn/delegate/await
+lifecycle, inbox/outbox messaging, concurrency and depth limits, worktree
+isolation.
+
+---
+
 ## 2026-10-21 — Phase 3 delivered
 
 **What was implemented**

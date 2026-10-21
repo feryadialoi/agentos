@@ -29,8 +29,10 @@ version = "0.1.0"
 dependencies = [
  "agentos",
  "agentos-core",
+ "agentos-mcp",
  "agentos-provider",
  "agentos-server",
+ "agentos-skills",
  "agentos-tools",
  "anyhow",
  "async-trait",
@@ -57,6 +59,25 @@ dependencies = [
  "thiserror",
  "tokio-util",
  "uuid",
+]
+
+[[package]]
+name = "agentos-mcp"
+version = "0.1.0"
+dependencies = [
+ "agentos",
+ "agentos-core",
+ "agentos-runtime",
+ "agentos-tools",
+ "async-trait",
+ "futures",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -131,6 +152,24 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "agentos-skills"
+version = "0.1.0"
+dependencies = [
+ "agentos",
+ "agentos-core",
+ "agentos-tools",
+ "async-trait",
+ "futures",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

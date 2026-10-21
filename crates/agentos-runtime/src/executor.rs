@@ -21,6 +21,7 @@ use agentos_session::SessionStore;
 use agentos_tools::ToolRegistry;
 use agentos_tools::registry::validate_arguments;
 
+use crate::compaction::{ContextCompactor, pairing_is_intact};
 use crate::error::AgentError;
 
 /// Tunables of the execution loop.
@@ -39,6 +40,12 @@ pub struct ExecutionConfig {
     /// request; the run fails fast instead of silently overflowing the
     /// provider's context window (ADR 0008). `None` disables the guard.
     pub max_context_tokens: Option<u64>,
+    /// Soft threshold that triggers compaction (before the hard guard).
+    /// Compaction runs when this is set, a compactor is installed, and the
+    /// estimate exceeds the threshold.
+    pub compaction_threshold: Option<u64>,
+    /// How many trailing messages compaction always keeps.
+    pub compact_keep_last: usize,
 }
 
 impl Default for ExecutionConfig {
@@ -49,6 +56,8 @@ impl Default for ExecutionConfig {
             max_output_tokens: 8192,
             temperature: None,
             max_context_tokens: None,
+            compaction_threshold: None,
+            compact_keep_last: 8,
         }
     }
 }
@@ -202,6 +211,7 @@ pub struct Executor {
     model: String,
     config: ExecutionConfig,
     store: Option<Arc<dyn SessionStore>>,
+    compactor: Option<Arc<dyn ContextCompactor>>,
 }
 
 impl Executor {
@@ -216,6 +226,7 @@ impl Executor {
         model: String,
         config: ExecutionConfig,
         store: Option<Arc<dyn SessionStore>>,
+        compactor: Option<Arc<dyn ContextCompactor>>,
     ) -> Self {
         Self {
             provider,
@@ -227,6 +238,7 @@ impl Executor {
             model,
             config,
             store,
+            compactor,
         }
     }
 
@@ -442,10 +454,51 @@ impl Executor {
                 return Err(AgentError::MaxTurns(self.config.max_turns));
             }
 
-            // Context budget guard (ADR 0008): fail fast rather than sending
-            // a request the provider will reject or truncate.
+            // Context budget guard (ADR 0008): compact first when a
+            // compactor is installed and the soft threshold is exceeded;
+            // fail fast before sending a request the provider will reject.
             if let Some(limit) = self.config.max_context_tokens {
                 let estimate = estimate_conversation(messages, self.system.as_deref());
+                if let (Some(threshold), Some(compactor)) =
+                    (self.config.compaction_threshold, self.compactor.as_ref())
+                {
+                    if estimate > threshold.min(limit) {
+                        let compacted = compactor
+                            .compact(messages, self.config.compact_keep_last)
+                            .await
+                            .map_err(|e| AgentError::Internal(e.to_string()))?;
+                        if !pairing_is_intact(&compacted) {
+                            return Err(AgentError::Internal(
+                                "compactor broke tool-use/result pairing".into(),
+                            ));
+                        }
+                        let after = estimate_conversation(&compacted, self.system.as_deref());
+                        tracing::info!(
+                            dropped = messages.len().saturating_sub(compacted.len()),
+                            before = estimate,
+                            after,
+                            "context compacted"
+                        );
+                        emit(
+                            events,
+                            AgentEvent::ContextCompacted {
+                                dropped: u32::try_from(
+                                    messages.len().saturating_sub(compacted.len()),
+                                )
+                                .unwrap_or(u32::MAX),
+                                estimate_before: estimate,
+                                estimate_after: after,
+                            },
+                        )
+                        .await;
+                        *messages = compacted;
+                        // Re-measure post-compaction for the hard guard.
+                        let estimate = estimate_conversation(messages, self.system.as_deref());
+                        if estimate > limit {
+                            return Err(AgentError::ContextOverflow { estimate, limit });
+                        }
+                    }
+                }
                 if estimate > limit {
                     return Err(AgentError::ContextOverflow { estimate, limit });
                 }

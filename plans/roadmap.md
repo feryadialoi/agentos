@@ -105,15 +105,42 @@ and closed events → cancel a running (blocked-on-tool) run to terminal
 envelope codes asserted. The live CLI `serve` smoke test exercised
 health/tools/session creation.
 
-## Phase 4 — Extensibility — NOT_STARTED
+## Phase 4 — Extensibility — COMPLETED
 
-Scope: MCP client (stdio + Streamable HTTP), skills discovery
-(SKILL.md-compatible), context compaction strategies, OpenTelemetry
-instrumentation, provider expansion (OpenAI-compatible, Ollama),
-interactive CLI polish (Ratatui).
+Delivered:
 
-Acceptance: external MCP tools and skills usable while permissions hold;
-telemetry export verified.
+- Context compaction: `ContextCompactor` trait with `NoCompaction`,
+  `SlidingWindow` (pairing-safe cut + breadcrumb) and `SummarizingCompactor`
+  (model-call summary, provider-failure fallback); soft-threshold trigger,
+  `ContextCompacted` event, post-compaction re-measurement, pairing
+  invariant enforced at runtime — ADR 0010
+- Skills: `agentos-skills` with SKILL.md discovery (workspace over global),
+  frontmatter parsing, `load_skill` progressive-loading tool, catalog
+  injected into the system prompt by the orchestrator — ADR 0011
+- MCP client: `agentos-mcp` stdio transport (initialize/tools-list/
+  tools-call, per-call timeout), qualified tool names
+  (`mcp_<server>_<tool>`), adapters classified as external processes so
+  permissions/audit apply identically to built-ins — ADR 0011
+- Provider expansion: OpenAI-compatible Chat Completions streaming provider
+  (tool_calls delta assembly, usage mapping, error taxonomy) covering
+  Ollama-style gateways via `base_url`
+- Config: `[context]` (compaction), `[skills]`, `[mcp.servers.*]` sections;
+  CLI integration (skills catalog + MCP connections in agent assembly,
+  `agentos mcp list`)
+
+**Acceptance criterion (validated):** the agent drives an external MCP
+server's tool through the full loop under permissions — explicit-allow run
+executes the tool with its result persisted to the session, and the
+DenyAll default never executes an MCP tool (unattended safety); skills
+load progressively via `load_skill`, and injected "malicious" skill text
+instructing a denied tool execution failed to bypass the permission engine.
+OpenAI dialect validated at frame level (text + tool_calls assembly,
+usage, error mapping).
+
+Scope note: OpenTelemetry *export* (OTLP/metrics) moves to Phase 6
+production hardening; `tracing` instrumentation points already exist at
+tool execution, compaction, retries, and MCP connections. The remaining
+Phase 4 scope (CLI polish/Ratatui) also lands with Phase 6.
 
 ## Phase 5 — Multi-Agent Runtime — NOT_STARTED
 

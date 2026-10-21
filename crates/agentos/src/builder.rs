@@ -62,6 +62,32 @@ fn register_tool(registry: &mut ToolRegistry, tool: Arc<dyn Tool>) -> Result<(),
 /// The default model used when none is configured.
 pub const DEFAULT_MODEL: &str = "claude-sonnet-4-5";
 
+/// Compaction strategies selectable by name (config / builder).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactionChoice {
+    /// Keep the conversation as-is / fail fast on overflow (default).
+    None,
+    /// Drop the oldest pairable exchanges, keep a breadcrumb.
+    SlidingWindow,
+    /// Summarize dropped exchanges with a model call; falls back to
+    /// the sliding-window behavior on provider failure.
+    Summarize,
+}
+
+impl std::str::FromStr for CompactionChoice {
+    type Err = BuildError;
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(CompactionChoice::None),
+            "sliding" | "sliding_window" => Ok(CompactionChoice::SlidingWindow),
+            "summarize" | "summarization" => Ok(CompactionChoice::Summarize),
+            other => Err(BuildError::Setup(format!(
+                "invalid compaction strategy {other:?}; expected none, sliding or summarize"
+            ))),
+        }
+    }
+}
+
 /// Adapts an `Arc<dyn Provider>` into an owned `Box<dyn Provider>` without
 /// copying the implementation.
 struct ProviderBox(Arc<dyn Provider>);
@@ -96,6 +122,8 @@ pub struct AgentBuilder {
     retry_policy: Option<RetryPolicy>,
     session_store: Option<Arc<dyn SessionStore>>,
     max_context_tokens: Option<u64>,
+    compaction: Option<CompactionChoice>,
+    compaction_threshold: Option<u64>,
 }
 
 impl Default for AgentBuilder {
@@ -119,6 +147,8 @@ impl Default for AgentBuilder {
             retry_policy: None,
             session_store: None,
             max_context_tokens: None,
+            compaction: None,
+            compaction_threshold: None,
         }
     }
 }
@@ -259,6 +289,19 @@ impl AgentBuilder {
         self
     }
 
+    /// Compaction strategy; runs compact when the soft threshold is passed.
+    pub fn with_compaction(mut self, choice: CompactionChoice) -> Self {
+        self.compaction = Some(choice);
+        self
+    }
+
+    /// Soft token threshold that triggers compaction (default: 80% of
+    /// `max_context_tokens` when a compactor is installed).
+    pub fn compaction_threshold(mut self, tokens: u64) -> Self {
+        self.compaction_threshold = Some(tokens);
+        self
+    }
+
     /// Builds the agent. The workspace is canonicalized, the provider is
     /// resolved, and the default permission policy is installed here.
     pub fn build(self) -> Result<Agent, BuildError> {
@@ -318,8 +361,23 @@ impl AgentBuilder {
             .unwrap_or_else(|| default_system_prompt(&self.name, &workspace));
 
         let registry = Arc::new(registry);
+        let provider_for_executor: Arc<dyn Provider> = provider;
+        let compactor: Option<Arc<dyn agentos_runtime::compaction::ContextCompactor>> =
+            match self.compaction {
+                Some(CompactionChoice::None) | None => None,
+                Some(CompactionChoice::SlidingWindow) => Some(Arc::new(
+                    agentos_runtime::compaction::SlidingWindowCompactor,
+                )),
+                Some(CompactionChoice::Summarize) => Some(Arc::new(
+                    agentos_runtime::compaction::SummarizingCompactor::new(
+                        provider_for_executor.clone(),
+                        model.clone(),
+                    ),
+                )),
+            };
+
         let executor = agentos_runtime::Executor::new(
-            provider,
+            provider_for_executor,
             registry.clone(),
             policy,
             approval,
@@ -332,8 +390,11 @@ impl AgentBuilder {
                 max_output_tokens: self.max_output_tokens,
                 temperature: self.temperature,
                 max_context_tokens: self.max_context_tokens,
+                compaction_threshold: self.compaction_threshold,
+                compact_keep_last: 8,
             },
             self.session_store,
+            compactor,
         );
 
         Ok(Agent {

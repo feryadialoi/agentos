@@ -22,6 +22,11 @@ pub struct ResolvedConfig {
     pub remember_approvals: bool,
     pub sessions_enabled: bool,
     pub session_db: PathBuf,
+    pub skills_enabled: bool,
+    pub use_global_skills: bool,
+    pub mcp_servers: std::collections::BTreeMap<String, agentos::config::McpServerEntry>,
+    pub compaction: Option<String>,
+    pub compaction_soft_tokens: Option<u64>,
 }
 
 impl ResolvedConfig {
@@ -93,6 +98,19 @@ impl ResolvedConfig {
             remember_approvals,
             sessions_enabled,
             session_db,
+            skills_enabled: config
+                .skills
+                .as_ref()
+                .and_then(|s| s.enabled)
+                .unwrap_or(true),
+            use_global_skills: config
+                .skills
+                .as_ref()
+                .and_then(|s| s.global)
+                .unwrap_or(true),
+            mcp_servers: config.mcp.and_then(|m| m.servers).unwrap_or_default(),
+            compaction: config.context.as_ref().and_then(|c| c.compaction.clone()),
+            compaction_soft_tokens: config.context.as_ref().and_then(|c| c.soft_tokens),
         })
     }
 }

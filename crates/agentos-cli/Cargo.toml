@@ -14,8 +14,10 @@ path = "src/main.rs"
 [dependencies]
 agentos.workspace = true
 agentos-core.workspace = true
+agentos-mcp.workspace = true
 agentos-provider.workspace = true
 agentos-server.workspace = true
+agentos-skills.workspace = true
 agentos-tools.workspace = true
 anyhow.workspace = true
 axum.workspace = true

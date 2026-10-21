@@ -5,9 +5,14 @@
 //! configured permission policy, and feeds results back to the model until
 //! the turn completes, the turn limit is reached, or execution is cancelled.
 
+pub mod compaction;
 mod error;
 mod executor;
 
+pub use compaction::{
+    CompactError, ContextCompactor, NoCompaction, SlidingWindowCompactor, SummarizingCompactor,
+    droppable_prefix, pairing_is_intact,
+};
 pub use error::AgentError;
 pub use executor::{ExecutionConfig, Executor, RunResult};
 

@@ -129,6 +129,7 @@ fn event_name(event: &agentos::AgentEvent) -> &'static str {
         E::ToolExecutionCompleted { .. } => "tool_execution_completed",
         E::ToolExecutionFailed { .. } => "tool_execution_failed",
         E::TurnCompleted { .. } => "turn_completed",
+        E::ContextCompacted { .. } => "context_compacted",
         E::RunCompleted { .. } => "run_completed",
         E::RunFailed { .. } => "run_failed",
         E::RunCancelled { .. } => "run_cancelled",

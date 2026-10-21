@@ -1,0 +1,31 @@
+[package]
+name = "agentos-mcp"
+description = "Model Context Protocol client for AgentOS: stdio transport, tool discovery, and permission-bound tool adapters."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+agentos-core.workspace = true
+agentos-tools.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+agentos.workspace = true
+agentos-runtime.workspace = true
+agentos-tools.workspace = true
+tempfile.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+
+[[bin]]
+name = "fake-mcp-server"
+path = "src/bin/fake_server.rs"

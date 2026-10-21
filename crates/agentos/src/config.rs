@@ -40,6 +40,19 @@ use std::path::Path;
 /// host = "127.0.0.1"
 /// port = 8089
 /// api_key = "secret"           # prefer the AGENTOS_API_KEY env over files
+///
+/// [context]
+/// compaction = "sliding"       # none | sliding | summarize
+/// soft_tokens = 100000         # compaction trigger threshold
+///
+/// [skills]
+/// enabled = true
+/// global = true                # also read ~/.agents/skills
+///
+/// [mcp.servers.stdio-echo]
+/// command = "/path/to/server"
+/// args = ["--flag"]
+/// env = { "KEY" = "value" }
 /// ```
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -51,6 +64,9 @@ pub struct Config {
     pub permissions: Option<PermissionsSection>,
     pub sessions: Option<SessionsSection>,
     pub server: Option<ServerSection>,
+    pub context: Option<ContextSection>,
+    pub skills: Option<SkillsSection>,
+    pub mcp: Option<McpSection>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -93,6 +109,35 @@ pub struct ServerSection {
     pub host: Option<String>,
     pub port: Option<u16>,
     pub api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ContextSection {
+    pub compaction: Option<String>,
+    pub soft_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SkillsSection {
+    pub enabled: Option<bool>,
+    pub global: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct McpSection {
+    pub servers: Option<std::collections::BTreeMap<String, McpServerEntry>>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct McpServerEntry {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: std::collections::HashMap<String, String>,
 }
 
 /// Parse/serialization errors surfaced by [`Config::from_str`]-style loaders.

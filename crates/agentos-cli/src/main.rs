@@ -66,6 +66,8 @@ enum Command {
         #[command(subcommand)]
         command: SessionCommand,
     },
+    /// Connect to configured MCP servers and list their tools.
+    Mcp,
     /// Serve the HTTP control API.
     Serve {
         #[arg(long)]
@@ -183,6 +185,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(Command::Session { command }) => session_command(command).await,
+        Some(Command::Mcp) => mcp_list().await,
         Some(Command::Serve {
             host,
             port,
@@ -242,6 +245,7 @@ async fn build_agent_builder(
     store: Option<Arc<dyn SessionStore>>,
 ) -> AgentBuilder {
     let mut builder = Agent::builder().name(&resolved.agent_name);
+    let mut mcp_clients: Vec<Arc<agentos_mcp::client::Client>> = Vec::new();
 
     let model = resolved
         .model
@@ -265,6 +269,84 @@ async fn build_agent_builder(
             .or_insert(resolved.permission_default);
     }
     builder = builder.with_policy(Arc::new(MapPolicy::new(overrides, base)));
+
+    // Compaction from config.
+    if let Some(name) = resolved.compaction.as_deref() {
+        match agentos::builder::CompactionChoice::from_str(name) {
+            Ok(choice) => {
+                builder = builder.with_compaction(choice);
+                builder = builder
+                    .compaction_threshold(resolved.compaction_soft_tokens.unwrap_or(100_000));
+            }
+            Err(e) => tracing::warn!("{e}"),
+        }
+    }
+
+    // Skills: workspace dir wins over user-global; the summary goes into
+    // the system prompt and full bodies load through `load_skill`.
+    let mut system_suffix = String::new();
+    if resolved.skills_enabled {
+        let mut roots = vec![(
+            agentos_skills::SkillSource::Workspace,
+            resolved.workspace.join(".agents").join("skills"),
+        )];
+        if resolved.use_global_skills {
+            if let Ok(home) = std::env::var("HOME") {
+                roots.push((
+                    agentos_skills::SkillSource::Global,
+                    PathBuf::from(home).join(".agents").join("skills"),
+                ));
+            }
+        }
+        let skill_tool = Arc::new(agentos_skills::LoadSkillTool::new(roots));
+        system_suffix.push_str(&skill_tool.summary_for_prompt());
+        builder = builder.with_tool(skill_tool);
+    }
+
+    // MCP servers: connect eagerly; failures degrade to a warning so one
+    // broken server never blocks the agent.
+    for (name, entry) in &resolved.mcp_servers {
+        let config = agentos_mcp::client::McpServerConfig {
+            name: name.clone(),
+            command: entry.command.clone(),
+            args: entry.args.clone(),
+            env: entry.env.clone(),
+        };
+        match agentos_mcp::Client::connect(&config).await {
+            Ok((client, descriptors)) => {
+                let mut count = 0;
+                for descriptor in &descriptors {
+                    match agentos_mcp::tool::McpToolAdapter::from_descriptor(
+                        client.clone(),
+                        descriptor,
+                    ) {
+                        Ok(adapter) => {
+                            builder = builder.with_tool(Arc::new(adapter));
+                            count += 1;
+                        }
+                        Err(e) => tracing::warn!("mcp server {name}: bad descriptor: {e}"),
+                    }
+                }
+                tracing::info!("mcp server {name}: {} tool(s) registered", count);
+                mcp_clients.push(client);
+            }
+            Err(e) => {
+                tracing::warn!("mcp server {name}: connect failed: {e}");
+            }
+        }
+    }
+
+    // Extended system prompt with the skills catalog.
+    if !system_suffix.is_empty() {
+        let base = format!(
+            "You are {}, a coding agent working inside the workspace at {}.\n\
+             Use the provided tools to read files and run commands before answering questions\n\
+             about the repository. Keep changes minimal and explain what you did.",
+            resolved.agent_name,
+            resolved.workspace.display()
+        );
+        builder = builder.system_prompt(format!("{base}\n\n{system_suffix}"));
+    }
 
     let interactive: Arc<dyn ApprovalHandler> = Arc::new(InteractiveApproval);
     let handler: Arc<dyn ApprovalHandler> =
@@ -476,6 +558,46 @@ async fn shutdown_signal() {
         _ = ctrl_c => {}
         _ = terminate => {}
     }
+}
+
+async fn mcp_list() -> Result<()> {
+    let resolved =
+        ResolvedConfig::resolve(None, None, None, false, false).map_err(|e| anyhow::anyhow!(e))?;
+    if resolved.mcp_servers.is_empty() {
+        println!("no MCP servers configured ([mcp.servers] in agentos.toml)");
+        return Ok(());
+    }
+    for (name, entry) in &resolved.mcp_servers {
+        println!("{name} — {}", entry.command);
+        let config = agentos_mcp::client::McpServerConfig {
+            name: name.clone(),
+            command: entry.command.clone(),
+            args: entry.args.clone(),
+            env: entry.env.clone(),
+        };
+        match agentos_mcp::Client::connect(&config).await {
+            Ok((client, descriptors)) => {
+                for descriptor in &descriptors {
+                    match agentos_mcp::tool::McpToolAdapter::from_descriptor(
+                        client.clone(),
+                        descriptor,
+                    ) {
+                        Ok(adapter) => {
+                            println!(
+                                "  {:<28} {}",
+                                adapter.qualified_name(),
+                                adapter.description()
+                            );
+                        }
+                        Err(e) => println!("  (bad descriptor: {e})"),
+                    }
+                }
+                client.shutdown().await;
+            }
+            Err(e) => println!("  (connect failed: {e})"),
+        }
+    }
+    Ok(())
 }
 
 async fn session_command(command: SessionCommand) -> Result<()> {

@@ -78,6 +78,11 @@ pub enum AgentEvent {
         index: u32,
         usage: Usage,
     },
+    ContextCompacted {
+        dropped: u32,
+        estimate_before: u64,
+        estimate_after: u64,
+    },
     RunCompleted {
         run_id: RunId,
         usage: Usage,

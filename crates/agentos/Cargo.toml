@@ -11,13 +11,16 @@ rust-version.workspace = true
 agentos-core.workspace = true
 agentos-provider.workspace = true
 agentos-runtime.workspace = true
+agentos-session.workspace = true
 agentos-tools.workspace = true
 async-trait.workspace = true
 futures.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

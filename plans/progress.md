@@ -1,5 +1,59 @@
 # Progress Log
 
+## 2026-10-21 — Phase 2 delivered
+
+**What was implemented**
+
+- `agentos-session`: `SessionStore` trait, `MemoryStore`, `SqliteSessionStore`
+  (WAL, embedded migration, parent-dir bootstrap), `RunSummary`/`SessionSummary`
+  records; uuid-typed ids throughout.
+- Executor: optional store, `run_in_session` resume, best-effort persistence
+  of messages/terminal runs (ADR 0007), `max_context_tokens` fail-fast guard
+  with chars/4 estimation (ADR 0008).
+- New tools: `write_file` (atomic), `edit_file` (exact replace),
+  `grep` (regex, binary-aware), `glob` (`**` component matcher),
+  `git_status`/`git_diff`/`git_commit` (arg-list git invocation, no shell).
+- Facade: 10 default tools, `with_session_store`, `run_resuming`/
+  `stream_resuming`, `CachingApproval` (session-scoped approvals keyed by
+  tool+canonical args), TOML `Config` (`agent.toml` sections: agent, model,
+  workspace, permissions {default, remember_approvals, tools}, sessions).
+- CLI: `session list/show`, `run --session`, REPL with session continuity
+  (`/session`), `--remember`, `config show`, doctor checks git + store.
+- Docs: ADR 0007, 0008; roadmap updated; README quickstart/config.
+
+**Validation**
+
+- Phase 2 acceptance test passes: mock-provider agent fixes `adder.py`
+  (edit_file), runs `sh test.sh` (shell), inspects `git_diff`, produces a
+  grounded explanation; asserts exact tool sequence, on-disk change,
+  8-message persisted session, and a resumed run hitting the same session
+  with an independently reopened SQLite store.
+- Sessions survive process restarts (open → close → reopen test).
+- Containment tests extended: write/edit path traversal + symlink rules,
+  glob `..` rejection, git staging paths resolution.
+- 65 tests / 22 suites, `cargo fmt --all --check` and
+  `cargo clippy --workspace --all-targets -- -D warnings` clean.
+- CLI exercised: `tools`, `config`, `session list`, `doctor`.
+
+**Known limitations / deferred**
+
+- Same-file concurrent edit races degrade to last-writer-wins under atomic
+  rename (mtime-based conflict detection deferred to Phase 6 hardening).
+- Compaction strategies not started (fail-fast ContextOverflow until then).
+- Command allowlists (deterministic shell policy) not yet implemented —
+  approvals remain interactive/cached per (tool, args).
+- Run recovery after interruption (resume-into-crash semantics) deferred.
+
+**Risks**
+
+- Prompt injection through file contents still applies when models read
+  files (unchanged from Phase 1; containment + permissions bound it).
+
+**Next** — Phase 3: stable SDK surface, HTTP server (Axum) with SSE run
+events, cancel endpoint, error envelope, local auth.
+
+---
+
 ## 2026-10-21 — Phase 0 + Phase 1 delivered
 
 **What was implemented**

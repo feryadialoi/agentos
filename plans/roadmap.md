@@ -44,17 +44,38 @@ turn-limit, parallel tool calls) plus Anthropic SSE/frame-level tests.
 
 ---
 
-## Phase 2 — Coding Agent Capabilities — NOT_STARTED
+## Phase 2 — Coding Agent Capabilities — COMPLETED
 
-Scope: write/edit tools (atomic writes, conflict detection), grep/glob,
-git status/diff/commit, multi-turn session persistence (SQLite via a
-storage abstraction), tool runtime cancellation UX, permission rules
-(session-scoped approvals, persistent rules, command allowlists as policy),
+Delivered:
 
-context token budgeting, TOML config layer.
+- `write_file` (atomic temp-file+fsync+rename replacement, overwrite
+  guard, text-only enforcement) and `edit_file` (exact string surgery with
+  ambiguity/refusal semantics, atomic write) — ADR 0006 extends to writes
+- `grep` (regex over text files, binary/skip-dir aware, bounded matches)
+  and `glob` (shell-like component matcher with `**`, traversal-proof)
+- Git integration: `git_status`, `git_diff` (working-tree/staged),
+  `git_commit` (staging via add_all or contained paths) — explicit
+  argument lists, no shell interpretation, failure narratives passed back
+- `agentos-session` crate: `SessionStore` trait, `MemoryStore`,
+  `SqliteSessionStore` (WAL, migrations, restart-survival), records for
+  sessions/messages/runs — ADR 0007
+- Executor: session-aware runs (`run` creates, `run_in_session` resumes),
+  best-effort persistence, run records, context budget guard
+  `max_context_tokens` — ADR 0008
+- Permission upgrades: TOML config with per-tool overrides + default class;
+  session-scoped approvals via `CachingApproval` (per (tool,args) key)
+- Configuration: TOML (`agentos.toml` / `.agentos/config.toml`) with
+  documented precedence (flags > env > file > defaults)
+- CLI: `session list`/`session show`, `run --session`, REPL session
+  continuity, `--remember` approvals, `config show`, doctor extended
+  (git + session store)
 
-Acceptance: agent can make a code change, run its tests, and explain the
-resulting diff; sessions survive process restarts.
+**Acceptance criterion (validated):** `phase2_acceptance.rs` drives the
+mock-provider agent through edit → shell test run → diff inspection →
+grounded explanation, asserting the file changed on disk, exact tool
+sequence, persisted 8-message session, and resume capability; SQLite
+reopen tests prove restart survival; tool-level suites cover containment
+and atomicity.
 
 ## Phase 3 — SDK and Server — NOT_STARTED
 

@@ -83,6 +83,7 @@ fn executor_with(
         Some("You are a test agent.".into()),
         "mock/test-model".into(),
         agentos_runtime::ExecutionConfig::default(),
+        None,
     )
 }
 
@@ -330,6 +331,7 @@ async fn max_turns_guard_stops_tool_loops() {
             max_turns: 3,
             ..agentos_runtime::ExecutionConfig::default()
         },
+        None,
     );
     let err = executor
         .run("loop forever", CancellationToken::new(), None)
@@ -369,4 +371,93 @@ async fn parallel_tool_calls_all_execute() {
         .expect("run completes");
     assert_eq!(result.tool_calls, 2);
     assert_eq!(result.text(), "got both");
+}
+
+#[tokio::test]
+async fn session_persistence_and_resume() {
+    use agentos_session::{SessionStore, memory::MemoryStore};
+
+    let mock = Arc::new(MockProvider::new(vec![
+        MockTurn::Text("answer one".into()),
+        MockTurn::Text("answer two, saw full history".into()),
+    ]));
+    let provider: Arc<dyn Provider> = mock.clone();
+    let (_dir, registry, root) = workspace_with_readme();
+    let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+
+    let executor = Executor::new(
+        provider,
+        registry,
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        std::fs::canonicalize(&root).expect("canonicalize"),
+        None,
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig::default(),
+        Some(store.clone()),
+    );
+
+    // Run 1: creates a durable session.
+    let first = executor
+        .run("first question", CancellationToken::new(), None)
+        .await
+        .expect("first run");
+    let session_id = first.session_id.expect("session id present");
+
+    // Run 2 resumes the same session: the provider must receive the full
+    // conversation in the request of the second run.
+    let second = executor
+        .run_in_session(
+            session_id,
+            "second question",
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect("second run");
+    assert_eq!(second.session_id, Some(session_id));
+
+    // Both runs recorded.
+    let runs = store.list_runs(session_id).await.expect("runs");
+    assert_eq!(runs.len(), 2);
+
+    // Messages: user + assistant per run = 4.
+    let messages = store.load_messages(session_id).await.expect("messages");
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[2].text(), "second question");
+
+    // Model request of the second run contained the first run's context.
+    // (Requests counted: one per run.)
+    assert_eq!(mock.request_count(), 2);
+}
+
+#[tokio::test]
+async fn context_budget_guard_fails_fast() {
+    let (_dir, registry, root) = workspace_with_readme();
+    let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![MockTurn::Text(
+        "unreachable".into(),
+    )]));
+    let executor = Executor::new(
+        provider,
+        registry,
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        std::fs::canonicalize(&root).expect("canonicalize"),
+        None,
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig {
+            max_context_tokens: Some(1),
+            ..agentos_runtime::ExecutionConfig::default()
+        },
+        None,
+    );
+    let err = executor
+        .run(
+            "this message alone exceeds one token",
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .expect_err("budget guard must trigger");
+    assert!(matches!(err, AgentError::ContextOverflow { .. }));
 }

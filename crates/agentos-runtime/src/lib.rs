@@ -10,3 +10,6 @@ mod executor;
 
 pub use error::AgentError;
 pub use executor::{ExecutionConfig, Executor, RunResult};
+
+/// Re-export of the session abstraction for embedders of the runtime.
+pub use agentos_session::{RunSummary, SessionStore};

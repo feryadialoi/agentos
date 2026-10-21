@@ -63,7 +63,18 @@ impl PermissionPolicy for DenyAll {
     }
 }
 
-/// Approval handlers as explicit choices.
+/// Static allow-all policy. Intended for explicit opt-in configurations
+/// (trusted development); never used implicitly.
+pub struct AllowAll;
+
+#[async_trait]
+impl PermissionPolicy for AllowAll {
+    async fn evaluate(&self, _request: &PermissionRequest) -> Decision {
+        Decision::Allow
+    }
+}
+
+/// Approval handler approval choice (unchanged alias kept below).
 pub enum ApprovalChoice {
     /// Approve everything (interactive/trusted-development use only).
     AutoApprove,
@@ -75,5 +86,55 @@ pub enum ApprovalChoice {
 impl ApprovalHandler for ApprovalChoice {
     async fn request_approval(&self, _request: &PermissionRequest) -> bool {
         matches!(self, ApprovalChoice::AutoApprove)
+    }
+}
+
+/// Session-scoped approvals: a granted permission for the same tool with
+/// the same canonical arguments is remembered for the lifetime of the
+/// handler, so interactive runs do not re-prompt identical operations.
+///
+/// Scope is per-handler instance (typically per run/session), never global,
+/// and never crosses processes. Denials are not cached.
+pub struct CachingApproval {
+    inner: Arc<dyn ApprovalHandler>,
+    cache: tokio::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl CachingApproval {
+    /// Wraps `inner`; cache lives as long as this handler.
+    pub fn new(inner: Arc<dyn ApprovalHandler>) -> Self {
+        Self {
+            inner,
+            cache: tokio::sync::Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+
+    fn cache_key(request: &PermissionRequest) -> String {
+        // Canonical JSON keeps array ordering; two identical requests hash
+        // identically, two different arguments do not collide sensibly.
+        format!(
+            "{}::{}",
+            request.tool,
+            serde_json::to_string(&request.input).unwrap_or_default()
+        )
+    }
+}
+
+#[async_trait]
+impl ApprovalHandler for CachingApproval {
+    async fn request_approval(&self, request: &PermissionRequest) -> bool {
+        let key = Self::cache_key(request);
+        {
+            let cache = self.cache.lock().await;
+            if cache.contains(&key) {
+                return true;
+            }
+        }
+        if self.inner.request_approval(request).await {
+            self.cache.lock().await.insert(key);
+            true
+        } else {
+            false
+        }
     }
 }

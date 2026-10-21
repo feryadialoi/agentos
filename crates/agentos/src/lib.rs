@@ -30,15 +30,25 @@
 //! can be composed from the same vocabulary the runtime uses.
 
 pub mod builder;
+pub mod config;
 pub mod policies;
 
 use std::sync::Arc;
 
 pub use agentos_core::prelude::*;
 pub use agentos_runtime::{AgentError, ExecutionConfig, RunResult};
+pub use agentos_session::{RunSummary, SessionError, SessionStore, SessionSummary};
 pub use agentos_tools::ToolRegistry;
 
+/// Re-export of the session subsystem (stores + SQLite backend).
+pub mod session {
+    pub use agentos_session::memory;
+    pub use agentos_session::sqlite;
+    pub use agentos_session::{RunSummary, SessionError, SessionStore, SessionSummary};
+}
+
 pub use crate::builder::AgentBuilder;
+pub use crate::config::Config;
 
 /// The embedding surface: run or stream agents from Rust code.
 #[derive(Clone)]
@@ -72,12 +82,56 @@ impl Agent {
 
     /// Runs the agent to completion and returns the final result.
     ///
-    /// No events are emitted to observers; use [`Agent::stream`] for
-    /// observable runs.
+    /// With a session store configured, this creates and persists a fresh
+    /// session; see [`Agent::run_resuming`] to continue one. No events are
+    /// emitted to observers; use [`Agent::stream`] for observable runs.
     pub async fn run(&self, prompt: &str) -> Result<RunResult, AgentError> {
         self.executor
             .run(prompt, tokio_util::sync::CancellationToken::new(), None)
             .await
+    }
+
+    /// Continues an existing durable session owned by this agent's store.
+    pub async fn run_resuming(
+        &self,
+        session: SessionId,
+        prompt: &str,
+    ) -> Result<RunResult, AgentError> {
+        self.executor
+            .run_in_session(
+                session,
+                prompt,
+                tokio_util::sync::CancellationToken::new(),
+                None,
+            )
+            .await
+    }
+
+    /// Streams a run that continues an existing durable session.
+    pub async fn stream_resuming(
+        &self,
+        session: SessionId,
+        prompt: &str,
+    ) -> Result<EventStream, AgentError> {
+        let (sender, receiver) = tokio::sync::mpsc::channel::<AgentEvent>(256);
+        let token = tokio_util::sync::CancellationToken::new();
+        let run_token = token.clone();
+        let executor = self.executor.clone();
+        let prompt = prompt.to_owned();
+
+        let handle = tokio::spawn(async move {
+            executor
+                .run_in_session(session, &prompt, run_token, Some(sender))
+                .await
+        });
+
+        Ok(EventStream {
+            inner: Some(StreamInner {
+                receiver,
+                handle,
+                token,
+            }),
+        })
     }
 
     /// Runs the agent and yields every runtime event as it happens.

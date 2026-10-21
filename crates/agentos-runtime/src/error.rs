@@ -9,6 +9,8 @@ pub enum AgentError {
     Provider(#[from] ProviderError),
     #[error("max turns ({0}) reached without completing the task")]
     MaxTurns(u32),
+    #[error("estimated context size {estimate} tokens exceeds budget {limit}")]
+    ContextOverflow { estimate: u64, limit: u64 },
     #[error("model hit its output token limit")]
     MaxOutputTokens,
     #[error("execution cancelled")]

@@ -11,20 +11,10 @@ use walkdir::WalkDir;
 
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 
-use crate::fs_safety::{canonical_workspace, resolve_in_workspace};
+use crate::fs_safety::{SKIPPED_DIRS, canonical_workspace, resolve_in_workspace};
 
 const DEFAULT_DEPTH: usize = 4;
 const MAX_ENTRIES: usize = 2000;
-
-/// Directory names that are never interesting to a coding agent.
-const SKIPPED_DIRS: [&str; 6] = [
-    ".git",
-    "target",
-    "node_modules",
-    ".venv",
-    "dist",
-    "__pycache__",
-];
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(title = "ListFilesInput", description = "List files in the workspace")]

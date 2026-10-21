@@ -1,20 +1,26 @@
 //! The `agentos` command-line coding agent.
 
 mod approval;
+mod config_resolve;
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use futures::StreamExt;
+use uuid::Uuid;
 
-use agentos::Agent;
-use agentos::policies::SideEffectPolicy;
+use agentos::policies::{Decision, MapPolicy, SideEffectPolicy};
 use agentos::prelude::*;
+use agentos::session::SessionStore;
+use agentos::{Agent, SessionId};
 
 use crate::approval::InteractiveApproval;
+use crate::config_resolve::ResolvedConfig;
 
 /// Inspect this repository, invoke tools, and produce a grounded answer.
 #[derive(Parser)]
@@ -22,6 +28,9 @@ use crate::approval::InteractiveApproval;
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
+    /// Session to continue (REPL mode).
+    #[arg(long, global = true)]
+    session: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -37,15 +46,36 @@ enum Command {
         /// Auto-approve `ask` decisions (trusted development only).
         #[arg(long)]
         auto_approve: bool,
-        #[arg(long, default_value_t = 32)]
-        max_turns: u32,
+        /// Remember approved tool calls for the rest of the session.
+        #[arg(long)]
+        remember: bool,
+        /// Continue this session.
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        max_turns: Option<u32>,
     },
     /// List registered tools.
     Tools,
     /// Show provider and model information.
     Models,
+    /// Show the resolved configuration.
+    Config,
+    /// Session management.
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
+    },
     /// Check that the environment is ready.
     Doctor,
+}
+
+#[derive(Subcommand)]
+enum SessionCommand {
+    /// List stored sessions.
+    List,
+    /// Show a session's message history.
+    Show { id: String },
 }
 
 #[tokio::main]
@@ -65,80 +95,218 @@ async fn main() -> Result<()> {
             model,
             workspace,
             auto_approve,
+            remember,
+            session,
             max_turns,
         }) => {
-            let agent = build_agent(model, workspace, auto_approve, max_turns, false).await?;
-            run_streaming(&agent, &prompt).await
+            let resolved =
+                ResolvedConfig::resolve(workspace, model, max_turns, auto_approve, remember)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+            let store = open_session_store(&resolved).await;
+            let session_id = match session.as_deref() {
+                Some(text) => Some(parse_session_id(text)?),
+                None => None,
+            };
+            let agent = build_agent(&resolved, store.clone()).await?;
+            match (session_id, store) {
+                (Some(session_id), Some(_)) => {
+                    run_session_checked(&agent, session_id, &prompt).await
+                }
+                (Some(_), None) => Err(anyhow::anyhow!(
+                    "sessions are disabled; cannot continue a session"
+                )),
+                (None, _) => run_streaming(&agent, &prompt).await,
+            }
         }
         Some(Command::Tools) => {
-            let agent = build_agent(None, None, false, 8, true).await?;
-            println!("Default tools registered for this workspace:");
-            for (name, description) in default_tool_summaries(&agent) {
+            let resolved = ResolvedConfig::resolve(None, None, None, false, false)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            println!(
+                "Default tools registered for workspace {}:",
+                resolved.workspace.display()
+            );
+            for (name, description) in default_tool_summaries() {
                 println!("  {:<12} {}", name, description);
             }
             Ok(())
         }
         Some(Command::Models) => {
+            let resolved = ResolvedConfig::resolve(None, None, None, false, false);
+            match resolved {
+                Ok(r) => println!(
+                    "resolved model: {}",
+                    r.model
+                        .as_deref()
+                        .unwrap_or(agentos::builder::DEFAULT_MODEL)
+                ),
+                Err(e) => println!("config: {e}"),
+            }
             println!("Providers:");
             println!("  anthropic (built-in) — inherits ANTHROPIC_API_KEY");
-            println!(
-                "Default model: {} (override with --model or AGENTOS_MODEL)",
-                agentos::builder::DEFAULT_MODEL
-            );
-            match std::env::var("AGENTOS_MODEL") {
-                Ok(value) => println!("AGENTOS_MODEL: {value}"),
-                Err(_) => println!("AGENTOS_MODEL: (not set)"),
-            }
+            println!("Default model: {}", agentos::builder::DEFAULT_MODEL);
             Ok(())
         }
-        Some(Command::Doctor) => doctor(),
-        None => repl().await,
+        Some(Command::Config) => {
+            let resolved = ResolvedConfig::resolve(None, None, None, false, false)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            println!("agent-name:      {}", resolved.agent_name);
+            println!(
+                "model:           {}",
+                resolved
+                    .model
+                    .as_deref()
+                    .unwrap_or(agentos::builder::DEFAULT_MODEL)
+            );
+            println!("workspace:       {}", resolved.workspace.display());
+            println!("max-turns:       {}", resolved.max_turns);
+            println!(
+                "permissions:     default={:?}, overrides={:?}",
+                resolved.permission_default, resolved.tool_permissions
+            );
+            println!("remember:        {}", resolved.remember_approvals);
+            println!(
+                "sessions:        {} at {}",
+                resolved.sessions_enabled,
+                resolved.session_db.display()
+            );
+            Ok(())
+        }
+        Some(Command::Session { command }) => session_command(command).await,
+        Some(Command::Doctor) => doctor().await,
+        None if cli.session.is_some() => {
+            // `agentos --session <id>` continues a session in the REPL.
+            let session_id = parse_session_id(cli.session.as_deref().expect("checked"))?;
+            repl(Some(session_id)).await
+        }
+        None => repl(None).await,
+    }
+}
+
+fn parse_session_id(text: &str) -> Result<SessionId> {
+    let uuid = Uuid::from_str(text.trim())
+        .map_err(|e| anyhow::anyhow!("invalid session id {text:?}: {e}"))?;
+    Ok(SessionId::from_uuid(uuid))
+}
+
+/// Opens the durable session store if enabled; a failure degrades to no
+/// persistence (logged) rather than blocking work.
+async fn open_session_store(resolved: &ResolvedConfig) -> Option<Arc<dyn SessionStore>> {
+    if !resolved.sessions_enabled {
+        return None;
+    }
+    if let Some(parent) = resolved.session_db.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            tracing::warn!("sessions disabled: cannot create {}: {e}", parent.display());
+            return None;
+        }
+    }
+    match agentos::session::sqlite::SqliteSessionStore::open(&resolved.session_db).await {
+        Ok(store) => Some(Arc::new(store)),
+        Err(e) => {
+            tracing::warn!("sessions disabled: {e}");
+            None
+        }
     }
 }
 
 async fn build_agent(
-    model: Option<String>,
-    workspace: Option<PathBuf>,
-    auto_approve: bool,
-    max_turns: u32,
-    allow_mock: bool,
+    resolved: &ResolvedConfig,
+    store: Option<Arc<dyn SessionStore>>,
 ) -> Result<Agent> {
-    let model = model.or_else(|| std::env::var("AGENTOS_MODEL").ok());
-    let model = match model {
-        Some(model) => model,
-        None if allow_mock => "mock/introspection".to_owned(),
-        None => agentos::builder::DEFAULT_MODEL.to_owned(),
+    let mut builder = Agent::builder().name(&resolved.agent_name);
+
+    let model = resolved
+        .model
+        .clone()
+        .unwrap_or_else(|| agentos::builder::DEFAULT_MODEL.to_owned());
+    builder = builder.model(model);
+    builder = builder.workspace(&resolved.workspace);
+    builder = builder.with_default_tools().max_turns(resolved.max_turns);
+
+    // Policy assembly: default-class base + per-tool overrides.
+    let mut overrides: HashMap<String, Decision> = resolved.tool_permissions.clone();
+    let base: Arc<dyn PermissionPolicy> = match resolved.permission_default {
+        Decision::Allow => Arc::new(agentos::policies::AllowAll),
+        Decision::Deny => Arc::new(agentos::policies::DenyAll),
+        Decision::Ask => Arc::new(SideEffectPolicy),
     };
-
-    let mut builder = Agent::builder().name("agentos-cli").model(model);
-    if let Some(root) = workspace {
-        builder = builder.workspace(root);
+    // The default decision also applies per-tool unless overridden.
+    for tool in default_tool_names() {
+        overrides
+            .entry(tool.to_owned())
+            .or_insert(resolved.permission_default);
     }
-    builder = builder
-        .with_default_tools()
-        .with_policy(Arc::new(SideEffectPolicy))
-        .max_turns(max_turns);
+    builder = builder.with_policy(Arc::new(MapPolicy::new(overrides, base)));
 
-    if allow_mock {
-        // Introspection commands never invoke the model; a mock provider
-        // satisfies resolution without credentials.
-        builder = builder.with_mock_provider(vec![]);
-    }
+    let interactive: Arc<dyn ApprovalHandler> = Arc::new(InteractiveApproval);
+    let handler: Arc<dyn ApprovalHandler> =
+        if resolved.remember_approvals && resolved.permission_default != Decision::Allow {
+            Arc::new(agentos::policies::CachingApproval::new(interactive))
+        } else {
+            interactive
+        };
+    builder = builder.with_approval_handler(handler);
 
-    if auto_approve {
-        builder = builder.auto_approve_all();
-    } else {
-        builder = builder.with_approval_handler(Arc::new(InteractiveApproval));
+    if let Some(store) = store {
+        builder = builder.with_session_store(store);
     }
+    // Generous context budget: fail fast before provider-side overflow.
+    builder = builder.max_context_tokens(160_000);
 
     builder.build().context("building agent")
 }
 
+fn default_tool_names() -> Vec<&'static str> {
+    vec![
+        "read_file",
+        "list_files",
+        "write_file",
+        "edit_file",
+        "grep",
+        "glob",
+        "git_status",
+        "git_diff",
+        "git_commit",
+        "shell",
+    ]
+}
+
+fn default_tool_summaries() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("read_file", "Read a text file inside the workspace"),
+        ("list_files", "List files in the workspace tree"),
+        (
+            "write_file",
+            "Create or atomically replace a text file (mutates)",
+        ),
+        ("edit_file", "Exact string replacement in a file (mutates)"),
+        ("grep", "Regex content search over text files"),
+        ("glob", "Match paths with shell-style patterns"),
+        ("git_status", "Show repository status (read-only)"),
+        ("git_diff", "Show working-tree/staged diffs (read-only)"),
+        ("git_commit", "Stage and commit changes (requires approval)"),
+        (
+            "shell",
+            "Run a shell command inside the workspace (requires approval)",
+        ),
+    ]
+}
+
+async fn run_session_checked(agent: &Agent, session_id: SessionId, prompt: &str) -> Result<()> {
+    let stream = agent
+        .stream_resuming(session_id, prompt)
+        .await
+        .context("resuming agent run")?;
+    print_event_stream(stream).await
+}
+
 async fn run_streaming(agent: &Agent, prompt: &str) -> Result<()> {
     let stream = agent.stream(prompt).await.context("starting agent run")?;
+    print_event_stream(stream).await
+}
 
+async fn print_event_stream(mut stream: EventStream) -> Result<()> {
     let mut out = std::io::stdout();
-    let mut stream = std::pin::pin!(stream);
     while let Some(event) = stream.next().await {
         match event {
             AgentEvent::ModelResponseChunk { text } => {
@@ -146,11 +314,10 @@ async fn run_streaming(agent: &Agent, prompt: &str) -> Result<()> {
                 let _ = out.flush();
             }
             AgentEvent::ToolCallRequested { call } => {
-                let input = serde_json::to_string(&call.input).unwrap_or_else(|_| "{}".into());
-                writeln!(out, "\n→ {} {}", call.tool, truncate_for_display(&input))?;
+                let args = serde_json::to_string(&call.input).unwrap_or_else(|_| "{}".to_owned());
+                writeln!(out, "\n→ {} {}", call.tool, truncate_for_display(&args))?;
                 let _ = out.flush();
             }
-            AgentEvent::ToolApprovalRequested { .. } => {}
             AgentEvent::ToolCallResolved { approved, .. } if !approved => {
                 writeln!(out, "· tool call denied")?;
             }
@@ -177,21 +344,85 @@ async fn run_streaming(agent: &Agent, prompt: &str) -> Result<()> {
     Ok(())
 }
 
-async fn run_once(agent: &Agent, prompt: &str) -> Result<()> {
-    run_streaming(agent, prompt).await
+async fn session_command(command: SessionCommand) -> Result<()> {
+    let resolved =
+        ResolvedConfig::resolve(None, None, None, false, false).map_err(|e| anyhow::anyhow!(e))?;
+    if !resolved.sessions_enabled {
+        anyhow::bail!("sessions are disabled in configuration");
+    }
+    let store = agentos::session::sqlite::SqliteSessionStore::open(&resolved.session_db)
+        .await
+        .context("opening session store")?;
+
+    match command {
+        SessionCommand::List => {
+            let sessions = store.list_sessions().await.context("listing sessions")?;
+            if sessions.is_empty() {
+                println!("(no sessions)");
+                return Ok(());
+            }
+            println!("sessions in {}:", resolved.session_db.display());
+            for session in sessions {
+                println!(
+                    "  {}  {:<40} {} msg(s)",
+                    session.id,
+                    truncate_for_display(&session.title),
+                    session.message_count
+                );
+            }
+            Ok(())
+        }
+        SessionCommand::Show { id } => {
+            let session_id = parse_session_id(&id)?;
+            let messages = store
+                .load_messages(session_id)
+                .await
+                .map_err(|_| anyhow::anyhow!("session {id} not found"))?;
+            println!("session {id} — {} message(s):", messages.len());
+            for message in messages {
+                let text = message.text();
+                let preview = truncate_for_display(text.trim());
+                if preview.is_empty() {
+                    continue;
+                }
+                writeln!(std::io::stdout(), "[{}] {}", message.role.as_str(), preview)?;
+            }
+            Ok(())
+        }
+    }
 }
 
-async fn repl() -> Result<()> {
+async fn repl(resume: Option<SessionId>) -> Result<()> {
     println!("agentos {} — interactive mode", env!("CARGO_PKG_VERSION"));
-    println!("Type a prompt, or /exit to quit. Requires ANTHROPIC_API_KEY.\n");
+    let resolved = match ResolvedConfig::resolve(None, None, None, false, false) {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            std::process::exit(1);
+        }
+    };
+    println!(
+        "Type a prompt, /exit to quit. Permissions: default={:?}, remember={}",
+        resolved.permission_default, resolved.remember_approvals
+    );
+    println!();
 
-    let agent = match build_agent(None, None, false, 32, false).await {
+    let store = open_session_store(&resolved).await;
+    if resume.is_some() && store.is_none() {
+        anyhow::bail!("sessions are disabled; cannot resume a session");
+    }
+    let agent = match build_agent(&resolved, store.clone()).await {
         Ok(agent) => Arc::new(agent),
         Err(e) => {
             eprintln!("error: {e:#}");
             std::process::exit(1);
         }
     };
+
+    let mut current_session: Option<SessionId> = resume;
+    if let Some(session) = current_session {
+        println!("resuming session {session}");
+    }
 
     loop {
         print!("» ");
@@ -203,22 +434,58 @@ async fn repl() -> Result<()> {
         }
         match line.as_str() {
             "/exit" | "/quit" | ":q" => break,
+            "/session" => match current_session {
+                Some(session) => println!("{session}"),
+                None => println!("(no session yet)"),
+            },
             "/help" => {
-                println!("/exit — quit; /help — this message; anything else is a prompt");
-                continue;
+                println!(
+                    "/exit — quit; /session — show current session id; anything else is a prompt"
+                );
             }
-            _ => {}
-        }
-
-        if let Err(e) = run_once(&agent, &line).await {
-            eprintln!("error: {e:#}");
+            _ => {
+                // First prompt opens a durable session when persistence is
+                // configured; every later prompt continues it.
+                if current_session.is_none() {
+                    if let Some(store) = store.as_ref() {
+                        let title: String = line.trim_start().chars().take(80).collect();
+                        match store.create_session(&title).await {
+                            Ok(session) => current_session = Some(session),
+                            Err(e) => {
+                                eprintln!("error: {e:#}");
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let outcome = match current_session {
+                    Some(session) => agent.stream_resuming(session, &line).await,
+                    None => agent.stream(&line).await,
+                };
+                match outcome {
+                    Ok(stream) => {
+                        if let Err(e) = print_event_stream(stream).await {
+                            eprintln!("error: {e:#}");
+                        }
+                    }
+                    Err(e) => eprintln!("error: {e:#}"),
+                }
+            }
         }
         println!();
     }
     Ok(())
 }
 
-fn doctor() -> Result<()> {
+fn truncate_for_display(s: &str) -> String {
+    if s.len() <= 120 {
+        s.to_owned()
+    } else {
+        format!("{}…", &s[..120.min(s.len())])
+    }
+}
+
+async fn doctor() -> Result<()> {
     let mut ok = true;
     let check = |name: &str, pass: bool, detail: &str, ok: &mut bool| {
         let status = if pass { "ok" } else { "FAIL" };
@@ -243,42 +510,33 @@ fn doctor() -> Result<()> {
             .unwrap_or_else(|e| format!("{e}")),
         &mut ok,
     );
-    check(
-        "default-model",
-        true,
-        agentos::builder::DEFAULT_MODEL,
-        &mut ok,
-    );
+    let git_ok = std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    check("git", git_ok, "git binary available", &mut ok);
+    let resolved = ResolvedConfig::resolve(None, None, None, false, false);
+    match resolved {
+        Ok(resolved) => {
+            let mut sessions_ok = true;
+            let detail = if resolved.sessions_enabled {
+                if let Some(parent) = resolved.session_db.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                    sessions_ok = parent.is_dir();
+                }
+                format!("store ready at {}", resolved.session_db.display())
+            } else {
+                "disabled".to_owned()
+            };
+            check("sessions", sessions_ok, &detail, &mut ok);
+        }
+        Err(e) => check("config", false, &e, &mut ok),
+    }
     if !ok {
         std::process::exit(1);
     }
     Ok(())
-}
-
-fn default_tool_summaries(_agent: &Agent) -> Vec<(String, String)> {
-    vec![
-        (
-            "read_file".into(),
-            "Read a file inside the workspace".into(),
-        ),
-        (
-            "list_files".into(),
-            "List files in the workspace tree".into(),
-        ),
-        #[cfg(unix)]
-        (
-            "shell".into(),
-            "Run a shell command inside the workspace (asks)".into(),
-        ),
-    ]
-}
-
-fn truncate_for_display(s: &str) -> String {
-    if s.len() <= 120 {
-        s.to_owned()
-    } else {
-        format!("{}…", &s[..120.min(s.len())])
-    }
 }
 
 async fn read_line() -> Option<String> {

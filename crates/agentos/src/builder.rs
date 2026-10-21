@@ -13,7 +13,14 @@ use agentos_provider::anthropic::Secret;
 use agentos_provider::retry::RetryPolicy;
 use agentos_provider::{AnthropicConfig, AnthropicProvider, MockProvider, RetryingProvider};
 use agentos_runtime::ExecutionConfig;
-use agentos_tools::{ListFilesTool, ReadFileTool, ShellTool, ToolRegistry};
+use agentos_session::SessionStore;
+use agentos_tools::{
+    EditFileTool, GitCommitTool, GitDiffTool, GitStatusTool, GlobTool, GrepTool, ListFilesTool,
+    ReadFileTool, ToolRegistry, WriteFileTool,
+};
+
+#[cfg(unix)]
+use agentos_tools::ShellTool;
 
 use crate::Agent;
 use crate::policies::{ApprovalChoice, MapPolicy, SideEffectPolicy};
@@ -31,8 +38,25 @@ pub enum BuildError {
     Workspace(PathBuf, std::io::Error),
     #[error("tool or provider setup failed: {0}")]
     Setup(String),
+    #[error("tool registration: {0}")]
+    ToolList(String),
     #[error("invalid model specification {0:?}; use \"provider/model\" or \"model\"")]
     InvalidModelSpec(String),
+    #[error("config error: {0}")]
+    Config(crate::config::ConfigError),
+}
+
+impl From<agentos_core::tool::ToolError> for BuildError {
+    fn from(error: agentos_core::tool::ToolError) -> Self {
+        BuildError::Setup(error.to_string())
+    }
+}
+
+/// Registers one tool, converting registry errors into build errors.
+fn register_tool(registry: &mut ToolRegistry, tool: Arc<dyn Tool>) -> Result<(), BuildError> {
+    registry
+        .register(tool)
+        .map_err(|e| BuildError::ToolList(e.to_string()))
 }
 
 /// The default model used when none is configured.
@@ -70,6 +94,8 @@ pub struct AgentBuilder {
     tool_concurrency: usize,
     api_key: Option<String>,
     retry_policy: Option<RetryPolicy>,
+    session_store: Option<Arc<dyn SessionStore>>,
+    max_context_tokens: Option<u64>,
 }
 
 impl Default for AgentBuilder {
@@ -91,6 +117,8 @@ impl Default for AgentBuilder {
             tool_concurrency: 4,
             api_key: None,
             retry_policy: None,
+            session_store: None,
+            max_context_tokens: None,
         }
     }
 }
@@ -217,6 +245,20 @@ impl AgentBuilder {
         self
     }
 
+    /// Configures durable sessions with the given store. Runs then create
+    /// or resume sessions automatically (see [`Agent::run_resuming`]).
+    pub fn with_session_store(mut self, store: Arc<dyn SessionStore>) -> Self {
+        self.session_store = Some(store);
+        self
+    }
+
+    /// Approximate conversation token budget before runs fail fast
+    /// (context overflow guard). `None` = unguarded.
+    pub fn max_context_tokens(mut self, limit: u64) -> Self {
+        self.max_context_tokens = Some(limit);
+        self
+    }
+
     /// Builds the agent. The workspace is canonicalized, the provider is
     /// resolved, and the default permission policy is installed here.
     pub fn build(self) -> Result<Agent, BuildError> {
@@ -239,22 +281,17 @@ impl AgentBuilder {
 
         let mut registry = ToolRegistry::new();
         if self.default_tools {
-            registry
-                .register(Arc::new(
-                    ReadFileTool::new(&workspace).map_err(|e| BuildError::Setup(e.to_string()))?,
-                ))
-                .map_err(|e| BuildError::Setup(e.to_string()))?;
-            registry
-                .register(Arc::new(
-                    ListFilesTool::new(&workspace).map_err(|e| BuildError::Setup(e.to_string()))?,
-                ))
-                .map_err(|e| BuildError::Setup(e.to_string()))?;
+            register_tool(&mut registry, Arc::new(ReadFileTool::new(&workspace)?))?;
+            register_tool(&mut registry, Arc::new(ListFilesTool::new(&workspace)?))?;
+            register_tool(&mut registry, Arc::new(WriteFileTool::new(&workspace)?))?;
+            register_tool(&mut registry, Arc::new(EditFileTool::new(&workspace)?))?;
+            register_tool(&mut registry, Arc::new(GrepTool::new(&workspace)?))?;
+            register_tool(&mut registry, Arc::new(GlobTool::new(&workspace)?))?;
+            register_tool(&mut registry, Arc::new(GitStatusTool::new(&workspace)?))?;
+            register_tool(&mut registry, Arc::new(GitDiffTool::new(&workspace)?))?;
+            register_tool(&mut registry, Arc::new(GitCommitTool::new(&workspace)?))?;
             #[cfg(unix)]
-            registry
-                .register(Arc::new(
-                    ShellTool::new(&workspace).map_err(|e| BuildError::Setup(e.to_string()))?,
-                ))
-                .map_err(|e| BuildError::Setup(e.to_string()))?;
+            register_tool(&mut registry, Arc::new(ShellTool::new(&workspace)?))?;
         }
         for tool in self.tools {
             registry
@@ -293,7 +330,9 @@ impl AgentBuilder {
                 tool_concurrency: self.tool_concurrency,
                 max_output_tokens: self.max_output_tokens,
                 temperature: self.temperature,
+                max_context_tokens: self.max_context_tokens,
             },
+            self.session_store,
         );
 
         Ok(Agent {

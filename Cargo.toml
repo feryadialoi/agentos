@@ -5,6 +5,7 @@ members = [
     "crates/agentos-provider",
     "crates/agentos-tools",
     "crates/agentos-runtime",
+    "crates/agentos-session",
     "crates/agentos",
     "crates/agentos-cli",
     "examples/basic-agent",
@@ -22,6 +23,7 @@ agentos-core = { path = "crates/agentos-core" }
 agentos-provider = { path = "crates/agentos-provider" }
 agentos-tools = { path = "crates/agentos-tools" }
 agentos-runtime = { path = "crates/agentos-runtime" }
+agentos-session = { path = "crates/agentos-session" }
 agentos = { path = "crates/agentos" }
 
 tokio = { version = "1", features = ["full"] }
@@ -43,6 +45,10 @@ clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tempfile = "3"
+regex = "1"
+glob = "0.3"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
+toml = "1"
 
 [profile.release]
 lto = "thin"

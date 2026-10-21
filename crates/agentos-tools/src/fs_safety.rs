@@ -10,6 +10,18 @@ pub fn canonical_workspace(root: &Path) -> Result<PathBuf, ToolError> {
         .map_err(|e| ToolError::Execution(format!("workspace root {}: {e}", root.display())))
 }
 
+/// Directory names that are never interesting to a coding agent, and must
+/// never appear in profiles of workspace content.
+pub const SKIPPED_DIRS: [&str; 7] = [
+    ".git",
+    "target",
+    "node_modules",
+    ".venv",
+    "dist",
+    "__pycache__",
+    ".agentos",
+];
+
 /// Resolves a user/model-supplied path against the workspace root and
 /// verifies it stays inside.
 ///
@@ -55,9 +67,9 @@ pub fn resolve_in_workspace(root: &Path, requested: &str) -> Result<PathBuf, Too
 /// Lexically normalizes a requested path (relative to the workspace root).
 ///
 /// Returns `None` when `..` would climb above the root. Absolute requests
-/// are treated as root-relative: `Path::join` would otherwise replace the
-/// workspace prefix wholesale.
-fn normalize_lexical(requested: &str) -> Option<String> {
+/// are treated as root-relative: `Path::join` with an absolute argument
+/// would otherwise replace the workspace prefix wholesale.
+pub(crate) fn normalize_lexical(requested: &str) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     for component in requested.split('/') {
         match component {
@@ -69,6 +81,94 @@ fn normalize_lexical(requested: &str) -> Option<String> {
         }
     }
     Some(parts.join("/"))
+}
+
+/// Writes `bytes` to a requested workspace path atomically.
+///
+/// Atomicity/temp-file protocol: bytes go to a sibling temp file in the
+/// same directory (required for atomic `rename`), are fsynced, then renamed
+/// over the target — a reader never observes a partial write, and a crash
+/// cannot corrupt the existing file.
+///
+/// Containment: lexical normalization rejects traversal/absolutes; if the
+/// target already exists (possibly as a symlink), it is canonicalized and
+/// must resolve inside the workspace, so we never replace a symlink that
+/// points outside.
+pub async fn atomic_write(
+    root: &Path,
+    requested: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, ToolError> {
+    let normalized = normalize_lexical(requested)
+        .ok_or_else(|| ToolError::Execution(format!("path escapes workspace: {requested}")))?;
+    if normalized.is_empty() {
+        return Err(ToolError::InvalidInput("path must be a file".into()));
+    }
+    let candidate = root.join(normalized);
+
+    if let Ok(existing) = tokio::fs::symlink_metadata(&candidate).await {
+        if existing.is_dir() {
+            return Err(ToolError::Execution(format!("{requested} is a directory")));
+        }
+        if let Ok(canonical) = candidate.canonicalize() {
+            if !canonical.starts_with(root) {
+                return Err(ToolError::Execution(format!(
+                    "path escapes workspace: {requested}"
+                )));
+            }
+        }
+    }
+
+    if let Some(parent) = candidate.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| ToolError::Execution(format!("creating parent dirs: {e}")))?;
+    }
+
+    let unique = format!(
+        "{}.agentos-tmp-{}-{}",
+        candidate
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".into()),
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let tmp = candidate.with_file_name(unique);
+
+    {
+        use tokio::io::AsyncWriteExt as _;
+        let mut file = tokio::fs::File::create(&tmp)
+            .await
+            .map_err(|e| ToolError::Execution(format!("creating temp file: {e}")))?;
+        file.write_all(bytes)
+            .await
+            .map_err(|e| ToolError::Execution(format!("writing temp file: {e}")))?;
+        file.sync_all()
+            .await
+            .map_err(|e| ToolError::Execution(format!("syncing temp file: {e}")))?;
+    }
+
+    tokio::fs::rename(&tmp, &candidate).await.map_err(|e| {
+        // Clean the temp file before reporting; rename is atomic so the
+        // original file (if any) is untouched.
+        let tmp_path = tmp.clone();
+        let original = e.to_string();
+        tokio::spawn(async move {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+        });
+        ToolError::Execution(format!("replacing file atomically: {original}"))
+    })?;
+
+    Ok(candidate)
+}
+
+/// Whether a byte buffer looks like text (no NUL byte anywhere).
+pub fn looks_like_text(bytes: &[u8]) -> bool {
+    !bytes.contains(&0)
 }
 
 #[cfg(test)]

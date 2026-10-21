@@ -59,7 +59,7 @@ impl ToolOutput {
     }
 }
 
-/// Typed tool errors.
+/// Errors raised while executing a tool.
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
     #[error("invalid input: {0}")]
@@ -70,6 +70,12 @@ pub enum ToolError {
     Timeout(Duration),
     #[error("{0}")]
     Execution(String),
+}
+
+impl From<std::io::Error> for ToolError {
+    fn from(error: std::io::Error) -> Self {
+        ToolError::Execution(error.to_string())
+    }
 }
 
 /// An executable tool available to agents.

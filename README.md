@@ -16,7 +16,8 @@ Phase 1 complete — see [`plans/progress.md`](plans/progress.md) and the
 |---|---|
 | Phase 0 — architecture & planning | ✅ done |
 | Phase 1 — minimal working agent | ✅ done |
-| Phase 2 — coding agent capabilities | not started |
+| Phase 2 — coding agent capabilities | ✅ done |
+| Phase 3 — SDK and server | not started |
 
 ## Quickstart
 
@@ -30,11 +31,39 @@ Run the CLI (needs `ANTHROPIC_API_KEY`):
 
 ```bash
 export ANTHROPIC_API_KEY=sk-ant-...
-agentos                          # interactive REPL
+agentos                          # interactive REPL (sessions persist in .agentos/)
 agentos run "Explain this repository"
-agentos run "Approve-me mode" --auto-approve --max-turns 16
+agentos run --auto-approve "Fix the failing test"
+agentos run --session <id> "Now also update the docs"   # continue a session
+agentos session list | agentos session show <id>
 agentos tools                    # list registered tools
+agentos config                   # resolved configuration
 agentos doctor                   # environment checks
+```
+
+### Configuration
+
+`agentos.toml` (or `.agentos/config.toml`) in the workspace root; precedence
+is CLI flags > environment (`AGENTOS_*`) > file > defaults:
+
+```toml
+[agent]
+name = "default"
+max_turns = 50
+
+[model]
+name = "anthropic/claude-sonnet-4-5"
+
+[permissions]
+default = "ask"            # allow | ask | deny  (non-read-only side effects ask)
+remember_approvals = true  # session-scoped approval memory
+
+[permissions.tools]
+shell = "allow"
+
+[sessions]
+enabled = true
+db = ".agentos/sessions.sqlite3"
 ```
 
 ### SDK
@@ -88,9 +117,10 @@ crates/
   agentos-core       domain contracts: messages, provider/tool/permission traits,
                      state machine, events (no I/O)
   agentos-provider   Anthropic streaming client, retry wrapper, mock provider
-  agentos-tools      read_file, list_files, shell with workspace containment
-  agentos-runtime    the model-tool-model execution loop
-  agentos            SDK facade (Agent::builder)
+  agentos-session    durable session persistence (memory + SQLite backends)
+  agentos-tools      read/write/edit/list/grep/glob/git/shell with containment
+  agentos-runtime    the model-tool-model execution loop + context budgeting
+  agentos            SDK facade (Agent::builder, policies, config)
   agentos-cli        the `agentos` binary
 examples/basic-agent smallest end-to-end example
 ```
@@ -106,11 +136,19 @@ Key design properties:
 - **Permission-separated by design** — tool execution (mechanism) is distinct
   from permission policy and human approval (policy). The default approval
   handler *denies*; nobody will be surprised by an unattended shell command.
+- **Durable sessions** — conversations persist in a SQLite-backed store
+  behind a swap-able `SessionStore` trait; persistence failures never
+  corrupt a model-visible conversation (ADR 0007).
+- **Context budgeting** — approximate token accounting fails a run fast
+  before it silently overflows the provider's context window (ADR 0008).
 - **Workspace containment** — path traversal and symlink escapes are rejected
-  (lexically and via canonicalization); shell runs with a filtered
-  environment, bounded output, timeouts, and process-group termination.
-- **Not a sandbox** — the shell runs with host privileges; OS-sandbox
-  backends are planned and the shell tool documents this limitation.
+  (lexically and via canonicalization); mutating tools write atomically
+  (temp file + fsync + rename); shell and git run with filtered
+  environments, bounded output, timeouts, and process-group termination.
+- **Tool suite** — read_file, list_files, write_file, edit_file, grep, glob,
+  git_status, git_diff, git_commit, shell.
+- **Not a sandbox** — external processes run with host privileges; OS-sandbox
+  backends are planned and documented as a gap (threat model).
 
 See [`docs/architecture/overview.md`](docs/architecture/overview.md), the
 [ADRs](docs/adr/), and the [threat model](docs/security/threat-model.md).

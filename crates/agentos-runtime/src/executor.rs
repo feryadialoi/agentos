@@ -8,13 +8,15 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use agentos_core::events::{AgentEvent, ToolCallView};
-use agentos_core::ids::{RunId, ToolCallId};
+use agentos_core::ids::{RunId, SessionId, ToolCallId};
 use agentos_core::message::{ContentBlock, Message};
 use agentos_core::model::{ModelRequest, ModelResponse, ProviderEvent, Usage};
 use agentos_core::permission::{ApprovalHandler, Decision, PermissionPolicy, PermissionRequest};
 use agentos_core::provider::Provider;
 use agentos_core::state::AgentState;
 use agentos_core::tool::{SideEffect, ToolContext, ToolError};
+
+use agentos_session::SessionStore;
 
 use agentos_tools::ToolRegistry;
 use agentos_tools::registry::validate_arguments;
@@ -33,6 +35,10 @@ pub struct ExecutionConfig {
     pub max_output_tokens: u32,
     /// Sampling temperature, if set.
     pub temperature: Option<f32>,
+    /// Approximate upper bound on conversation tokens ahead of a new model
+    /// request; the run fails fast instead of silently overflowing the
+    /// provider's context window (ADR 0008). `None` disables the guard.
+    pub max_context_tokens: Option<u64>,
 }
 
 impl Default for ExecutionConfig {
@@ -42,6 +48,7 @@ impl Default for ExecutionConfig {
             tool_concurrency: 4,
             max_output_tokens: 8192,
             temperature: None,
+            max_context_tokens: None,
         }
     }
 }
@@ -50,6 +57,8 @@ impl Default for ExecutionConfig {
 #[derive(Debug, Clone)]
 pub struct RunResult {
     pub run_id: RunId,
+    /// Durable session owning this conversation, when persistence is on.
+    pub session_id: Option<SessionId>,
     /// Final assistant text.
     pub text: String,
     pub usage: Usage,
@@ -91,6 +100,97 @@ async fn transition(
     }
 }
 
+/// Session persistence for a run (best-effort; see ADR 0007).
+struct SessionHandle {
+    store: Arc<dyn SessionStore>,
+    id: SessionId,
+}
+
+impl SessionHandle {
+    /// Appends a message; storage failures are logged, never fatal, so the
+    /// model-visible conversation cannot be corrupted by backend issues.
+    async fn persist(&self, message: &Message) {
+        if let Err(e) = self.store.append_message(self.id, message).await {
+            tracing::error!(session = %self.id, error = %e, "failed to persist message");
+        }
+    }
+
+    async fn record(&self, run: &AgentRunSummary) {
+        let summary = self.to_summary(run);
+        if let Err(e) = self.store.record_run(&summary).await {
+            tracing::error!(session = %self.id, error = %e, "failed to persist run record");
+        }
+    }
+
+    fn to_summary(&self, run: &AgentRunSummary) -> agentos_session::RunSummary {
+        agentos_session::RunSummary {
+            run_id: run.run_id,
+            session_id: self.id,
+            model: run.model.clone(),
+            turns: run.turns,
+            tool_calls: run.tool_calls,
+            input_tokens: run.usage.input_tokens,
+            output_tokens: run.usage.output_tokens,
+            state: run.state,
+            started_at_ms: run.started_at_ms,
+            finished_at_ms: now_ms(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AgentRunSummary {
+    run_id: RunId,
+    model: String,
+    turns: u32,
+    tool_calls: u32,
+    usage: Usage,
+    state: AgentState,
+    started_at_ms: u64,
+}
+
+/// Epoch-milliseconds helper for run records.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Approximate token estimate of a plain text fragment.
+///
+/// Characters/4 heuristic: cheap, provider-independent, accurate enough for
+/// budgeting. Not billing data.
+fn estimate_tokens_text(text: &str) -> u64 {
+    u64::try_from(text.chars().count() / 4).unwrap_or(u64::MAX)
+}
+
+/// Approximate conversation size ahead of the next model request.
+fn estimate_conversation(messages: &[Message], system: Option<&str>) -> u64 {
+    let mut total = system
+        .map(estimate_tokens_text)
+        .unwrap_or(0)
+        .saturating_add(8);
+    for message in messages {
+        total = total.saturating_add(4);
+        for block in &message.content {
+            match block {
+                ContentBlock::Text { text } => {
+                    total = total.saturating_add(estimate_tokens_text(text));
+                }
+                ContentBlock::ToolUse { name, input, .. } => {
+                    total = total.saturating_add(estimate_tokens_text(name));
+                    total = total.saturating_add(estimate_tokens_text(&input.to_string()));
+                }
+                ContentBlock::ToolResult { content, .. } => {
+                    total = total.saturating_add(estimate_tokens_text(content));
+                }
+            }
+        }
+    }
+    total
+}
+
 /// Executes the model-tool-model loop.
 pub struct Executor {
     provider: Arc<dyn Provider>,
@@ -101,6 +201,7 @@ pub struct Executor {
     system: Option<String>,
     model: String,
     config: ExecutionConfig,
+    store: Option<Arc<dyn SessionStore>>,
 }
 
 impl Executor {
@@ -114,6 +215,7 @@ impl Executor {
         system: Option<String>,
         model: String,
         config: ExecutionConfig,
+        store: Option<Arc<dyn SessionStore>>,
     ) -> Self {
         Self {
             provider,
@@ -124,10 +226,15 @@ impl Executor {
             system,
             model,
             config,
+            store,
         }
     }
 
     /// Runs the agent loop for one user input.
+    ///
+    /// With a session store configured this creates a fresh durable session
+    /// and returns its id in [`RunResult::session_id`]; resume with
+    /// [`Executor::run_in_session`]. Without a store the run is ephemeral.
     ///
     /// Cancellation: cancelling the token aborts the run at the next await
     /// point; in-flight tools observe a child token via their
@@ -142,7 +249,66 @@ impl Executor {
         cancel: CancellationToken,
         events: EventSink,
     ) -> Result<RunResult, AgentError> {
+        let session = match &self.store {
+            None => None,
+            Some(store) => {
+                // Title from the first user input; long inputs truncate at a
+                // character boundary.
+                let title: String = input.trim_start().chars().take(80).collect();
+                let id = store
+                    .create_session(&title)
+                    .await
+                    .map_err(|e| AgentError::Internal(format!("creating session: {e}")))?;
+                Some(SessionHandle {
+                    store: store.clone(),
+                    id,
+                })
+            }
+        };
+        self.drive(session, Vec::new(), input, cancel, events).await
+    }
+
+    /// Continues an existing durable session with a new user input.
+    pub async fn run_in_session(
+        &self,
+        session_id: SessionId,
+        input: &str,
+        cancel: CancellationToken,
+        events: EventSink,
+    ) -> Result<RunResult, AgentError> {
+        let store = self
+            .store
+            .clone()
+            .ok_or_else(|| AgentError::Internal("no session store is configured".into()))?;
+        // Surface backend errors from loading; a missing session is fatal
+        // for resume semantics, unlike transient persist failures.
+        let history = store
+            .load_messages(session_id)
+            .await
+            .map_err(|e| AgentError::Internal(format!("loading session: {e}")))?;
+        self.drive(
+            Some(SessionHandle {
+                store,
+                id: session_id,
+            }),
+            history,
+            input,
+            cancel,
+            events,
+        )
+        .await
+    }
+
+    async fn drive(
+        &self,
+        session: Option<SessionHandle>,
+        history: Vec<Message>,
+        input: &str,
+        cancel: CancellationToken,
+        events: EventSink,
+    ) -> Result<RunResult, AgentError> {
         let run_id = RunId::new();
+        let started_at_ms = now_ms();
         let mut state = AgentState::Created;
 
         transition(&mut state, &events, run_id, AgentState::Ready).await?;
@@ -156,11 +322,17 @@ impl Executor {
         .await;
         transition(&mut state, &events, run_id, AgentState::Running).await?;
 
-        let mut messages: Vec<Message> = vec![Message::user_text(input)];
         let mut usage = Usage::default();
         let mut turn: u32 = 0;
         let mut tool_calls_total: u32 = 0;
         let mut final_text = String::new();
+
+        let mut messages = history;
+        let user_message = Message::user_text(input);
+        if let Some(handle) = &session {
+            handle.persist(&user_message).await;
+        }
+        messages.push(user_message);
 
         let outcome = self
             .drive_loop(
@@ -173,12 +345,34 @@ impl Executor {
                 &mut turn,
                 &mut tool_calls_total,
                 &mut final_text,
+                &session,
             )
             .await;
+
+        let summary = AgentRunSummary {
+            run_id,
+            model: self.model.clone(),
+            turns: turn,
+            tool_calls: tool_calls_total,
+            usage,
+            state: if let Err(e) = &outcome {
+                if e.is_cancellation() {
+                    AgentState::Cancelled
+                } else {
+                    AgentState::Failed
+                }
+            } else {
+                AgentState::Completed
+            },
+            started_at_ms,
+        };
 
         match outcome {
             Ok(()) => {
                 transition(&mut state, &events, run_id, AgentState::Completed).await?;
+                if let Some(handle) = &session {
+                    handle.record(&summary).await;
+                }
                 emit(
                     &events,
                     AgentEvent::RunCompleted {
@@ -190,6 +384,7 @@ impl Executor {
                 .await;
                 Ok(RunResult {
                     run_id,
+                    session_id: session.map(|handle| handle.id),
                     text: final_text,
                     usage,
                     turns: turn,
@@ -204,6 +399,9 @@ impl Executor {
                     AgentState::Failed
                 };
                 let _ = state.transition(terminal).map(|next| state = next);
+                if let Some(handle) = &session {
+                    handle.record(&summary).await;
+                }
                 if err.is_cancellation() {
                     emit(&events, AgentEvent::RunCancelled { run_id }).await;
                 } else {
@@ -233,6 +431,7 @@ impl Executor {
         turn: &mut u32,
         tool_calls_total: &mut u32,
         final_text: &mut String,
+        session: &Option<SessionHandle>,
     ) -> Result<(), AgentError> {
         loop {
             if cancel.is_cancelled() {
@@ -241,6 +440,15 @@ impl Executor {
             *turn += 1;
             if *turn > self.config.max_turns {
                 return Err(AgentError::MaxTurns(self.config.max_turns));
+            }
+
+            // Context budget guard (ADR 0008): fail fast rather than sending
+            // a request the provider will reject or truncate.
+            if let Some(limit) = self.config.max_context_tokens {
+                let estimate = estimate_conversation(messages, self.system.as_deref());
+                if estimate > limit {
+                    return Err(AgentError::ContextOverflow { estimate, limit });
+                }
             }
 
             emit(events, AgentEvent::TurnStarted { index: *turn }).await;
@@ -279,7 +487,11 @@ impl Executor {
 
             usage.add(&response.usage);
             let tool_uses = response.tool_uses();
-            messages.push(Message::assistant(response.content));
+            let assistant_message = Message::assistant(response.content);
+            if let Some(handle) = session {
+                handle.persist(&assistant_message).await;
+            }
+            messages.push(assistant_message);
 
             if tool_uses.is_empty() {
                 *final_text = messages.last().map(Message::text).unwrap_or_default();
@@ -300,7 +512,11 @@ impl Executor {
                 .process_tool_calls(&tool_uses, state, &cancel, events, run_id)
                 .await?;
             *tool_calls_total += tool_uses.len() as u32;
-            messages.push(Message::tool_results(results));
+            let results_message = Message::tool_results(results);
+            if let Some(handle) = session {
+                handle.persist(&results_message).await;
+            }
+            messages.push(results_message);
             emit(
                 events,
                 AgentEvent::TurnCompleted {

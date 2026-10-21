@@ -2,23 +2,34 @@
 //!
 //! All filesystem tools enforce workspace containment: paths are
 //! canonicalized and must resolve inside the workspace root, which defeats
-//! path traversal and symlink escapes. The shell tool runs commands with a
-//! filtered environment, a workspace-bound working directory, output caps,
-//! and process-group termination on timeout or cancellation.
+//! path traversal and symlink escapes. Mutating tools replace files
+//! atomically (temp file + fsync + rename). The shell and git tools run
+//! their processes with filtered environments, workspace-bound working
+//! directories, bounded output, and timeouts.
 //!
-//! This is containment hardening, **not** a sandbox: the shell executes with
-//! the process's own OS privileges. True isolation requires an OS-level
-//! sandbox backend (planned).
+//! This is containment hardening, **not** a sandbox: external processes
+//! execute with the runtime's OS privileges. True isolation requires an
+//! OS-level sandbox backend (planned).
 
+pub mod edit_file;
 pub mod fs_safety;
+pub mod git;
+pub mod glob;
+pub mod grep;
 pub mod list_files;
 pub mod read_file;
 pub mod registry;
 pub mod shell;
 pub mod trunc;
+pub mod write_file;
 
+pub use edit_file::EditFileTool;
+pub use git::{GitCommitTool, GitDiffTool, GitStatusTool};
+pub use glob::GlobTool;
+pub use grep::GrepTool;
 pub use list_files::ListFilesTool;
 pub use read_file::ReadFileTool;
 pub use registry::{ToolRegistry, validate_arguments};
 #[cfg(unix)]
 pub use shell::ShellTool;
+pub use write_file::WriteFileTool;

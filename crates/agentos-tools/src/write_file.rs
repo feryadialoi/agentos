@@ -1,0 +1,120 @@
+//! File creation/replacement tool with atomic replacement.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::Value;
+
+use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
+
+use crate::fs_safety::{atomic_write, canonical_workspace, looks_like_text};
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(
+    title = "WriteFileInput",
+    description = "Create or overwrite a workspace file atomically"
+)]
+struct WriteFileInput {
+    /// Path relative to the workspace root (created if missing).
+    path: String,
+    /// Full new text content of the file (UTF-8 only).
+    content: String,
+    /// Fail instead of replacing an existing file? Default: replace.
+    #[serde(default)]
+    allow_overwrite: Option<bool>,
+    /// Create parent directories when missing? Default: yes.
+    #[serde(default)]
+    create_directories: Option<bool>,
+}
+
+/// Creates or replaces a text file inside the workspace.
+pub struct WriteFileTool {
+    root: Arc<PathBuf>,
+    schema: Value,
+    max_bytes: usize,
+}
+
+impl WriteFileTool {
+    /// Creates the tool rooted at `root` (canonicalized).
+    pub fn new(root: &std::path::Path) -> Result<Self, ToolError> {
+        Self::with_limit(root, 2 * 1024 * 1024)
+    }
+
+    /// Creates the tool with a size cap.
+    pub fn with_limit(root: &std::path::Path, max_bytes: usize) -> Result<Self, ToolError> {
+        Ok(Self {
+            root: Arc::new(canonical_workspace(root)?),
+            schema: serde_json::to_value(schemars::schema_for!(WriteFileInput))
+                .unwrap_or_else(|_| Value::Object(Default::default())),
+            max_bytes,
+        })
+    }
+}
+
+#[async_trait]
+impl Tool for WriteFileTool {
+    fn name(&self) -> &str {
+        "write_file"
+    }
+
+    fn description(&self) -> &str {
+        "Create a new file or atomically replace an existing text file inside the workspace."
+    }
+
+    fn input_schema(&self) -> &Value {
+        &self.schema
+    }
+
+    fn side_effect(&self) -> SideEffect {
+        SideEffect::MutatesWorkspace
+    }
+
+    async fn execute(&self, input: &Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let parsed: WriteFileInput = serde_json::from_value(input.clone())
+            .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
+        let bytes = parsed.content.as_bytes();
+        if bytes.len() > self.max_bytes {
+            return Err(ToolError::InvalidInput(format!(
+                "content is {} bytes, exceeding the {} byte limit",
+                bytes.len(),
+                self.max_bytes
+            )));
+        }
+        if !looks_like_text(bytes) {
+            return Err(ToolError::InvalidInput(
+                "write_file only supports text content; binary files must not be written with it"
+                    .into(),
+            ));
+        }
+
+        let allow_overwrite = parsed.allow_overwrite.unwrap_or(true);
+        let normalized = crate::fs_safety::normalize_lexical(&parsed.path).ok_or_else(|| {
+            ToolError::Execution(format!("path escapes workspace: {}", parsed.path))
+        })?;
+        if normalized.is_empty() {
+            return Err(ToolError::InvalidInput("path must be a file".into()));
+        }
+        let target = (*self.root).join(normalized);
+        if !allow_overwrite && tokio::fs::try_exists(&target).await.unwrap_or(false) {
+            return Err(ToolError::Execution(format!(
+                "{} already exists and allow_overwrite is false",
+                parsed.path
+            )));
+        }
+        let _ = parsed.create_directories; // dirs are always created by atomic_write
+
+        atomic_write(&self.root, &parsed.path, bytes).await?;
+
+        Ok(ToolOutput {
+            content: format!("wrote {} bytes to {}", bytes.len(), parsed.path),
+            metadata: Some(serde_json::json!({
+                "path": parsed.path,
+                "bytes": bytes.len(),
+                "overwrote": allow_overwrite,
+            })),
+        })
+    }
+}

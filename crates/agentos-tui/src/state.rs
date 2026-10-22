@@ -536,6 +536,7 @@ mod tests {
             output_preview: None,
             detail_pages: vec![],
             status: ToolStatus::Running,
+            started_at: None,
             duration_ms: None,
             output_bytes: None,
             error: None,

@@ -201,6 +201,7 @@ mod tests {
             output_preview: None,
             detail_pages: vec![],
             status: ToolStatus::Succeeded,
+            started_at: None,
             duration_ms: Some(1400),
             output_bytes: Some(256),
             error: None,

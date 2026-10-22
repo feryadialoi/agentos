@@ -36,6 +36,7 @@ fn build_state() -> AppState {
         output_preview: None,
         detail_pages: vec![],
         status: ToolStatus::Running,
+        started_at: Some(std::time::Instant::now()),
         duration_ms: None,
         output_bytes: None,
         error: None,

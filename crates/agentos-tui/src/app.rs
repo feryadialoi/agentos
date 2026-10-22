@@ -460,9 +460,6 @@ async fn handle_submit(state: &mut AppState, raw: &str) {
 
 /// Executes a slash command; `Err` carries a user-facing message.
 async fn dispatch_command(state: &mut AppState, name: &str, args: &str) -> Result<(), String> {
-    let Some(bridge) = state.bridge.clone() else {
-        return Err("bridge unavailable".to_owned());
-    };
     match name {
         "exit" | "quit" => {
             state.should_exit = true;
@@ -475,48 +472,6 @@ async fn dispatch_command(state: &mut AppState, name: &str, args: &str) -> Resul
         }
         "help" => {
             state.modal = Some(Modal::Help { scroll: 0 });
-            Ok(())
-        }
-        "model" => {
-            if args.trim().is_empty() {
-                open_model_picker(state).await;
-            } else {
-                select_model_direct(state, args.trim()).await;
-            }
-            Ok(())
-        }
-        "theme" => {
-            if args.trim().is_empty() {
-                state.modal = Some(Modal::ThemePicker {
-                    picker: Picker::new(crate::render::modals::theme_rows(Some(state.theme.id))),
-                });
-            } else {
-                apply_theme_by_name(state, args.trim()).await;
-            }
-            Ok(())
-        }
-        "session" => {
-            if let Some(session) = state.status.session_id.clone() {
-                state.push_block(BlockKind::Notice {
-                    tone: Tone::Info,
-                    text: format!("session {session}"),
-                });
-            } else {
-                open_session_picker(state).await;
-            }
-            Ok(())
-        }
-        "new" => {
-            bridge.reset_session().await;
-            state.status.session_id = None;
-            state.push_block(BlockKind::Notice {
-                tone: Tone::Success,
-                text: "new session ready".to_owned(),
-            });
-            Ok(())
-        }
-        "resume" => {
-            open_session_picker(state).await;
             Ok(())
         }
         "tools" => {
@@ -537,10 +492,6 @@ async fn dispatch_command(state: &mut AppState, name: &str, args: &str) -> Resul
                 })
                 .collect();
             state.modal = Some(Modal::ToolsList { rows, scroll: 0 });
-            Ok(())
-        }
-        "agents" => {
-            open_agent_panel(state).await;
             Ok(())
         }
         "status" => {
@@ -569,7 +520,64 @@ async fn dispatch_command(state: &mut AppState, name: &str, args: &str) -> Resul
             state.should_exit = true;
             Ok(())
         }
-        other => Err(format!("unknown command /{other}")),
+        // Everything below reaches the runtime bridge.
+        _ => {
+            let bridge = state
+                .bridge
+                .clone()
+                .ok_or_else(|| "bridge unavailable".to_owned())?;
+            match name {
+                "model" => {
+                    if args.trim().is_empty() {
+                        open_model_picker(state).await;
+                    } else {
+                        select_model_direct(state, args.trim()).await;
+                    }
+                    Ok(())
+                }
+                "theme" => {
+                    if args.trim().is_empty() {
+                        state.modal = Some(Modal::ThemePicker {
+                            picker: Picker::new(crate::render::modals::theme_rows(Some(
+                                state.theme.id,
+                            ))),
+                        });
+                    } else {
+                        apply_theme_by_name(state, args.trim()).await;
+                    }
+                    Ok(())
+                }
+                "session" => {
+                    if let Some(session) = state.status.session_id.clone() {
+                        state.push_block(BlockKind::Notice {
+                            tone: Tone::Info,
+                            text: format!("session {session}"),
+                        });
+                    } else {
+                        open_session_picker(state).await;
+                    }
+                    Ok(())
+                }
+                "new" => {
+                    bridge.reset_session().await;
+                    state.status.session_id = None;
+                    state.push_block(BlockKind::Notice {
+                        tone: Tone::Success,
+                        text: "new session ready".to_owned(),
+                    });
+                    Ok(())
+                }
+                "resume" => {
+                    open_session_picker(state).await;
+                    Ok(())
+                }
+                "agents" => {
+                    open_agent_panel(state).await;
+                    Ok(())
+                }
+                other => Err(format!("unknown command /{other}")),
+            }
+        }
     }
 }
 
@@ -659,6 +667,14 @@ async fn handle_modal_key(state: &mut AppState, key: KeyEvent) -> bool {
                 let _ = reply.send(ApprovalAnswer::Deny);
                 state.phase = RunPhase::ExecutingTools;
                 true
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                // Cancel the run from the dialog: deny the pending tool
+                // (the dialog closes) and route to the cancel path.
+                let reply = std::mem::replace(&mut prompt.reply, unused_reply());
+                let _ = reply.send(ApprovalAnswer::Deny);
+                state.phase = RunPhase::ExecutingTools;
+                return handle_ctrl_c(state).await;
             }
             _ => {
                 state.modal = Some(modal);
@@ -923,6 +939,17 @@ pub async fn open_model_picker(state: &mut AppState) {
 }
 
 pub async fn open_session_picker(state: &mut AppState) {
+    // Degraded: no store at all (sessions disabled in configuration) —
+    // never show a picker that could only resolve "no saved sessions".
+    if let Some(bridge) = state.bridge.as_ref() {
+        if bridge.store().is_none() {
+            state.push_block(BlockKind::Notice {
+                tone: Tone::Warning,
+                text: "sessions are disabled in configuration".into(),
+            });
+            return;
+        }
+    }
     state.modal = Some(Modal::SessionPicker {
         picker: Picker::new(vec![Row::new("loading", "loading sessions…")]),
     });
@@ -976,7 +1003,7 @@ pub async fn open_agent_panel(state: &mut AppState) {
     });
 }
 
-// (command palette)
+/// Opens the command palette over the slash-command registry.
 pub async fn open_command_palette(state: &mut AppState) {
     let rows: Vec<Row> = crate::commands::COMMANDS
         .iter()
@@ -1043,7 +1070,7 @@ async fn handle_event(state: &mut AppState, event: UiEvent) -> bool {
                 })
                 .collect();
             if let Some(Modal::SessionPicker { picker }) = state.modal.as_mut() {
-                let rows = sessions
+                let mut rows: Vec<Row> = sessions
                     .iter()
                     .map(|session| {
                         Row::new(format!("session:{}", session.id), session.title.clone())
@@ -1055,6 +1082,11 @@ async fn handle_event(state: &mut AppState, event: UiEvent) -> bool {
                             ))
                     })
                     .collect();
+                if rows.is_empty() {
+                    // Store enabled but nothing saved yet (the degraded
+                    // no-store case never opens the picker).
+                    rows.push(Row::new("none", "no saved sessions"));
+                }
                 picker.set_rows(rows);
             }
             true
@@ -1306,5 +1338,266 @@ mod m2_tests {
             st.composer.is_empty(),
             "Alt+E must not type into the composer"
         );
+    }
+}
+
+#[cfg(test)]
+mod m4_tests {
+    use super::*;
+    use crate::events::ApprovalPrompt;
+    use crate::prefs::TuiPrefs;
+    use crate::theme::ThemeId;
+    use agentos_core::ids::SessionId;
+    use agentos_core::permission::PermissionRequest;
+    use agentos_core::tool::SideEffect;
+    use agentos_session::SessionSummary;
+
+    fn state() -> AppState {
+        AppState::new(
+            ThemeId::AgentosDark,
+            TuiPrefs::default().with_defaults(),
+            "/tmp/ws".into(),
+            "agentos".into(),
+            Some("mock/dev".into()),
+        )
+    }
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    fn request() -> PermissionRequest {
+        PermissionRequest {
+            tool: "shell".into(),
+            input: serde_json::json!({"command": "rm -rf ./target"}),
+            side_effect: SideEffect::ExternalProcess,
+        }
+    }
+
+    /// Opens a permission dialog in `state`, keeping the reply receiver.
+    fn open_permission(state: &mut AppState) -> tokio::sync::oneshot::Receiver<ApprovalAnswer> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        state.phase = RunPhase::WaitingForApproval;
+        state.modal = Some(Modal::Permission {
+            prompt: ApprovalPrompt {
+                id: 1,
+                request: request(),
+                reply,
+            },
+            rows: PermissionRows::from_request(
+                &ApprovalPrompt {
+                    id: 1,
+                    request: request(),
+                    reply: unused_reply(),
+                },
+                "/tmp/ws",
+            ),
+            cursor: 0,
+        });
+        rx
+    }
+
+    #[tokio::test]
+    async fn permission_modal_blocks_composer_keys() {
+        let mut st = state();
+        let rx = open_permission(&mut st);
+        for ch in "hello".chars() {
+            handle_key(&mut st, key(KeyCode::Char(ch), KeyModifiers::empty())).await;
+        }
+        assert!(
+            st.composer.is_empty(),
+            "composer keys must not leak into the permission dialog"
+        );
+        assert!(st.modal.is_some(), "dialog stays open while typing");
+        drop(rx);
+    }
+
+    #[tokio::test]
+    async fn permission_cursor_moves_over_three_options() {
+        let mut st = state();
+        let rx = open_permission(&mut st);
+        handle_key(&mut st, key(KeyCode::Down, KeyModifiers::empty())).await;
+        handle_key(&mut st, key(KeyCode::Down, KeyModifiers::empty())).await;
+        let Some(Modal::Permission { cursor, .. }) = st.modal.as_ref() else {
+            panic!("dialog open");
+        };
+        assert_eq!(*cursor, 2, "down twice lands on Deny");
+        handle_key(&mut st, key(KeyCode::Up, KeyModifiers::empty())).await;
+        let Some(Modal::Permission { cursor, .. }) = st.modal.as_ref() else {
+            panic!("dialog open");
+        };
+        assert_eq!(*cursor, 1);
+        drop(rx);
+    }
+
+    #[tokio::test]
+    async fn permission_enter_answers_exactly_once_and_closes() {
+        let mut st = state();
+        let mut rx = open_permission(&mut st);
+        assert!(handle_key(&mut st, key(KeyCode::Enter, KeyModifiers::empty())).await);
+        assert_eq!(rx.try_recv().ok(), Some(ApprovalAnswer::AllowOnce));
+        assert!(st.modal.is_none(), "Enter closes the dialog");
+        assert_eq!(st.phase, RunPhase::ExecutingTools);
+        // A second Enter falls through to the composer path: empty composer
+        // submits nothing and there is no second reply channel.
+        handle_key(&mut st, key(KeyCode::Enter, KeyModifiers::empty())).await;
+        assert_eq!(rx.try_recv().ok(), None, "reply is consumed exactly once");
+    }
+
+    #[tokio::test]
+    async fn permission_session_option_answers_allow_session() {
+        let mut st = state();
+        let mut rx = open_permission(&mut st);
+        handle_key(&mut st, key(KeyCode::Down, KeyModifiers::empty())).await;
+        handle_key(&mut st, key(KeyCode::Enter, KeyModifiers::empty())).await;
+        assert_eq!(rx.try_recv().ok(), Some(ApprovalAnswer::AllowSession));
+        drop(rx);
+    }
+
+    #[tokio::test]
+    async fn permission_esc_denies() {
+        let mut st = state();
+        let mut rx = open_permission(&mut st);
+        assert!(handle_key(&mut st, key(KeyCode::Esc, KeyModifiers::empty())).await);
+        assert_eq!(rx.try_recv().ok(), Some(ApprovalAnswer::Deny));
+        assert!(st.modal.is_none());
+        assert_eq!(st.phase, RunPhase::ExecutingTools);
+        drop(rx);
+    }
+
+    #[tokio::test]
+    async fn permission_ctrl_c_denies_then_cancels() {
+        let mut st = state();
+        let mut rx = open_permission(&mut st);
+        assert!(handle_key(&mut st, key(KeyCode::Char('c'), KeyModifiers::CONTROL)).await);
+        assert_eq!(rx.try_recv().ok(), Some(ApprovalAnswer::Deny));
+        assert!(st.modal.is_none(), "Ctrl+C closes the dialog");
+        // No bridge: the cancel path falls through to idle-exit semantics
+        // with an empty composer.
+        assert!(st.should_exit);
+    }
+
+    #[tokio::test]
+    async fn palette_blocks_composer_keys() {
+        let mut st = state();
+        open_command_palette(&mut st).await;
+        for ch in "abc".chars() {
+            handle_key(&mut st, key(KeyCode::Char(ch), KeyModifiers::empty())).await;
+        }
+        assert!(st.composer.is_empty(), "palette owns character input");
+        let Some(Modal::CommandPalette { picker }) = st.modal.as_ref() else {
+            panic!("palette open");
+        };
+        assert_eq!(picker.query(), "abc");
+    }
+
+    #[tokio::test]
+    async fn palette_filters_and_enter_dispatches() {
+        let mut st = state();
+        open_command_palette(&mut st).await;
+        for ch in "exi".chars() {
+            handle_key(&mut st, key(KeyCode::Char(ch), KeyModifiers::empty())).await;
+        }
+        let Some(Modal::CommandPalette { picker }) = st.modal.as_ref() else {
+            panic!("palette open");
+        };
+        let labels: Vec<&str> = picker.visible().iter().map(|r| r.label.as_str()).collect();
+        assert!(
+            labels.iter().all(|l| l.contains("/exit")),
+            "filter narrows to the matching command: {labels:?}"
+        );
+        assert!(handle_key(&mut st, key(KeyCode::Enter, KeyModifiers::empty())).await);
+        assert!(st.modal.is_none(), "Enter consumes the palette");
+        assert!(st.should_exit, "the selected command ran (exit dispatched)");
+    }
+
+    #[tokio::test]
+    async fn palette_enter_on_no_match_closes_without_action() {
+        let mut st = state();
+        open_command_palette(&mut st).await;
+        for ch in "zzzz".chars() {
+            handle_key(&mut st, key(KeyCode::Char(ch), KeyModifiers::empty())).await;
+        }
+        assert!(handle_key(&mut st, key(KeyCode::Enter, KeyModifiers::empty())).await);
+        assert!(st.modal.is_none(), "Esc-like close with nothing selected");
+        assert!(!st.should_exit, "no command ran");
+        assert!(st.composer.is_empty(), "nothing reached the composer");
+    }
+
+    #[tokio::test]
+    async fn palette_esc_closes_without_dispatch() {
+        let mut st = state();
+        open_command_palette(&mut st).await;
+        assert!(handle_key(&mut st, key(KeyCode::Esc, KeyModifiers::empty())).await);
+        assert!(st.modal.is_none());
+        assert!(!st.should_exit, "Esc never runs a command");
+    }
+
+    fn summary(title: &str) -> SessionSummary {
+        SessionSummary {
+            id: SessionId::new(),
+            title: title.to_owned(),
+            created_at_ms: 0,
+            updated_at_ms: 1_700_000_000_000,
+            message_count: 4,
+        }
+    }
+
+    #[tokio::test]
+    async fn session_picker_loading_row_replaced_by_data() {
+        let mut st = state();
+        open_session_picker(&mut st).await;
+        let Some(Modal::SessionPicker { picker }) = st.modal.as_ref() else {
+            panic!("picker open");
+        };
+        assert_eq!(picker.visible().len(), 1);
+        assert_eq!(picker.visible()[0].id, "loading");
+        handle_event(
+            &mut st,
+            UiEvent::Sessions(vec![summary("fix the parser"), summary("wiring")]),
+        )
+        .await;
+        let Some(Modal::SessionPicker { picker }) = st.modal.as_ref() else {
+            panic!("picker stays open");
+        };
+        let rows: Vec<&str> = picker.visible().iter().map(|r| r.id.as_str()).collect();
+        assert!(
+            !rows.contains(&"loading"),
+            "loading row replaced when data arrives"
+        );
+        assert_eq!(rows.len(), 2);
+        let selected = picker.selected().expect("first row selected");
+        assert!(selected.id.starts_with("session:"));
+        assert_eq!(selected.label, "fix the parser");
+        assert_eq!(
+            picker.visible()[0].group.as_deref(),
+            Some("sessions"),
+            "group header drives the rendering"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_picker_empty_data_shows_empty_state() {
+        let mut st = state();
+        open_session_picker(&mut st).await;
+        handle_event(&mut st, UiEvent::Sessions(vec![])).await;
+        let Some(Modal::SessionPicker { picker }) = st.modal.as_ref() else {
+            panic!("picker stays open");
+        };
+        assert_eq!(picker.visible().len(), 1);
+        assert_eq!(picker.visible()[0].id, "none");
+        assert_eq!(picker.visible()[0].label, "no saved sessions");
+    }
+
+    #[tokio::test]
+    async fn session_selection_guards_non_actionable_rows() {
+        let mut st = state();
+        // Non-actionable rows are a no-op (no crash, no stray notice).
+        handle_picker_selection(&mut st, Row::new("loading", "loading…")).await;
+        handle_picker_selection(&mut st, Row::new("none", "no saved sessions")).await;
+        assert!(st.blocks.is_empty());
+        // A real selection without a bridge is a silent no-op.
+        handle_picker_selection(&mut st, Row::new("session:1234", "fix").group("sessions")).await;
+        assert!(st.blocks.is_empty());
     }
 }

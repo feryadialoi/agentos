@@ -124,6 +124,7 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
+    use crate::picker::Picker;
     use crate::prefs::TuiPrefs;
     use crate::state::Modal;
     use crate::theme::ThemeId;
@@ -255,5 +256,109 @@ mod tests {
         assert!(text.contains("Allow once"));
         assert!(text.contains("Allow for session"));
         assert!(text.contains("Deny"));
+    }
+
+    #[test]
+    fn command_palette_snapshot() {
+        let mut state = AppState::new(
+            ThemeId::AgentosDark,
+            TuiPrefs::default().with_defaults(),
+            "/tmp/ws".into(),
+            "agentos".into(),
+            Some("mock/dev".to_owned()),
+        );
+        state.modal = Some(Modal::CommandPalette {
+            picker: Picker::new(
+                crate::commands::COMMANDS
+                    .iter()
+                    .map(|spec| {
+                        crate::picker::Row::new(format!("cmd:{}", spec.name), spec.full_display())
+                            .group("commands")
+                            .detail(spec.description)
+                    })
+                    .collect(),
+            ),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| render(frame, &mut state)).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("Commands"));
+        assert!(text.contains("/model"));
+        assert!(text.contains("search:"));
+        println!("{text}");
+    }
+
+    #[test]
+    fn permission_dialog_cursor_on_deny_snapshot() {
+        let mut state = AppState::new(
+            ThemeId::AgentosDark,
+            TuiPrefs::default().with_defaults(),
+            "/tmp/ws".into(),
+            "agentos".into(),
+            None,
+        );
+        let prompt = crate::events::ApprovalPrompt {
+            id: 1,
+            request: agentos_core::permission::PermissionRequest {
+                tool: "shell".into(),
+                input: serde_json::json!({"command": "rm -rf ./target/shell/snapshot"}),
+                side_effect: agentos_core::tool::SideEffect::ExternalProcess,
+            },
+            reply: tokio::sync::oneshot::channel().0,
+        };
+        state.modal = Some(Modal::Permission {
+            prompt,
+            rows: crate::state::PermissionRows::from_request(
+                &crate::events::ApprovalPrompt {
+                    id: 1,
+                    request: agentos_core::permission::PermissionRequest {
+                        tool: "shell".into(),
+                        input: serde_json::json!({"command": "rm -rf ./target/shell/snapshot"}),
+                        side_effect: agentos_core::tool::SideEffect::ExternalProcess,
+                    },
+                    reply: tokio::sync::oneshot::channel().0,
+                },
+                "/tmp/ws",
+            ),
+            cursor: 2,
+        });
+        state.phase = crate::state::RunPhase::WaitingForApproval;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| render(frame, &mut state)).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("waiting for approval"));
+        println!("{text}");
+    }
+
+    #[test]
+    fn session_picker_loading_and_filled_snapshot() {
+        let mut state = AppState::new(
+            ThemeId::AgentosDark,
+            TuiPrefs::default().with_defaults(),
+            "/tmp/ws".into(),
+            "agentos".into(),
+            Some("mock/dev".to_owned()),
+        );
+        let mut picker = Picker::new(vec![crate::picker::Row::new(
+            "loading",
+            "loading sessions…",
+        )]);
+        picker.set_rows(vec![
+            crate::picker::Row::new("session:11111111-aaaa", "fix the parser")
+                .group("sessions")
+                .detail("4 msg(s) · 2h ago"),
+            crate::picker::Row::new("session:22222222-bbbb", "wire the bridge")
+                .group("sessions")
+                .detail("9 msg(s) · yesterday"),
+        ]);
+        state.modal = Some(Modal::SessionPicker { picker });
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| render(frame, &mut state)).unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("Sessions"));
+        assert!(text.contains("sessions"));
+        assert!(text.contains("fix the parser"));
+        assert!(text.contains("4 msg(s) · 2h ago"));
+        println!("{text}");
     }
 }

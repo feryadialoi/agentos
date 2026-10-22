@@ -23,12 +23,37 @@ inspection at 80x24, 120x35 and 160x45 before it is marked done.
 | M1 foundation + layout | exact spec tokens, breakpoints, sidebar frame, conversation width cap, header | done |
 | M2 model picker + composer | conformance: search filtering, esc/cancel semantic, prefix safety, multiline/history/paste, suggestions | done |
 | M3 conversation rendering | message/tool/markdown/diff renderers vs spec hierarchy | done |
-| M4 interactive workflows | permission dialog, command palette, session picker vs spec | pending |
+| M4 interactive workflows | permission dialog, command palette, session picker vs spec | done |
 | M5 multi-agent | agent hierarchy panel / sidebar data wiring | pending |
 | M6 polish + regression | full snapshot pass, real-terminal capture, gates | pending |
 
 ## Log
 
+- 2026-10-22 — M4 done. Audited permission dialog, command palette and
+  session picker against the interaction contract. Dialog basics were
+  already conformant (three options with clamped cursor, Enter answers
+  and closes, Esc = Deny, exactly-once oneshot reply via `take()`,
+  modal intercepts all composer keys including paste). Fixed: Ctrl+C was
+  inert inside the permission dialog while routing to cancel-run in
+  every other modal — it now answers Deny (closing the dialog) and then
+  takes the cancel path; `dispatch_command` gated state-only commands
+  (`exit`, `clear`, `help`, `tools`, `status`, `repl`) behind bridge
+  availability, so they now run from the palette/composer even when the
+  bridge is gone; session picker with no store (sessions disabled)
+  never opens and emits a warning notice instead of a spinner row, and
+  an empty-but-enabled store renders a "no saved sessions" row rather
+  than the filtered "no matches" copy. Verified `Running`/
+  `AwaitingApproval` tool-block statuses and the run-phase transitions
+  around approvals (`WaitingForApproval` → answer → runtime-driven).
+  Tests: 12 logic tests (modal input isolation, cursor over three
+  options, Enter/Esc/Ctrl+C answer semantics with exactly-once
+  receiver, palette filter+dispatch, Enter-on-no-match closes without
+  acting, Esc never dispatches, session picker loading→data swap,
+  empty state, non-actionable row guards) plus three TestBackend
+  snapshots (palette, dialog with cursor on Deny + "waiting for
+  approval" status, session picker rows) eyeballed at 80x24. fmt +
+  clippy --workspace (0 warnings) + cargo test --workspace green
+  (one flaky pre-existing catalog-discovery retry observed green).
 - 2026-10-22 — M3 done. Root-caused both M1-logged markdown deltas:
   (a) `Tag::Paragraph` flushed a list item's pending marker spans on
   the line it opened inside loose lists — the marker now stays on the

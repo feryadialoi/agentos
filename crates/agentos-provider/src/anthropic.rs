@@ -129,6 +129,52 @@ impl Provider for AnthropicProvider {
         Ok(())
     }
 
+    /// Anthropic exposes `GET /v1/models`; inventory enumeration needs
+    /// a valid credential.
+    async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+        let url = format!("{}/v1/models", self.config.base_url.trim_end_matches('/'));
+        let response = self
+            .client
+            .get(&url)
+            .header("x-api-key", self.config.api_key.expose())
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .send()
+            .await
+            .map_err(map_request_error)?;
+        if response.status().as_u16() == 404 {
+            return Err(ProviderError::Protocol(
+                "endpoint does not expose a model inventory (/v1/models returned 404); \
+                 consult the provider documentation and reference models explicitly"
+                    .into(),
+            ));
+        }
+        let status = response.status();
+        if !status.is_success() {
+            return Err(error_from_status(
+                status.as_u16(),
+                parse_retry_after(response.headers()),
+                &response.text().await.unwrap_or_default(),
+            ));
+        }
+        let payload: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| ProviderError::Protocol(format!("model inventory response: {e}")))?;
+        payload
+            .get("data")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.get("id").and_then(serde_json::Value::as_str))
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .ok_or_else(|| {
+                ProviderError::Protocol("model inventory response missing data[].id".into())
+            })
+    }
+
     async fn complete_stream(&self, request: ModelRequest) -> Result<ModelStream, ProviderError> {
         let body = build_request_body(&request);
         let url = format!("{}/v1/messages", self.config.base_url.trim_end_matches('/'));

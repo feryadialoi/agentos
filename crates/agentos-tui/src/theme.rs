@@ -19,6 +19,7 @@ pub enum ColorDepth {
 /// Supported theme identifiers (mirrors the `tui.theme` config key).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeId {
+    OpenCodeDark,
     AgentosDark,
     AgentosLight,
     HighContrast,
@@ -28,6 +29,7 @@ impl ThemeId {
     /// Parses a theme name from config / `/theme` command.
     pub fn parse_named(name: &str) -> Option<ThemeId> {
         match name.trim().to_ascii_lowercase().as_str() {
+            "opencode" | "opencode-dark" | "oc" => Some(ThemeId::OpenCodeDark),
             "agentos-dark" | "dark" => Some(ThemeId::AgentosDark),
             "agentos-light" | "light" => Some(ThemeId::AgentosLight),
             "high-contrast" | "highcontrast" => Some(ThemeId::HighContrast),
@@ -38,6 +40,7 @@ impl ThemeId {
     /// Canonical, persisted name.
     pub fn as_config_name(&self) -> &'static str {
         match self {
+            ThemeId::OpenCodeDark => "opencode",
             ThemeId::AgentosDark => "agentos-dark",
             ThemeId::AgentosLight => "agentos-light",
             ThemeId::HighContrast => "high-contrast",
@@ -45,8 +48,9 @@ impl ThemeId {
     }
 
     /// All selectable themes, in display order.
-    pub fn all() -> [ThemeId; 3] {
+    pub fn all() -> [ThemeId; 4] {
         [
+            ThemeId::OpenCodeDark,
             ThemeId::AgentosDark,
             ThemeId::AgentosLight,
             ThemeId::HighContrast,
@@ -56,6 +60,7 @@ impl ThemeId {
     /// Human presentation name.
     pub fn display_name(&self) -> &'static str {
         match self {
+            ThemeId::OpenCodeDark => "OpenCode Dark",
             ThemeId::AgentosDark => "AgentOS Dark",
             ThemeId::AgentosLight => "AgentOS Light",
             ThemeId::HighContrast => "High Contrast",
@@ -119,6 +124,7 @@ pub struct Theme {
 impl Theme {
     pub fn resolve(id: ThemeId, depth: ColorDepth) -> Theme {
         let spec = match id {
+            ThemeId::OpenCodeDark => opencode_tokens(),
             ThemeId::AgentosDark => dark_tokens(),
             ThemeId::AgentosLight => light_tokens(),
             ThemeId::HighContrast => high_contrast_tokens(),
@@ -155,6 +161,30 @@ impl Theme {
 // scaffold, sky primary, cyan accent, violet secondary. The declaration
 // table keeps 256-color and basic ANSI approximations for each token so
 // every depth stays coherent.
+
+// OpenCode-flavored dark (values from opencode's published surface
+// tokens): near-black canvas #0f0f0f, softly elevated composer/modal
+// surfaces, off-white text, restrained blue primary, phosphor-green
+// action accent. Terminal-palette echoes stay in code/diff rendering.
+fn opencode_tokens() -> DeclaredTokens {
+    DeclaredTokens {
+        background: ((15, 15, 15), 233, Color::Black), // #0f0f0f
+        surface: ((22, 22, 22), 234, Color::Black),    // #161616
+        surface_elevated: ((31, 31, 31), 236, Color::Black), // #1f1f1f
+        foreground: ((223, 223, 223), 253, Color::White), // #dfdfdf
+        foreground_muted: ((148, 148, 148), 245, Color::Gray), // #949494
+        primary: ((99, 126, 248), 111, Color::Blue),   // #637ef8
+        secondary: ((162, 190, 232), 152, Color::Cyan), // #a2bee8
+        accent: ((90, 247, 142), 48, Color::Green),    // #5af78e phosphor
+        success: ((63, 185, 80), 71, Color::Green),    // #3fb950
+        warning: ((251, 191, 36), 214, Color::Yellow), // #fbbf24
+        error: ((248, 113, 113), 203, Color::Red),     // #f87171
+        border: ((42, 42, 42), 236, Color::DarkGray),  // #2a2a2a
+        border_focused: ((99, 126, 248), 111, Color::Blue),
+        selection: ((45, 58, 102), 61, Color::Blue),
+        code_background: ((5, 5, 5), 232, Color::Black), // #050505
+    }
+}
 
 fn dark_tokens() -> DeclaredTokens {
     DeclaredTokens {
@@ -333,6 +363,23 @@ mod tests {
             Some(ThemeId::HighContrast)
         );
         assert_eq!(ThemeId::parse_named("neon"), None);
+    }
+
+    #[test]
+    fn opencode_theme_matches_published_tokens() {
+        let theme = Theme::resolve(ThemeId::OpenCodeDark, ColorDepth::TrueColor);
+        let rgb = |c: Color| match c {
+            Color::Rgb(r, g, b) => (r, g, b),
+            _ => panic!("expected truecolor"),
+        };
+        assert_eq!(rgb(theme.tokens.background), (15, 15, 15)); // #0f0f0f
+        assert_eq!(rgb(theme.tokens.surface), (22, 22, 22)); // #161616
+        assert_eq!(rgb(theme.tokens.surface_elevated), (31, 31, 31)); // #1f1f1f
+        assert_eq!(rgb(theme.tokens.foreground), (223, 223, 223)); // #dfdfdf
+        assert_eq!(rgb(theme.tokens.foreground_muted), (148, 148, 148)); // #949494
+        assert_eq!(rgb(theme.tokens.primary), (99, 126, 248)); // #637ef8
+        assert_eq!(rgb(theme.tokens.accent), (90, 247, 142)); // #5af78e
+        assert_eq!(theme.id, ThemeId::OpenCodeDark);
     }
 
     #[test]

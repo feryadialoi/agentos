@@ -16,7 +16,7 @@ use crate::state::AppState;
 /// Maximum readable conversation width (spec: ~100-110 columns).
 pub const MAX_CONVERSATION_WIDTH: u16 = 105;
 /// Sidebar width at wide terminals (spec: 24-28 columns).
-pub const SIDEBAR_WIDTH: u16 = 24;
+pub const SIDEBAR_WIDTH: u16 = 28;
 
 /// Computes region rectangles for the current terminal size (responsive).
 #[derive(Debug, Clone, Copy)]
@@ -80,7 +80,10 @@ pub fn layout(area: ratatui::layout::Rect, state: &AppState) -> Regions {
     Regions {
         header,
         conversation: centered_column(conversation, MAX_CONVERSATION_WIDTH),
-        composer,
+        // Both share the same readable column, so the composer aligns
+        // with the conversation's left and right edges instead of
+        // stretching edge-to-edge under a centered transcript.
+        composer: centered_column(composer, MAX_CONVERSATION_WIDTH),
         status_bar: (status_height > 0).then_some(status),
         sidebar: sidebar.map(|sb| {
             Rect::new(
@@ -91,6 +94,18 @@ pub fn layout(area: ratatui::layout::Rect, state: &AppState) -> Regions {
             )
         }),
     }
+}
+
+/// A composer-width popup rectangle just above the composer box, or a
+/// zero-height rect when there are no suggestions.
+fn suggestion_popup_area(regions: Regions, state: &AppState) -> Rect {
+    let height = composer::popup_height(state);
+    if height == 0 || regions.composer.y < height {
+        return Rect::ZERO;
+    }
+    let width = regions.composer.width.min(60);
+    let x = regions.composer.x;
+    Rect::new(x, regions.composer.y - height, width, height)
 }
 
 /// Top-level render entry.
@@ -108,7 +123,10 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
     }
     header::render(frame, regions.header, state);
     conversation::render_viewport(frame, regions.conversation, state);
-    composer::render(frame, regions.composer, state);
+    // Suggestion popup floats above the composer, over the conversation
+    // band (clamped to the conversation top when space is short).
+    let popup = suggestion_popup_area(regions, state);
+    composer::render(frame, regions.composer, popup, state);
 
     if let (Some(status_area), Some(true)) = (regions.status_bar, state.prefs.show_status_bar) {
         status::render(frame, status_area, state);
@@ -217,6 +235,51 @@ mod tests {
         assert!(text.contains("✓"));
         assert!(text.contains("1400ms"));
         assert!(text.contains("• read files") || text.contains("read files"));
+    }
+
+    #[test]
+    fn suggestion_popup_floats_above_composer_without_covering_text() {
+        // Regression: the popup used to Clear and paint over the first
+        // composer lines ("mid-typing text gone").
+        let mut state = AppState::new(
+            ThemeId::AgentosDark,
+            TuiPrefs::default().with_defaults(),
+            "/tmp/ws".into(),
+            "agentos".into(),
+            None,
+        );
+        state.composer.insert("/mo");
+        assert!(state.suggestion_popup_visible(), "popup must be active");
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| render(frame, &mut state)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let regions = layout(ratatui::layout::Rect::new(0, 0, 80, 24), &state);
+        // The typed text is still visible (no Clear over the text rows).
+        let text = screen_text(&terminal);
+        assert!(text.contains("/mo"), "typed text must remain visible");
+        // Popup rows render strictly above the composer box.
+        let popup_top = (0..regions.composer.y)
+            .filter(|&y| (0..80).any(|x| buffer[(x, y)].symbol().contains('/')))
+            .max();
+        assert!(
+            popup_top.is_some(),
+            "suggestion rows must render above the composer"
+        );
+    }
+
+    #[test]
+    fn composer_height_is_stable_while_suggestions_come_and_go() {
+        let mut state = AppState::new(
+            ThemeId::AgentosDark,
+            TuiPrefs::default().with_defaults(),
+            "/tmp/ws".into(),
+            "agentos".into(),
+            None,
+        );
+        let empty = composer::needed_height(&state, 80, 24);
+        state.composer.insert("/m"); // opens the popup
+        let with_popup = composer::needed_height(&state, 80, 24);
+        assert_eq!(empty, with_popup, "popup must not change composer height");
     }
 
     #[test]

@@ -15,20 +15,14 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
         .fg(theme.tokens.primary)
         .add_modifier(Modifier::BOLD);
 
-    let mut spans = vec![
-        Span::styled("◈ ", muted),
-        Span::styled(state.model_label(), emphasis),
-    ];
-
-    if let Some(branch) = &state.status.git_branch {
-        spans.push(Span::styled("  ⑂ ", muted));
-        spans.push(Span::raw(branch.clone()));
-    }
+    // The header already owns model + branch; the status bar carries
+    // only live run state, so nothing repeats.
+    let mut spans: Vec<Span> = Vec::new();
 
     if state.status.usage.total() > 0 {
         spans.push(Span::styled(
             format!(
-                "  tok {} ↓ ↑ {}",
+                "tok {}↓ ↑{}",
                 state.status.usage.input_tokens, state.status.usage.output_tokens
             ),
             muted,
@@ -49,23 +43,35 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
         ));
     }
 
-    spans.push(Span::styled("  ", muted));
-    spans.push(Span::styled("· ", muted));
-    spans.push(Span::styled(
-        format!("session {}", state.session_label()),
-        muted,
-    ));
-
-    // Right-aligned flash, if any.
+    // Right-aligned flash, filling otherwise-empty bars.
     if let Some(flash) = &state.flash {
         spans.push(Span::styled(
-            format!("  {} ", flash.text),
-            Style::new().fg(theme.tokens.tone(flash.tone)),
+            flash.text.clone(),
+            Style::new()
+                .fg(theme.tokens.tone(flash.tone))
+                .add_modifier(Modifier::BOLD),
         ));
+    } else if state.phase.is_active() {
+        spans.push(Span::styled(
+            format!("{} {}", spinner_glyph(state), state.phase.label()),
+            emphasis,
+        ));
+    }
+
+    if spans.is_empty() {
+        return; // idle + quiet: nothing to say
     }
 
     frame.render_widget(
         Paragraph::new(vec![Line::from(spans)]).style(Style::new().bg(theme.tokens.surface)),
         area,
     );
+}
+
+fn spinner_glyph(state: &AppState) -> &'static str {
+    if state.animate {
+        crate::render::header::spinner_frame(state.spinner_index)
+    } else {
+        "●"
+    }
 }

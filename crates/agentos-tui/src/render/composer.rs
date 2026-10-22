@@ -11,18 +11,26 @@ use unicode_width::UnicodeWidthStr;
 use crate::state::AppState;
 
 /// The composer's height: the bordered editor (>=3 rows), shortened by
-/// the viewport when the terminal is small.
+/// the viewport when the terminal is small. Stable while typing: the
+/// suggestion popup floats above the box instead of growing it, so the
+/// layout never jitters between keystrokes.
 pub fn needed_height(state: &AppState, width: u16, height: u16) -> u16 {
     let _ = width;
     let internal = state.composer.lines().len().max(1) as u16;
-    let mut needed = internal.min(10) + 2; // borders
-    if !state.suggestion_rows().is_empty() {
-        needed += (state.suggestion_rows().len() as u16).min(6);
-    }
+    let needed = internal.min(10) + 2; // borders
     needed.clamp(3, height.saturating_sub(4).max(3))
 }
 
-pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
+/// Popup height for the suggestion popup (rows + border), or `0`.
+pub fn popup_height(state: &AppState) -> u16 {
+    if state.suggestion_popup_visible() {
+        (state.suggestion_rows().len().min(6) as u16).saturating_add(2)
+    } else {
+        0
+    }
+}
+
+pub fn render(frame: &mut Frame, area: Rect, popup_area: Rect, state: &mut AppState) {
     if area.height < 3 || area.width < 8 {
         return;
     }
@@ -48,22 +56,9 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
         area.height.saturating_sub(2),
     );
 
-    // Suggestions float above the editor (inside the content area).
-    let suggestions = state.suggestion_rows();
-    let suggestion_height = suggestions.len().min(6) as u16;
-    let body_area = if suggestion_height > 0 && content_area.height > suggestion_height {
-        Rect::new(
-            content_area.x,
-            content_area.y,
-            content_area.width,
-            content_area.height - suggestion_height,
-        )
-    } else {
-        content_area
-    };
-
     let editor = &state.composer;
     let all_lines: Vec<String> = editor.lines().to_vec();
+    let body_area = content_area;
     let cursor_line = editor.cursor().0;
     let (cursor_row, first_visible) =
         visible_window(&all_lines, cursor_line, body_area.height as usize);
@@ -127,6 +122,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
     let widget = Paragraph::new(rows).style(Style::new().fg(state.theme.tokens.foreground));
 
     let border = Block::bordered()
+        .border_set(ratatui::symbols::border::ROUNDED)
         .border_style(Style::new().fg(border_color))
         .style(Style::new().bg(state.theme.tokens.surface))
         .title(Span::styled(
@@ -136,7 +132,6 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
                 .add_modifier(Modifier::BOLD),
         ));
     frame.render_widget(border, area);
-    frame.render_widget(Clear, body_area);
     frame.render_widget(widget, body_area);
 
     // Terminal cursor position inside the visible window.
@@ -145,23 +140,19 @@ pub fn render(frame: &mut Frame, area: Rect, state: &mut AppState) {
         frame.set_cursor_position(position);
     }
 
-    if suggestion_height > 0 {
-        render_suggestions(frame, state, content_area, &suggestions);
+    // The popup floats above the composer, into the conversation band.
+    if popup_area.height >= 3 && popup_area.width >= 8 {
+        render_suggestions(frame, state, popup_area);
     }
 }
 
-fn render_suggestions(
-    frame: &mut Frame,
-    state: &AppState,
-    area: Rect,
-    suggestions: &[crate::picker::Row],
-) {
-    let height = suggestions.len().min(6) as u16;
-    let popup = Rect::new(area.x, area.y, area.width.max(10), height);
+fn render_suggestions(frame: &mut Frame, state: &AppState, area: Rect) {
+    let height = area.height.saturating_sub(2); // inner rows under the border
     let theme = &state.theme;
     let mut lines: Vec<Line<'static>> = Vec::new();
-    for (i, row) in suggestions.iter().enumerate() {
-        let selected = i == state.suggestion_cursor.min(suggestions.len() - 1);
+    for row in state.suggestion_rows().iter().take(height as usize) {
+        let selected =
+            Some(row.id.as_str()) == state.suggestion_selected().as_ref().map(|r| r.id.as_str());
         let style = if selected {
             Style::new()
                 .bg(theme.tokens.selection)
@@ -189,13 +180,21 @@ fn render_suggestions(
         }
         lines.push(Line::from(spans));
     }
-    let block = Block::bordered().border_style(Style::new().fg(theme.tokens.border));
-    frame.render_widget(Clear, popup);
+    let block = Block::bordered()
+        .border_set(ratatui::symbols::border::ROUNDED)
+        .border_style(Style::new().fg(theme.tokens.border_focused))
+        .title(Span::styled(
+            " suggestions ",
+            Style::new()
+                .fg(theme.tokens.foreground_muted)
+                .add_modifier(Modifier::BOLD),
+        ));
+    frame.render_widget(Clear, area);
     frame.render_widget(
         Paragraph::new(lines)
             .block(block)
             .style(Style::new().bg(theme.tokens.surface)),
-        popup,
+        area,
     );
 }
 

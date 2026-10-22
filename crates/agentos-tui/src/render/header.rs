@@ -25,9 +25,6 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     let right = Rect::new(area.x + left_width, area.y, right_width, area.height);
 
     let muted = Style::new().fg(theme.tokens.foreground_muted);
-    let brand = Style::new()
-        .fg(theme.tokens.primary)
-        .add_modifier(Modifier::BOLD);
 
     // Left column: identity + workspace (line 1), branch (line 2).
     let mut left_row2 = Line::default();
@@ -35,7 +32,13 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
         left_row2 = Line::from(vec![Span::styled("⑂ ", muted), Span::raw(branch.clone())]);
     }
     let mut left_line1 = vec![
-        Span::styled("◈ AgentOS", brand),
+        Span::styled("◈", Style::new().fg(theme.tokens.accent)),
+        Span::styled(
+            " AgentOS",
+            Style::new()
+                .fg(theme.tokens.foreground)
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::styled("  ", muted),
         Span::raw(abbreviate_home(&state.workspace)),
     ];
@@ -48,7 +51,7 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
 
     // Right column: model + session (line 1), runtime phase (line 2).
     let spinner = if state.animate && state.phase.is_active() {
-        spinner_frame(state.spinner_index)
+        spinner_frame(state.spinner_index).to_owned()
     } else if state.phase.is_active() {
         "●".to_owned()
     } else {
@@ -77,7 +80,7 @@ fn render_narrow(frame: &mut Frame, area: Rect, state: &AppState) {
     let theme = state.theme;
     let muted = Style::new().fg(theme.tokens.foreground_muted);
     let spinner = if state.animate && state.phase.is_active() {
-        spinner_frame(state.spinner_index)
+        spinner_frame(state.spinner_index).to_owned()
     } else if state.phase.is_active() {
         "●".to_owned()
     } else {
@@ -96,9 +99,9 @@ fn render_narrow(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(Paragraph::new(vec![line]), area);
 }
 
-pub fn spinner_frame(index: usize) -> String {
+pub fn spinner_frame(index: usize) -> &'static str {
     const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-    FRAMES[index % FRAMES.len()].to_owned()
+    FRAMES[index % FRAMES.len()]
 }
 
 /// Renders the workspace path with `$HOME` abbreviated to `~`.

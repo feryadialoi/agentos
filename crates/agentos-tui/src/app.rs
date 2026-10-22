@@ -46,7 +46,7 @@ pub async fn run(ctx: TuiContext, shutdown: CancellationToken) -> anyhow::Result
         .as_deref()
         .and_then(ThemeId::parse_named)
         .or_else(|| ctx.config_theme.as_deref().and_then(ThemeId::parse_named))
-        .unwrap_or(ThemeId::AgentosDark);
+        .unwrap_or(ThemeId::OpenCodeDark);
     // agentos.jsonc `[tui]` section sits beneath the tui.jsonc files.
     prefs = prefs
         .overlay(TuiPrefs::from_section(ctx.config_tui.as_ref()))

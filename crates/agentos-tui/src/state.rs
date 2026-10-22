@@ -395,24 +395,37 @@ impl AppState {
                 .map(|(_, row)| row)
                 .collect();
         }
-        // File mentions: the trailing word after the last '@'.
-        if let Some(query) = text
-            .rsplit_once('@')
-            .map(|(_, tail)| tail.split_whitespace().next().unwrap_or(tail))
-        {
-            return self
-                .file_mentions
-                .iter()
-                .filter_map(|path| {
-                    crate::commands::fuzzy_score(query, path)
-                        .map(|score| (score, Row::new(path.clone(), path.clone()).group("files")))
-                })
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .take(8)
-                .map(|(_, row)| row)
-                .collect();
+        // File mentions: the active mention token is text after the last
+        // `@` on the cursor line, with no whitespace in between, and the
+        // `@` must start a word. A stray `@` inside prose (an email
+        // address, an annotation) never opens the popup.
+        let cursor_line = self.composer.cursor().0;
+        let text = self
+            .composer
+            .lines()
+            .get(cursor_line)
+            .map(String::as_str)
+            .unwrap_or("");
+        if let Some((head, tail)) = text.rsplit_once('@') {
+            let opens_mention = head.is_empty() || head.ends_with(char::is_whitespace);
+            let token_len = tail.find(char::is_whitespace).unwrap_or(tail.len());
+            let query = &tail[..token_len];
+            if opens_mention {
+                return self
+                    .file_mentions
+                    .iter()
+                    .filter_map(|path| {
+                        crate::commands::fuzzy_score(query, path).map(|score| {
+                            (score, Row::new(path.clone(), path.clone()).group("files"))
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .take(8)
+                    .map(|(_, row)| row)
+                    .collect();
+            }
         }
         vec![]
     }
@@ -613,6 +626,31 @@ mod tests {
         st.move_suggestion_cursor(true);
         st.suggestions_dismissed = false;
         assert!(st.suggestion_popup_visible());
+    }
+
+    #[test]
+    fn mentions_only_open_on_word_standing_at() {
+        let mut st = state();
+        st.file_mentions = vec!["src/editor.rs".into(), "README.md".into()];
+        // Just typed `@`: popup opens.
+        st.composer.insert("look at @");
+        assert!(!st.suggestion_rows().is_empty());
+        // A stray `@` mid-word (an email being typed) never opens it.
+        st.composer.reset();
+        st.composer.insert("mail me at bob@example.com");
+        assert!(
+            st.suggestion_rows().is_empty(),
+            "email @ must not open the popup over the text"
+        );
+        // Whitespace closes the mention token.
+        st.composer.reset();
+        st.composer.insert("@done sent");
+        assert!(st.suggestion_rows().is_empty());
+        // A query narrows candidates.
+        st.composer.reset();
+        st.composer.insert("check @edi");
+        let rows = st.suggestion_rows();
+        assert!(rows.iter().any(|r| r.id == "src/editor.rs"));
     }
 
     #[test]

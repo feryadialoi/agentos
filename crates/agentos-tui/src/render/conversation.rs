@@ -219,15 +219,22 @@ fn encode_item(item: &BlockKind, width: u16, theme: &Theme) -> Vec<Line<'static>
     let width = wrap_width(width);
     match item {
         BlockKind::User { text } => {
-            let mut out = vec![label_line("› you ", theme.tokens.secondary, true)];
+            let mut out: Vec<Line> =
+                vec![label_line("› you ", theme.tokens.foreground_muted, true)];
             out.extend(
-                wrap_spans(&[Span::raw(text.clone())], width.saturating_sub(2))
-                    .into_iter()
-                    .map(|mut row| {
-                        let mut all = vec![Span::raw("  ".to_owned())];
-                        all.append(&mut row);
-                        Line::from(all)
-                    }),
+                wrap_spans(
+                    &[Span::styled(
+                        text.clone(),
+                        Style::new().fg(theme.tokens.foreground),
+                    )],
+                    width.saturating_sub(2),
+                )
+                .into_iter()
+                .map(|mut row| {
+                    let mut all = vec![Span::raw("  ".to_owned())];
+                    all.append(&mut row);
+                    Line::from(all)
+                }),
             );
             out.push(Line::default());
             out

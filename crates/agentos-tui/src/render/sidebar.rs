@@ -21,16 +21,28 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
         return;
     }
     let theme = state.theme;
+
+    // Breathing room: one cell of padding on every edge so the column
+    // does not glue to the screen edge or the conversation band.
+    let inner = Rect::new(
+        area.x + 2,
+        area.y + 1,
+        area.width.saturating_sub(3),
+        area.height.saturating_sub(2),
+    );
+
     let mut lines = Vec::new();
 
-    lines.extend(sessions_section(state, area.width, &theme));
+    lines.extend(sessions_section(state, inner.width, &theme));
     lines.push(Line::default());
-    lines.extend(agents_section(state, &theme));
     lines.push(Line::default());
-    lines.extend(tools_section(state, &theme));
+    lines.extend(agents_section(state, inner.width, &theme));
+    lines.push(Line::default());
+    lines.push(Line::default());
+    lines.extend(tools_section(state, inner.width, &theme));
 
-    lines.truncate(area.height as usize);
-    frame.render_widget(Paragraph::new(lines), area);
+    lines.truncate(inner.height as usize);
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn sessions_section(state: &AppState, width: u16, theme: &Theme) -> Vec<Line<'static>> {
@@ -88,26 +100,28 @@ fn sessions_section(state: &AppState, width: u16, theme: &Theme) -> Vec<Line<'st
     lines
 }
 
-fn agents_section(state: &AppState, theme: &Theme) -> Vec<Line<'static>> {
+fn agents_section(state: &AppState, width: u16, theme: &Theme) -> Vec<Line<'static>> {
+    let _ = width;
     let mut lines = vec![section_header("Agents", theme)];
     if state.agent_identities.is_empty() {
-        lines.push(hint_line("none configured (/agents)", theme));
+        lines.push(hint_line("none yet — /agents", theme));
         return lines;
     }
     for name in state.agent_identities.iter().take(8) {
-        lines.push(row("• ", name, u16::MAX, theme));
+        lines.push(row("• ", name, theme));
     }
     lines
 }
 
-fn tools_section(state: &AppState, theme: &Theme) -> Vec<Line<'static>> {
+fn tools_section(state: &AppState, width: u16, theme: &Theme) -> Vec<Line<'static>> {
+    let _ = width;
     let mut lines = vec![section_header("Tools", theme)];
     if state.tool_summaries.is_empty() {
-        lines.push(hint_line("no tools registered", theme));
+        lines.push(hint_line("none registered", theme));
         return lines;
     }
     for (name, _) in state.tool_summaries.iter().take(10) {
-        lines.push(row("• ", name, u16::MAX, theme));
+        lines.push(row("• ", name, theme));
     }
     lines
 }
@@ -128,7 +142,7 @@ fn hint_line(text: &str, theme: &Theme) -> Line<'static> {
     ))
 }
 
-fn row(prefix: &str, text: &str, _width: u16, theme: &Theme) -> Line<'static> {
+fn row(prefix: &str, text: &str, theme: &Theme) -> Line<'static> {
     Line::from(vec![
         Span::styled(
             prefix.to_owned(),
@@ -182,7 +196,7 @@ mod tests {
         state.agent_identities = vec!["code-researcher".into()];
         state.tool_summaries = vec![("read".into(), "".into())];
 
-        let backend = ratatui::backend::TestBackend::new(24, 30);
+        let backend = ratatui::backend::TestBackend::new(28, 30);
         let mut term = ratatui::Terminal::new(backend).unwrap();
         term.draw(|f| render(f, f.area(), &state)).unwrap();
         let buffer = term.backend().buffer();

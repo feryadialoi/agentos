@@ -226,13 +226,7 @@ impl Bridge {
                 .ui_tx
                 .send(UiEvent::SessionActivated(id.to_string()))
                 .await;
-            let _ = self
-                .ui_tx
-                .send(UiEvent::Flash {
-                    tone: Tone::Info,
-                    text: format!("session {}", short_id(&id.to_string())),
-                })
-                .await;
+            // No session flash: the header and sidebar already show it.
         }
         Ok(())
     }
@@ -345,10 +339,7 @@ impl Bridge {
     }
 }
 
-fn short_id(id: &str) -> String {
-    id.chars().take(8).collect()
-}
-
+#[allow(dead_code)]
 /// Normalizes a model spec: trims, forbids empty/odd shapes, collapses
 /// duplicated provider prefixes (`opencode/opencode/x` -> `opencode/x`).
 pub fn normalize_model_spec(spec: &str) -> Result<String, String> {

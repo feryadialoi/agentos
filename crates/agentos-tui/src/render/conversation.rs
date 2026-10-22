@@ -460,6 +460,7 @@ mod tests {
             output_preview: None,
             detail_pages: vec![],
             status: ToolStatus::Succeeded,
+            started_at: None,
             duration_ms: Some(240),
             output_bytes: Some(128),
             error: None,

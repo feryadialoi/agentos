@@ -159,6 +159,9 @@ pub struct ToolBlock {
     /// Bounded log for a shell/agent tool (capped pages).
     pub detail_pages: Vec<String>,
     pub status: ToolStatus,
+    /// When the call was requested; the source for a running block's
+    /// elapsed label (`duration_ms` on completion remains authoritative).
+    pub started_at: Option<std::time::Instant>,
     pub duration_ms: Option<u64>,
     pub output_bytes: Option<usize>,
     pub error: Option<String>,

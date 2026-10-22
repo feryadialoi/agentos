@@ -48,10 +48,6 @@ pub enum UiEvent {
     GitBranch(Option<String>),
     /// Workspace file list for `@` mentions.
     FileMentions(Vec<String>),
-    /// Registered tool summaries (name, description).
-    ToolSummaries(Vec<(String, String)>),
-    /// Subagent identities (from `[agents]` registry).
-    AgentIdentities(Vec<String>),
     /// A non-fatal status flash (shown in the status bar / notices).
     Flash {
         tone: crate::theme::Tone,

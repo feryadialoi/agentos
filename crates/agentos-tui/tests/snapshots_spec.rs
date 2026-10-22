@@ -49,6 +49,7 @@ fn build_state() -> AppState {
         output_preview: None,
         detail_pages: vec![],
         status: ToolStatus::Succeeded,
+        started_at: None,
         duration_ms: Some(820),
         output_bytes: Some(512),
         error: None,

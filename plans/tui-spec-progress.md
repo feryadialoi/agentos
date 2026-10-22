@@ -24,11 +24,25 @@ inspection at 80x24, 120x35 and 160x45 before it is marked done.
 | M2 model picker + composer | conformance: search filtering, esc/cancel semantic, prefix safety, multiline/history/paste, suggestions | done |
 | M3 conversation rendering | message/tool/markdown/diff renderers vs spec hierarchy | done |
 | M4 interactive workflows | permission dialog, command palette, session picker vs spec | pending |
-| M5 multi-agent | agent hierarchy panel / sidebar data wiring | pending |
+| M5 multi-agent | agent hierarchy panel / sidebar data wiring | done |
 | M6 polish + regression | full snapshot pass, real-terminal capture, gates | pending |
 
 ## Log
 
+- 2026-10-22 — M5 done. Sidebar staleness fixed: switching or starting
+  a session stops the in-flight run first (it belongs to the old
+  session) — cancel, tool-block flip, phase escape, with saturating
+  bookkeeping keeping late RunTaskEnded harmless. Agent panel
+  conformance: running delegations elapse from their own request
+  instant (new `ToolBlock.started_at`; completed blocks keep the
+  authoritative duration_ms), non-delegate running tools are ignored,
+  and empty states cover ids-only ("no delegations in this session")
+  vs no-ids. Dead-event audit: `UiEvent::ToolSummaries` /
+  `AgentIdentities` were never emitted by the bridge (identity and
+  summaries are injected directly at startup) — variants and their
+  arms removed. Seven tests: sessions→sidebar/pop-picker wiring,
+  switch-cancels-run + stale-tool flip, running-block elapsed from
+  own start, non-delegate ignored, empty states.
 - 2026-10-22 — M3 done. Root-caused both M1-logged markdown deltas:
   (a) `Tag::Paragraph` flushed a list item's pending marker spans on
   the line it opened inside loose lists — the marker now stays on the

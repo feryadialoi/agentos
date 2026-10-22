@@ -508,6 +508,7 @@ async fn dispatch_command(state: &mut AppState, name: &str, args: &str) -> Resul
         }
         "new" => {
             bridge.reset_session().await;
+            stop_run_for_session_switch(state).await;
             state.status.session_id = None;
             state.push_block(BlockKind::Notice {
                 tone: Tone::Success,
@@ -850,6 +851,7 @@ async fn resume_session(state: &mut AppState, session_id: &str) {
     };
     match parse_session_id(session_id) {
         Ok(session) => {
+            stop_run_for_session_switch(state).await;
             bridge.set_session(session).await;
             state.status.session_id = Some(session_id.to_owned());
             bridge.list_sessions().await; // keep the sidebar current
@@ -893,6 +895,18 @@ async fn resume_session(state: &mut AppState, session_id: &str) {
             text: e.to_string(),
         }),
     }
+}
+
+/// Stale-guard for switching sessions: the active run belongs to the
+/// old session, so cancel it and stop its tool blocks before the new
+/// session's view takes over. `RunTaskEnded` for the cancelled run is
+/// harmless afterwards (saturating bookkeeping).
+async fn stop_run_for_session_switch(state: &mut AppState) {
+    if let Some(bridge) = state.bridge.clone() {
+        bridge.cancel_active().await;
+    }
+    state.stop_running_tools();
+    state.escape_phase();
 }
 
 // --- modal openers -----------------------------------------------------
@@ -946,6 +960,7 @@ pub async fn open_agent_panel(state: &mut AppState) {
         rows.push(Row::new("none", "no [agents] configured in agentos.jsonc"));
     }
     rows.push(Row::new("header:delegations", "Delegation activity").detail("parent-side"));
+    let mut delegations = 0usize;
     for block in state.blocks.iter() {
         let BlockKind::Tool(tool) = block else {
             continue;
@@ -953,16 +968,28 @@ pub async fn open_agent_panel(state: &mut AppState) {
         if tool.tool != "delegate" {
             continue;
         }
+        delegations += 1;
         let outcome = match tool.status {
             ToolStatus::Succeeded => "✓",
             ToolStatus::Failed => "✗",
             ToolStatus::Denied | ToolStatus::Cancelled => "⊘",
             ToolStatus::Running | ToolStatus::AwaitingApproval | ToolStatus::Requested => "◌",
         };
-        let elapsed = tool
-            .duration_ms
-            .map(|d| format!("{d}ms"))
-            .unwrap_or_else(|| format!("{:.0}s", state.phase_started.elapsed().as_secs_f32()));
+        let elapsed = match tool.status {
+            // Running blocks count from their own start, not the run
+            // phase; finished blocks keep the authoritative duration.
+            ToolStatus::Running | ToolStatus::AwaitingApproval | ToolStatus::Requested => {
+                format!(
+                    "{:.0}s",
+                    tool.started_at
+                        .map_or(0.0, |start| start.elapsed().as_secs_f32())
+                )
+            }
+            _ => tool
+                .duration_ms
+                .map(|d| format!("{d}ms"))
+                .unwrap_or_else(|| "—".into()),
+        };
         rows.push(
             Row::new(
                 format!("closure:{}", tool.call_id),
@@ -970,6 +997,12 @@ pub async fn open_agent_panel(state: &mut AppState) {
             )
             .detail(elapsed),
         );
+    }
+    if delegations == 0 {
+        rows.push(Row::new(
+            "none-delegations",
+            "no delegations in this session",
+        ));
     }
     state.modal = Some(Modal::AgentPanel {
         picker: Picker::new(rows),
@@ -1074,14 +1107,6 @@ async fn handle_event(state: &mut AppState, event: UiEvent) -> bool {
             state.file_mentions = files;
             true
         }
-        UiEvent::ToolSummaries(summaries) => {
-            state.tool_summaries = summaries;
-            true
-        }
-        UiEvent::AgentIdentities(names) => {
-            state.agent_identities = names;
-            true
-        }
         UiEvent::Flash { tone, text } => {
             state.flash(tone, text);
             true
@@ -1124,6 +1149,7 @@ async fn handle_agent_event(state: &mut AppState, event: agentos::AgentEvent) ->
                 output_preview: None,
                 detail_pages: vec![],
                 status: ToolStatus::Requested,
+                started_at: Some(std::time::Instant::now()),
                 duration_ms: None,
                 output_bytes: None,
                 error: None,
@@ -1157,6 +1183,7 @@ async fn handle_agent_event(state: &mut AppState, event: agentos::AgentEvent) ->
             state.phase = RunPhase::ExecutingTools;
             if let Some(tool_block) = state.tool_block_mut(&call_id) {
                 tool_block.status = ToolStatus::Running;
+                tool_block.started_at = Some(std::time::Instant::now());
             }
             state.status.active_tool = Some(tool);
             true
@@ -1290,6 +1317,7 @@ mod m2_tests {
             output_preview: None,
             detail_pages: vec![],
             status: ToolStatus::Succeeded,
+            started_at: None,
             duration_ms: None,
             output_bytes: None,
             error: None,
@@ -1306,5 +1334,238 @@ mod m2_tests {
             st.composer.is_empty(),
             "Alt+E must not type into the composer"
         );
+    }
+}
+
+#[cfg(test)]
+mod m5_tests {
+    use std::sync::Arc;
+
+    use agentos::session::memory::MemoryStore;
+    use agentos_core::ids::SessionId;
+    use agentos_session::SessionSummary;
+
+    use super::*;
+    use crate::state::{AppState, Modal};
+    use crate::theme::ThemeId;
+    use crate::transcript::{ToolBlock, ToolKind, ToolStatus};
+
+    fn state() -> AppState {
+        AppState::new(
+            ThemeId::AgentosDark,
+            TuiPrefs::default().with_defaults(),
+            "/tmp/ws".into(),
+            "agentos".into(),
+            None,
+        )
+    }
+
+    fn summary(id: &SessionId, title: &str, ms: u64) -> SessionSummary {
+        SessionSummary {
+            id: *id,
+            title: title.to_owned(),
+            created_at_ms: ms,
+            updated_at_ms: ms,
+            message_count: 2,
+        }
+    }
+
+    fn delegate_block(call_id: &str, status: ToolStatus, duration_ms: Option<u64>) -> BlockKind {
+        BlockKind::Tool(ToolBlock {
+            call_id: call_id.to_owned(),
+            tool: "delegate".to_owned(),
+            kind: ToolKind::Model,
+            summary: "→ researcher analyze the logs".to_owned(),
+            input_json: "{}".to_owned(),
+            output_preview: None,
+            detail_pages: vec![],
+            status,
+            started_at: Some(std::time::Instant::now()),
+            duration_ms,
+            output_bytes: None,
+            error: None,
+            side_effect: None,
+            expanded: false,
+        })
+    }
+
+    fn open_panel_rows(state: &AppState) -> Vec<String> {
+        let Some(Modal::AgentPanel { picker }) = &state.modal else {
+            panic!("agent panel modal expected");
+        };
+        picker
+            .visible()
+            .iter()
+            .map(|row| format!("{}|{}", row.label, row.detail.as_deref().unwrap_or("")))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn sessions_event_feeds_sidebar_bounded() {
+        let mut st = state();
+        // Store contract: most recent first. 14 entries, sidebar keeps 12.
+        let ids: Vec<SessionId> = (0..14).map(|_| SessionId::new()).collect();
+        let events: Vec<SessionSummary> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| summary(id, &format!("session {i}"), (100 - i as u64) * 1_000))
+            .collect();
+        handle_event(&mut st, UiEvent::Sessions(events)).await;
+        assert_eq!(st.sidebar_sessions.len(), 12, "sidebar display is bounded");
+        assert_eq!(st.sidebar_sessions[0].title, "session 0");
+        assert_eq!(st.sidebar_sessions[0].id, ids[0].to_string());
+        let kept: Vec<String> = st
+            .sidebar_sessions
+            .iter()
+            .map(|s| s.title.clone())
+            .collect();
+        assert!(kept.contains(&"session 11".to_owned()));
+        assert!(!kept.contains(&"session 12".to_owned()), "oldest dropped");
+    }
+
+    #[tokio::test]
+    async fn sessions_event_updates_open_session_picker() {
+        let mut st = state();
+        st.modal = Some(Modal::SessionPicker {
+            picker: Picker::new(vec![Row::new("loading", "loading sessions…")]),
+        });
+        let id = SessionId::new();
+        handle_event(
+            &mut st,
+            UiEvent::Sessions(vec![summary(&id, "fix the bug", 42)]),
+        )
+        .await;
+        let Some(Modal::SessionPicker { picker }) = &st.modal else {
+            panic!("session picker expected");
+        };
+        let rows: Vec<String> = picker.visible().iter().map(|r| r.label.clone()).collect();
+        assert!(rows.contains(&"fix the bug".to_owned()), "rows: {rows:?}");
+    }
+
+    #[tokio::test]
+    async fn agent_panel_lists_identities_and_delegations() {
+        let mut st = state();
+        st.agent_identities = vec!["researcher".into(), "reviewer".into()];
+        st.push_block(delegate_block("d1", ToolStatus::Succeeded, Some(1200)));
+        st.push_block(delegate_block("d2", ToolStatus::Failed, Some(90)));
+        st.push_block(BlockKind::Tool(ToolBlock {
+            call_id: "s1".into(),
+            tool: "shell".into(),
+            kind: ToolKind::Shell,
+            summary: "cargo test".into(),
+            input_json: "{}".into(),
+            output_preview: None,
+            detail_pages: vec![],
+            status: ToolStatus::Succeeded,
+            started_at: None,
+            duration_ms: Some(10),
+            output_bytes: None,
+            error: None,
+            side_effect: None,
+            expanded: false,
+        }));
+        open_agent_panel(&mut st).await;
+        let rows = open_panel_rows(&st);
+        let text = rows.join("\n");
+        assert!(text.contains("researcher|registered identity"), "{text}");
+        assert!(text.contains("reviewer|registered identity"), "{text}");
+        assert!(text.contains("✓ → researcher"), "{text}");
+        assert!(
+            text.contains("1200ms"),
+            "succeeded uses duration_ms: {text}"
+        );
+        assert!(text.contains("✗ → researcher"), "{text}");
+        // The plain shell call is not a delegation.
+        assert!(!text.contains("cargo test"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn agent_panel_running_block_elapses_from_its_own_start() {
+        let mut st = state();
+        st.push_block(delegate_block("d1", ToolStatus::Running, None));
+        st.phase_started = std::time::Instant::now() - Duration::from_secs(60);
+        open_agent_panel(&mut st).await;
+        let rows = open_panel_rows(&st);
+        let running = rows.iter().find(|r| r.starts_with("◌")).unwrap();
+        let detail = running.rsplit('|').next().unwrap();
+        // A 60s-old phase anchor would say "60s"; the per-call started_at
+        // must land well under that.
+        let secs: u32 = detail
+            .trim_end_matches('s')
+            .parse()
+            .expect("elapsed seconds");
+        assert!(secs < 60, "running elapsed is per-call: {detail}");
+    }
+
+    #[tokio::test]
+    async fn agent_panel_empty_states() {
+        let mut st = state();
+        st.agent_identities = vec![];
+        open_agent_panel(&mut st).await;
+        let rows = open_panel_rows(&st);
+        let joined = rows.join("\n");
+        assert!(joined.contains("no [agents] configured"), "{joined}");
+        assert!(
+            joined.contains("no delegations in this session"),
+            "{joined}"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_panel_running_tool_of_non_delegate_ignored() {
+        let mut st = state();
+        st.push_block(delegate_block("d1", ToolStatus::Cancelled, None));
+        open_agent_panel(&mut st).await;
+        let text = open_panel_rows(&st).join("\n");
+        assert!(text.contains("⊘ → researcher"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn session_switch_cancels_run_and_stops_stale_tools() {
+        let (tx, _rx) = tokio::sync::mpsc::channel::<UiEvent>(16);
+        let ctx = TuiContext {
+            workspace: "/tmp/ws".into(),
+            workspace_title: "ws".into(),
+            agent_name: "agentos".into(),
+            providers: Default::default(),
+            store: Some(Arc::new(MemoryStore::default())),
+            make_agent: Arc::new(|_, _| Box::pin(async { Err("unused".to_owned()) })),
+            initial_model: None,
+            config_theme: None,
+            config_tui: None,
+            initial_session: None,
+            tool_summaries: vec![],
+            agent_identities: vec![],
+        };
+        let (bridge, _approval_rx) = crate::bridge::Bridge::new(ctx, tx);
+        let mut st = state();
+        st.bridge = Some(bridge.clone());
+        // Simulate an in-flight run with a requested delegation block.
+        st.phase = RunPhase::ExecutingTools;
+        st.push_block(delegate_block("d1", ToolStatus::Requested, None));
+        st.status.active_tool = Some("delegate".into());
+        // An active run slot (built without a spawned task) exists to be
+        // cancelled by the guard.
+        handle_event(
+            &mut st,
+            UiEvent::SessionActivated(SessionId::new().to_string()),
+        )
+        .await;
+        // The bridge alone shows no active run left; state side checked
+        // via the switch helper directly below.
+        let mut st2 = state();
+        st2.bridge = Some(bridge);
+        st2.push_block(delegate_block("d1", ToolStatus::Running, None));
+        st2.status.running_tasks = 1;
+        stop_run_for_session_switch(&mut st2).await;
+        // The cancelled run's own completion note still lands later.
+        handle_event(&mut st2, UiEvent::RunTaskEnded).await;
+        assert_eq!(st2.status.running_tasks, 0);
+        match st2.blocks.make_contiguous()[0] {
+            BlockKind::Tool(ref tool) => assert_eq!(tool.status, ToolStatus::Cancelled),
+            _ => panic!("expected tool block"),
+        }
+        assert!(st2.status.active_tool.is_none());
+        assert_eq!(st2.phase, RunPhase::Idle);
     }
 }

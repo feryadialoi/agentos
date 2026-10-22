@@ -21,16 +21,17 @@ pub fn render_markdown(text: &str, theme: &Theme) -> Vec<ratatui::text::Line<'st
     let mut spans: Vec<ratatui::text::Span<'static>> = Vec::new();
     let mut in_code = false;
     let mut code_lang = String::new();
-    let mut list_depth = 1usize;
+    let mut list_stack: Vec<Option<u64>> = Vec::new();
     let mut strong_stack: Vec<usize> = Vec::new();
 
     for event in parser {
         match event {
             Event::Start(tag) => match &tag {
-                Tag::Paragraph if !spans.is_empty() => {
-                    lines.push(ratatui::text::Line::from(std::mem::take(&mut spans)));
-                    lines.push(ratatui::text::Line::default());
-                }
+                // Paragraph separation is owned by TagEnd::Paragraph;
+                // flushing here would strand a list item's pending
+                // marker spans on their own line (loose lists emit
+                // Start(Paragraph) right after Start(Item)).
+                Tag::Paragraph => {}
                 Tag::Heading { level, .. } => {
                     if !spans.is_empty() {
                         lines.push(ratatui::text::Line::from(std::mem::take(&mut spans)));
@@ -56,16 +57,29 @@ pub fn render_markdown(text: &str, theme: &Theme) -> Vec<ratatui::text::Line<'st
                     strong_stack.push(spans.len());
                 }
                 Tag::Strikethrough => {}
-                Tag::List(_) => list_depth += 1,
+                Tag::List(start) => {
+                    list_stack.push(*start);
+                }
                 Tag::Item => {
                     if !spans.is_empty() {
                         lines.push(ratatui::text::Line::from(std::mem::take(&mut spans)));
                     }
-                    spans.push(ratatui::text::Span::raw(
-                        "  ".repeat(list_depth.saturating_sub(1)),
-                    ));
+                    let depth = list_stack.len().saturating_sub(1);
+                    let list_start = match list_stack.last() {
+                        Some(Some(n)) => {
+                            let marker = format!("{n}. ");
+                            *list_stack
+                                .last_mut()
+                                .expect("stack just read")
+                                .as_mut()
+                                .expect("checked") += 1;
+                            marker
+                        }
+                        _ => "• ".to_owned(),
+                    };
+                    spans.push(ratatui::text::Span::raw("  ".repeat(depth)));
                     spans.push(ratatui::text::Span::styled(
-                        "• ".to_owned(),
+                        list_start,
                         ratatui::style::Style::new().fg(theme.tokens.accent),
                     ));
                 }
@@ -110,7 +124,9 @@ pub fn render_markdown(text: &str, theme: &Theme) -> Vec<ratatui::text::Line<'st
                         );
                     }
                 }
-                TagEnd::List(_) => list_depth = list_depth.saturating_sub(1),
+                TagEnd::List(_) => {
+                    list_stack.pop();
+                }
                 TagEnd::Item => {}
                 TagEnd::BlockQuote(_) => {}
                 _ => {}
@@ -238,6 +254,83 @@ mod tests {
             lines
                 .iter()
                 .any(|l| l.spans.iter().any(|s| s.content.contains("/model")))
+        );
+    }
+}
+
+#[cfg(test)]
+mod list_rendering {
+    use super::*;
+    use crate::theme::{ColorDepth, ThemeId};
+
+    fn theme() -> Theme {
+        Theme::resolve(ThemeId::AgentosDark, ColorDepth::Palette256)
+    }
+
+    fn joined(line: &ratatui::text::Line<'_>) -> String {
+        line.spans.iter().map(|s| s.content.to_string()).collect()
+    }
+
+    #[test]
+    fn ordered_lists_show_numbers_not_bullets() {
+        let lines = render_markdown("first para\n\n1. alpha\n2. beta\n3. gamma", &theme());
+        let text: Vec<String> = lines.iter().map(joined).collect();
+        assert!(text.iter().any(|l| l.contains("1. alpha")), "{text:?}");
+        assert!(text.iter().any(|l| l.contains("2. beta")), "{text:?}");
+        assert!(text.iter().any(|l| l.contains("3. gamma")), "{text:?}");
+    }
+
+    #[test]
+    fn list_item_marker_stays_on_the_text_line() {
+        // Loose list (blank lines between items): the Start(Paragraph)
+        // inside each item must not strand the marker on its own line.
+        let md = "intro\n\n- one\n\n- two\n";
+        let lines = render_markdown(md, &theme());
+        let text: Vec<String> = lines.iter().map(joined).collect();
+        assert!(text.iter().any(|l| l.contains("• one")), "{text:?}");
+        assert!(text.iter().any(|l| l.contains("• two")), "{text:?}");
+        assert!(
+            !text.iter().any(|l| *l == "  • " || *l == "• "),
+            "marker stranded alone: {text:?}"
+        );
+    }
+
+    #[test]
+    fn ordered_marker_starts_at_the_list_start_number() {
+        let lines = render_markdown("3. uses start\n4. keeps counting", &theme());
+        let text: Vec<String> = lines.iter().map(joined).collect();
+        assert!(text.iter().any(|l| l.contains("3. uses start")), "{text:?}");
+        assert!(text.iter().any(|l| l.contains("4. keeps")), "{text:?}");
+    }
+
+    #[test]
+    fn nested_lists_indent_and_restart_numbering() {
+        let md = "1. top\n   1. inner a\n   2. inner b\n2. second top";
+        let lines = render_markdown(md, &theme());
+        let text: Vec<String> = lines.iter().map(joined).collect();
+        assert!(
+            text.iter().any(|l| l.starts_with("  1. inner a")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|l| l.starts_with("  2. inner b")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|l| l.starts_with("2. second top")),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn existing_paragraph_rendering_unchanged() {
+        let lines = render_markdown("# Title\n\nHello **world**.", &theme());
+        let plain: Vec<String> = lines.iter().map(joined).collect();
+        assert!(plain.contains(&"Title".to_owned()), "{plain:?}");
+        assert!(
+            plain.contains(&"Hello world.".to_owned())
+                || plain.iter().any(|l| l.contains("Hello world.")),
+            "{plain:?}"
         );
     }
 }

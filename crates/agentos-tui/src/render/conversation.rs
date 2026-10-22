@@ -120,91 +120,86 @@ fn wrap_width(width: u16) -> u16 {
     width.max(20)
 }
 
-/// Greedy grapheme-aware wrap preserving span styles. Word preference:
-/// wraps at the last breakable boundary inside the row when one exists.
+/// Greedy grapheme-aware wrap preserving span styles. The input is
+/// flattened into styled graphemes so the row budget is a single
+/// counter — span boundaries (e.g. bold fragments inside a sentence)
+/// never affect where breaks fall. Word preference: wraps at the last
+/// space before the overflow point when one exists in the row.
 fn wrap_spans(spans: &[Span<'static>], width: u16) -> Vec<Vec<Span<'static>>> {
     let max = wrap_width(width) as usize;
-    let mut rows: Vec<Vec<Span<'static>>> = vec![Vec::new()];
-    let mut col = 0usize;
 
+    let mut glyphs: Vec<(String, Style, usize)> = Vec::new();
     for span in spans {
         let style = span.style;
-        let text = span.content.to_string();
-        let mut chunk = String::new();
-        let mut chunk_cells = 0usize;
-        let mut last_space: Option<usize> = None; // grapheme index in chunk
-
-        let flush_row = |rows: &mut Vec<Vec<Span<'static>>>,
-                         chunk: &mut String,
-                         col: &mut usize,
-                         hard: bool| {
-            if !chunk.is_empty() {
-                rows.last_mut()
-                    .expect("row exists")
-                    .push(Span::styled(std::mem::take(chunk), style));
-            }
-            if hard {
-                rows.push(Vec::new());
-                *col = 0;
-            }
-        };
-
-        let graphemes: Vec<&str> = text.graphemes(true).collect();
-        let mut gi = 0;
-        while gi < graphemes.len() {
-            let g = graphemes[gi];
-            let gw = g.width().max(1);
-            let is_space = g.chars().all(char::is_whitespace) && !g.contains('\n');
-
-            if gw > max {
-                // A single glyph wider than the row: place it alone.
-                chunk.clear();
-                flush_row(&mut rows, &mut chunk, &mut col, false);
-                rows.last_mut()
-                    .expect("row exists")
-                    .push(Span::styled(g.to_owned(), style));
-                rows.push(Vec::new());
-                col = 0;
-                gi += 1;
-                continue;
-            }
-            if chunk_cells + gw > max {
-                // wrap: prefer the last space if it splits mid-word
-                let split_at = last_space
-                    .map(|idx| idx + 1)
-                    .unwrap_or(chunk.graphemes(true).count());
-                let head: String = chunk.graphemes(true).take(split_at).collect();
-                let mut tail: String = chunk
-                    .graphemes(true)
-                    .skip(split_at)
-                    .collect::<Vec<_>>()
-                    .concat();
-                chunk = head;
-                flush_row(&mut rows, &mut chunk, &mut col, true);
-                chunk = std::mem::take(&mut tail);
-                chunk_cells = chunk.width();
-                last_space = None;
-                // the current grapheme will be appended next iteration
-                if chunk_cells + gw <= max {
-                    chunk.push_str(g);
-                    chunk_cells += gw;
-                    gi += 1;
-                    continue;
-                }
-                continue;
-            }
-            if is_space && chunk_cells + gw <= max {
-                last_space = Some(chunk.graphemes(true).count());
-            }
-            chunk.push_str(g);
-            chunk_cells += gw;
-            col += gw;
-            gi += 1;
+        for g in span.content.graphemes(true) {
+            glyphs.push((g.to_owned(), style, g.width().max(1)));
         }
-        flush_row(&mut rows, &mut chunk, &mut col, false);
     }
 
-    rows.into_iter().filter(|r| !r.is_empty()).collect()
+    let mut rows: Vec<Vec<(String, Style)>> = Vec::new();
+    let mut cur: Vec<(String, Style)> = Vec::new();
+    let mut cells = 0usize;
+    // Index in `cur` where the word after the last space starts.
+    let mut word_start: Option<usize> = None;
+
+    let emit_row = |rows: &mut Vec<Vec<(String, Style)>>, cur: &mut Vec<(String, Style)>| {
+        while cur
+            .last()
+            .is_some_and(|(g, _)| g.chars().all(char::is_whitespace))
+        {
+            cur.pop();
+        }
+        if !cur.is_empty() {
+            rows.push(std::mem::take(cur));
+        }
+    };
+
+    for (g, style, w) in glyphs {
+        let ws = g.chars().all(char::is_whitespace);
+        if w > max {
+            // A single glyph wider than the row goes on its own row.
+            emit_row(&mut rows, &mut cur);
+            rows.push(vec![(g, style)]);
+            cells = 0;
+            word_start = None;
+            continue;
+        }
+        if cells + w > max && !cur.is_empty() {
+            // Break: prefer to carry the trailing word to the next row.
+            let break_at = word_start.unwrap_or(cur.len());
+            let word: Vec<(String, Style)> = cur.split_off(break_at);
+            emit_row(&mut rows, &mut cur);
+            cells = word
+                .iter()
+                .map(|(s, _)| UnicodeWidthStr::width(s.as_str()).max(1))
+                .sum();
+            cur = word;
+        }
+        cur.push((g, style));
+        cells += w;
+        if ws {
+            word_start = Some(cur.len());
+        }
+    }
+    emit_row(&mut rows, &mut cur);
+
+    rows.into_iter()
+        .filter(|r| !r.is_empty())
+        .map(|row| {
+            row.into_iter()
+                .fold(Vec::<Span<'static>>::new(), |mut spans, (g, style)| {
+                    match spans.last_mut() {
+                        Some(last) if last.style == style => {
+                            let mut text = last.content.to_string();
+                            text.push_str(&g);
+                            *last = Span::styled(text, style);
+                        }
+                        _ => spans.push(Span::styled(g, style)),
+                    }
+                    spans
+                })
+        })
+        .collect()
 }
 
 fn label_line(label: &str, color: ratatui::style::Color, bold: bool) -> Line<'static> {
@@ -241,8 +236,25 @@ fn encode_item(item: &BlockKind, width: u16, theme: &Theme) -> Vec<Line<'static>
             let mut out = vec![label_line("◆ agentos ", theme.tokens.primary, true)];
             let md = crate::markdown::render_markdown(text, theme);
             for md_line in md {
-                let mut wrapped = wrap_spans(&md_line.spans, width.saturating_sub(2));
-                for row in wrapped.iter_mut() {
+                // List items indent their continuation rows under the
+                // text, aligned after the marker ("12. " / "• ").
+                let hang: usize = md_line
+                    .spans
+                    .iter()
+                    .filter(|s| !s.content.is_empty())
+                    .take_while(|s| s.width() <= 6)
+                    .map(|s| s.width())
+                    .sum();
+                // Continuations carry the marker hang + gutter, so the
+                // wrap budget reserves those cells up front.
+                let budget = width
+                    .saturating_sub(2)
+                    .saturating_sub(u16::try_from(hang).unwrap_or(u16::MAX));
+                let mut wrapped = wrap_spans(&md_line.spans, budget);
+                for (i, row) in wrapped.iter_mut().enumerate() {
+                    if i > 0 && hang > 0 {
+                        row.insert(0, Span::raw(" ".repeat(hang)));
+                    }
                     row.insert(0, Span::raw("  ".to_owned()));
                 }
                 out.extend(wrapped.into_iter().map(Line::from));
@@ -482,6 +494,33 @@ mod tests {
             lines
                 .iter()
                 .any(|l| l.spans.iter().any(|s| s.content.contains("▮")))
+        );
+    }
+
+    #[test]
+    fn list_continuations_hang_under_the_marker() {
+        let theme = theme();
+        let text = "1. **Current implementation** — the token signature and expiry are validated in the auth middleware, which continues far enough to force a wrap at this narrow width for sure.";
+        let lines = encode_item(
+            &BlockKind::Assistant {
+                text: text.into(),
+                streaming: false,
+            },
+            44,
+            &theme,
+        );
+        // Label + at least two wrapped rows.
+        assert!(lines.len() >= 3, "{lines:?}");
+        for line in &lines {
+            let w: usize = line.spans.iter().map(|s| s.width()).sum();
+            assert!(w <= 44, "row width {w} > 44");
+        }
+        // Second text row hangs deeper than the first.
+        let cont = &lines[2];
+        let joined: String = cont.spans.iter().map(|s| s.content.to_string()).collect();
+        assert!(
+            joined.starts_with("    "),
+            "continuation not hung: {joined:?}"
         );
     }
 

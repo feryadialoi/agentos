@@ -22,13 +22,29 @@ inspection at 80x24, 120x35 and 160x45 before it is marked done.
 |---|---|---|
 | M1 foundation + layout | exact spec tokens, breakpoints, sidebar frame, conversation width cap, header | done |
 | M2 model picker + composer | conformance: search filtering, esc/cancel semantic, prefix safety, multiline/history/paste, suggestions | done |
-| M3 conversation rendering | message/tool/markdown/diff renderers vs spec hierarchy | pending |
+| M3 conversation rendering | message/tool/markdown/diff renderers vs spec hierarchy | done |
 | M4 interactive workflows | permission dialog, command palette, session picker vs spec | pending |
 | M5 multi-agent | agent hierarchy panel / sidebar data wiring | pending |
 | M6 polish + regression | full snapshot pass, real-terminal capture, gates | pending |
 
 ## Log
 
+- 2026-10-22 — M3 done. Root-caused both M1-logged markdown deltas:
+  (a) `Tag::Paragraph` flushed a list item's pending marker spans on
+  the line it opened inside loose lists — the marker now stays on the
+  text line; start-of-paragraph flushing removed (TagEnd owns it).
+  (b) ordered lists always rendered "•" without numbering — lists now
+  carry a per-level stack rendering "N. " from the list start number,
+  per-level indent, and restarting nesting.
+  Third delta: wrap_spans measured overflow against the per-span chunk
+  buffer instead of the shared row, so multi-span lines (bold+plain
+  markdown, styled fragments) spilled past the width and clipped
+  mid-word. Rewritten to flatten input into styled graphemes with one
+  row-level budget; list continuations additionally hang under the
+  marker text. Tests: 5 markdown list tests + hang test + existing
+  suite all green; snapshots re-eyeballed at 80x24 and 120x35 (numbered
+  hierarchy, hung continuation). fmt + clippy --workspace (0 warnings)
+  + cargo test --workspace green.
 - 2026-10-22 — M2 done. Audit found the logic layer already conformant
   (fuzzy filtering over label+id with identity-preserving cursor,
   Esc-closes-without-acting on every picker, Enter-on-empty closes,

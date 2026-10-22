@@ -494,6 +494,16 @@ async fn dispatch_command(state: &mut AppState, name: &str, args: &str) -> Resul
             state.modal = Some(Modal::ToolsList { rows, scroll: 0 });
             Ok(())
         }
+        "theme" => {
+            if args.trim().is_empty() {
+                state.modal = Some(Modal::ThemePicker {
+                    picker: Picker::new(crate::render::modals::theme_rows(Some(state.theme.id))),
+                });
+            } else {
+                apply_theme_by_name(state, args.trim()).await;
+            }
+            Ok(())
+        }
         "status" => {
             state.push_block(BlockKind::Notice {
                 tone: Tone::Info,
@@ -532,18 +542,6 @@ async fn dispatch_command(state: &mut AppState, name: &str, args: &str) -> Resul
                         open_model_picker(state).await;
                     } else {
                         select_model_direct(state, args.trim()).await;
-                    }
-                    Ok(())
-                }
-                "theme" => {
-                    if args.trim().is_empty() {
-                        state.modal = Some(Modal::ThemePicker {
-                            picker: Picker::new(crate::render::modals::theme_rows(Some(
-                                state.theme.id,
-                            ))),
-                        });
-                    } else {
-                        apply_theme_by_name(state, args.trim()).await;
                     }
                     Ok(())
                 }

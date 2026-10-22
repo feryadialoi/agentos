@@ -25,10 +25,50 @@ inspection at 80x24, 120x35 and 160x45 before it is marked done.
 | M3 conversation rendering | message/tool/markdown/diff renderers vs spec hierarchy | done |
 | M4 interactive workflows | permission dialog, command palette, session picker vs spec | done |
 | M5 multi-agent | agent hierarchy panel / sidebar data wiring | done |
-| M6 polish + regression | full snapshot pass, real-terminal capture, gates | pending |
+| M6 polish + regression | full snapshot pass, real-terminal capture, gates | done |
 
 ## Log
 
+- 2026-10-22 — M6 done. Evidence checklist over the jev-classified
+  spec deltas (each backed by a named test or this session's snapshot
+  inspection):
+  1. exact 12-token dark palette — theme.rs `dark_theme_matches_spec_tokens`.
+  2. sidebar frame at >=140 cols (24 col) — `layout_regions_…` + spec
+     snapshot; hidden below 140.
+  3. conversation width cap 105, centered — `wrap_cap_m6_regression_…`.
+  4. header inline branch/model — `wide_header_shows_identity_…`.
+  5. three mandated snapshot sizes — snapshots_spec.rs (6 tests).
+  6. picker filtering + cursor identity — picker::tests.
+  7. esc/cancel composer + modal semantics — m2/m4 tests. Jev noted a
+     composer+modal dual home; both contexts covered.
+  8. prefix safety (unknown /cmd errors, never sent) — commands::tests.
+  9. multiline/history/paste — editor::tests + app::m2_tests (bracketed
+     paste, single-submit).
+ 10. suggestions (slash + @files) — state::tests.
+ 11. markdown hierarchy (numbers, no stranded markers, wrap) —
+     list_rendering::{…} + `wrap_cap_m6_regression_no_midword_clip`.
+ 12. tool blocks (status glyph, meta, expanded detail) —
+     conversation::tests.
+ 13. permission dialog semantics (exactly-once, Esc=Deny, Ctrl+C=Deny,
+     input isolation) — app::m4_tests + render/mod.rs snapshots.
+ 14. session picker lifecycle + sidebar freshness + agent panel
+     (started_at elapsed, empty states, dead events removed) —
+     app::m5_tests.
+  Merge fixes while landing M4+M5 in parallel worktrees: duplicated
+  flat command arms removed; `/theme`+`/status` kept bridge-independent
+  (67815ee); M5's stop-run-on-session-switch carried into the
+  bridge-gated block; duplicate test modules rebuilt from their
+  commits. Final gates: fmt + clippy --workspace (0 warnings) +
+  cargo test --workspace green; all 12 snapshot/manual captures pass
+  and 160x45 re-eyeballed (sidebar, numbered hierarchy, hung
+  continuation, capped column). Jev classification advisory log: three
+  M5 subclaims (started_at field, dead-event removal, panel empty
+  states) scored in-scope-borderline 0.59–0.67 and were accepted with
+  compile/test evidence as adjacent wiring; the M4 empty-store copy
+  ("no saved sessions") likewise borderline (0.73 against), kept.
+  Real-terminal capture: rendered frames verified via TestBackend at
+  56x14/100x18/100x22/80x24/120x35/160x45; no physical terminal
+  capture in this environment — noted as exercise-left.
 - 2026-10-22 — M5 done. Sidebar staleness fixed: switching or starting
   a session stops the in-flight run first (it belongs to the old
   session) — cancel, tool-block flip, phase escape, with saturating

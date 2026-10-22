@@ -68,6 +68,24 @@ fn render_text(width: u16, height: u16) -> String {
     render_state(&mut state, width, height)
 }
 
+/// Per-row text for a given x range (sidebar/overlap checks).
+fn row_slice(width: u16, height: u16, from: u16, upto: u16) -> Vec<String> {
+    let mut state = build_state();
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| agentos_tui::render::render(frame, &mut state))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    (0..buffer.area.height)
+        .map(|y| {
+            (from..upto.min(buffer.area.width))
+                .map(|x| buffer[(x, y)].symbol().to_string())
+                .collect::<String>()
+        })
+        .collect()
+}
+
 fn render_state(state: &mut AppState, width: u16, height: u16) -> String {
     let mut terminal =
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
@@ -135,4 +153,31 @@ fn snapshot_160x45_with_sidebar() {
     // Sidebar rows clip instead of wrapping; only the prefix fits in 24 cols.
     assert!(text.contains("JWT revocation"));
     assert!(!text.contains("JWT revocation analysis"));
+}
+
+#[test]
+fn wrap_cap_m6_regression_no_midword_clip() {
+    // Jev-frame catch: the conversation column cap is a layout property,
+    // so the mandated sizes must never cut words mid-word at the cap.
+    for (w, h) in [(120, 35), (160, 45)] {
+        let text = render_text(w, h);
+        assert!(
+            text.contains("expiry handling."),
+            "{w}x{h}: continuation word clipped from the cap"
+        );
+    }
+}
+
+#[test]
+fn sidebar_strip_m6_no_overlapping_widgets() {
+    // At 160 columns the sidebar owns x < 24; bordered widgets (composer,
+    // conversation frame) must not encroach on that strip.
+    let rows = row_slice(160, 45, 0, 24);
+    for (y, row) in rows.iter().enumerate().skip(2) {
+        assert!(
+            !row.matches(['│', '┌', '└', '┐', '┘', '├', '┤'])
+                .any(|_| true),
+            "border glyph in sidebar strip at y={y}: {row:?}"
+        );
+    }
 }

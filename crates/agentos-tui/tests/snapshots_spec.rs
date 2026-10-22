@@ -64,10 +64,14 @@ fn build_state() -> AppState {
 
 fn render_text(width: u16, height: u16) -> String {
     let mut state = build_state();
+    render_state(&mut state, width, height)
+}
+
+fn render_state(state: &mut AppState, width: u16, height: u16) -> String {
     let mut terminal =
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
     terminal
-        .draw(|frame| agentos_tui::render::render(frame, &mut state))
+        .draw(|frame| agentos_tui::render::render(frame, state))
         .unwrap();
     let buffer = terminal.backend().buffer();
     (0..buffer.area.height)
@@ -78,6 +82,29 @@ fn render_text(width: u16, height: u16) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[tokio::test]
+async fn model_picker_modal_renders_query_rows_and_footer() {
+    let mut state = build_state();
+    let picker = agentos_tui::picker::Picker::new(vec![
+        agentos_tui::picker::Row::new("openai/gpt-5", "GPT 5")
+            .group("openai")
+            .detail("flagship")
+            .badges(vec!["vision".into()]),
+    ]);
+    state.modal = Some(agentos_tui::state::Modal::ModelPicker {
+        picker,
+        loading_providers: vec![],
+    });
+    let text = render_state(&mut state, 80, 24);
+    println!("=== model picker 80x24 ===\n{text}\n");
+    assert!(text.contains("Select Model"));
+    assert!(text.contains("search:"));
+    assert!(text.contains("openai"));
+    assert!(text.contains("GPT 5"));
+    assert!(text.contains("vision"));
+    assert!(text.contains("Enter select"));
 }
 
 #[test]

@@ -6,6 +6,7 @@
 use std::io::stdout;
 use std::sync::OnceLock;
 
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
@@ -22,7 +23,7 @@ impl TerminalGuard {
     fn enter() -> std::io::Result<Self> {
         enable_raw_mode()?;
         let mut out = stdout();
-        crossterm::execute!(out, EnterAlternateScreen)?;
+        crossterm::execute!(out, EnterAlternateScreen, EnableBracketedPaste)?;
         Ok(TerminalGuard { active: true })
     }
 
@@ -31,7 +32,7 @@ impl TerminalGuard {
         if self.active {
             self.active = false;
             let mut out = stdout();
-            let _ = crossterm::execute!(out, LeaveAlternateScreen);
+            let _ = crossterm::execute!(out, DisableBracketedPaste, LeaveAlternateScreen);
             let _ = disable_raw_mode();
             let _ = RESTORED.set(());
         }
@@ -50,7 +51,7 @@ pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let mut out = stdout();
-        let _ = crossterm::execute!(out, LeaveAlternateScreen);
+        let _ = crossterm::execute!(out, DisableBracketedPaste, LeaveAlternateScreen);
         let _ = disable_raw_mode();
         let _ = RESTORED.set(());
         previous(info);

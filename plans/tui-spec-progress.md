@@ -21,7 +21,7 @@ inspection at 80x24, 120x35 and 160x45 before it is marked done.
 | Milestone | Scope | State |
 |---|---|---|
 | M1 foundation + layout | exact spec tokens, breakpoints, sidebar frame, conversation width cap, header | done |
-| M2 model picker + composer | conformance: search filtering, esc/cancel semantic, prefix safety, multiline/history/paste, suggestions | pending |
+| M2 model picker + composer | conformance: search filtering, esc/cancel semantic, prefix safety, multiline/history/paste, suggestions | done |
 | M3 conversation rendering | message/tool/markdown/diff renderers vs spec hierarchy | pending |
 | M4 interactive workflows | permission dialog, command palette, session picker vs spec | pending |
 | M5 multi-agent | agent hierarchy panel / sidebar data wiring | pending |
@@ -29,6 +29,18 @@ inspection at 80x24, 120x35 and 160x45 before it is marked done.
 
 ## Log
 
+- 2026-10-22 — M2 done. Audit found the logic layer already conformant
+  (fuzzy filtering over label+id with identity-preserving cursor,
+  Esc-closes-without-acting on every picker, Enter-on-empty closes,
+  prefix-safe suggestions only for line-initial `/` with no space,
+  unknown `/cmd` errors instead of sending, history with draft restore,
+  sticky-column multiline editing). Fixed three real gaps: bare `e` was
+  stolen from the composer (now Alt+E, help updated), bracketed paste
+  was never enabled/handled (terminal guard now toggles it and paste
+  inserts verbatim — a multiline paste cannot fire submit), and Ctrl+C
+  was inert inside picker modals (now routes to the cancel-run path).
+  Added four key-routing tests and a model-picker overlay snapshot.
+  fmt + clippy --workspace + cargo test --workspace green.
 - 2026-10-22 — M1 done. Spec tokens applied verbatim
   (theme.rs `rgb()` unit tests over all 12), responsive Regions
   (sidebar 24 cols at >=140, conversation capped at 105 and centered),

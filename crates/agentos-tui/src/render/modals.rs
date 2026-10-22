@@ -317,7 +317,8 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+R", "session picker"),
     ("Ctrl+U", "scroll up"),
     ("Ctrl+D", "scroll down"),
-    ("Esc", "close modal"),
+    ("Alt+E", "toggle latest tool detail"),
+    ("Esc", "close modal · dismiss suggestions"),
 ];
 
 fn draw_scrolled(

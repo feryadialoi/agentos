@@ -192,6 +192,12 @@ async fn handle_input(state: &mut AppState, event: CEvent) -> bool {
             state.invalidate_layout();
             true
         }
+        CEvent::Paste(text) => {
+            if state.modal.is_none() {
+                apply_paste(state, &text);
+            }
+            true
+        }
         _ => false,
     }
 }
@@ -216,7 +222,7 @@ async fn handle_key(state: &mut AppState, key: KeyEvent) -> bool {
             open_command_palette(state).await;
             true
         }
-        KeyCode::Char('e') => {
+        KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::ALT) => {
             toggle_last_tool_detail(state);
             true
         }
@@ -360,6 +366,20 @@ fn scroll(state: &mut AppState, lines: isize) {
     let current = state.scroll_from_tail.unwrap_or(0) as isize;
     let next = (current + lines).max(0);
     state.scroll_from_tail = Some(next as u16);
+}
+
+/// Bracketed paste: insert the payload verbatim into the composer. The
+/// editor's line splitter turns `\n` into soft lines instead of submits,
+/// so a multiline paste can never fire the `KeyCode::Enter` path.
+fn apply_paste(state: &mut AppState, text: &str) {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    state.composer.insert(&normalized);
+    if normalized.contains('@') {
+        if let Some(bridge) = state.bridge.as_ref() {
+            bridge.refresh_file_mentions();
+        }
+    }
+    state.suggestions_dismissed = false;
 }
 
 /// Ctrl+C: cancel the active run; when idle, exit on the second press.
@@ -728,6 +748,10 @@ async fn handle_picker_modal(state: &mut AppState, mut modal: Modal, key: KeyEve
         KeyCode::Esc => {
             // Modal discarded.
             true
+        }
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            state.modal = Some(modal);
+            return handle_ctrl_c(state).await;
         }
         KeyCode::Up | KeyCode::Char('k') => {
             picker.move_up();
@@ -1205,5 +1229,82 @@ async fn handle_agent_event(state: &mut AppState, event: agentos::AgentEvent) ->
         | ContextCompacted { .. }
         | TurnStarted { .. }
         | ModelRequestStarted { .. } => false,
+    }
+}
+
+#[cfg(test)]
+mod m2_tests {
+    use super::*;
+    use crate::prefs::TuiPrefs;
+    use crate::theme::ThemeId;
+    use crate::transcript::{ToolBlock, ToolKind, ToolStatus};
+
+    fn state() -> AppState {
+        AppState::new(
+            ThemeId::AgentosDark,
+            TuiPrefs::default().with_defaults(),
+            "/tmp/ws".into(),
+            "agentos".into(),
+            Some("mock/dev".into()),
+        )
+    }
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    #[tokio::test]
+    async fn paste_inserts_multiline_without_submitting() {
+        let mut st = state();
+        apply_paste(&mut st, "line one\nline two");
+        assert_eq!(st.composer.text(), "line one\nline two");
+        assert!(st.blocks.is_empty(), "paste must never submit");
+    }
+
+    #[tokio::test]
+    async fn paste_then_enter_submits_once() {
+        let mut st = state();
+        apply_paste(&mut st, "before\nafter\n");
+        assert!(handle_key(&mut st, key(KeyCode::Enter, KeyModifiers::empty())).await);
+        assert!(st.composer.is_empty(), "one Enter submits the whole paste");
+    }
+
+    #[tokio::test]
+    async fn letters_like_e_reach_the_composer() {
+        let mut st = state();
+        for ch in "the editor".chars() {
+            handle_key(&mut st, key(KeyCode::Char(ch), KeyModifiers::empty())).await;
+        }
+        assert_eq!(st.composer.text(), "the editor");
+    }
+
+    #[tokio::test]
+    async fn alt_e_toggles_tool_detail_without_inserting() {
+        let mut st = state();
+        st.push_block(BlockKind::Tool(ToolBlock {
+            call_id: "c1".into(),
+            tool: "shell".into(),
+            kind: ToolKind::Shell,
+            summary: "ls".into(),
+            input_json: "{}".into(),
+            output_preview: None,
+            detail_pages: vec![],
+            status: ToolStatus::Succeeded,
+            duration_ms: None,
+            output_bytes: None,
+            error: None,
+            side_effect: None,
+            expanded: false,
+        }));
+        assert!(handle_key(&mut st, key(KeyCode::Char('e'), KeyModifiers::ALT)).await);
+        let expanded = st
+            .blocks
+            .iter()
+            .any(|b| matches!(b, BlockKind::Tool(t) if t.expanded));
+        assert!(expanded);
+        assert!(
+            st.composer.is_empty(),
+            "Alt+E must not type into the composer"
+        );
     }
 }

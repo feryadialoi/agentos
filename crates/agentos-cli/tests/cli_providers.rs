@@ -6,11 +6,15 @@ use std::path::PathBuf;
 use std::process::Output;
 
 /// Runs `agentos <args...>` with cwd = `dir`.
+///
+/// HOME is sandboxed to `dir` so a developer machine's user-global
+/// `~/.config/agentos/agentos.jsonc` can never influence the tests.
 fn run(dir: &Path, args: &[&str]) -> Output {
     let binary = env!("CARGO_BIN_EXE_agentos");
     std::process::Command::new(binary)
         .args(args)
         .current_dir(dir)
+        .env("HOME", dir)
         .output()
         .expect("spawn agentos")
 }

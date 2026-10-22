@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::{Stream, StreamExt};
+use futures::Stream;
 use serde_json::{Value, json};
 
 use crate::sse;
@@ -49,9 +49,16 @@ pub struct AnthropicConfig {
     /// API root, overridable for proxies and local gateways.
     pub base_url: String,
     pub connect_timeout: Duration,
+    /// Maximum wait between stream chunks; a provider that stops sending
+    /// bytes ends the run with a `Network` error instead of hanging.
+    /// Zero disables the deadline (equivalent to the previous behavior).
+    pub stream_idle_timeout: Duration,
     /// Operator-declared capability overrides; `None` uses the verified
     /// protocol defaults for this first-party implementation.
     pub capabilities: Option<Capabilities>,
+    /// Extra HTTP headers attached to every request (e.g. gateway
+    /// routing/session headers).
+    pub extra_headers: Vec<(String, String)>,
 }
 
 impl Default for AnthropicConfig {
@@ -61,7 +68,9 @@ impl Default for AnthropicConfig {
             api_key: Secret::new(String::new()),
             base_url: DEFAULT_BASE_URL.to_owned(),
             connect_timeout: Duration::from_secs(10),
+            stream_idle_timeout: Duration::from_secs(120),
             capabilities: None,
+            extra_headers: Vec::new(),
         }
     }
 }
@@ -179,15 +188,15 @@ impl Provider for AnthropicProvider {
         let body = build_request_body(&request);
         let url = format!("{}/v1/messages", self.config.base_url.trim_end_matches('/'));
 
-        let response = self
+        let mut call = self
             .client
             .post(&url)
             .header("x-api-key", self.config.api_key.expose())
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .json(&body)
-            .send()
-            .await
-            .map_err(map_request_error)?;
+            .header("anthropic-version", ANTHROPIC_VERSION);
+        for (name, value) in &self.config.extra_headers {
+            call = call.header(name, value);
+        }
+        let response = call.json(&body).send().await.map_err(map_request_error)?;
 
         let status = response.status();
         if !status.is_success() {
@@ -199,7 +208,7 @@ impl Provider for AnthropicProvider {
         let byte_stream: Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>> =
             Box::pin(response.bytes_stream());
         let state = StreamState {
-            bytes: byte_stream,
+            bytes: crate::idle::ByteStream::new(byte_stream, self.config.stream_idle_timeout),
             decoder: sse::SseDecoder::new(),
             pending: VecDeque::new(),
             acc: ResponseAccumulator::default(),
@@ -225,10 +234,7 @@ impl Provider for AnthropicProvider {
                     }
                     Some(Err(e)) => {
                         st.done = true;
-                        return Some((
-                            Err(ProviderError::Network(format!("stream read failed: {e}"))),
-                            st,
-                        ));
+                        return Some((Err(ProviderError::Network(stream_fail_text(e))), st));
                     }
                     None => {
                         // Flush any trailing partial block, then surface a
@@ -274,7 +280,7 @@ enum BlockBuilder {
 }
 
 struct StreamState {
-    bytes: Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
+    bytes: crate::idle::ByteStream,
     decoder: sse::SseDecoder,
     pending: VecDeque<sse::SseEvent>,
     acc: ResponseAccumulator,
@@ -296,6 +302,17 @@ impl StreamState {
             }
         }
         None
+    }
+}
+
+/// Human-readable cause for a failed stream read: transport error or an
+/// idle window the provider never refreshed.
+fn stream_fail_text(e: crate::idle::ByteFail) -> String {
+    match e {
+        crate::idle::ByteFail::Read(e) => format!("stream read failed: {e}"),
+        crate::idle::ByteFail::Idle(window) => {
+            format!("stream idle for {window:?}; the provider stopped sending data")
+        }
     }
 }
 

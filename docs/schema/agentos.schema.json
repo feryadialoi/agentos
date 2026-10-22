@@ -113,6 +113,17 @@
         }
       ]
     },
+    "tui": {
+      "description": "Terminal UI preferences (see `agentos-tui`).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TuiSection"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "workspace": {
       "anyOf": [
         {
@@ -552,6 +563,48 @@
         "global": {
           "type": [
             "boolean",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "TuiSection": {
+      "description": "Optional `[tui]` section controlling the interactive terminal UI.\n\n```jsonc\n{\n  \"tui\": {\n    \"theme\": \"agentos-dark\",   // agentos-dark | agentos-light | high-contrast\n    \"animations\": true,\n    \"showStatusBar\": true,\n    \"showToolDetails\": true,\n    \"showAgentPanel\": false\n  }\n}\n```",
+      "type": "object",
+      "properties": {
+        "animations": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "showAgentPanel": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "showStatusBar": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "showToolDetails": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "theme": {
+          "type": [
+            "string",
             "null"
           ],
           "default": null

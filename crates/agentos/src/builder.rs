@@ -45,9 +45,9 @@ pub enum BuildError {
     )]
     UnknownProvider(String),
     #[error(
-        "no model was configured and the selection is ambiguous ({0}); set an explicit \
-         model like `<provider>/<model-id>` via `.model(..)`, the `--model` CLI flag, \
-         the `model` key in agentos.jsonc or the AGENTOS_MODEL environment variable"
+        "{0}; set an explicit model like `<provider>/<model-id>` via `.model(..)`, \
+         the `--model` CLI flag, the `model` key in agentos.jsonc or the \
+         AGENTOS_MODEL environment variable"
     )]
     AmbiguousModel(String),
     #[error(
@@ -371,11 +371,15 @@ impl AgentBuilder {
         let spec = match &self.model {
             Some(model) => model.clone(),
             None => {
-                return Err(BuildError::AmbiguousModel(if self.registry.is_empty() {
-                    "no providers registered".to_owned()
+                let reason = if self.registry.is_empty() {
+                    "no model is configured and no provider is registered".to_owned()
                 } else {
-                    self.registry.names().join(", ")
-                }));
+                    format!(
+                        "no model is configured (registered providers: {})",
+                        self.registry.names().join(", ")
+                    )
+                };
+                return Err(BuildError::AmbiguousModel(reason));
             }
         };
         let (provider_inner, model) = self.resolve_provider(&spec)?;

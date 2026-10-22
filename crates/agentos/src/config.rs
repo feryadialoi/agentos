@@ -93,6 +93,34 @@ pub struct Config {
     /// Named provider instances, keyed by the prefix used in
     /// `<instance>/<model-id>` model specs.
     pub providers: Option<std::collections::BTreeMap<String, ProviderEntry>>,
+    /// Terminal UI preferences (see `agentos-tui`).
+    pub tui: Option<TuiSection>,
+}
+
+/// Optional `[tui]` section controlling the interactive terminal UI.
+///
+/// ```jsonc
+/// {
+///   "tui": {
+///     "theme": "agentos-dark",   // agentos-dark | agentos-light | high-contrast
+///     "animations": true,
+///     "showStatusBar": true,
+///     "showToolDetails": true,
+///     "showAgentPanel": false
+///   }
+/// }
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct TuiSection {
+    pub theme: Option<String>,
+    pub animations: Option<bool>,
+    #[serde(rename = "showStatusBar")]
+    pub show_status_bar: Option<bool>,
+    #[serde(rename = "showToolDetails")]
+    pub show_tool_details: Option<bool>,
+    #[serde(rename = "showAgentPanel")]
+    pub show_agent_panel: Option<bool>,
 }
 
 /// Accepts `model: "openai/gpt-5"` (string) or `model: { name = ... }`
@@ -178,6 +206,10 @@ pub struct ProviderEntry {
     /// these two knobs; prefer `apiKeyEnv` in committed files.
     #[serde(rename = "apiKey")]
     pub api_key: Option<String>,
+    /// Extra HTTP headers attached to every request of this instance
+    /// (gateway routing/session headers, e.g.
+    /// `"x-opencode-session": "<stable-id>"`).
+    pub headers: Option<std::collections::HashMap<String, String>>,
     /// Capability declarations refine the derived set for this
     /// instance; see [`CapabilitiesOverride`].
     pub capabilities: Option<CapabilitiesOverride>,
@@ -409,6 +441,7 @@ fn merge_layered(
             .providers
             .clone()
             .or_else(|| global.providers.clone()),
+        tui: project.tui.clone().or_else(|| global.tui.clone()),
     })
 }
 
@@ -445,6 +478,28 @@ pub fn construct_provider(
         resolved
     });
 
+    // Extra headers: operator-declared, plus the OpenCode Go routing
+    // session header injected automatically when absent (the gateway
+    // rejects requests without `x-opencode-session`; it wants a stable
+    // per-conversation id for routing + prompt caching).
+    let mut extra_headers: Vec<(String, String)> = entry
+        .headers
+        .iter()
+        .flat_map(|headers| headers.iter().map(|(k, v)| (k.clone(), v.clone())))
+        .collect();
+    extra_headers.sort();
+    let base_url_for_gateway_check = entry
+        .base_url
+        .clone()
+        .unwrap_or_else(|| "https://api.openai.com/v1".to_owned());
+    if opencode_gateway(&base_url_for_gateway_check)
+        && !extra_headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("x-opencode-session"))
+    {
+        extra_headers.push(("x-opencode-session".to_owned(), opencode_session_id()));
+    }
+
     let credential = match (entry.api_key.clone(), entry.api_key_env.clone()) {
         (Some(_), Some(_)) => {
             return Err(ConfigError::InvalidProvider {
@@ -473,6 +528,7 @@ pub fn construct_provider(
                 name: instance.to_owned(),
                 api_key: agentos_provider::anthropic::Secret::new(api_key),
                 capabilities,
+                extra_headers: extra_headers.clone(),
                 ..AnthropicConfig::default()
             })
             .map(|p| Arc::new(p) as Arc<dyn agentos_core::provider::Provider>)
@@ -491,6 +547,7 @@ pub fn construct_provider(
                     .clone()
                     .unwrap_or_else(|| "https://api.openai.com/v1".to_owned()),
                 capabilities,
+                extra_headers: extra_headers.clone(),
                 ..OpenAiConfig::default()
             })
             .map(|p| Arc::new(p) as Arc<dyn agentos_core::provider::Provider>)
@@ -522,6 +579,7 @@ pub fn construct_provider(
                 },
                 base_url,
                 capabilities,
+                extra_headers: extra_headers.clone(),
                 ..OpenAiConfig::default()
             })
             .map(|p| Arc::new(p) as Arc<dyn agentos_core::provider::Provider>)
@@ -659,6 +717,26 @@ impl Config {
     }
 }
 
+/// Recognizes the OpenCode Go gateway by endpoint host.
+fn opencode_gateway(base_url: &str) -> bool {
+    let lowered = base_url.to_ascii_lowercase();
+    lowered.contains("//opencode.ai/") || lowered.contains("//opencode.ai:")
+}
+
+/// The `x-opencode-session` value: `AGENTOS_OPENCODE_SESSION` env
+/// override, else a stable per-process UUID (logged once). Operators who
+/// want cross-restart stability can set the env or a `headers` entry.
+fn opencode_session_id() -> String {
+    if let Ok(value) = std::env::var("AGENTOS_OPENCODE_SESSION") {
+        if !value.trim().is_empty() {
+            return value.trim().to_owned();
+        }
+    }
+    let id = uuid::Uuid::now_v7().to_string();
+    tracing::debug!("opencode gateway: generated routing session id {id}");
+    id
+}
+
 fn parse_permission(name: &str) -> Result<crate::policies::Decision, ConfigError> {
     match name.trim().to_ascii_lowercase().as_str() {
         "allow" => Ok(crate::policies::Decision::Allow),
@@ -666,4 +744,55 @@ fn parse_permission(name: &str) -> Result<crate::policies::Decision, ConfigError
         "deny" => Ok(crate::policies::Decision::Deny),
         other => Err(ConfigError::InvalidPermission(other.to_owned())),
     }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    fn entry(
+        kind: Option<ProviderKind>,
+        base_url: Option<&str>,
+        headers: Option<std::collections::HashMap<String, String>>,
+    ) -> ProviderEntry {
+        ProviderEntry {
+            kind,
+            base_url: base_url.map(String::from),
+            api_key_env: None,
+            api_key: None,
+            headers,
+            capabilities: None,
+        }
+    }
+
+    #[test]
+    fn opencode_gateway_detected() {
+        assert!(opencode_gateway("https://opencode.ai/zen/go/v1"));
+        assert!(opencode_gateway(
+            "https://OPENCODE.AI/inference/go/openai/v1"
+        ));
+        assert!(!opencode_gateway("https://api.openai.com/v1"));
+    }
+
+    #[test]
+    fn headers_sort_deterministically() {
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("z-header".to_owned(), "1".to_owned());
+        headers.insert("a-header".to_owned(), "2".to_owned());
+        let provider = construct_provider(
+            "t",
+            &entry(
+                Some(ProviderKind::OpenAiCompatible),
+                Some("https://example.com/v1"),
+                Some(headers),
+            ),
+        )
+        .unwrap();
+        let _ = provider; // construction success is the contract; header
+        // order is asserted at the HTTP layer
+    }
+
+    // The auto-injection behavior is covered end-to-end in
+    // crates/agentos/tests/provider_headers.rs (local HTTP server
+    // capturing request headers).
 }

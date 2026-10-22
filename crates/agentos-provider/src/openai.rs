@@ -7,9 +7,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::{Stream, StreamExt};
+use futures::Stream;
 use serde_json::{Value, json};
 
+use crate::idle;
 use crate::sse;
 
 use agentos_core::ids::ToolCallId;
@@ -37,10 +38,18 @@ pub struct OpenAiConfig {
     /// API root; must expose `POST {base}/chat/completions`.
     pub base_url: String,
     pub connect_timeout: Duration,
+    /// Maximum wait between stream chunks; a provider that stops sending
+    /// bytes ends the run with a `Network` error instead of hanging.
+    /// Zero disables the deadline (equivalent to the previous behavior).
+    pub stream_idle_timeout: Duration,
     /// Operator-declared capability overrides; `None` derives a set from
     /// `base_url` (verified for the first-party endpoint, conservative
     /// assumptions elsewhere).
     pub capabilities: Option<Capabilities>,
+    /// Extra HTTP headers attached to every request (chat completions
+    /// and model discovery). Gateways such as OpenCode Go require a
+    /// routing/session header (`x-opencode-session`).
+    pub extra_headers: Vec<(String, String)>,
 }
 
 impl Default for OpenAiConfig {
@@ -50,7 +59,9 @@ impl Default for OpenAiConfig {
             api_key: String::new(),
             base_url: DEFAULT_BASE_URL.to_owned(),
             connect_timeout: Duration::from_secs(10),
+            stream_idle_timeout: Duration::from_secs(120),
             capabilities: None,
+            extra_headers: Vec::new(),
         }
     }
 }
@@ -130,6 +141,9 @@ impl Provider for OpenAiProvider {
         if !self.config.api_key.is_empty() {
             call = call.bearer_auth(&self.config.api_key);
         }
+        for (name, value) in &self.config.extra_headers {
+            call = call.header(name, value);
+        }
         let response = call.send().await.map_err(map_request_error)?;
         let status = response.status().as_u16();
         if status >= 400 {
@@ -163,6 +177,9 @@ impl Provider for OpenAiProvider {
         if !self.config.api_key.is_empty() {
             call = call.bearer_auth(&self.config.api_key);
         }
+        for (name, value) in &self.config.extra_headers {
+            call = call.header(name, value);
+        }
         let response = call.send().await.map_err(map_request_error)?;
 
         let status = response.status();
@@ -175,7 +192,7 @@ impl Provider for OpenAiProvider {
         let byte_stream: Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>> =
             Box::pin(response.bytes_stream());
         let state = StreamState {
-            bytes: byte_stream,
+            bytes: idle::ByteStream::new(byte_stream, self.config.stream_idle_timeout),
             decoder: sse::SseDecoder::new(),
             pending: VecDeque::new(),
             acc: ResponseAccumulator::default(),
@@ -184,6 +201,17 @@ impl Provider for OpenAiProvider {
         };
         let stream = futures::stream::unfold(state, unfold_loop);
         Ok(Box::pin(stream))
+    }
+}
+
+/// Human-readable cause for a failed stream read: transport error or an
+/// idle window the provider never refreshed.
+fn stream_fail_text(e: idle::ByteFail) -> String {
+    match e {
+        idle::ByteFail::Read(e) => format!("stream read failed: {e}"),
+        idle::ByteFail::Idle(window) => {
+            format!("stream idle for {window:?}; the provider stopped sending data")
+        }
     }
 }
 
@@ -208,10 +236,7 @@ async fn unfold_loop(
             }
             Some(Err(e)) => {
                 st.done = true;
-                return Some((
-                    Err(ProviderError::Network(format!("stream read failed: {e}"))),
-                    st,
-                ));
+                return Some((Err(ProviderError::Network(stream_fail_text(e))), st));
             }
             None => {
                 // `[DONE]` controls termination; reaching the end without it
@@ -266,7 +291,7 @@ enum BlockBuilder {
 }
 
 struct StreamState {
-    bytes: Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
+    bytes: idle::ByteStream,
     decoder: sse::SseDecoder,
     pending: VecDeque<sse::SseEvent>,
     acc: ResponseAccumulator,

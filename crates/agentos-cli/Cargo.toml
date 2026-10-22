@@ -19,6 +19,7 @@ agentos-multi.workspace = true
 agentos-provider.workspace = true
 agentos-server.workspace = true
 agentos-skills.workspace = true
+agentos-tui.workspace = true
 agentos-tools.workspace = true
 anyhow.workspace = true
 axum.workspace = true

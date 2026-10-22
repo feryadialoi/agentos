@@ -7,6 +7,8 @@
 //!   at stream establishment.
 //! - [`MockProvider`]: deterministic provider for tests and offline runs.
 
+pub mod idle;
+
 pub mod anthropic;
 pub mod mock;
 pub mod openai;

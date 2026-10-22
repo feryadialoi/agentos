@@ -11,7 +11,10 @@ use agentos_core::tool::Tool;
 
 use agentos_provider::anthropic::Secret;
 use agentos_provider::retry::RetryPolicy;
-use agentos_provider::{AnthropicConfig, AnthropicProvider, MockProvider, RetryingProvider};
+use agentos_provider::{
+    AnthropicConfig, AnthropicProvider, MockProvider, OpenAiConfig, OpenAiProvider,
+    RetryingProvider,
+};
 use agentos_runtime::ExecutionConfig;
 use agentos_session::SessionStore;
 use agentos_tools::{
@@ -29,11 +32,29 @@ use crate::policies::{ApprovalChoice, MapPolicy, SideEffectPolicy};
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
     #[error(
-        "no ANTHROPIC_API_KEY is configured; set the variable or register a provider with `with_provider`"
+        "missing credential: no key is available for any configured provider; set the \
+         credential environment variable declared for the selected provider in \
+         agentos.jsonc (e.g. OPENAI_API_KEY or ANTHROPIC_API_KEY) or register a \
+         provider instance with `with_provider`"
     )]
     MissingApiKey,
-    #[error("provider {0:?} is not available; register it with `with_provider`")]
+    #[error(
+        "provider {0:?} is not available; register it with `with_provider`, \
+         declare it in agentos.jsonc under `providers`, or use one of the known \
+         provider prefixes"
+    )]
     UnknownProvider(String),
+    #[error(
+        "no model was configured and the selection is ambiguous ({0}); set an explicit \
+         model like `<provider>/<model-id>` via `.model(..)`, the `--model` CLI flag, \
+         the `model` key in agentos.jsonc or the AGENTOS_MODEL environment variable"
+    )]
+    AmbiguousModel(String),
+    #[error(
+        "missing credential for provider instance {instance:?}: set the `{env}` \
+         environment variable or declare another credential source"
+    )]
+    MissingCredential { instance: String, env: String },
     #[error("workspace {0:?}: {1}")]
     Workspace(PathBuf, std::io::Error),
     #[error("tool or provider setup failed: {0}")]
@@ -44,6 +65,8 @@ pub enum BuildError {
     InvalidModelSpec(String),
     #[error("config error: {0}")]
     Config(crate::config::ConfigError),
+    #[error("provider registration: {0}")]
+    Registry(crate::providers::RegistryError),
 }
 
 impl From<agentos_core::tool::ToolError> for BuildError {
@@ -59,7 +82,9 @@ fn register_tool(registry: &mut ToolRegistry, tool: Arc<dyn Tool>) -> Result<(),
         .map_err(|e| BuildError::ToolList(e.to_string()))
 }
 
-/// The default model used when none is configured.
+/// The historical default model. Retained for compatibility, but it is
+/// no longer applied implicitly: resolution is provider-neutral and
+/// requires an explicit model or an unambiguous provider configuration.
 pub const DEFAULT_MODEL: &str = "claude-sonnet-4-5";
 
 /// Compaction strategies selectable by name (config / builder).
@@ -106,7 +131,8 @@ impl Provider for ProviderBox {
 pub struct AgentBuilder {
     name: String,
     model: Option<String>,
-    providers: Vec<Arc<dyn Provider>>,
+    registry: crate::providers::ProviderRegistry,
+    registration_errors: Vec<crate::providers::RegistryError>,
     workspace: Option<PathBuf>,
     tools: Vec<Arc<dyn Tool>>,
     default_tools: bool,
@@ -131,7 +157,8 @@ impl Default for AgentBuilder {
         Self {
             name: "agentos-agent".into(),
             model: None,
-            providers: Vec::new(),
+            registry: crate::providers::ProviderRegistry::new(),
+            registration_errors: Vec::new(),
             workspace: None,
             tools: Vec::new(),
             default_tools: false,
@@ -174,11 +201,29 @@ impl AgentBuilder {
         self
     }
 
-    /// Registers a custom provider, addressable by its [`Provider::name`]
-    /// in the model prefix, e.g. `with_provider(my_provider)` plus
-    /// `model("my_provider/my-model")`.
+    /// Registers a custom provider instance, addressable by its
+    /// [`Provider::name`] in the model prefix, e.g. `with_provider(my_provider)`
+    /// plus `model("my_provider/my-model")`. Duplicate instance names are
+    /// reported at `build()` time.
     pub fn with_provider(mut self, provider: Arc<dyn Provider>) -> Self {
-        self.providers.push(provider);
+        if let Err(err) = self.registry.register(provider) {
+            self.registration_errors.push(err);
+        }
+        self
+    }
+
+    /// Registers a custom provider instance under an explicit runtime
+    /// name, independent of `provider.name()`:
+    /// `with_named_provider("ollama", openai_provider)` plus
+    /// `model("ollama/qwen3-coder")`.
+    pub fn with_named_provider(
+        mut self,
+        name: impl Into<String>,
+        provider: Arc<dyn Provider>,
+    ) -> Self {
+        if let Err(err) = self.registry.register_named(name, provider) {
+            self.registration_errors.push(err);
+        }
         self
     }
 
@@ -304,19 +349,36 @@ impl AgentBuilder {
 
     /// Builds the agent. The workspace is canonicalized, the provider is
     /// resolved, and the default permission policy is installed here.
+    ///
+    /// Model resolution is provider-neutral (in precedence order):
+    /// 1. an explicit `.model(..)` spec routed through registered provider
+    ///    instances,
+    /// 2. a known protocol-family prefix (`openai/`, `anthropic/`) backed
+    ///    explicitly by that family's credential, when no instance of that
+    ///    name is registered,
+    /// 3. a bare model id routed to the single registered provider, or to
+    ///    the single family whose credential (and only that one) is present
+    ///    — never silently chosen among several.
     pub fn build(self) -> Result<Agent, BuildError> {
         let root_raw = self.workspace.clone().unwrap_or_else(|| PathBuf::from("."));
         let workspace =
             std::fs::canonicalize(&root_raw).map_err(|e| BuildError::Workspace(root_raw, e))?;
 
-        let model_spec = self
-            .model
-            .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_owned());
-        let (provider_inner, model) = self.resolve_provider(&model_spec).map_err(|e| match e {
-            BuildError::Setup(msg) => BuildError::Setup(msg),
-            other => other,
-        })?;
+        if let Some(error) = self.registration_errors.first() {
+            return Err(BuildError::Registry(error.clone()));
+        }
+
+        let spec = match &self.model {
+            Some(model) => model.clone(),
+            None => {
+                return Err(BuildError::AmbiguousModel(if self.registry.is_empty() {
+                    "no providers registered".to_owned()
+                } else {
+                    self.registry.names().join(", ")
+                }));
+            }
+        };
+        let (provider_inner, model) = self.resolve_provider(&spec)?;
         let provider: Arc<dyn Provider> = Arc::new(RetryingProvider::new(
             provider_inner,
             self.retry_policy.unwrap_or_default(),
@@ -406,54 +468,101 @@ impl AgentBuilder {
         })
     }
 
+    /// Builds the family provider for an explicitly requested
+    /// `anthropic/...` prefix when no `anthropic` instance is registered.
+    /// This is not an implicit default: the prefix names the family.
+    fn build_anthropic(&self) -> Result<AnthropicProvider, BuildError> {
+        let key = self
+            .api_key
+            .clone()
+            .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
+            .ok_or(BuildError::MissingCredential {
+                instance: "anthropic".to_owned(),
+                env: "ANTHROPIC_API_KEY".to_owned(),
+            })?;
+        AnthropicProvider::new(AnthropicConfig {
+            api_key: Secret::new(key),
+            ..AnthropicConfig::default()
+        })
+        .map_err(|e| BuildError::Setup(e.to_string()))
+    }
+
+    /// Builds the family provider for an explicitly requested
+    /// `openai/...` prefix when no `openai` instance is registered.
+    fn build_openai(&self) -> Result<OpenAiProvider, BuildError> {
+        let key = std::env::var("OPENAI_API_KEY")
+            .ok()
+            .filter(|key| !key.is_empty())
+            .ok_or(BuildError::MissingCredential {
+                instance: "openai".to_owned(),
+                env: "OPENAI_API_KEY".to_owned(),
+            })?;
+        OpenAiProvider::new(OpenAiConfig {
+            api_key: key,
+            ..OpenAiConfig::default()
+        })
+        .map_err(|e| BuildError::Setup(e.to_string()))
+    }
+
     fn resolve_provider(&self, spec: &str) -> Result<(Box<dyn Provider>, String), BuildError> {
         if spec.is_empty() {
             return Err(BuildError::InvalidModelSpec(spec.to_owned()));
         }
 
         if let Some((prefix, model)) = spec.split_once('/') {
-            for provider in &self.providers {
-                if provider.name() == prefix {
-                    return Ok((Box::new(ProviderBox(provider.clone())), model.to_owned()));
-                }
+            if let Some(provider) = self.registry.get(prefix) {
+                return Ok((Box::new(ProviderBox(provider.clone())), model.to_owned()));
             }
             if prefix == "anthropic" {
-                let key = self
-                    .api_key
-                    .clone()
-                    .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
-                    .ok_or(BuildError::MissingApiKey)?;
-                let provider = AnthropicProvider::new(AnthropicConfig {
-                    api_key: Secret::new(key),
-                    ..AnthropicConfig::default()
-                })
-                .map_err(|e| BuildError::Setup(e.to_string()))?;
-                return Ok((Box::new(provider), model.to_owned()));
+                return Ok((Box::new(self.build_anthropic()?), model.to_owned()));
             }
-            return Err(BuildError::UnknownProvider(prefix.to_owned()));
+            if prefix == "openai" {
+                return Ok((Box::new(self.build_openai()?), model.to_owned()));
+            }
+            return Err(BuildError::UnknownProvider(format!(
+                "{prefix} (registered instances: {})",
+                if self.registry.is_empty() {
+                    "none".to_owned()
+                } else {
+                    self.registry.names().join(", ")
+                }
+            )));
         }
 
-        // Bare model: default to Anthropic when a key is available, else the
-        // single registered custom provider.
-        let key = self
+        // Bare model id: route to the single registered provider when one
+        // exists, otherwise to the single family whose credential (and
+        // only that one) is present. Two candidate families is ambiguous
+        // and never silently resolved.
+        if self.registry.len() == 1 {
+            let (_, provider) = self.registry.entries().next().expect("len == 1");
+            return Ok((Box::new(ProviderBox(provider.clone())), spec.to_owned()));
+        }
+        let openai_ready = std::env::var("OPENAI_API_KEY").is_ok_and(|k| !k.is_empty());
+        let anthropic_ready = self
             .api_key
             .clone()
-            .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok());
-        if let Some(key) = key {
-            let provider = AnthropicProvider::new(AnthropicConfig {
-                api_key: Secret::new(key),
-                ..AnthropicConfig::default()
+            .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
+            .is_some_and(|k| !k.is_empty());
+        let candidate = match (openai_ready, anthropic_ready) {
+            (true, false) => Some((
+                Box::new(self.build_openai()?) as Box<dyn Provider>,
+                "openai",
+            )),
+            (false, true) => Some((
+                Box::new(self.build_anthropic()?) as Box<dyn Provider>,
+                "anthropic",
+            )),
+            (true, true) => None,
+            _ => return Err(BuildError::MissingApiKey),
+        };
+        candidate
+            .map(|(provider, _)| (provider, spec.to_owned()))
+            .ok_or_else(|| {
+                BuildError::AmbiguousModel(
+                    "credentials for both provider families `openai` and `anthropic` are present"
+                        .to_owned(),
+                )
             })
-            .map_err(|e| BuildError::Setup(e.to_string()))?;
-            return Ok((Box::new(provider), spec.to_owned()));
-        }
-        if self.providers.len() == 1 {
-            return Ok((
-                Box::new(ProviderBox(self.providers[0].clone())),
-                spec.to_owned(),
-            ));
-        }
-        Err(BuildError::MissingApiKey)
     }
 }
 

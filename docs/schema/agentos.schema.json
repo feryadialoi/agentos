@@ -1,0 +1,576 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Config",
+  "description": "Validated configuration sections (all fields optional; `None` falls\nthrough the precedence chain).\n\n```toml\n[agent]\nname = \"default\"\nmax_turns = 50\n\n[model]\nname = \"anthropic/claude-sonnet-4-5\"\n\n[workspace]\nroot = \".\"\n\n[permissions]\ndefault = \"ask\"              # allow | ask | deny\nremember_approvals = true\n\n[permissions.tools]\nshell = \"allow\"              # per-tool override\n\n[sessions]\nenabled = true\ndb = \".agentos/sessions.sqlite3\"\n\n[server]\nhost = \"127.0.0.1\"\nport = 8089\napi_key = \"secret\"           # prefer the AGENTOS_API_KEY env over files\n\n[context]\ncompaction = \"sliding\"       # none | sliding | summarize\nsoft_tokens = 100000         # compaction trigger threshold\n\n[skills]\nenabled = true\nglobal = true                # also read ~/.agents/skills\n\n[mcp.servers.stdio-echo]\ncommand = \"/path/to/server\"\nargs = [\"--flag\"]\nenv = { \"KEY\" = \"value\" }\n```",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "description": "Schema URL for editor tooling; kept for round-tripping, never\ninterpreted.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "agent": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AgentSection"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "agents": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AgentsSection"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "context": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ContextSection"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "mcp": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/McpSection"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "model": {
+      "description": "A bare model spec (`...\"openai/gpt-5\"`) or a `[model]` section\n(`name = \"...\"`).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ModelSection"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "permissions": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PermissionsSection"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "providers": {
+      "description": "Named provider instances, keyed by the prefix used in\n`<instance>/<model-id>` model specs.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "$ref": "#/$defs/ProviderEntry"
+      }
+    },
+    "server": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ServerSection"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "sessions": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SessionsSection"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "skills": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SkillsSection"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "workspace": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WorkspaceSection"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "AgentEntry": {
+      "type": "object",
+      "properties": {
+        "isolation": {
+          "description": "`shared` (default) or `git_worktree`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "max_turns": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "system": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "tools": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentSection": {
+      "type": "object",
+      "properties": {
+        "max_turns": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentsSection": {
+      "description": "The `[agents]` section: subagent identities available for delegation.\n\n```toml\n[agents]\nmax_concurrent = 4\nmax_depth = 2\n\n[agents.list.explorer]\nmodel = \"claude-haiku-4-5\"\nsystem = \"You explore code and report facts tersely.\"\nmax_turns = 16\nisolation = \"shared\"        # or \"git_worktree\"\n```",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Defaults to true when `agents.list` is non-empty.",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "list": {
+          "description": "Identity name → entry.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "$ref": "#/$defs/AgentEntry"
+          }
+        },
+        "max_concurrent": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "default": null,
+          "minimum": 0
+        },
+        "max_depth": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "default": null,
+          "maximum": 255,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "CapabilitiesOverride": {
+      "description": "Operator-declared capability refinements for a provider instance.\nExplicit declarations override the set derived from the protocol\nfamily; `true` declares the operator trusts the endpoint to support\nthe feature, `false` marks it as unreachable (fail fast).",
+      "type": "object",
+      "properties": {
+        "contextWindow": {
+          "description": "Maximum context tokens for the models behind this instance.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "modelDiscovery": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "parallelToolCalls": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "reasoning": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "streaming": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "structuredOutput": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "toolCalling": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "usageReporting": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "vision": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "ContextSection": {
+      "type": "object",
+      "properties": {
+        "compaction": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "soft_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "McpSection": {
+      "type": "object",
+      "properties": {
+        "servers": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "$ref": "#/$defs/McpServerEntry"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "McpServerEntry": {
+      "type": "object",
+      "properties": {
+        "args": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "command": {
+          "type": "string"
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        }
+      },
+      "required": [
+        "command"
+      ]
+    },
+    "ModelSection": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "PermissionsSection": {
+      "type": "object",
+      "properties": {
+        "default": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "remember_approvals": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "tools": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProviderEntry": {
+      "description": "One configured provider instance in `agentos.jsonc`.\n\n```jsonc\n{\n  \"openrouter\": {\n    \"type\": \"openai-compatible\",\n    \"baseURL\": \"https://openrouter.ai/api/v1\",\n    \"apiKeyEnv\": \"OPENROUTER_API_KEY\"\n  }\n}\n```",
+      "type": "object",
+      "properties": {
+        "apiKey": {
+          "description": "Inline credential — accepted for ephemeral environments, but\nplaintext credential persistence is discouraged (`apiKeyEnv` is\nthe default-respecting choice). Note many gateways settle for\nthese two knobs; prefer `apiKeyEnv` in committed files.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "apiKeyEnv": {
+          "description": "Environment variable holding the credential. Defaults to\n`OPENAI_API_KEY` / `ANTHROPIC_API_KEY` for the first-party types\nand to \"no credential\" for gateways (local servers need none).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "baseURL": {
+          "description": "Endpoint root for `openai`/`openai-compatible` instances\n(must include the version path, e.g. `…/v1`). Required for\n`openai-compatible`; defaults to the first-party endpoint for\n`openai` and `anthropic`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "capabilities": {
+          "description": "Capability declarations refine the derived set for this\ninstance; see [`CapabilitiesOverride`].",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CapabilitiesOverride"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "type": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProviderKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProviderKind": {
+      "description": "Protocol family of a configured provider instance.",
+      "oneOf": [
+        {
+          "description": "First-party OpenAI (`https://api.openai.com/v1`).",
+          "type": "string",
+          "const": "openai"
+        },
+        {
+          "description": "First-party Anthropic Messages API.",
+          "type": "string",
+          "const": "anthropic"
+        },
+        {
+          "description": "Any chat-completions endpoint: OpenRouter, Ollama, vLLM,\nLM Studio, LiteLLM, custom gateways. Requires `baseURL`.",
+          "type": "string",
+          "const": "openai-compatible"
+        }
+      ]
+    },
+    "ServerSection": {
+      "type": "object",
+      "properties": {
+        "api_key": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "host": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "port": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "default": null,
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "SessionsSection": {
+      "type": "object",
+      "properties": {
+        "db": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "SkillsSection": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "global": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "WorkspaceSection": {
+      "type": "object",
+      "properties": {
+        "root": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

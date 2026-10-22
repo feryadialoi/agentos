@@ -32,6 +32,7 @@
 pub mod builder;
 pub mod config;
 pub mod policies;
+pub mod providers;
 
 use std::sync::Arc;
 
@@ -49,6 +50,7 @@ pub mod session {
 
 pub use crate::builder::AgentBuilder;
 pub use crate::config::Config;
+pub use crate::providers::ProviderRegistry;
 pub use agentos_provider::MockProvider;
 pub use agentos_provider::MockTurn;
 
@@ -249,6 +251,7 @@ pub mod prelude {
     pub use crate::AgentBuilder;
     pub use crate::EventStream;
     pub use crate::RunResult;
+    pub use crate::providers::{ProviderRegistry, RegistryError};
     pub use agentos_core::permission::{
         ApprovalHandler, Decision, PermissionPolicy, PermissionRequest,
     };

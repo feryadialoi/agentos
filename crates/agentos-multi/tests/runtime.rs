@@ -139,6 +139,7 @@ impl AgentFactory for ReplyFactory {
             .name(&ctx.spec.name)
             .workspace(&ctx.workspace)
             .with_mock_provider(vec![agentos_provider::MockTurn::Text(text)])
+            .model("mock/text")
             .build()
             .map_err(|e| MultiAgentError::BuildFailed(ctx.spec.name.clone(), e.to_string()))
     }
@@ -167,6 +168,7 @@ impl AgentFactory for MessagingFactory {
             .name(&ctx.spec.name)
             .workspace(&ctx.workspace)
             .with_session_store(self.store.clone())
+            .model("mock/relay")
             .with_tool(Arc::new(ReadInboxTool::new(receiver)))
             .with_tool(Arc::new(SendMessageTool::new(
                 ctx.mailbox.outbox().clone(),
@@ -444,6 +446,7 @@ async fn worktree_isolation_gives_child_its_own_checkout() {
                 .with_mock_provider(vec![agentos_provider::MockTurn::Text(
                     "worked in isolation".into(),
                 )])
+                .model("mock/isolated")
                 .build()
                 .map_err(|e| MultiAgentError::BuildFailed(ctx.spec.name.clone(), e.to_string()))
         }

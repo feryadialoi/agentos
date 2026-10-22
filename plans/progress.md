@@ -1,5 +1,67 @@
 # Progress Log
 
+## 2026-10-22 — Provider neutrality & JSONC configuration (post-roadmap revamp)
+
+**What was implemented**
+
+- Capabilities in `agentos-core::provider`: `Capabilities` struct
+  (streaming, tool calling, parallel calls, structured output,
+  reasoning, vision, usage reporting, model discovery, context window,
+  verified flag) as default-implemented trait methods — backward
+  compatible; `list_models()` + `validate_model()`.
+- `agentos-provider`: `OpenAiConfig`/`AnthropicConfig` gained
+  `name` (instance identity) + `capabilities` overrides; capability
+  derivation distinguishes first-party (verified) vs compatible
+  gateways (assumed); OpenAI `list_models()` (`GET {base}/models`,
+  404 → actionable message); `RetryingProvider` delegates all new
+  methods.
+- `agentos` SDK: new `providers.rs` `ProviderRegistry`
+  (register/register_named, duplicate detection, routing,
+  unknown-prefix errors listing registered instances); builder now
+  takes the registry, `with_named_provider`, deferred registration
+  errors; neutral resolution precedence (explicit spec → registered
+  instance → explicit family prefix + that family's credential →
+  single-provider bare id → single-credential family → documented
+  ambiguity/missing errors). No implicit Anthropic default anymore.
+- JSONC configuration (`agentos.jsonc`, project + user-global
+  `~/.config/agentos/agentos.jsonc`): typed serde models
+  (`ProviderEntry`, `ProviderKind`, `CapabilitiesOverride`,
+  string-or-section `model`), deny_unknown_fields validation, env
+  credential resolution (`apiKeyEnv`; inline `apiKey` discouraged,
+  both-at-once rejected), deterministic merge with conflict-on-
+  differing `permissions`/`server.api_key`, TOML fallback preserved,
+  both-formats-in-one-dir = deterministic error.
+- `construct_provider`: single construction site shared by CLI and
+  config-file-driven embedders.
+- CLI: `provider list|add|test`, `models list [--provider X]` with
+  real discovery where supported, `doctor` provider-neutral
+  (per-instance credential checks, model configured check),
+  `config` output includes instances, serve no longer implies
+  anthropic (mock demo fallback only when nothing is configured).
+- Schema artifact: `docs/schema/agentos.schema.json` generated from the
+  typed models via `scripts/generate-config-schema.sh` (schemars).
+- Tests: 20 new tests in `crates/agentos/tests/provider_neutrality.rs`
+  (registration/duplicate, instance routing, unknown prefix,
+  credentials, JSONC comments/trailing-commas/invalid/errors, TOML
+  fallback, both-format conflict, string/section model, capability
+  overrides, assumed-vs-verified, layered precedence).
+
+**Validation**
+
+- 132 tests / 45+ suites; fmt + clippy clean; no provider-specific
+  branches left in the generic runtime (runtime crate untouched apart
+  from unchanged dispatch).
+
+**Known limitations**
+
+- `structured_output`/`reasoning`/`vision` declared false everywhere
+  (transport support pending; revisit criteria in ADR 0016).
+- `provider add` refuses to edit existing files (comment preservation).
+- Model-id validation is discovery-based where available, else fails
+  loud at request time.
+
+---
+
 ## 2026-10-21 — Phase 6 delivered (all phases complete)
 
 **What was implemented**

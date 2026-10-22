@@ -14,7 +14,7 @@ use crate::sse;
 use agentos_core::ids::ToolCallId;
 use agentos_core::message::{ContentBlock, Message, Role};
 use agentos_core::model::{ModelRequest, ModelResponse, ProviderEvent, StopReason, Usage};
-use agentos_core::provider::{ModelStream, Provider, ProviderError};
+use agentos_core::provider::{Capabilities, ModelStream, Provider, ProviderError};
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -43,18 +43,25 @@ impl std::fmt::Debug for Secret {
 /// Configuration for [`AnthropicProvider`].
 #[derive(Debug, Clone)]
 pub struct AnthropicConfig {
+    /// Registered-instance name used in `<name>/<model>` model specs.
+    pub name: String,
     pub api_key: Secret,
     /// API root, overridable for proxies and local gateways.
     pub base_url: String,
     pub connect_timeout: Duration,
+    /// Operator-declared capability overrides; `None` uses the verified
+    /// protocol defaults for this first-party implementation.
+    pub capabilities: Option<Capabilities>,
 }
 
 impl Default for AnthropicConfig {
     fn default() -> Self {
         Self {
+            name: "anthropic".to_owned(),
             api_key: Secret::new(String::new()),
             base_url: DEFAULT_BASE_URL.to_owned(),
             connect_timeout: Duration::from_secs(10),
+            capabilities: None,
         }
     }
 }
@@ -63,11 +70,13 @@ impl Default for AnthropicConfig {
 pub struct AnthropicProvider {
     client: reqwest::Client,
     config: AnthropicConfig,
+    capabilities: Capabilities,
 }
 
 impl std::fmt::Debug for AnthropicProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AnthropicProvider")
+            .field("name", &self.config.name)
             .field("base_url", &self.config.base_url)
             .field("api_key", &self.config.api_key)
             .finish()
@@ -77,12 +86,19 @@ impl std::fmt::Debug for AnthropicProvider {
 impl AnthropicProvider {
     /// Creates a provider from its configuration.
     pub fn new(config: AnthropicConfig) -> Result<Self, ProviderError> {
+        let capabilities = config
+            .capabilities
+            .unwrap_or_else(Capabilities::verified_protocol_defaults);
         let client = reqwest::Client::builder()
             .connect_timeout(config.connect_timeout)
             .user_agent(concat!("agentos/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| ProviderError::Network(format!("failed to build HTTP client: {e}")))?;
-        Ok(Self { client, config })
+        Ok(Self {
+            client,
+            config,
+            capabilities,
+        })
     }
 
     /// Convenience constructor from a plaintext API key.
@@ -97,7 +113,20 @@ impl AnthropicProvider {
 #[async_trait]
 impl Provider for AnthropicProvider {
     fn name(&self) -> &str {
-        "anthropic"
+        &self.config.name
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.capabilities
+    }
+
+    fn validate_model(&self, model: &str) -> Result<(), ProviderError> {
+        if model.trim().is_empty() {
+            return Err(ProviderError::InvalidRequest(
+                "empty model id for provider".into(),
+            ));
+        }
+        Ok(())
     }
 
     async fn complete_stream(&self, request: ModelRequest) -> Result<ModelStream, ProviderError> {

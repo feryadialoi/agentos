@@ -30,55 +30,81 @@ Requires the Rust stable toolchain.
 cargo build --release
 ```
 
-Run the CLI (needs `ANTHROPIC_API_KEY`):
+Run the CLI (any provider: set `model` in `agentos.jsonc` or use
+`--model provider/model`; the `anthropic` example below needs
+`ANTHROPIC_API_KEY`):
 
 ```bash
 export ANTHROPIC_API_KEY=sk-ant-...
-agentos                          # interactive REPL (sessions persist in .agentos/)
-agentos run "Explain this repository"
+agentos --model anthropic/claude-sonnet-4-5          # interactive REPL
+agentos run --model anthropic/claude-sonnet-4-5 "Explain this repository"
 agentos run --auto-approve "Fix the failing test"
 agentos run --session <id> "Now also update the docs"   # continue a session
 agentos session list | agentos session show <id>
 agentos tools                    # list registered tools
 agentos config                   # resolved configuration
-agentos doctor                   # environment checks
+agentos provider list/add/test   # manage and probe provider instances
+agentos models list --provider openrouter
+agentos doctor                   # provider-neutral environment checks
 ```
 
 ### Configuration
 
-`agentos.toml` (or `.agentos/config.toml`) in the workspace root; precedence
-is CLI flags > environment (`AGENTOS_*`) > file > defaults:
+`agentos.jsonc` in the workspace root (JSONC primary: comments and
+trailing commas work; `agentos.toml` remains supported — see
+`docs/guides/configuration.md` and `docs/guides/migration-jsonc.md`).
+Precedence: CLI flags > environment (`AGENTOS_*`) > project file >
+`~/.config/agentos/agentos.jsonc` > defaults.
 
-```toml
-[agent]
-name = "default"
-max_turns = 50
+```jsonc
+// agentos.jsonc
+{
+  "model": "anthropic/claude-sonnet-4-5",
 
-[model]
-name = "anthropic/claude-sonnet-4-5"
+  "providers": {
+    "openai":     { "type": "openai", "apiKeyEnv": "OPENAI_API_KEY" },
+    "anthropic":  { "type": "anthropic", "apiKeyEnv": "ANTHROPIC_API_KEY" },
+    "openrouter": { "type": "openai-compatible", "baseURL": "https://openrouter.ai/api/v1", "apiKeyEnv": "OPENROUTER_API_KEY" },
+    "ollama":     { "type": "openai-compatible", "baseURL": "http://localhost:11434/v1" },
+    "opencode-go": { "type": "openai-compatible", "baseURL": "https://your-endpoint.example/v1", "apiKeyEnv": "OPENCODE_GO_API_KEY" },
+  },
 
-[permissions]
-default = "ask"            # allow | ask | deny  (non-read-only side effects ask)
-remember_approvals = true  # session-scoped approval memory
+  "permissions": {
+    "default": "ask",            // allow | ask | deny  (non-read-only side effects ask)
+    "remember_approvals": true,  // session-scoped approval memory
+    "tools": { "shell": "allow" }
+  },
 
-[permissions.tools]
-shell = "allow"
-
-[sessions]
-enabled = true
-db = ".agentos/sessions.sqlite3"
+  "sessions": {
+    "enabled": true,
+    "db": ".agentos/sessions.sqlite3"
+  },
+}
 ```
 
 ### SDK
 
+The SDK needs no configuration file. Providers register explicitly and
+route by prefix:
+
 ```rust
 use agentos::prelude::*;
+use agentos_provider::{OpenAiConfig, OpenAiProvider};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Register any number of provider instances under explicit names;
+    // routes like "openai/gpt-5", "anthropic/…", "ollama/…" follow.
+    let ollama = OpenAiProvider::new(OpenAiConfig {
+        name: "ollama".into(),
+        base_url: "http://localhost:11434/v1".into(),
+        ..OpenAiConfig::default()
+    })?;
+
     let agent = Agent::builder()
         .name("coding-agent")
-        .model("anthropic/claude-sonnet-4-5")
+        .with_named_provider("ollama", std::sync::Arc::new(ollama))
+        .model("ollama/qwen3-coder")          // or any other registered prefix
         .workspace("./")
         .with_default_tools()
         .build()?;

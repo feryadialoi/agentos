@@ -56,6 +56,18 @@ impl Provider for RetryingProvider {
         self.inner.name()
     }
 
+    fn capabilities(&self) -> agentos_core::provider::Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn validate_model(&self, model: &str) -> Result<(), agentos_core::provider::ProviderError> {
+        self.inner.validate_model(model)
+    }
+
+    async fn list_models(&self) -> Result<Vec<String>, agentos_core::provider::ProviderError> {
+        self.inner.list_models().await
+    }
+
     async fn complete_stream(&self, request: ModelRequest) -> Result<ModelStream, ProviderError> {
         let mut attempt: u32 = 1;
         let mut delay = self.policy.initial_delay;

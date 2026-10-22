@@ -57,8 +57,16 @@ enum Command {
     },
     /// List registered tools.
     Tools,
-    /// Show provider and model information.
-    Models,
+    /// Model and provider inspection.
+    Models {
+        #[command(subcommand)]
+        command: ModelsCommand,
+    },
+    /// Provider instance management and testing.
+    Provider {
+        #[command(subcommand)]
+        command: ProviderCommand,
+    },
     /// Show the resolved configuration.
     Config,
     /// Session management.
@@ -91,6 +99,49 @@ enum SessionCommand {
     List,
     /// Show a session's message history.
     Show { id: String },
+}
+
+#[derive(Subcommand)]
+enum ModelsCommand {
+    /// List configured provider instances and, where the endpoint
+    /// supports discovery, their model ids.
+    List {
+        /// Restrict to one configured provider instance.
+        #[arg(long)]
+        provider: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProviderCommand {
+    /// List configured provider instances (from agentos.jsonc).
+    List,
+    /// Create agentos.jsonc with one provider entry (does not edit
+    /// existing files; edit those to add instances and keep comments).
+    Add {
+        /// Instance name used in `<instance>/<model>` specs.
+        name: String,
+        /// Provider type: openai | anthropic | openai-compatible.
+        #[arg(long)]
+        r#type: String,
+        /// Endpoint root (must include the version path, e.g. …/v1).
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Env var holding the credential.
+        #[arg(long)]
+        api_key_env: Option<String>,
+        /// Default model spec recorded in the file.
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Verifies a configured provider with one real inference request.
+    Test {
+        /// Configured provider instance name.
+        name: String,
+        /// Model id to probe; defaults to a cheap, provider-known id.
+        #[arg(long)]
+        model: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -145,22 +196,20 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Some(Command::Models) => {
-            let resolved = ResolvedConfig::resolve(None, None, None, false, false);
-            match resolved {
-                Ok(r) => println!(
-                    "resolved model: {}",
-                    r.model
-                        .as_deref()
-                        .unwrap_or(agentos::builder::DEFAULT_MODEL)
-                ),
-                Err(e) => println!("config: {e}"),
-            }
-            println!("Providers:");
-            println!("  anthropic (built-in) — inherits ANTHROPIC_API_KEY");
-            println!("Default model: {}", agentos::builder::DEFAULT_MODEL);
-            Ok(())
-        }
+        Some(Command::Models { command }) => match command {
+            ModelsCommand::List { provider } => models_list(provider).await,
+        },
+        Some(Command::Provider { command }) => match command {
+            ProviderCommand::List => provider_list().await,
+            ProviderCommand::Add {
+                name,
+                r#type,
+                base_url,
+                api_key_env,
+                model,
+            } => provider_add(name, r#type, base_url, api_key_env, model).await,
+            ProviderCommand::Test { name, model } => provider_test(name, model).await,
+        },
         Some(Command::Config) => {
             let resolved = ResolvedConfig::resolve(None, None, None, false, false)
                 .map_err(|e| anyhow::anyhow!(e))?;
@@ -170,7 +219,20 @@ async fn main() -> Result<()> {
                 resolved
                     .model
                     .as_deref()
-                    .unwrap_or(agentos::builder::DEFAULT_MODEL)
+                    .unwrap_or("(unset; set `model` in agentos.jsonc or --model)")
+            );
+            println!(
+                "provider-instances: {}",
+                if resolved.providers.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    resolved
+                        .providers
+                        .iter()
+                        .map(|(n, e)| format!("{n}={e:?}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
             );
             println!("workspace:       {}", resolved.workspace.display());
             println!("max-turns:       {}", resolved.max_turns);
@@ -236,7 +298,7 @@ async fn build_agent(
     store: Option<Arc<dyn SessionStore>>,
 ) -> Result<Agent> {
     build_agent_builder(resolved, store)
-        .await
+        .await?
         .build()
         .context("building agent")
 }
@@ -246,15 +308,23 @@ async fn build_agent(
 async fn build_agent_builder(
     resolved: &ResolvedConfig,
     store: Option<Arc<dyn SessionStore>>,
-) -> AgentBuilder {
+) -> Result<AgentBuilder> {
     let mut builder = Agent::builder().name(&resolved.agent_name);
     let mut mcp_clients: Vec<Arc<agentos_mcp::client::Client>> = Vec::new();
 
-    let model = resolved
-        .model
-        .clone()
-        .unwrap_or_else(|| agentos::builder::DEFAULT_MODEL.to_owned());
-    builder = builder.model(model);
+    // Provider instances from configuration: registered under their
+    // config names; resolution and family fallbacks are provider-neutral
+    // (see crates/agentos/src/builder.rs). When no model is configured,
+    // `build()` itself fails with an actionable selection error instead
+    // of silently picking a default provider.
+    for (instance, entry) in &resolved.providers {
+        let provider = agentos::config::construct_provider(instance, entry)
+            .with_context(|| format!("provider instance {instance}"))?;
+        builder = builder.with_named_provider(instance, provider);
+    }
+    if let Some(model) = resolved.model.clone() {
+        builder = builder.model(model);
+    }
     builder = builder.workspace(&resolved.workspace);
     builder = builder.with_default_tools().max_turns(resolved.max_turns);
 
@@ -408,7 +478,7 @@ async fn build_agent_builder(
     }
     // Generous context budget: fail fast before provider-side overflow.
     builder = builder.max_context_tokens(160_000);
-    builder
+    Ok(builder)
 }
 
 fn default_tool_names() -> Vec<&'static str> {
@@ -515,23 +585,32 @@ async fn serve(
         .ok_or_else(|| anyhow::anyhow!("the server requires sessions; enable [sessions]"))?;
 
     // Without credentials the server still starts (health/tools/models
-    // work); runs will fail clearly until a key is configured.
-    let has_key = std::env::var("ANTHROPIC_API_KEY")
-        .map(|v| !v.is_empty())
-        .unwrap_or(false);
+    // work); runs will fail clearly until a key is configured. The
+    // decision is provider-neutral: any configured provider instance or
+    // family credential counts, and nothing unconfigured is silently
+    // started.
+    let has_any_provider = !resolved.providers.is_empty()
+        || std::env::var("OPENAI_API_KEY").is_ok_and(|v| !v.is_empty())
+        || std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.is_empty());
     let mut resolved_for_agent = resolved.clone();
-    let fallback_mock = resolved_for_agent.model.is_none() && !has_key;
+    let fallback_mock = resolved_for_agent.model.is_none() && !has_any_provider;
     if fallback_mock {
         eprintln!(
-            "warning: ANTHROPIC_API_KEY not set — runs will fail; \
-             health/tools endpoints still work"
+            "warning: no model and no provider credentials configured — running with the \
+             built-in mock provider; health/tools endpoints still work"
         );
         resolved_for_agent.model = Some("mock/server".into());
+    }
+    if !fallback_mock && resolved_for_agent.model.is_none() {
+        return Err(anyhow::anyhow!(
+            "no default model configured; set `model` in agentos.jsonc, pass --model, \
+             or set AGENTOS_MODEL (example: openai/gpt-5, anthropic/claude-sonnet-4-5)"
+        ));
     }
 
     let agent = if fallback_mock {
         build_agent_builder(&resolved_for_agent, Some(store.clone()))
-            .await
+            .await?
             .with_mock_provider(vec![])
             .build()
             .context("building agent")?
@@ -832,14 +911,6 @@ async fn doctor() -> Result<()> {
             *ok = false;
         }
     };
-    check(
-        "api-key",
-        std::env::var("ANTHROPIC_API_KEY")
-            .map(|v| !v.is_empty())
-            .unwrap_or(false),
-        "ANTHROPIC_API_KEY present",
-        &mut ok,
-    );
     let ws = std::fs::canonicalize(".");
     check(
         "workspace",
@@ -857,6 +928,53 @@ async fn doctor() -> Result<()> {
     let resolved = ResolvedConfig::resolve(None, None, None, false, false);
     match resolved {
         Ok(resolved) => {
+            // Provider-neutral credential check: every configured provider
+            // instance must be able to resolve its credential; when no
+            // instances are configured, at least one family credential is
+            // expected (fail-fast for `provider test` flows).
+            let mut providers_ok = true;
+            let mut provider_detail: Vec<String> = Vec::new();
+            for (instance, entry) in &resolved.providers {
+                match resolve_provider_credential(entry) {
+                    Ok(Some(env)) => provider_detail.push(format!(
+                        "{instance}: credential from {env} ({})", // CFG value redacted
+                        entry.base_url.clone().unwrap_or_default()
+                    )),
+                    Ok(None) => provider_detail.push(format!(
+                        "{instance}: no credential required ({})",
+                        entry.base_url.clone().unwrap_or_default()
+                    )),
+                    Err(env) => {
+                        providers_ok = false;
+                        provider_detail.push(format!("{instance}: MISSING credential env {env}"));
+                    }
+                }
+            }
+            if resolved.providers.is_empty() {
+                let any_key = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"]
+                    .iter()
+                    .any(|env| std::env::var(env).map(|v| !v.is_empty()).unwrap_or(false));
+                check(
+                    "providers",
+                    any_key,
+                    if any_key {
+                        "no instances configured; family credential available (set `model` \
+                         in agentos.jsonc or use --model)"
+                    } else {
+                        "no providers configured; set apiKeyEnv + baseURL entries in \
+                         agentos.jsonc"
+                    },
+                    &mut ok,
+                );
+            } else {
+                check(
+                    "providers",
+                    providers_ok,
+                    &provider_detail.join("; "),
+                    &mut ok,
+                );
+            }
+
             let mut sessions_ok = true;
             let detail = if resolved.sessions_enabled {
                 if let Some(parent) = resolved.session_db.parent() {
@@ -868,12 +986,251 @@ async fn doctor() -> Result<()> {
                 "disabled".to_owned()
             };
             check("sessions", sessions_ok, &detail, &mut ok);
+            let model = match &resolved.model {
+                Some(model) => model.to_string(),
+                None => "unset; set `model` in agentos.jsonc or --model".to_owned(),
+            };
+            check("model", resolved.model.is_some(), &model, &mut ok);
         }
         Err(e) => check("config", false, &e, &mut ok),
     }
     if !ok {
         std::process::exit(1);
     }
+    Ok(())
+}
+
+/// Model listing. Discovery is per provider instance and only performed
+/// when the endpoint exposes an inventory (`modelDiscovery` capability);
+/// providers without discovery produce an actionable note instead of an
+/// error.
+async fn models_list(provider: Option<String>) -> Result<()> {
+    let resolved =
+        ResolvedConfig::resolve(None, None, None, false, false).map_err(|e| anyhow::anyhow!(e))?;
+    if resolved.providers.is_empty() {
+        eprintln!(
+            "no provider instances configured in agentos.jsonc; run `agentos provider add` \
+             or edit agentos.jsonc"
+        );
+        return Ok(());
+    }
+    let mut instances: Vec<String> = resolved.providers.keys().cloned().collect();
+    if let Some(provider) = provider.as_deref() {
+        if !resolved.providers.contains_key(provider) {
+            return Err(anyhow::anyhow!(
+                "unknown provider instance {provider:?}; configured: {}",
+                instances.join(", ")
+            ));
+        }
+        instances = vec![provider.to_owned()];
+    }
+    println!(
+        "default model: {}",
+        resolved.model.as_deref().unwrap_or("(unset)")
+    );
+    for instance in instances {
+        let entry = &resolved.providers[&instance];
+        let provider = agentos::config::construct_provider(&instance, entry)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        match provider.list_models().await {
+            Ok(models) if models.is_empty() => {
+                println!("\n{instance}: (empty inventory)");
+            }
+            Ok(models) => {
+                println!("\n{instance} ({} model(s)):", models.len());
+                for model in &models {
+                    println!("  {instance}/{model}");
+                }
+            }
+            Err(e) => {
+                println!(
+                    "\n{instance}: discovery unavailable — {e}; reference models \
+                          explicitly in specs like {instance}/<model-id>"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn provider_list() -> Result<()> {
+    let resolved =
+        ResolvedConfig::resolve(None, None, None, false, false).map_err(|e| anyhow::anyhow!(e))?;
+    if resolved.providers.is_empty() {
+        eprintln!(
+            "no provider instances configured; run `agentos provider add` to create \
+             agentos.jsonc"
+        );
+        return Ok(());
+    }
+    println!("configured provider instances:");
+    for (instance, entry) in &resolved.providers {
+        let kind = format!("{:?}", entry.kind);
+        let credential = resolve_provider_credential(entry);
+        let credential = match credential {
+            Ok(Some(env)) => format!("credential env {env} ok"),
+            Ok(None) => "no credential required".to_owned(),
+            Err(env) => format!("MISSING credential env {env}"),
+        };
+        println!(
+            "  {:<16} type={:<17} base={} {}",
+            instance,
+            kind,
+            entry.base_url.clone().unwrap_or_default(),
+            credential
+        );
+    }
+    Ok(())
+}
+
+async fn provider_add(
+    name: String,
+    kind: String,
+    base_url: Option<String>,
+    api_key_env: Option<String>,
+    default_model: Option<String>,
+) -> Result<()> {
+    let entry = agentos::config::ProviderEntry {
+        kind: Some(kind.as_str().parse().map_err(|_| {
+            anyhow::anyhow!(
+                "invalid provider type {kind:?}; expected openai, \
+                                     anthropic or openai-compatible"
+            )
+        })?),
+        base_url,
+        api_key_env,
+        api_key: None,
+        capabilities: None,
+    };
+    agentos::config::construct_provider(&name, &entry).map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let path = PathBuf::from("agentos.jsonc");
+    if path.is_file() {
+        return Err(anyhow::anyhow!(
+            "agentos.jsonc already exists; to add an instance without destroying comments, \
+             edit the file and add under \"providers\":\n{{
+               \"{name}\": {{
+                 \"type\": \"{kind}\",
+                 \"baseURL\": \"{}\",
+                 \"apiKeyEnv\": \"{}\"
+               }}
+             }}",
+            entry.base_url.clone().unwrap_or_default(),
+            entry.api_key_env.as_deref().unwrap_or("(unset)")
+        ));
+    }
+
+    let mut content = String::from(
+        "// AgentOS configuration (JSONC: comments and trailing commas allowed).\n\
+         // Rerun `agentos provider add ...` only to recreate this file; edit it\n\
+         // by hand afterwards.\n\
+         // Docs: docs/guides/configuration.md\n\
+         {\n",
+    );
+
+    if let Some(model) = &default_model {
+        content.push_str(&format!("  \"model\": \"{model}\",\n"));
+    }
+    content.push_str("  \"providers\": {\n");
+    content.push_str(&format!("    \"{name}\": {{\n"));
+    if let Some(kind_json) = entry.kind.map(|kind| kind.as_config_str()) {
+        content.push_str(&format!("      \"type\": \"{kind_json}\",\n"));
+    }
+    if let Some(base_url) = &entry.base_url {
+        content.push_str(&format!("      \"baseURL\": \"{base_url}\",\n"));
+    }
+    if let Some(env) = &entry.api_key_env {
+        content.push_str(&format!("      \"apiKeyEnv\": \"{env}\",\n"));
+    }
+    content.push_str("    },\n");
+    content.push_str("  },\n");
+    content.push_str("}\n");
+
+    std::fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
+    println!("wrote {} with provider instance {name}", path.display());
+    Ok(())
+}
+
+/// Resolves the credential environment variable name for a provider
+/// instance without exposing the value. `Ok(None)` = instance needs no
+/// credential; `Err(env)` = the env var is missing/empty.
+fn resolve_provider_credential(
+    entry: &agentos::config::ProviderEntry,
+) -> std::result::Result<Option<String>, String> {
+    let env = entry.api_key_env.clone().or_else(|| match entry.kind {
+        Some(agentos::config::ProviderKind::Openai) => Some("OPENAI_API_KEY".to_owned()),
+        Some(agentos::config::ProviderKind::Anthropic) => Some("ANTHROPIC_API_KEY".to_owned()),
+        _ => None,
+    });
+    match env {
+        Some(env) => match std::env::var(&env) {
+            Ok(value) if !value.is_empty() => Ok(Some(env)),
+            _ => Err(env.to_string()),
+        },
+        None => Ok(None),
+    }
+}
+
+/// Verifies a configured provider instance with one real inference
+/// request (a tiny "ping" completion). Messages "reach the endpoint and
+/// respond" is the only guarantee offered; capability verification
+/// beyond this requires a capable workload from the operator.
+async fn provider_test(name: String, model_flag: Option<String>) -> Result<()> {
+    let resolved =
+        ResolvedConfig::resolve(None, None, None, false, false).map_err(|e| anyhow::anyhow!(e))?;
+    let entry = resolved.providers.get(&name).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unknown provider instance {name:?}; configured: {}",
+            resolved
+                .providers
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })?;
+    let provider =
+        agentos::config::construct_provider(&name, entry).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let model = match model_flag {
+        Some(model) => model,
+        None => {
+            return Err(anyhow::anyhow!(
+                "provider test needs an explicit model id: `agentos provider test {name} \
+                 --model <model-id>`"
+            ));
+        }
+    };
+    let request = agentos_core::model::ModelRequest {
+        model: model.clone(),
+        system: None,
+        messages: vec![agentos_core::Message::user_text("Respond with exactly: ok")],
+        tools: vec![],
+        max_output_tokens: 16,
+        temperature: None,
+    };
+    println!(
+        "testing {name}; endpoint {} model {model}",
+        entry.base_url.clone().unwrap_or_default()
+    );
+    let mut stream = provider
+        .complete_stream(request)
+        .await
+        .map_err(|e| anyhow::anyhow!("provider request failed: {e}"))?;
+    use futures::StreamExt;
+    let mut text = String::new();
+    while let Some(event) = stream.next().await {
+        match event {
+            Ok(agentos_core::model::ProviderEvent::TextDelta { text: delta, .. }) => {
+                text.push_str(&delta);
+            }
+            Ok(agentos_core::model::ProviderEvent::Completed { .. }) => break,
+            Ok(_) => {}
+            Err(e) => {
+                return Err(anyhow::anyhow!("stream failed: {e}"));
+            }
+        }
+    }
+    println!("ok; responded: {}", truncate_for_display(text.trim()));
     Ok(())
 }
 

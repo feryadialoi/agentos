@@ -48,6 +48,7 @@ uuid = { version = "1", features = ["v7", "serde"] }
 schemars = "1"
 jsonschema = "0.59"
 walkdir = "2"
+json5 = "0.4"
 libc = "0.2"
 reqwest = { version = "0.12", features = ["json", "stream"] }
 clap = { version = "4", features = ["derive"] }

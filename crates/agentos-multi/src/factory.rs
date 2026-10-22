@@ -69,9 +69,16 @@ impl AgentFactory for DefaultAgentFactory {
         if let Some(system) = &ctx.spec.system {
             builder = builder.system_prompt(system);
         }
-        if let Some(model) = &ctx.spec.model {
-            builder = builder.model(model.clone());
-        }
+        // Model resolution mirrors the facade: no implicit provider is
+        // chosen, but a spec without a model still needs a concrete id —
+        // a bare id routes to whatever single provider instance the
+        // embedder registered.
+        builder = builder.model(
+            ctx.spec
+                .model
+                .clone()
+                .unwrap_or_else(|| agentos::builder::DEFAULT_MODEL.to_owned()),
+        );
         if let Some(turns) = ctx.spec.max_turns {
             builder = builder.max_turns(turns);
         }

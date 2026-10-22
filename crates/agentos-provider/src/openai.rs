@@ -15,53 +15,140 @@ use crate::sse;
 use agentos_core::ids::ToolCallId;
 use agentos_core::message::{ContentBlock, Message, Role};
 use agentos_core::model::{ModelRequest, ModelResponse, ProviderEvent, StopReason, Usage};
-use agentos_core::provider::{ModelStream, Provider, ProviderError};
+use agentos_core::provider::{Capabilities, ModelStream, Provider, ProviderError};
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const COMPLETIONS_PATH: &str = "/chat/completions";
 
 /// Configuration for [`OpenAiProvider`].
+///
+/// One configuration describes one *registered provider instance*
+/// (`name`): the first-party `openai` type or any OpenAI-compatible
+/// chat-completions gateway (OpenRouter, Ollama, vLLM, LiteLLM, ...).
+/// Transport is shared; capabilities differ by `base_url` and may be
+/// overridden per instance.
 #[derive(Debug, Clone)]
 pub struct OpenAiConfig {
+    /// Registered-instance name used in `<name>/<model>` model specs.
+    pub name: String,
     /// Bearer token; empty disables the `Authorization` header (local
     /// servers such as Ollama).
     pub api_key: String,
     /// API root; must expose `POST {base}/chat/completions`.
     pub base_url: String,
     pub connect_timeout: Duration,
+    /// Operator-declared capability overrides; `None` derives a set from
+    /// `base_url` (verified for the first-party endpoint, conservative
+    /// assumptions elsewhere).
+    pub capabilities: Option<Capabilities>,
 }
 
 impl Default for OpenAiConfig {
     fn default() -> Self {
         Self {
+            name: "openai".to_owned(),
             api_key: String::new(),
             base_url: DEFAULT_BASE_URL.to_owned(),
             connect_timeout: Duration::from_secs(10),
+            capabilities: None,
         }
     }
+}
+
+fn derive_capabilities(config: &OpenAiConfig) -> Capabilities {
+    let derived = if config
+        .base_url
+        .trim_end_matches('/')
+        .ends_with("api.openai.com/v1")
+    {
+        Capabilities::verified_protocol_defaults()
+    } else {
+        Capabilities::compatible_gateway_assumptions()
+    };
+    config.capabilities.unwrap_or(derived)
 }
 
 /// An adapter dialect of the OpenAI Chat Completions wire, streaming.
 pub struct OpenAiProvider {
     client: reqwest::Client,
     config: OpenAiConfig,
+    capabilities: Capabilities,
 }
 
 impl OpenAiProvider {
     pub fn new(config: OpenAiConfig) -> Result<Self, ProviderError> {
+        let capabilities = derive_capabilities(&config);
         let client = reqwest::Client::builder()
             .connect_timeout(config.connect_timeout)
             .user_agent(concat!("agentos/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| ProviderError::Network(format!("failed to build HTTP client: {e}")))?;
-        Ok(Self { client, config })
+        Ok(Self {
+            client,
+            config,
+            capabilities,
+        })
+    }
+}
+
+fn model_listing_error(status: u16) -> ProviderError {
+    if status == reqwest::StatusCode::NOT_FOUND.as_u16() {
+        ProviderError::Protocol(
+            "endpoint does not expose a model inventory (/models returned 404); \
+             consult the provider documentation and reference models explicitly"
+                .into(),
+        )
+    } else {
+        ProviderError::Protocol(format!(
+            "model inventory request failed with status {status}"
+        ))
     }
 }
 
 #[async_trait]
 impl Provider for OpenAiProvider {
     fn name(&self) -> &str {
-        "openai-compatible"
+        &self.config.name
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.capabilities
+    }
+
+    fn validate_model(&self, model: &str) -> Result<(), ProviderError> {
+        if model.trim().is_empty() {
+            return Err(ProviderError::InvalidRequest(
+                "empty model id for provider".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+        let url = format!("{}/models", self.config.base_url.trim_end_matches('/'));
+        let mut call = self.client.get(&url);
+        if !self.config.api_key.is_empty() {
+            call = call.bearer_auth(&self.config.api_key);
+        }
+        let response = call.send().await.map_err(map_request_error)?;
+        let status = response.status().as_u16();
+        if status >= 400 {
+            return Err(model_listing_error(status));
+        }
+        let payload: Value = response.json().await.map_err(map_request_error)?;
+        payload
+            .get("data")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.get("id").and_then(Value::as_str))
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .ok_or_else(|| {
+                ProviderError::Protocol("model inventory response missing data[].id".into())
+            })
     }
 
     async fn complete_stream(&self, request: ModelRequest) -> Result<ModelStream, ProviderError> {

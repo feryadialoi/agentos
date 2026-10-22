@@ -1,15 +1,30 @@
-//! TOML configuration with documented precedence.
+//! AgentOS configuration.
+//!
+//! **JSONC is the primary user-facing format** — `agentos.jsonc`, project
+//! root (or `.agentos/agentos.jsonc`), with standard JSON as a compatible
+//! subset; comments and trailing commas are accepted. `agentos.toml`
+//! remains fully supported for existing installations (see the migration
+//! guide); when both formats exist in one directory, loading is a
+//! deterministic conflict error so no file is silently ignored.
 //!
 //! Precedence (highest first), validated before execution:
 //! 1. CLI flags (applied by the CLI layer)
 //! 2. Environment variables (`AGENTOS_*`)
-//! 3. Configuration file (`agentos.toml` or `.agentos/config.toml`)
-//! 4. Builder defaults
+//! 3. Project configuration file (`agentos.jsonc` / legacy TOML)
+//! 4. User-global configuration (`~/.config/agentos/agentos.jsonc`)
+//! 5. Builder defaults
 //!
-//! Secrets never appear in configuration; the API key comes from the
-//! environment only.
+//! Security-sensitive settings (`permissions`, `server.api_key`) are
+//! merged conservatively: a project definition conflicts with a differing
+//! user-global definition rather than silently overriding it. Secrets
+//! resolve from the environment (`apiKeyEnv`); inline credentials are
+//! accepted for ephemeral use but deliberately discouraged.
+//!
+//! The SDK runtime never depends on configuration files — `Config` is a
+//! convenience layer that feeds providers and defaults into the builder.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Validated configuration sections (all fields optional; `None` falls
 /// through the precedence chain).
@@ -54,10 +69,17 @@ use std::path::Path;
 /// args = ["--flag"]
 /// env = { "KEY" = "value" }
 /// ```
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
+    /// Schema URL for editor tooling; kept for round-tripping, never
+    /// interpreted.
+    #[serde(rename = "$schema")]
+    pub json_schema: Option<String>,
     pub agent: Option<AgentSection>,
+    /// A bare model spec (`..."openai/gpt-5"`) or a `[model]` section
+    /// (`name = "..."`).
+    #[serde(deserialize_with = "deserialize_model_spec")]
     pub model: Option<ModelSection>,
     #[serde(rename = "workspace")]
     pub workspace: Option<WorkspaceSection>,
@@ -68,28 +90,156 @@ pub struct Config {
     pub skills: Option<SkillsSection>,
     pub mcp: Option<McpSection>,
     pub agents: Option<AgentsSection>,
+    /// Named provider instances, keyed by the prefix used in
+    /// `<instance>/<model-id>` model specs.
+    pub providers: Option<std::collections::BTreeMap<String, ProviderEntry>>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+/// Accepts `model: "openai/gpt-5"` (string) or `model: { name = ... }`
+/// (section).
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum ModelSpec {
+    #[default]
+    #[serde(skip)]
+    Absent,
+    Bare(String),
+    Section(ModelSection),
+}
+
+fn deserialize_model_spec<'de, D>(deserializer: D) -> Result<Option<ModelSection>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match serde::Deserialize::deserialize(deserializer)? {
+        ModelSpec::Absent => Ok(None),
+        ModelSpec::Bare(name) => Ok(Some(ModelSection { name: Some(name) })),
+        ModelSpec::Section(section) => Ok(Some(section)),
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct AgentSection {
     pub name: Option<String>,
     pub max_turns: Option<u32>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct ModelSection {
     pub name: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+/// Protocol family of a configured provider instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderKind {
+    /// First-party OpenAI (`https://api.openai.com/v1`).
+    Openai,
+    /// First-party Anthropic Messages API.
+    Anthropic,
+    /// Any chat-completions endpoint: OpenRouter, Ollama, vLLM,
+    /// LM Studio, LiteLLM, custom gateways. Requires `baseURL`.
+    #[serde(rename = "openai-compatible")]
+    OpenAiCompatible,
+}
+
+/// One configured provider instance in `agentos.jsonc`.
+///
+/// ```jsonc
+/// {
+///   "openrouter": {
+///     "type": "openai-compatible",
+///     "baseURL": "https://openrouter.ai/api/v1",
+///     "apiKeyEnv": "OPENROUTER_API_KEY"
+///   }
+/// }
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct ProviderEntry {
+    #[serde(rename = "type")]
+    pub kind: Option<ProviderKind>,
+    /// Endpoint root for `openai`/`openai-compatible` instances
+    /// (must include the version path, e.g. `…/v1`). Required for
+    /// `openai-compatible`; defaults to the first-party endpoint for
+    /// `openai` and `anthropic`.
+    #[serde(rename = "baseURL")]
+    pub base_url: Option<String>,
+    /// Environment variable holding the credential. Defaults to
+    /// `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` for the first-party types
+    /// and to "no credential" for gateways (local servers need none).
+    #[serde(rename = "apiKeyEnv")]
+    pub api_key_env: Option<String>,
+    /// Inline credential — accepted for ephemeral environments, but
+    /// plaintext credential persistence is discouraged (`apiKeyEnv` is
+    /// the default-respecting choice). Note many gateways settle for
+    /// these two knobs; prefer `apiKeyEnv` in committed files.
+    #[serde(rename = "apiKey")]
+    pub api_key: Option<String>,
+    /// Capability declarations refine the derived set for this
+    /// instance; see [`CapabilitiesOverride`].
+    pub capabilities: Option<CapabilitiesOverride>,
+}
+
+impl ProviderKind {
+    /// String used in configuration (`"type"` key).
+    pub fn as_config_str(&self) -> &'static str {
+        match self {
+            ProviderKind::Openai => "openai",
+            ProviderKind::Anthropic => "anthropic",
+            ProviderKind::OpenAiCompatible => "openai-compatible",
+        }
+    }
+}
+
+impl std::str::FromStr for ProviderKind {
+    type Err = String;
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "openai" => Ok(ProviderKind::Openai),
+            "anthropic" => Ok(ProviderKind::Anthropic),
+            "openai-compatible" => Ok(ProviderKind::OpenAiCompatible),
+            other => Err(format!(
+                "expected openai, anthropic or openai-compatible; got {other:?}"
+            )),
+        }
+    }
+}
+
+/// Operator-declared capability refinements for a provider instance.
+/// Explicit declarations override the set derived from the protocol
+/// family; `true` declares the operator trusts the endpoint to support
+/// the feature, `false` marks it as unreachable (fail fast).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct CapabilitiesOverride {
+    pub streaming: Option<bool>,
+    #[serde(rename = "toolCalling")]
+    pub tool_calling: Option<bool>,
+    #[serde(rename = "parallelToolCalls")]
+    pub parallel_tool_calls: Option<bool>,
+    #[serde(rename = "structuredOutput")]
+    pub structured_output: Option<bool>,
+    pub reasoning: Option<bool>,
+    pub vision: Option<bool>,
+    #[serde(rename = "usageReporting")]
+    pub usage_reporting: Option<bool>,
+    #[serde(rename = "modelDiscovery")]
+    pub model_discovery: Option<bool>,
+    /// Maximum context tokens for the models behind this instance.
+    #[serde(rename = "contextWindow")]
+    pub context_window: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct WorkspaceSection {
     pub root: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct PermissionsSection {
     pub default: Option<String>,
@@ -97,14 +247,14 @@ pub struct PermissionsSection {
     pub tools: Option<std::collections::HashMap<String, String>>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct SessionsSection {
     pub enabled: Option<bool>,
     pub db: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct ServerSection {
     pub host: Option<String>,
@@ -112,27 +262,27 @@ pub struct ServerSection {
     pub api_key: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct ContextSection {
     pub compaction: Option<String>,
     pub soft_tokens: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct SkillsSection {
     pub enabled: Option<bool>,
     pub global: Option<bool>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct McpSection {
     pub servers: Option<std::collections::BTreeMap<String, McpServerEntry>>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
 pub struct McpServerEntry {
     pub command: String,
     #[serde(default)]
@@ -154,7 +304,7 @@ pub struct McpServerEntry {
 /// max_turns = 16
 /// isolation = "shared"        # or "git_worktree"
 /// ```
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct AgentsSection {
     /// Defaults to true when `agents.list` is non-empty.
@@ -165,7 +315,7 @@ pub struct AgentsSection {
     pub list: Option<std::collections::BTreeMap<String, AgentEntry>>,
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct AgentEntry {
     pub model: Option<String>,
@@ -176,7 +326,7 @@ pub struct AgentEntry {
     pub isolation: Option<String>,
 }
 
-/// Parse/serialization errors surfaced by [`Config::from_str`]-style loaders.
+/// Parse/serialization errors surfaced by [`Config`]-style loaders.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("reading config file {0:?}: {1}")]
@@ -185,21 +335,306 @@ pub enum ConfigError {
     Parse(toml::de::Error),
     #[error("invalid permission name {0:?}; expected allow, ask or deny")]
     InvalidPermission(String),
+    #[error("parsing config file {path:?}: {message}")]
+    InvalidJsonc { path: PathBuf, message: String },
+    #[error(
+        "{0} exists in both formats (agentos.jsonc and agentos.toml); agentos.jsonc is the \
+         primary format and no file is silently ignored — remove or migrate one of them \
+         (see docs/guides/configuration.md)"
+    )]
+    AmbiguousFormat(String),
+    #[error(
+        "configuration conflict for {key} between {project:?} and the user-global config: \
+         values differ; resolve explicitly (a differing security-sensitive setting is not \
+         silently overridden)"
+    )]
+    SecurityConflict { key: String, project: PathBuf },
+    #[error("invalid provider entry {instance:?}: {message}")]
+    InvalidProvider { instance: String, message: String },
+    #[error(
+        "missing credential for provider instance {instance:?}: set the `{env}` \
+         environment variable"
+    )]
+    MissingCredential { instance: String, env: String },
+}
+
+/// Deterministic layered merge across the user-global and project
+/// configuration: ordinary keys are project-wins; the security-sensitive
+/// keys (`server.api_key`, `permissions`) conflict on divergence instead
+/// of silently overriding.
+fn merge_layered(
+    global: Config,
+    project: Config,
+    global_path: PathBuf,
+    project_path: PathBuf,
+) -> Result<Config, ConfigError> {
+    if let (Some(project), Some(global)) = (project.server.as_ref(), global.server.as_ref()) {
+        let key_project = project.api_key.as_deref();
+        let key_global = global.api_key.as_deref();
+        if key_project.is_some() && key_global.is_some() && key_project != key_global {
+            return Err(ConfigError::SecurityConflict {
+                key: "server.api_key".to_owned(),
+                project: project_path,
+            });
+        }
+        let _ = global_path;
+    }
+    Ok(Config {
+        json_schema: project.json_schema.or(global.json_schema),
+        agent: project.agent.clone().or_else(|| global.agent.clone()),
+        model: project.model.clone().or_else(|| global.model.clone()),
+        workspace: project
+            .workspace
+            .clone()
+            .or_else(|| global.workspace.clone()),
+        permissions: match (project.permissions.clone(), global.permissions.clone()) {
+            (Some(project), Some(global)) => {
+                if project != global {
+                    return Err(ConfigError::SecurityConflict {
+                        key: "permissions".to_owned(),
+                        project: project_path,
+                    });
+                }
+                Some(project)
+            }
+            (project, global) => project.or(global),
+        },
+        sessions: project.sessions.clone().or_else(|| global.sessions.clone()),
+        server: project.server.clone().or_else(|| global.server.clone()),
+        context: project.context.clone().or_else(|| global.context.clone()),
+        skills: project.skills.clone().or_else(|| global.skills.clone()),
+        mcp: project.mcp.clone().or_else(|| global.mcp.clone()),
+        agents: project.agents.clone().or_else(|| global.agents.clone()),
+        providers: project
+            .providers
+            .clone()
+            .or_else(|| global.providers.clone()),
+    })
+}
+
+/// Validates a configured provider entry and builds the provider
+/// instance it describes. This is the single construction site shared by
+/// the CLI and any config-file-driven SDK embedder; pure-SDK consumers
+/// construct providers directly instead.
+pub fn construct_provider(
+    instance: &str,
+    entry: &ProviderEntry,
+) -> Result<Arc<dyn agentos_core::provider::Provider>, ConfigError> {
+    use agentos_core::provider::Capabilities;
+    use agentos_provider::{AnthropicConfig, AnthropicProvider, OpenAiConfig, OpenAiProvider};
+
+    let capabilities = entry.capabilities.map(|overrides| {
+        let base = match entry.kind {
+            Some(ProviderKind::OpenAiCompatible) => Capabilities::compatible_gateway_assumptions(),
+            _ => Capabilities::verified_protocol_defaults(),
+        };
+        let mut resolved = base;
+        resolved.streaming = overrides.streaming.unwrap_or(base.streaming);
+        resolved.tool_calling = overrides.tool_calling.unwrap_or(base.tool_calling);
+        resolved.parallel_tool_calls = overrides
+            .parallel_tool_calls
+            .unwrap_or(base.parallel_tool_calls);
+        resolved.structured_output = overrides
+            .structured_output
+            .unwrap_or(base.structured_output);
+        resolved.reasoning = overrides.reasoning.unwrap_or(base.reasoning);
+        resolved.vision = overrides.vision.unwrap_or(base.vision);
+        resolved.usage_reporting = overrides.usage_reporting.unwrap_or(base.usage_reporting);
+        resolved.model_discovery = overrides.model_discovery.unwrap_or(base.model_discovery);
+        resolved.context_window = overrides.context_window.or(base.context_window);
+        resolved
+    });
+
+    let credential = match (entry.api_key.clone(), entry.api_key_env.clone()) {
+        (Some(_), Some(_)) => {
+            return Err(ConfigError::InvalidProvider {
+                instance: instance.to_owned(),
+                message: "declare either apiKey or apiKeyEnv, not both".to_owned(),
+            });
+        }
+        (key, env) => (key, env),
+    };
+    let resolve_credential = |instance: &str, default_env: &str| -> Result<String, ConfigError> {
+        match &credential {
+            (Some(_), Some(_)) => unreachable!("checked above"),
+            (Some(key), None) => Ok(key.clone()),
+            (None, Some(env)) => std::env::var(env).map_err(|_| ConfigError::MissingCredential {
+                instance: instance.to_owned(),
+                env: env.clone(),
+            }),
+            (None, None) => Ok(std::env::var(default_env).unwrap_or_default()),
+        }
+    };
+
+    match entry.kind {
+        Some(ProviderKind::Anthropic) => {
+            let api_key = resolve_credential(instance, "ANTHROPIC_API_KEY")?;
+            AnthropicProvider::new(AnthropicConfig {
+                name: instance.to_owned(),
+                api_key: agentos_provider::anthropic::Secret::new(api_key),
+                capabilities,
+                ..AnthropicConfig::default()
+            })
+            .map(|p| Arc::new(p) as Arc<dyn agentos_core::provider::Provider>)
+            .map_err(|e| ConfigError::InvalidProvider {
+                instance: instance.to_owned(),
+                message: e.to_string(),
+            })
+        }
+        Some(ProviderKind::Openai) => {
+            let api_key = resolve_credential(instance, "OPENAI_API_KEY")?;
+            OpenAiProvider::new(OpenAiConfig {
+                name: instance.to_owned(),
+                api_key,
+                base_url: entry
+                    .base_url
+                    .clone()
+                    .unwrap_or_else(|| "https://api.openai.com/v1".to_owned()),
+                capabilities,
+                ..OpenAiConfig::default()
+            })
+            .map(|p| Arc::new(p) as Arc<dyn agentos_core::provider::Provider>)
+            .map_err(|e| ConfigError::InvalidProvider {
+                instance: instance.to_owned(),
+                message: e.to_string(),
+            })
+        }
+        Some(ProviderKind::OpenAiCompatible) => {
+            let base_url = entry
+                .base_url
+                .clone()
+                .ok_or_else(|| ConfigError::InvalidProvider {
+                    instance: instance.to_owned(),
+                    message: "openai-compatible instances require baseURL".to_owned(),
+                })?;
+            OpenAiProvider::new(OpenAiConfig {
+                name: instance.to_owned(),
+                api_key: match &credential {
+                    (Some(_), Some(_)) => unreachable!("checked above"),
+                    (Some(key), None) => key.clone(),
+                    (None, Some(env)) => {
+                        std::env::var(env).map_err(|_| ConfigError::MissingCredential {
+                            instance: instance.to_owned(),
+                            env: env.clone(),
+                        })?
+                    }
+                    (None, None) => String::new(),
+                },
+                base_url,
+                capabilities,
+                ..OpenAiConfig::default()
+            })
+            .map(|p| Arc::new(p) as Arc<dyn agentos_core::provider::Provider>)
+            .map_err(|e| ConfigError::InvalidProvider {
+                instance: instance.to_owned(),
+                message: e.to_string(),
+            })
+        }
+        None => Err(ConfigError::InvalidProvider {
+            instance: instance.to_owned(),
+            message: "missing provider type; expected openai, anthropic or openai-compatible"
+                .to_owned(),
+        }),
+    }
 }
 
 impl Config {
-    /// Loads configuration from the first existing file among
-    /// `agentos.toml` and `.agentos/config.toml` under `root`.
+    /// Loads configuration with layered precedence: the project-local
+    /// file (`agentos.jsonc`, failing over to legacy TOML) and the
+    /// user-global `agentos.jsonc`. Project settings win for ordinary
+    /// keys; differing security-sensitive settings (`server.api_key`,
+    /// `permissions`) across layers conflict instead of silently
+    /// overriding.
     pub fn load(root: &Path) -> Result<Config, ConfigError> {
-        for candidate in [root.join("agentos.toml"), root.join(".agentos/config.toml")] {
-            if candidate.is_file() {
-                let text = std::fs::read_to_string(&candidate)
-                    .map_err(|e| ConfigError::Read(candidate, e))?;
-                let config: Config = toml::from_str(&text).map_err(ConfigError::Parse)?;
-                return Ok(config);
+        let project_path = Self::project_config_path(root);
+        let global_path = Self::user_global_path();
+
+        let global: Option<(Config, PathBuf)> = global_path
+            .filter(|p| p.is_file())
+            .map(|p| Self::read_jsonc(&p).map(|config| (config, p)))
+            .transpose()?;
+
+        let project: Option<(Config, PathBuf)> = match &project_path {
+            Some(project) if project.is_file() => {
+                Self::load_single(root)?.map(|config| (config, project.clone()))
+            }
+            _ => None,
+        };
+
+        match (global, project) {
+            (None, None) => Ok(Config::default()),
+            (Some((global, _)), None) => Ok(global),
+            (None, Some((project, _))) => Ok(project),
+            (Some((global, global_path)), Some((project, project_path))) => {
+                merge_layered(global, project, global_path, project_path)
             }
         }
-        Ok(Config::default())
+    }
+
+    /// Loads the one project configuration file under `root`, enforcing
+    /// the format rule (JSONC primary, legacy TOML fallback, both =
+    /// deterministic conflict).
+    fn load_single(root: &Path) -> Result<Option<Config>, ConfigError> {
+        let jsonc = [
+            root.join("agentos.jsonc"),
+            root.join(".agentos/agentos.jsonc"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file());
+        let toml = [root.join("agentos.toml"), root.join(".agentos/config.toml")]
+            .into_iter()
+            .find(|p| p.is_file());
+        match (jsonc, toml) {
+            (Some(_), Some(_)) => Err(ConfigError::AmbiguousFormat(
+                root.join("agentos.jsonc").display().to_string(),
+            )),
+            (Some(path), None) => Self::read_jsonc(&path).map(Some),
+            (None, Some(path)) => {
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| ConfigError::Read(path.clone(), e))?;
+                toml::from_str(&text).map_err(ConfigError::Parse).map(Some)
+            }
+            (None, None) => Ok(None),
+        }
+    }
+
+    fn project_config_path(root: &Path) -> Option<PathBuf> {
+        [
+            root.join("agentos.jsonc"),
+            root.join(".agentos/agentos.jsonc"),
+            root.join("agentos.toml"),
+            root.join(".agentos/config.toml"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+    }
+
+    fn user_global_path() -> Option<PathBuf> {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                return Some(
+                    PathBuf::from(home)
+                        .join(".config")
+                        .join("agentos")
+                        .join("agentos.jsonc"),
+                );
+            }
+        }
+        None
+    }
+
+    fn read_jsonc(path: &Path) -> Result<Config, ConfigError> {
+        let text =
+            std::fs::read_to_string(path).map_err(|e| ConfigError::Read(path.to_owned(), e))?;
+        json5::from_str(&text).map_err(|e| ConfigError::InvalidJsonc {
+            path: path.to_owned(),
+            message: e.to_string(),
+        })
+    }
+
+    /// Resolves the model spec following the precedence chain.
+    pub fn model_name(&self) -> Option<String> {
+        self.model.as_ref()?.name.clone()
     }
 
     /// Parses the base permission decision name.

@@ -1,0 +1,91 @@
+# Configuration
+
+## Files and precedence
+
+Precedence (highest first):
+
+1. CLI flags (`--model`, `--max-turns`, …)
+2. Environment variables (`AGENTOS_MODEL`, `AGENTOS_SESSION_DB`, …)
+3. Project config: `agentos.jsonc` at the workspace root or
+   `.agentos/agentos.jsonc` (legacy fallback: `agentos.toml`,
+   `.agentos/config.toml`)
+4. User-global config: `~/.config/agentos/agentos.jsonc`
+5. Built-in defaults
+
+Deterministic rules:
+
+- **JSONC is primary.** Comments and trailing commas work; plain JSON is
+  the compatible subset.
+- If `agentos.jsonc` and `agentos.toml` both exist in one directory,
+  loading *fails* with a conflict — no file is silently ignored (migrate
+  the file, see `migration-jsonc.md`).
+- Layered merge (global + project): ordinary keys are project-wins;
+  **security-sensitive settings** (`permissions`, `server.api_key`) that
+  differ between layers are a conflict error instead of a silent
+  override.
+- Editor schema: `docs/schema/agentos.schema.json`, regenerable with
+  `scripts/generate-config-schema.sh` after config changes. Do not
+  reference a public URL until the schema is published.
+
+## Credentials
+
+- Resolve credentials from the environment via `apiKeyEnv`.
+- Inline `apiKey` is accepted for ephemeral environments but discouraged
+  in committed files; declaring both in one entry is an error.
+- `openai`/`anthropic` entries default to `OPENAI_API_KEY` /
+  `ANTHROPIC_API_KEY`; `openai-compatible` instances need no credential
+  by default (local servers such as Ollama).
+
+## Reference example
+
+```jsonc
+{
+  "$schema": "./docs/schema/agentos.schema.json",
+  "model": "openai/gpt-5",
+  "providers": {
+    "openai": { "type": "openai", "apiKeyEnv": "OPENAI_API_KEY", "baseURL": "https://api.openai.com/v1" },
+    "anthropic": { "type": "anthropic", "apiKeyEnv": "ANTHROPIC_API_KEY" },
+    "openrouter": { "type": "openai-compatible", "baseURL": "https://openrouter.ai/api/v1", "apiKeyEnv": "OPENROUTER_API_KEY" },
+    "ollama": { "type": "openai-compatible", "baseURL": "http://localhost:11434/v1" },
+    "opencode-go": { "type": "openai-compatible", "baseURL": "https://your-endpoint.example/v1", "apiKeyEnv": "OPENCODE_GO_API_KEY" },
+  },
+  "agent": {
+    "name": "default",
+    "max_turns": 50
+  },
+  "permissions": {
+    "default": "ask",
+    "tools": { "shell": "allow" }
+  },
+  "sessions": {
+    "enabled": true,
+    "db": ".agentos/sessions.sqlite3"
+  },
+}
+```
+
+Keys use camelCase in JSONC. The legacy TOML sections map 1:1
+(`max_turns` → `maxTurns`, `apiKeyEnv` → `api_key_env` etc.);
+`"model"` accepts both a bare string and the object form.
+
+## CLI
+
+```bash
+agentos provider list                       # configured instances + credential state
+agentos provider add ollama --type openai-compatible --base-url http://localhost:11434/v1
+agentos provider test ollama --model qwen3-coder   # one real inference request
+agentos models list                         # enumerates inventories where available
+agentos models list --provider openai
+agentos run --model anthropic/claude-sonnet-4-5 "Explain this repo"
+agentos doctor                              # provider-neutral checks
+```
+
+`provider add` only creates `agentos.jsonc` when it doesn't exist and
+never edits existing files (comments stay intact); it prints the exact
+JSONC snippet to add by hand otherwise.
+
+Actionable errors: unknown provider prefix (lists registered
+instances), missing credential (names the env var), no default model
+(names three concrete fixes), invalid `type`, `baseURL`-required for
+compatible instances, differing `permissions`/`server.api_key` across
+config layers, discovery unsupported (points at explicit model specs).

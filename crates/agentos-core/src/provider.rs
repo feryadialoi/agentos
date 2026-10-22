@@ -46,16 +46,115 @@ impl ProviderError {
     }
 }
 
+/// Declared capabilities of a provider instance.
+///
+/// Fields are *declarations* driven by configuration or implementation
+/// reality — they route requests and fail fast before unsupported
+/// features reach the wire; they are not runtime guarantees. Capabilities
+/// marked as assumed (rather than verified) are inferred from the
+/// protocol family alone and may still be unsupported by a specific
+/// endpoint; the endpoint's own error will surface with context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Capabilities {
+    /// Token-by-token streaming of the completion.
+    pub streaming: bool,
+    /// Single-round tool/function invocation round-trips.
+    pub tool_calling: bool,
+    /// Models may emit several tool calls in one assistant turn.
+    pub parallel_tool_calls: bool,
+    /// Constrained/JSON-schema output enforcement.
+    pub structured_output: bool,
+    /// Extended thinking / reasoning deltas.
+    pub reasoning: bool,
+    /// Image inputs alongside text.
+    pub vision: bool,
+    /// Token usage is reported on completion.
+    pub usage_reporting: bool,
+    /// Endpoint exposes a model inventory endpoint usable for
+    /// `validate_model` / CLI discovery.
+    pub model_discovery: bool,
+    /// Maximum context tokens accepted by the models exposed here.
+    pub context_window: Option<u64>,
+    /// Whether these capabilities are verified against the default
+    /// endpoint of this implementation, or merely assumed from the
+    /// protocol family (`false` for third-party compatible gateways).
+    pub verified: bool,
+}
+
+impl Capabilities {
+    /// The capability set implementations deliver over the default
+    /// endpoint of their protocol (verified), used for first-party
+    /// families.
+    pub fn verified_protocol_defaults() -> Self {
+        Self {
+            streaming: true,
+            tool_calling: true,
+            parallel_tool_calls: true,
+            structured_output: false,
+            reasoning: false,
+            vision: false,
+            usage_reporting: true,
+            model_discovery: true,
+            context_window: None,
+            verified: true,
+        }
+    }
+
+    /// Conservative assumptions for openai-compatible gateways: the
+    /// protocol shape supports tool calling and streaming, but nothing
+    /// is verified against a concrete deployment, and model inventories
+    /// are not assumed to be enumerable.
+    pub fn compatible_gateway_assumptions() -> Self {
+        Self {
+            streaming: true,
+            tool_calling: true,
+            parallel_tool_calls: false,
+            structured_output: false,
+            reasoning: false,
+            vision: false,
+            usage_reporting: true,
+            model_discovery: false,
+            context_window: None,
+            verified: false,
+        }
+    }
+}
+
 /// A model provider implementation.
 ///
 /// Implementations must be cancellation-safe: dropping the returned stream
 /// must abort the underlying request. Failures that occur before the first
 /// stream item (connection, HTTP status) are reported via the returned
 /// [`Result`]; mid-stream failures are reported as [`Err`] stream items.
+///
+/// A provider's `name()` is the identity of a *registered instance*
+/// (e.g. `openai`, `ollama`, `opencode-go`), not of the protocol family;
+/// the protocol is exposed via [`Provider::capabilities`].
 #[async_trait::async_trait]
 pub trait Provider: Send + Sync {
-    /// Provider identifier, e.g. `anthropic` or `mock`.
+    /// Registered-instance identifier used in `name/model` model specs.
     fn name(&self) -> &str;
+
+    /// Declared capabilities of this provider instance.
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    /// Confirms a model id is served by this instance where that can be
+    /// checked cheaply and locally; used for fail-fast configuration
+    /// validation. Returns `Ok(())` when unverifiable without network.
+    fn validate_model(&self, model: &str) -> Result<(), ProviderError> {
+        let _ = model;
+        Ok(())
+    }
+
+    /// Model ids served by this instance, when the endpoint supports
+    /// discovery; an error otherwise (check `capabilities().model_discovery`).
+    async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+        Err(ProviderError::Protocol(
+            "model discovery not supported by this provider".into(),
+        ))
+    }
 
     /// Starts a streaming completion. The stream always terminates with
     /// [`ProviderEvent::Completed`] on success.

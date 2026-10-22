@@ -151,27 +151,28 @@ impl Theme {
     }
 }
 
-// Distinctive AgentOS identity: cool near-black scaffold, electric
-// indigo primary, mint accent. Deliberately not derived from any
-// existing coding agent palette.
+// Spec palette (design specification, the source of truth): ink-black
+// scaffold, sky primary, cyan accent, violet secondary. The declaration
+// table keeps 256-color and basic ANSI approximations for each token so
+// every depth stays coherent.
 
 fn dark_tokens() -> DeclaredTokens {
     DeclaredTokens {
-        background: ((15, 17, 22), 0, Color::Black),
-        surface: ((22, 25, 34), 235, Color::DarkGray),
-        surface_elevated: ((30, 34, 46), 236, Color::DarkGray),
-        foreground: ((225, 229, 240), 254, Color::White),
-        foreground_muted: ((130, 138, 155), 102, Color::Gray),
-        primary: ((139, 156, 255), 140, Color::Blue),
-        secondary: ((160, 148, 255), 147, Color::Magenta),
-        accent: ((111, 230, 164), 84, Color::Green),
-        success: ((90, 220, 150), 84, Color::Green),
-        warning: ((233, 181, 104), 179, Color::Yellow),
-        error: ((240, 113, 120), 203, Color::Red),
-        border: ((52, 58, 74), 59, Color::DarkGray),
-        border_focused: ((139, 156, 255), 140, Color::Blue),
-        selection: ((49, 56, 74), 237, Color::Blue),
-        code_background: ((26, 30, 40), 234, Color::DarkGray),
+        background: ((11, 15, 20), 16, Color::Black),  // #0B0F14
+        surface: ((17, 24, 39), 234, Color::DarkGray), // #111827
+        surface_elevated: ((31, 41, 55), 236, Color::DarkGray), // #1F2937
+        foreground: ((248, 250, 252), 231, Color::White), // #F8FAFC
+        foreground_muted: ((148, 163, 184), 245, Color::Gray), // #94A3B8
+        primary: ((96, 165, 250), 111, Color::Blue),   // #60A5FA
+        secondary: ((167, 139, 250), 141, Color::Magenta), // #A78BFA
+        accent: ((34, 211, 238), 81, Color::Cyan),     // #22D3EE
+        success: ((52, 211, 153), 79, Color::Green),   // #34D399
+        warning: ((251, 191, 36), 214, Color::Yellow), // #FBBF24
+        error: ((248, 113, 113), 203, Color::Red),     // #F87171
+        border: ((51, 65, 85), 238, Color::DarkGray),  // #334155
+        border_focused: ((96, 165, 250), 111, Color::Blue),
+        selection: ((37, 99, 235), 26, Color::Blue), // #2563EB derived from primary
+        code_background: ((15, 23, 42), 235, Color::DarkGray), // #0F172A
     }
 }
 
@@ -344,5 +345,26 @@ mod tests {
             let theme = Theme::resolve(id, ColorDepth::Basic);
             assert!(!matches!(theme.tokens.primary, Color::Indexed(_)));
         }
+    }
+
+    #[test]
+    fn dark_theme_matches_spec_tokens() {
+        let theme = Theme::resolve(ThemeId::AgentosDark, ColorDepth::TrueColor);
+        let rgb = |c: Color| match c {
+            Color::Rgb(r, g, b) => (r, g, b),
+            _ => panic!("expected truecolor"),
+        };
+        assert_eq!(rgb(theme.tokens.background), (11, 15, 20)); // #0B0F14
+        assert_eq!(rgb(theme.tokens.surface), (17, 24, 39)); // #111827
+        assert_eq!(rgb(theme.tokens.surface_elevated), (31, 41, 55)); // #1F2937
+        assert_eq!(rgb(theme.tokens.primary), (96, 165, 250)); // #60A5FA
+        assert_eq!(rgb(theme.tokens.secondary), (167, 139, 250)); // #A78BFA
+        assert_eq!(rgb(theme.tokens.accent), (34, 211, 238)); // #22D3EE
+        assert_eq!(rgb(theme.tokens.foreground), (248, 250, 252)); // #F8FAFC
+        assert_eq!(rgb(theme.tokens.foreground_muted), (148, 163, 184)); // #94A3B8
+        assert_eq!(rgb(theme.tokens.border), (51, 65, 85)); // #334155
+        assert_eq!(rgb(theme.tokens.success), (52, 211, 153)); // #34D399
+        assert_eq!(rgb(theme.tokens.warning), (251, 191, 36)); // #FBBF24
+        assert_eq!(rgb(theme.tokens.error), (248, 113, 113)); // #F87171
     }
 }

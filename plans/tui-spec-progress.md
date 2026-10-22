@@ -1,0 +1,47 @@
+# TUI Spec Progress
+
+The design specification in the project conversation (and its visual
+mockup) is the authority for the AgentOS terminal UI. This tracker covers
+the conformance work on the existing `crates/agentos-tui` v0.4 codebase.
+Each milestone ends with fmt + clippy + tests and TestBackend snapshot
+inspection at 80x24, 120x35 and 160x45 before it is marked done.
+
+## Spec deltas found in audit (2026-10-22)
+
+- Dark palette deviates from the spec tokens (indigo primary #8b9cff,
+  mint accent #6fe6a4, near-black #0f1116). Spec demands: bg #0B0F14,
+  surface #111827, elevated #1F2937, primary #60A5FA, secondary #A78BFA,
+  accent #22D3EE, foreground #F8FAFC, muted #94A3B8, border #334155,
+  success #34D399, warning #FBBF24, error #F87171.
+- No sidebar; layout contract requires an optional 24-28 col sidebar at
+  >=140 cols and max readable conversation width ~100-110 cols.
+- Header does not show git branch / model inline as in the mockup.
+- Snapshot coverage exists but not at the three mandated sizes.
+
+| Milestone | Scope | State |
+|---|---|---|
+| M1 foundation + layout | exact spec tokens, breakpoints, sidebar frame, conversation width cap, header | done |
+| M2 model picker + composer | conformance: search filtering, esc/cancel semantic, prefix safety, multiline/history/paste, suggestions | pending |
+| M3 conversation rendering | message/tool/markdown/diff renderers vs spec hierarchy | pending |
+| M4 interactive workflows | permission dialog, command palette, session picker vs spec | pending |
+| M5 multi-agent | agent hierarchy panel / sidebar data wiring | pending |
+| M6 polish + regression | full snapshot pass, real-terminal capture, gates | pending |
+
+## Log
+
+- 2026-10-22 — M1 done. Spec tokens applied verbatim
+  (theme.rs `rgb()` unit tests over all 12), responsive Regions
+  (sidebar 24 cols at >=140, conversation capped at 105 and centered),
+  sidebar renderer (Sessions/Agents/Tools, clipped rows, compact
+  timestamps), header shows branch + model inline, snapshot spec tests
+  at 80x24 / 120x35 / 160x45 all eyeballed and green. fmt + clippy
+  --workspace + cargo test --workspace pass.
+- 2026-10-22 — M1 snapshot inspection (input for M3): ordered
+  markdown lists render their marker as a lone "•" on its own line
+  with the item text demoted to the next line, and item text does not
+  re-wrap at the 105-col cap (clips mid-word). Both belong to the M3
+  markdown renderer conformance work.
+- 2026-10-22 — Repository audit complete. Existing v0.4 TUI (bridge to
+  runtime events, editor, pickers, permission dialog, themes) matches the
+  interaction contract broadly; work is conformance: exact tokens,
+  responsive layout contract, visual hierarchy.

@@ -74,6 +74,7 @@ pub async fn run(ctx: TuiContext, shutdown: CancellationToken) -> anyhow::Result
     }
     bridge.refresh_git_branch();
     bridge.refresh_file_mentions();
+    bridge.list_sessions().await; // sidebar data
     // Warm the agent build in the background (task never blocks UI).
     let warm_bridge = bridge.clone();
     tokio::spawn(async move { crate::bridge::warm_agent(&warm_bridge).await });
@@ -827,6 +828,7 @@ async fn resume_session(state: &mut AppState, session_id: &str) {
         Ok(session) => {
             bridge.set_session(session).await;
             state.status.session_id = Some(session_id.to_owned());
+            bridge.list_sessions().await; // keep the sidebar current
             match store.load_messages(session).await {
                 Ok(messages) => {
                     state.blocks.clear();
@@ -1007,6 +1009,15 @@ async fn handle_event(state: &mut AppState, event: UiEvent) -> bool {
             true
         }
         UiEvent::Sessions(sessions) => {
+            state.sidebar_sessions = sessions
+                .iter()
+                .take(12)
+                .map(|session| crate::state::SidebarSession {
+                    id: session.id.to_string(),
+                    title: session.title.clone(),
+                    updated_at_ms: session.updated_at_ms,
+                })
+                .collect();
             if let Some(Modal::SessionPicker { picker }) = state.modal.as_mut() {
                 let rows = sessions
                     .iter()
@@ -1021,6 +1032,13 @@ async fn handle_event(state: &mut AppState, event: UiEvent) -> bool {
                     })
                     .collect();
                 picker.set_rows(rows);
+            }
+            true
+        }
+        UiEvent::SessionActivated(id) => {
+            state.status.session_id = Some(id);
+            if let Some(bridge) = state.bridge.clone() {
+                bridge.list_sessions().await; // refresh the sidebar
             }
             true
         }

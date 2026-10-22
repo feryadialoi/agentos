@@ -21,6 +21,8 @@ pub struct TuiPrefs {
     pub show_status_bar: Option<bool>,
     pub show_tool_details: Option<bool>,
     pub show_agent_panel: Option<bool>,
+    /// Sidebar visibility (`None` = automatic at wide widths).
+    pub show_sidebar: Option<bool>,
 }
 
 impl TuiPrefs {
@@ -32,6 +34,7 @@ impl TuiPrefs {
             show_status_bar: self.show_status_bar.or(lower.show_status_bar),
             show_tool_details: self.show_tool_details.or(lower.show_tool_details),
             show_agent_panel: self.show_agent_panel.or(lower.show_agent_panel),
+            show_sidebar: self.show_sidebar.or(lower.show_sidebar),
         }
     }
 
@@ -43,6 +46,7 @@ impl TuiPrefs {
             show_status_bar: self.show_status_bar.or(Some(true)),
             show_tool_details: self.show_tool_details.or(Some(true)),
             show_agent_panel: self.show_agent_panel.or(Some(false)),
+            show_sidebar: self.show_sidebar.or(None::<bool>),
         }
     }
 
@@ -53,6 +57,7 @@ impl TuiPrefs {
             show_status_bar: section.and_then(|s| s.show_status_bar),
             show_tool_details: section.and_then(|s| s.show_tool_details),
             show_agent_panel: section.and_then(|s| s.show_agent_panel),
+            show_sidebar: None, // owned by tui.jsonc only
         }
     }
 }
@@ -140,6 +145,7 @@ fn read_prefs(path: &Path) -> Option<TuiPrefs> {
         show_status_bar: value.get("showStatusBar").and_then(|v| v.as_bool()),
         show_tool_details: value.get("showToolDetails").and_then(|v| v.as_bool()),
         show_agent_panel: value.get("showAgentPanel").and_then(|v| v.as_bool()),
+        show_sidebar: value.get("showSidebar").and_then(|v| v.as_bool()),
     })
 }
 
@@ -162,6 +168,9 @@ fn write_prefs(path: &Path, prefs: TuiPrefs) -> std::io::Result<()> {
     }
     if let Some(v) = prefs.show_agent_panel {
         fields.push(format!("  \"showAgentPanel\": {v}"));
+    }
+    if let Some(v) = prefs.show_sidebar {
+        fields.push(format!("  \"showSidebar\": {v}"));
     }
     body.push_str(&fields.join(",\n"));
     body.push_str("\n}\n");

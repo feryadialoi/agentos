@@ -224,6 +224,10 @@ impl Bridge {
         if let Some(id) = session {
             let _ = self
                 .ui_tx
+                .send(UiEvent::SessionActivated(id.to_string()))
+                .await;
+            let _ = self
+                .ui_tx
                 .send(UiEvent::Flash {
                     tone: Tone::Info,
                     text: format!("session {}", short_id(&id.to_string())),

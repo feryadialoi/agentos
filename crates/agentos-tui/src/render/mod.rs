@@ -4,12 +4,19 @@ pub mod composer;
 pub mod conversation;
 pub mod header;
 pub mod modals;
+pub mod sidebar;
 pub mod status;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::widgets::Block;
 
 use crate::state::AppState;
+
+/// Maximum readable conversation width (spec: ~100-110 columns).
+pub const MAX_CONVERSATION_WIDTH: u16 = 105;
+/// Sidebar width at wide terminals (spec: 24-28 columns).
+pub const SIDEBAR_WIDTH: u16 = 24;
 
 /// Computes region rectangles for the current terminal size (responsive).
 #[derive(Debug, Clone, Copy)]
@@ -18,18 +25,49 @@ pub struct Regions {
     pub conversation: Rect,
     pub composer: Rect,
     pub status_bar: Option<Rect>,
+    /// Session/agent sidebar; `None` below 140 columns or when disabled.
+    pub sidebar: Option<Rect>,
+}
+
+/// Whether the sidebar is visible and its rectangle.
+fn sidebar_area(width: u16, height: u16, state: &AppState) -> Option<Rect> {
+    let enabled = match state.prefs.show_sidebar {
+        Some(false) => false,
+        Some(true) => true,
+        None => width >= 140,
+    };
+    if enabled && width >= SIDEBAR_WIDTH + 12 && height >= 6 {
+        Some(Rect::new(0, 0, SIDEBAR_WIDTH, height))
+    } else {
+        None
+    }
+}
+
+/// Centers a narrower column inside `area` (readable-width cap).
+pub fn centered_column(area: Rect, width: u16) -> Rect {
+    let width = width.min(area.width);
+    let x = area.x + (area.width - width) / 2;
+    Rect::new(x, area.y, width.max(1), area.height)
 }
 
 pub fn layout(area: ratatui::layout::Rect, state: &AppState) -> Regions {
     let area = Rect::new(area.x, area.y, area.width.max(1), area.height.max(1));
     let width = area.width;
     let height = area.height;
+    let sidebar = sidebar_area(width, height, state);
+
+    // Vertical band to the right of the sidebar.
+    let (band_x, band_width) = match sidebar {
+        Some(sb) => (sb.width, width - sb.width),
+        None => (0, width),
+    };
+    let band = Rect::new(area.x + band_x, area.y, band_width, height);
 
     let show_status = state.prefs.show_status_bar.unwrap_or(true);
-    let header_height = if width >= 100 { 2 } else { 1 };
+    let header_height = if band_width >= 100 { 2 } else { 1 };
     let status_height = u16::from(show_status && height >= 6);
 
-    let composer_lines = composer::needed_height(state, width, height);
+    let composer_lines = composer::needed_height(state, band_width, height);
 
     let vertical = Layout::vertical([
         Constraint::Length(header_height),
@@ -37,18 +75,37 @@ pub fn layout(area: ratatui::layout::Rect, state: &AppState) -> Regions {
         Constraint::Length(composer_lines.max(3)),
         Constraint::Length(status_height),
     ]);
-    let [header, conversation, composer, status] = vertical.areas(area);
+    let [header, conversation, composer, status] = vertical.areas(band);
+
     Regions {
         header,
-        conversation,
+        conversation: centered_column(conversation, MAX_CONVERSATION_WIDTH),
         composer,
         status_bar: (status_height > 0).then_some(status),
+        sidebar: sidebar.map(|sb| {
+            Rect::new(
+                area.x,
+                area.y + header_height,
+                sb.width,
+                height - header_height,
+            )
+        }),
     }
 }
 
 /// Top-level render entry.
 pub fn render(frame: &mut Frame, state: &mut AppState) {
     let regions = layout(frame.area(), state);
+
+    // Paint the themed base background across the whole screen first.
+    frame.render_widget(
+        Block::default().style(ratatui::style::Style::new().bg(state.theme.tokens.background)),
+        frame.area(),
+    );
+
+    if let Some(sb) = regions.sidebar {
+        sidebar::render(frame, sb, state);
+    }
     header::render(frame, regions.header, state);
     conversation::render_viewport(frame, regions.conversation, state);
     composer::render(frame, regions.composer, state);
@@ -112,7 +169,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
         terminal.draw(|frame| render(frame, &mut state)).unwrap();
         let text = screen_text(&terminal);
-        assert!(text.contains("AGENTOS"));
+        assert!(text.contains("AgentOS"));
         assert!(text.contains("mock/dev"));
         assert!(text.contains("main"));
         assert!(text.contains("prompt"));

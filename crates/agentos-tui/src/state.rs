@@ -86,6 +86,14 @@ pub enum Modal {
     },
 }
 
+/// One recent-session row for the sidebar (bounded display data).
+#[derive(Debug, Clone)]
+pub struct SidebarSession {
+    pub id: String,
+    pub title: String,
+    pub updated_at_ms: u64,
+}
+
 /// Rendered permission dialog content.
 #[derive(Debug, Clone)]
 pub struct PermissionRows {
@@ -166,6 +174,8 @@ pub struct AppState {
     pub file_mentions: Vec<String>,
     /// Composer inline suggestion cursor (up/down over the popup).
     pub suggestion_cursor: usize,
+    /// Recent sessions for the sidebar (most recent first, bounded).
+    pub sidebar_sessions: Vec<SidebarSession>,
     /// Set by Escape while the suggestion popup is visible; cleared by
     /// any edit so suggestions reappear on the next keystroke.
     pub suggestions_dismissed: bool,
@@ -211,6 +221,7 @@ impl AppState {
             agent_name,
             file_mentions: Vec::new(),
             suggestion_cursor: 0,
+            sidebar_sessions: vec![],
             suggestions_dismissed: false,
             tool_summaries: vec![],
             agent_identities: vec![],

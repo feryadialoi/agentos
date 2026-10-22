@@ -42,6 +42,8 @@ pub enum UiEvent {
     },
     /// Session listing results.
     Sessions(Vec<SessionSummary>),
+    /// The canonical id of the now-active session (bridge truth).
+    SessionActivated(String),
     /// Current git branch (None = not a repo / unavailable).
     GitBranch(Option<String>),
     /// Workspace file list for `@` mentions.

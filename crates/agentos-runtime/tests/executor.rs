@@ -214,6 +214,42 @@ async fn approval_ask_grants_execution() {
 }
 
 #[tokio::test]
+async fn sequential_approval_asks_share_one_waiting_overlay() {
+    // Live failure replay: the model emitted read_file *and* glob in
+    // one response, both needing Ask. The second approval used to
+    // re-enter WaitingForApproval while already in it and the run died
+    // with "invalid state transition from WaitingForApproval to
+    // WaitingForApproval".
+    let (_dir, registry, root) = workspace_with_readme();
+    let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![
+        MockTurn::ToolUses(vec![
+            (
+                "read_file".into(),
+                serde_json::json!({"path": "README.md"}),
+            ),
+            (
+                "read_file".into(),
+                serde_json::json!({"path": "README.md"}),
+            ),
+        ]),
+        MockTurn::Text("both reviewed".into()),
+    ]));
+    let executor = executor_with(
+        provider,
+        registry,
+        Arc::new(FixedPolicy(Decision::Ask)),
+        Arc::new(FixedApproval(true)),
+        &root,
+    );
+    let result = executor
+        .run("read both", CancellationToken::new(), None)
+        .await
+        .expect("sequential approvals must not break the state machine");
+    assert_eq!(result.text(), "both reviewed");
+    assert_eq!(result.tool_calls, 2);
+}
+
+#[tokio::test]
 async fn approval_denied_produces_error_tool_result() {
     let (_dir, registry, root) = workspace_with_readme();
     let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![

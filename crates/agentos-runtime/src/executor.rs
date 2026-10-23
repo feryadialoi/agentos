@@ -684,12 +684,6 @@ impl Executor {
                     .unwrap_or(SideEffect::ExternalProcess),
             };
             let decision = self.permission.evaluate(&request).await;
-            eprintln!(
-                "{:?} toolpass {} {:?}",
-                std::thread::current().id(),
-                name,
-                decision
-            );
             let clearance = match decision {
                 Decision::Allow => Clearance::Run,
                 Decision::Deny => {
@@ -697,7 +691,12 @@ impl Executor {
                     Clearance::Denied("denied by permission policy".into())
                 }
                 Decision::Ask => {
-                    transition(state, events, run_id, AgentState::WaitingForApproval).await?;
+                    // Sequential approvals within one tool pass share a
+                    // single WaitingForApproval overlay: a second Ask
+                    // on top of it is a no-op, not a re-entry.
+                    if *state != AgentState::WaitingForApproval {
+                        transition(state, events, run_id, AgentState::WaitingForApproval).await?;
+                    }
                     agentos_core::metrics::global().approval_requested();
                     emit(
                         events,

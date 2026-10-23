@@ -36,6 +36,7 @@ pub mod providers;
 
 use std::sync::Arc;
 
+pub use agentos_core::permission::ApprovalHandler;
 pub use agentos_core::prelude::*;
 pub use agentos_runtime::{AgentError, ExecutionConfig, RunResult};
 pub use agentos_session::{RunSummary, SessionError, SessionStore, SessionSummary};
@@ -135,7 +136,56 @@ impl Agent {
         prompt: &str,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<EventStream, AgentError> {
-        Ok(self.stream_inner(session, prompt, cancel))
+        self.stream_with_options(session, prompt, cancel, RunOptions::default())
+    }
+
+    /// Starts a stream with per-run overrides.
+    ///
+    /// [`RunOptions`] currently supports replacing the approval handler for
+    /// this run only — used by external controllers (HTTP server, test
+    /// harnesses) that need approvals correlated with their own execution
+    /// identity. The runtime's built-in handler is the default.
+    pub fn stream_with_options(
+        &self,
+        session: Option<SessionId>,
+        prompt: &str,
+        cancel: tokio_util::sync::CancellationToken,
+        options: RunOptions,
+    ) -> Result<EventStream, AgentError> {
+        let (sender, receiver) = tokio::sync::mpsc::channel::<AgentEvent>(256);
+        let run_token = cancel.clone();
+        let executor = self.executor.clone();
+        let prompt = prompt.to_owned();
+        let approval = options.approval;
+
+        let handle = tokio::spawn(async move {
+            match session {
+                Some(session) => {
+                    executor
+                        .run_in_session_with_approval(
+                            session,
+                            &prompt,
+                            run_token,
+                            Some(sender),
+                            approval,
+                        )
+                        .await
+                }
+                None => {
+                    executor
+                        .run_with_approval(&prompt, run_token, Some(sender), approval)
+                        .await
+                }
+            }
+        });
+
+        Ok(EventStream {
+            inner: Some(StreamInner {
+                receiver,
+                handle,
+                token: cancel,
+            }),
+        })
     }
 
     /// Runs the agent and yields every runtime event as it happens.
@@ -155,30 +205,18 @@ impl Agent {
         prompt: &str,
         cancel: tokio_util::sync::CancellationToken,
     ) -> EventStream {
-        let (sender, receiver) = tokio::sync::mpsc::channel::<AgentEvent>(256);
-        let run_token = cancel.clone();
-        let executor = self.executor.clone();
-        let prompt = prompt.to_owned();
-
-        let handle = tokio::spawn(async move {
-            match session {
-                Some(session) => {
-                    executor
-                        .run_in_session(session, &prompt, run_token, Some(sender))
-                        .await
-                }
-                None => executor.run(&prompt, run_token, Some(sender)).await,
-            }
-        });
-
-        EventStream {
-            inner: Some(StreamInner {
-                receiver,
-                handle,
-                token: cancel,
-            }),
-        }
+        self.stream_with_options(session, prompt, cancel, RunOptions::default())
+            .expect("default run options cannot fail to construct a stream")
     }
+}
+
+/// Per-run overrides for [`Agent::stream_with_options`].
+#[derive(Default)]
+pub struct RunOptions {
+    /// Replaces the agent-wide approval handler for this run only. External
+    /// controllers use this to correlate `ask` resolutions with the
+    /// execution identity that triggered the run.
+    pub approval: Option<Arc<dyn ApprovalHandler>>,
 }
 
 /// An observable agent run: a stream of [`AgentEvent`] plus the eventual

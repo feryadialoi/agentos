@@ -89,4 +89,28 @@ pub trait SessionStore: Send + Sync {
 
     /// Lists most recent runs for a session.
     async fn list_runs(&self, session: SessionId) -> Result<Vec<RunSummary>, SessionError>;
+
+    /// Deletes a session, its messages and run records.
+    ///
+    /// Default implementation reports an unsupported backend; stores that
+    /// can honor the request override it. The server exposes `DELETE` only
+    /// when the configured backend supports it.
+    async fn delete_session(&self, session: SessionId) -> Result<(), SessionError> {
+        let _ = session;
+        Err(SessionError::Backend(
+            "delete_session not implemented for this store".into(),
+        ))
+    }
+
+    /// Returns the backend's SQLite pool when the store is SQLite-backed.
+    ///
+    /// The server uses this to share ONE connection pool across the session
+    /// store and the execution/event tables (server mode writes overlap on
+    /// the same database file; a single pool serializes them at the driver
+    /// level, which removes cross-pool writer races). `None` for backends
+    /// without a SQLite pool (memory store) — the server then opens its
+    /// own pool for the execution tables.
+    fn sqlite_pool_handle(&self) -> Option<sqlx::SqlitePool> {
+        None
+    }
 }

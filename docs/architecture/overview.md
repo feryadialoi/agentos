@@ -1,7 +1,7 @@
 # Architecture Overview
 
-> Phase 1 snapshot. The structure below describes what exists today plus
-> the committed direction for the next phases.
+> Snapshot after Server Mode (ADR 0017). The structure below describes what
+> exists today plus the committed direction for the next phases.
 
 ## System context
 
@@ -9,7 +9,8 @@ AgentOS is consumed three ways, all through the same application-level API:
 
 1. **Rust SDK** — `agentos::Agent::builder()` produces an embeddable agent.
 2. **CLI** — `agentos` binary drives the same SDK.
-3. **Server** (Phase 3) — an Axum surface over the same engine.
+3. **Server Mode** (`agentos serve`) — a headless Axum surface (REST + SSE +
+   WebSocket) supervising server-owned executions over the same engine.
 
 ```text
 ┌─────────────┐   ┌──────────────┐   ┌───────────────┐
@@ -47,6 +48,28 @@ AgentOS is consumed three ways, all through the same application-level API:
 `agentos-core` carries the *contracts* (traits, normalized model types,
 events, state machine). Implementations register at the edges. This is why
 tests run entirely on the deterministic mock provider.
+
+## Server Mode (ADR 0017)
+
+`agentos serve` runs the engine as a supervised service:
+
+```text
+clients (CLI/web/IDE/orchestrators)
+   │  HTTP / SSE / WebSocket (auth middleware, request-id, body limits)
+   ▼
+routes (api v1 + legacy compatibility) → supervisor.submit(...)
+   ▼
+Supervisor: idempotency → session serialization → durable insert (queued)
+   → bounded queue → concurrency semaphore → run pump
+   ▼
+Agent::stream_with_options → Executor (the ONE agent loop)
+   events → translate → persist (SQLite, shared pool) → live hub
+   terminal outcome → exactly one terminal event + stored result
+```
+
+Properties: executions outlive connections; queue/concurrency limits are
+server-side policy; events replay from a durable cursor; headless approvals
+go through the permission broker (deny-on-timeout, audited).
 
 ## The execution loop
 

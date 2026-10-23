@@ -144,4 +144,15 @@ impl SessionStore for MemoryStore {
             .ok_or(SessionError::NotFound(session))?;
         Ok(data.runs.clone())
     }
+
+    async fn delete_session(&self, session: SessionId) -> Result<(), SessionError> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions
+            .remove(&session)
+            .map(|_| ())
+            .ok_or(SessionError::NotFound(session))
+    }
 }

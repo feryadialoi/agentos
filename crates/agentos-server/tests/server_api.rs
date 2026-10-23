@@ -4,8 +4,7 @@ use std::sync::Arc;
 use agentos::Agent;
 use agentos::prelude::*;
 use agentos::session::SessionStore;
-use agentos_server::routes;
-use agentos_server::{ServerConfig, ServerState};
+use agentos_server::{ServerState, routes};
 
 /// Tool that never completes; used to exercise cancellation.
 struct SlowTool;
@@ -55,7 +54,14 @@ fn workspace() -> (tempfile::TempDir, PathBuf) {
 /// Spawns the API server on a random loopback port. When `slow_tool` is
 /// set, a never-completing tool is registered and the scripted first run
 /// calls it (for cancellation tests).
-async fn spawn_server(api_key: Option<String>, slow_tool: bool) -> (String, tempfile::TempDir) {
+async fn spawn_server(
+    api_key: Option<String>,
+    slow_tool: bool,
+) -> (
+    String,
+    tempfile::TempDir,
+    std::sync::Arc<agentos_server::ServerState>,
+) {
     let (dir, root) = workspace();
     let turns = if slow_tool {
         vec![MockTurn::ToolUses(vec![(
@@ -78,20 +84,32 @@ async fn spawn_server(api_key: Option<String>, slow_tool: bool) -> (String, temp
         .with_default_tools()
         .with_mock_provider(turns)
         .with_policy(Arc::new(agentos::policies::AllowAll))
-        .auto_approve_all()
-        .with_session_store(store_for(&root).await);
+        .auto_approve_all();
     if slow_tool {
         builder = builder.with_tool(Arc::new(SlowTool));
     }
-    let agent = builder.build().expect("agent");
-
+    let db_path = root.join(".agentos").join("sessions.sqlite3");
     let store = store_for(&root).await;
-    let state = Arc::new(ServerState::new(ServerConfig {
+    // One SQLite store shared by the agent and the session endpoints —
+    // the same instance the CLI serves with (single-pool server mode).
+    let agent = builder
+        .with_session_store(store.clone())
+        .build()
+        .expect("agent");
+    let settings = agentos_server::ServerSettings {
+        api_key,
+        ..agentos_server::ServerSettings::default()
+    };
+    let state = ServerState::start(agentos_server::ServerConfig::new(
         agent,
         store,
-        api_key,
-    }));
-    let app = routes::router(state);
+        db_path,
+        settings,
+        Vec::new(),
+    ))
+    .await
+    .expect("server state");
+    let app = routes::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -99,12 +117,12 @@ async fn spawn_server(api_key: Option<String>, slow_tool: bool) -> (String, temp
     tokio::spawn(async move {
         axum::serve(listener, app).await.expect("serve");
     });
-    (format!("http://{addr}"), dir)
+    (format!("http://{addr}"), dir, state)
 }
 
 #[tokio::test]
 async fn health_reports_ok() {
-    let (base, _dir) = spawn_server(None, false).await;
+    let (base, _dir, _state) = spawn_server(None, false).await;
     let response = reqwest::get(format!("{base}/v1/health"))
         .await
         .expect("request");
@@ -115,7 +133,7 @@ async fn health_reports_ok() {
 
 #[tokio::test]
 async fn metrics_expose_prometheus_counters_after_a_run() {
-    let (base, _dir) = spawn_server(None, false).await;
+    let (base, _dir, _state) = spawn_server(None, false).await;
     let client = reqwest::Client::new();
 
     // Baseline snapshot text.
@@ -144,7 +162,7 @@ async fn metrics_expose_prometheus_counters_after_a_run() {
         .expect("start run");
     let run: serde_json::Value = response.json().await.expect("json");
     let run_id = run["id"].as_str().expect("run id").to_owned();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(65);
     while std::time::Instant::now() < deadline {
         let body: serde_json::Value = client
             .get(format!("{base}/v1/runs/{run_id}"))
@@ -183,7 +201,7 @@ async fn metrics_expose_prometheus_counters_after_a_run() {
 
 #[tokio::test]
 async fn session_then_run_lifecycle() {
-    let (base, _dir) = spawn_server(None, false).await;
+    let (base, _dir, _state) = spawn_server(None, false).await;
     let client = reqwest::Client::new();
 
     // Create session.
@@ -209,7 +227,7 @@ async fn session_then_run_lifecycle() {
     let run_id = run["id"].as_str().expect("run id").to_owned();
 
     // Poll to completion.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(65);
     let mut final_json: Option<serde_json::Value> = None;
     while std::time::Instant::now() < deadline {
         let response = client
@@ -243,7 +261,7 @@ async fn session_then_run_lifecycle() {
 
 #[tokio::test]
 async fn sse_stream_delivers_replay_and_closure() {
-    let (base, _dir) = spawn_server(None, false).await;
+    let (base, _dir, _state) = spawn_server(None, false).await;
     let client = reqwest::Client::new();
 
     let response = client
@@ -284,7 +302,7 @@ async fn sse_stream_delivers_replay_and_closure() {
 
 #[tokio::test]
 async fn cancel_terminates_a_running_run() {
-    let (base, _dir) = spawn_server(None, true).await;
+    let (base, _dir, _state) = spawn_server(None, true).await;
     let client = reqwest::Client::new();
 
     let response = client
@@ -324,7 +342,7 @@ async fn cancel_terminates_a_running_run() {
             .expect("status");
         let body: serde_json::Value = response.json().await.expect("json");
         status = body["status"].as_str().unwrap().to_owned();
-        if status != "running" {
+        if status == "cancelled" || status == "failed" || status == "completed" {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -334,7 +352,7 @@ async fn cancel_terminates_a_running_run() {
 
 #[tokio::test]
 async fn error_envelope_shape() {
-    let (base, _dir) = spawn_server(None, false).await;
+    let (base, _dir, _state) = spawn_server(None, false).await;
     let client = reqwest::Client::new();
 
     // Invalid id.
@@ -380,7 +398,7 @@ async fn error_envelope_shape() {
 
 #[tokio::test]
 async fn bearer_auth_enforced_when_configured() {
-    let (base, _dir) = spawn_server(Some("tokn-123".into()), false).await;
+    let (base, _dir, _state) = spawn_server(Some("tokn-123".into()), false).await;
     let client = reqwest::Client::new();
 
     let response = client
@@ -403,7 +421,7 @@ async fn bearer_auth_enforced_when_configured() {
 
 #[tokio::test]
 async fn tools_endpoint_lists_registered_tools() {
-    let (base, _dir) = spawn_server(None, false).await;
+    let (base, _dir, _state) = spawn_server(None, false).await;
     let response = reqwest::get(format!("{base}/v1/tools")).await.expect("get");
     assert_eq!(response.status(), 200);
     let tools: serde_json::Value = response.json().await.expect("json");

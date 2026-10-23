@@ -264,6 +264,53 @@ pub struct ServerSection {
     pub host: Option<String>,
     pub port: Option<u16>,
     pub api_key: Option<String>,
+    /// Deliberate acknowledgment permitting a non-loopback bind together
+    /// with an api key (the server refuses otherwise).
+    pub security_acknowledge_remote_bind: Option<bool>,
+    /// Expose the metrics endpoints without authentication (loopback
+    /// deployments). Metrics require a bearer token when unset.
+    pub metrics_public: Option<bool>,
+    /// Explicit CORS allow-list; empty/absent means same-origin only.
+    pub cors_origins: Option<Vec<String>>,
+    /// Maximum request body size in bytes (JSON APIs default 1 MiB).
+    pub body_limit_bytes: Option<u64>,
+    /// Per-request JSON timeout in seconds (default 30; SSE/WS exempt).
+    pub request_timeout_seconds: Option<u64>,
+    /// Execution-plane limits.
+    pub execution: Option<ServerExecutionSection>,
+    /// Event pipeline and streaming behavior.
+    pub events: Option<ServerEventsSection>,
+    /// Headless permission broker behavior.
+    pub permissions: Option<ServerPermissionsSection>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct ServerExecutionSection {
+    /// Maximum concurrently running executions (default 4).
+    pub max_concurrent_runs: Option<usize>,
+    /// Maximum queued executions; saturation answers 503 (default 32).
+    pub max_queued_runs: Option<usize>,
+    /// Grace period for active executions on shutdown, seconds (default 30).
+    pub shutdown_grace_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct ServerEventsSection {
+    /// Durable event retention in hours (default 24; 0 = current sweep only).
+    pub retention_hours: Option<u64>,
+    /// Per-execution live subscriber buffer (default 512).
+    pub subscriber_buffer_size: Option<usize>,
+    /// SSE heartbeat interval seconds (default 15).
+    pub heartbeat_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct ServerPermissionsSection {
+    /// Headless approval timeout seconds; default deny (default 300).
+    pub timeout_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]

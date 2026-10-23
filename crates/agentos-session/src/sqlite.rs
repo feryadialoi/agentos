@@ -61,11 +61,16 @@ impl SqliteSessionStore {
             })?;
         }
         let url = format!("sqlite://{}", path.display());
+        // Server mode opens additional pools (executions/events tables)
+        // against the same file (ADR 0017); a busy timeout keeps the two
+        // writers cooperating under WAL instead of failing fast with
+        // SQLITE_BUSY.
         let options = SqliteConnectOptions::from_str(&url)
             .map_err(|e| SessionError::Backend(e.to_string()))?
             .journal_mode(SqliteJournalMode::Wal)
             .create_if_missing(true)
-            .foreign_keys(true);
+            .foreign_keys(true)
+            .busy_timeout(std::time::Duration::from_secs(5));
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
             .connect_with(options)
@@ -78,9 +83,18 @@ impl SqliteSessionStore {
         Ok(Self { pool })
     }
 
-    /// Placeholder pool handle (reserved for future direct queries).
-    #[allow(dead_code)]
-    pub(crate) fn pool(&self) -> &SqlitePool {
+    /// Builds a store over an already-open pool (the shared-pool pattern:
+    /// server mode reuses one pool for sessions and execution state).
+    pub async fn from_pool(pool: SqlitePool) -> Result<Self, SessionError> {
+        sqlx::raw_sql(MIGRATION)
+            .execute(&pool)
+            .await
+            .map_err(|e| SessionError::Backend(e.to_string()))?;
+        Ok(Self { pool })
+    }
+
+    /// The store's pool; callers may share it with sibling stores.
+    pub fn pool(&self) -> &SqlitePool {
         &self.pool
     }
 
@@ -104,6 +118,20 @@ fn uuid_string(id: &SessionId) -> String {
 /// Parses persisted UUID text back into a typed id.
 fn uuid_from_text(text: String) -> Result<Uuid, SessionError> {
     Uuid::from_str(&text).map_err(|e| SessionError::Backend(format!("bad uuid {text:?}: {e}")))
+}
+
+/// Process-global SQLite write lock.
+///
+/// Server mode overlaps writers (the agent's session store, the server's
+/// own store handle and the execution/event store all target one file,
+/// ADR 0017). Serializing writes at process scale keeps the
+/// BEGIN IMMEDIATE transactions short and removes the CDC classes of
+/// SQLITE_BUSY races that CUDA-style reader-writer overlaps otherwise
+/// produce.
+#[allow(clippy::await_holding_lock)]
+pub fn global_write_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 /// Rebuilds a message from persisted JSON content.
@@ -131,6 +159,7 @@ impl SessionStore for SqliteSessionStore {
         let id = SessionId::new();
         let now = i64::try_from(now_ms()).unwrap_or(0);
         let id_text = uuid_string(&id);
+        let _guard = global_write_lock().lock().await;
         sqlx::query(
             "INSERT INTO sessions (id, title, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?)",
         )
@@ -200,38 +229,43 @@ impl SessionStore for SqliteSessionStore {
         message: &Message,
     ) -> Result<u32, SessionError> {
         let session_text = uuid_string(&session);
-        let mut tx = self.pool.begin().await.map_err(Self::store_error)?;
-        let next_seq: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(seq) + 1, 0) FROM messages WHERE session_id = ?",
+        // Single-statement atomic append inside the process-global write
+        // lock (consistent ordering: global lock → pool lease; the pump's
+        // event writer takes the same order, so no cross-writer deadlock).
+        let _guard = global_write_lock().lock().await;
+        let result = sqlx::query(
+            "INSERT INTO messages (session_id, seq, message_id, role, content) \
+             SELECT ?, COALESCE(MAX(seq) + 1, 0), ?, ?, ? FROM messages WHERE session_id = ?",
         )
         .bind(&session_text)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(Self::store_error)?;
-
-        let content = serde_json::to_string(&message.content)
-            .map_err(|e| SessionError::Backend(e.to_string()))?;
-        sqlx::query(
-            "INSERT INTO messages (session_id, seq, message_id, role, content) VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(&session_text)
-        .bind(next_seq)
         .bind(message.id.to_string())
         .bind(message.role.as_str())
-        .bind(&content)
-        .execute(&mut *tx)
+        .bind(
+            serde_json::to_string(&message.content)
+                .map_err(|e| SessionError::Backend(e.to_string()))?,
+        )
+        .bind(&session_text)
+        .execute(&self.pool)
         .await
         .map_err(Self::store_error)?;
+        let _ = result.rows_affected();
 
+        // The stored sequence grounds ordering; a follow-up read through
+        // the same pool keeps the summary consistent.
+        let stored: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM messages WHERE session_id = ?")
+                .bind(&session_text)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(Self::store_error)?;
         let now = i64::try_from(now_ms()).unwrap_or(0);
         sqlx::query("UPDATE sessions SET updated_at_ms = ? WHERE id = ?")
             .bind(now)
             .bind(&session_text)
-            .execute(&mut *tx)
+            .execute(&self.pool)
             .await
             .map_err(Self::store_error)?;
-        tx.commit().await.map_err(Self::store_error)?;
-        Ok(next_seq as u32)
+        Ok(stored.try_into().unwrap_or(0))
     }
 
     async fn load_messages(&self, session: SessionId) -> Result<Vec<Message>, SessionError> {
@@ -257,6 +291,37 @@ impl SessionStore for SqliteSessionStore {
         rows.into_iter().map(message_from_row).collect()
     }
 
+    async fn delete_session(&self, session: SessionId) -> Result<(), SessionError> {
+        let session_text = uuid_string(&session);
+        let _guard = global_write_lock().lock().await;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(Self::store_error)?;
+        sqlx::query("DELETE FROM messages WHERE session_id = ?")
+            .bind(&session_text)
+            .execute(&mut *tx)
+            .await
+            .map_err(Self::store_error)?;
+        sqlx::query("DELETE FROM runs WHERE session_id = ?")
+            .bind(&session_text)
+            .execute(&mut *tx)
+            .await
+            .map_err(Self::store_error)?;
+        // The session row's presence is the deleted-vs-not-found signal.
+        let result = sqlx::query("DELETE FROM sessions WHERE id = ?")
+            .bind(&session_text)
+            .execute(&mut *tx)
+            .await
+            .map_err(Self::store_error)?;
+        if result.rows_affected() == 0 {
+            return Err(SessionError::NotFound(session));
+        }
+        tx.commit().await.map_err(Self::store_error)?;
+        Ok(())
+    }
+
     async fn record_run(&self, run: &RunSummary) -> Result<(), SessionError> {
         sqlx::query(
             "INSERT OR REPLACE INTO runs \
@@ -278,6 +343,10 @@ impl SessionStore for SqliteSessionStore {
         .await
         .map_err(Self::store_error)?;
         Ok(())
+    }
+
+    fn sqlite_pool_handle(&self) -> Option<sqlx::SqlitePool> {
+        Some(self.pool.clone())
     }
 
     async fn list_runs(&self, session: SessionId) -> Result<Vec<RunSummary>, SessionError> {

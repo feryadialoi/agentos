@@ -5,14 +5,14 @@
 //! run. Durable lifecycle recording is a separate concern handled by
 //! session persistence.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::ids::RunId;
 use crate::model::Usage;
 use crate::state::AgentState;
 
 /// A snapshot of a model-requested tool call, used in events.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallView {
     pub id: String,
     pub tool: String,

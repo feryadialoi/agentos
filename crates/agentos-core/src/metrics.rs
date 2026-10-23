@@ -22,6 +22,19 @@ pub struct Metrics {
     permission_denials: AtomicU64,
     approvals_requested: AtomicU64,
     context_compactions: AtomicU64,
+
+    // Server plane (ADR 0017). Counters only; gauges are sampled by the
+    // server itself from its live supervision state.
+    http_requests: AtomicU64,
+    http_request_millis: AtomicU64,
+    executions_queued_total: AtomicU64,
+    executions_completed_total: AtomicU64,
+    executions_failed_total: AtomicU64,
+    executions_cancelled_total: AtomicU64,
+    event_persist_dropped_total: AtomicU64,
+    event_delivery_failures_total: AtomicU64,
+    http_4xx: AtomicU64,
+    http_5xx: AtomicU64,
 }
 
 impl Metrics {
@@ -73,6 +86,63 @@ impl Metrics {
         self.context_compactions.fetch_add(1, Ordering::Relaxed);
     }
 
+    // ---- server plane ----
+
+    /// Records one served HTTP request and its observed duration.
+    #[doc(hidden)]
+    pub fn http_request(&self, status_class: StatusClass, duration: std::time::Duration) {
+        self.http_requests.fetch_add(1, Ordering::Relaxed);
+        let millis = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        self.http_request_millis
+            .fetch_add(millis, Ordering::Relaxed);
+        match status_class {
+            StatusClass::Success | StatusClass::Info | StatusClass::Redirection => {}
+            StatusClass::ClientError => {
+                self.http_4xx.fetch_add(1, Ordering::Relaxed);
+            }
+            StatusClass::ServerError => {
+                self.http_5xx.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Records a queued execution (accepted into the supervisor).
+    #[doc(hidden)]
+    pub fn execution_queued(&self) {
+        self.executions_queued_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[doc(hidden)]
+    pub fn execution_completed(&self) {
+        self.executions_completed_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[doc(hidden)]
+    pub fn execution_failed(&self) {
+        self.executions_failed_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[doc(hidden)]
+    pub fn execution_cancelled(&self) {
+        self.executions_cancelled_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records an in-flight event that the bounded persistence writer elided.
+    #[doc(hidden)]
+    pub fn event_persist_dropped(&self) {
+        self.event_persist_dropped_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a stream delivery failure (slow or gone subscriber).
+    #[doc(hidden)]
+    pub fn event_delivery_failure(&self) {
+        self.event_delivery_failures_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Every counter visibility for introspection/debugging.
     pub fn snapshot(&self) -> MetricSnapshot {
         MetricSnapshot {
@@ -85,6 +155,18 @@ impl Metrics {
             permission_denials: self.permission_denials.load(Ordering::Relaxed),
             approvals_requested: self.approvals_requested.load(Ordering::Relaxed),
             context_compactions: self.context_compactions.load(Ordering::Relaxed),
+            http_requests: self.http_requests.load(Ordering::Relaxed),
+            http_request_millis: self.http_request_millis.load(Ordering::Relaxed),
+            http_client_errors: self.http_4xx.load(Ordering::Relaxed),
+            http_server_errors: self.http_5xx.load(Ordering::Relaxed),
+            executions_queued_total: self.executions_queued_total.load(Ordering::Relaxed),
+            executions_completed_total: self.executions_completed_total.load(Ordering::Relaxed),
+            executions_failed_total: self.executions_failed_total.load(Ordering::Relaxed),
+            executions_cancelled_total: self.executions_cancelled_total.load(Ordering::Relaxed),
+            event_persist_dropped_total: self.event_persist_dropped_total.load(Ordering::Relaxed),
+            event_delivery_failures_total: self
+                .event_delivery_failures_total
+                .load(Ordering::Relaxed),
         }
     }
 
@@ -120,6 +202,39 @@ impl Metrics {
                 "# HELP agentos_context_compactions_total Context compactions performed.\n",
                 "# TYPE agentos_context_compactions_total counter\n",
                 "agentos_context_compactions_total {context_compactions}\n",
+                "# HELP agentos_http_requests_total HTTP requests served.\n",
+                "# TYPE agentos_http_requests_total counter\n",
+                "agentos_http_requests_total {http_requests}\n",
+                "# HELP agentos_http_request_duration_seconds_sum Cumulative HTTP request wall time.\n",
+                "# TYPE agentos_http_request_duration_seconds_sum counter\n",
+                "agentos_http_request_duration_seconds_sum {http_request_seconds_sum}\n",
+                "# HELP agentos_http_request_duration_seconds_count HTTP requests (duration sample).\n",
+                "# TYPE agentos_http_request_duration_seconds_count counter\n",
+                "agentos_http_request_duration_seconds_count {http_requests}\n",
+                "# HELP agentos_http_client_errors_total HTTP responses with 4xx status.\n",
+                "# TYPE agentos_http_client_errors_total counter\n",
+                "agentos_http_client_errors_total {http_client_errors}\n",
+                "# HELP agentos_http_server_errors_total HTTP responses with 5xx status.\n",
+                "# TYPE agentos_http_server_errors_total counter\n",
+                "agentos_http_server_errors_total {http_server_errors}\n",
+                "# HELP agentos_executions_queued_total Executions accepted into the supervisor queue.\n",
+                "# TYPE agentos_executions_queued_total counter\n",
+                "agentos_executions_queued_total {executions_queued_total}\n",
+                "# HELP agentos_executions_completed_total Executions that completed successfully.\n",
+                "# TYPE agentos_executions_completed_total counter\n",
+                "agentos_executions_completed_total {executions_completed_total}\n",
+                "# HELP agentos_executions_failed_total Executions that failed.\n",
+                "# TYPE agentos_executions_failed_total counter\n",
+                "agentos_executions_failed_total {executions_failed_total}\n",
+                "# HELP agentos_executions_cancelled_total Executions that were cancelled.\n",
+                "# TYPE agentos_executions_cancelled_total counter\n",
+                "agentos_executions_cancelled_total {executions_cancelled_total}\n",
+                "# HELP agentos_event_persist_dropped_total In-flight events elided by the persistence writer under saturation.\n",
+                "# TYPE agentos_event_persist_dropped_total counter\n",
+                "agentos_event_persist_dropped_total {event_persist_dropped_total}\n",
+                "# HELP agentos_event_delivery_failures_total Stream deliveries that failed (subscriber gone or saturated).\n",
+                "# TYPE agentos_event_delivery_failures_total counter\n",
+                "agentos_event_delivery_failures_total {event_delivery_failures_total}\n",
             ),
             runs_started = snapshot.runs_started,
             runs_completed = snapshot.runs_completed,
@@ -130,7 +245,40 @@ impl Metrics {
             permission_denials = snapshot.permission_denials,
             approvals_requested = snapshot.approvals_requested,
             context_compactions = snapshot.context_compactions,
+            http_requests = snapshot.http_requests,
+            http_request_seconds_sum =
+                format!("{:.3}", snapshot.http_request_millis as f64 / 1000.0),
+            http_client_errors = snapshot.http_client_errors,
+            http_server_errors = snapshot.http_server_errors,
+            executions_queued_total = snapshot.executions_queued_total,
+            executions_completed_total = snapshot.executions_completed_total,
+            executions_failed_total = snapshot.executions_failed_total,
+            executions_cancelled_total = snapshot.executions_cancelled_total,
+            event_persist_dropped_total = snapshot.event_persist_dropped_total,
+            event_delivery_failures_total = snapshot.event_delivery_failures_total,
         )
+    }
+}
+
+/// Coarse status class for HTTP metrics (no cardinality explosion).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusClass {
+    Info,
+    Success,
+    Redirection,
+    ClientError,
+    ServerError,
+}
+
+impl StatusClass {
+    pub fn from_code(code: u16) -> Self {
+        match code {
+            100..=199 => Self::Info,
+            200..=299 => Self::Success,
+            300..=399 => Self::Redirection,
+            400..=499 => Self::ClientError,
+            _ => Self::ServerError,
+        }
     }
 }
 
@@ -147,6 +295,17 @@ pub struct MetricSnapshot {
     pub permission_denials: u64,
     pub approvals_requested: u64,
     pub context_compactions: u64,
+    pub http_requests: u64,
+    /// Cumulative request wall time, in milliseconds.
+    pub http_request_millis: u64,
+    pub http_client_errors: u64,
+    pub http_server_errors: u64,
+    pub executions_queued_total: u64,
+    pub executions_completed_total: u64,
+    pub executions_failed_total: u64,
+    pub executions_cancelled_total: u64,
+    pub event_persist_dropped_total: u64,
+    pub event_delivery_failures_total: u64,
 }
 
 static GLOBAL: OnceLock<Metrics> = OnceLock::new();

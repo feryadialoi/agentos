@@ -1,5 +1,83 @@
 # Progress Log
 
+## 2026-10-23 — Server Mode: supervised executions, durable events, headless permission broker
+
+**What was implemented** (gap analysis:
+`plans/server-mode-gap-analysis.md`; phases: `plans/server-mode-roadmap.md`;
+design: ADR 0017):
+
+- `agentos-server` rebuilt as a supervised execution plane over the same
+  runtime: bounded queue (`maxQueuedRuns`, saturation ⇛ `503
+  execution_queue_full` + `Retry-After`), `maxConcurrentRuns` semaphore,
+  **one active execution per session** (reject `409 session_busy`,
+  documented), deterministic shutdown coordination, and
+  `Idempotency-Key` submissions (principal+operation scoped, body-hash
+  conflict, original-response replay).
+- Execution state machine (`queued/running/waiting_permission/cancelling/
+  completed/failed/cancelled`), terminal-immutability + validated
+  transitions; explicit cancel propagation with cancel-reason stamps.
+- Durable state in the session SQLite file (shared pool; idempotent DDL +
+  WAL + busy timeouts): executions, replayable schema-versioned events,
+  permission requests, security audit log; startup recovery sweep marks
+  in-flight executions `failed(interrupted_by_restart)`; hourly retention
+  pruning plus start-up sweep.
+- Headless permission broker: runtime/SDK gain a per-run `ApprovalHandler`
+  override (`RunOptions` / `Agent::stream_with_options`, additive); broker
+  mints stable permission ids, emits `permission.requested/decided`,
+  overlays `waiting_permission`, denies on timeout/cancellation (no implicit
+  auto-approval), honors ALLOW_ONCE/ALLOW_SESSION (session-scoped cache) /
+  DENY, answers atomic+idempotent decision API with 409 for
+  expired/conflicting decisions; all decisions audited.
+- Transport: `/api/v1` primary surface (sessions CRUD + dedicated
+  `messages`, executions start/get/cancel + SSE with durable-log
+  bootstrap, subscribe-before-snapshot dedupe, empty terminal replay closes
+  cleanly, heartbeats) plus `providers` endpoint and the served OpenAPI
+  contract; legacy `/v1` surface unchanged in shape over the same services.
+  WebSocket `/api/v1/ws` (versioned hello, subscribe with cursor,
+  multiplexed event frames, permission decisions, ping/pong, bounded
+  outbound queue with defined saturation policy, browser-origin policy).
+- Middleware: auth on all non-health endpoints (metrics protected unless
+  `metricsPublic`), request-id echo/mint + HTTP metrics, JSON body limit +
+  request timeouts (SSE/WS exempt), explicit CORS.
+- Startup security: non-loopback binds refuse to start without an api key
+  AND `securityAcknowledgeRemoteBind`; metrics posture is configuration.
+- CLI `serve`: settings plumbing from JSONC + flags
+  (`--acknowledge-remote-bind`), graceful shutdown chained to completion of
+  the supervisor drain/cancel.
+- Workspace-hardening fix (server prerequisite): SQLite session-store appends
+  became single-statement writes under a process-global write lock —
+  removing SQLITE_BUSY cross-pool writer deadlocks that appeared when the
+  execution/event store joined the same file; pool-shared API accessor
+  (`SessionStore::sqlite_pool_handle`, `SqliteSessionStore::from_pool`).
+- Tests: 17 server-mode integration tests (contract, idempotency, lifecycle
+  + max-turns failure, cancellation + terminal lock, session serialization,
+  queue saturation, shutdown refusal, SSE ordering/terminal-uniqueness/
+  cursor replay, restart survival + recovery, retention elision,
+  slow-subscriber immunity, headless permission flow + timeout deny +
+  atomic decisions), 3 WS/OpenAPI tests, plus the Phase-3 surface suite
+  kept green over the new machinery.
+
+**Validation**
+
+- `cargo fmt --all --check` + `cargo clippy --workspace --all-targets -- -D
+  warnings` + `cargo test --workspace`: 46 suites, all green, repeated runs
+  stable (the permission race 409 bug surfaced exactly as load-related
+  flakiness and was fixed by registering the decision grip before anything
+  could be discovered by a client).
+- Live smoke: `agentos serve` → `/health/ready` ok, `/api/v1/models`
+  requires bearer, session create works.
+
+**Known limitations / deferred**
+
+- No in-flight resume across restarts (no durable checkpoints); queued work
+  is cancelled with reason `shutdown`.
+- Single shared-token principal; remote multi-user needs an ownership model.
+- Sessions accept only the deployment's configured model (agent factories
+  pending); `workingDirectory` must resolve to the single workspace root.
+- Writer elides only delta-class events at saturation (metric counters it).
+
+---
+
 ## 2026-10-22 — Provider neutrality & JSONC configuration (post-roadmap revamp)
 
 **What was implemented**

@@ -136,19 +136,22 @@ traits the runtime uses (`Tool`, `Provider`, `PermissionPolicy`,
 ### HTTP server
 
 ```bash
-agentos serve --port 8089 --api-key $SECRET
-curl -s localhost:8089/v1/health
-curl -s -X POST localhost:8089/v1/sessions -H 'authorization: Bearer '$SECRET -H 'content-type: application/json' -d '{"title":"demo"}'
-curl -s -X POST localhost:8089/v1/sessions/{id}/runs -H 'authorization: Bearer '$SECRET -H 'content-type: application/json' -d '{"prompt":"Explain this repo"}'
-curl -s localhost:8089/v1/runs/{id}/events    # SSE stream
-curl -s localhost:8089/v1/metrics             # Prometheus counters
+agentos serve --port 4096 --api-key $SECRET
+curl -s localhost:4096/health/ready
+curl -s -X POST localhost:4096/api/v1/sessions -H 'authorization: Bearer '$SECRET -H 'content-type: application/json' -d '{"title":"demo"}'
+curl -s -X POST localhost:4096/api/v1/sessions/{id}/executions -H 'authorization: Bearer '$SECRET -H 'content-type: application/json' -d '{"input":{"type":"text","content":"Explain this repo"}}'
+curl -N localhost:4096/api/v1/executions/{id}/events -H 'authorization: Bearer '$SECRET   # SSE stream
+curl -s localhost:4096/api/v1/metrics -H 'authorization: Bearer '$SECRET                # Prometheus counters
 ```
 
-Endpoints: `POST/GET /v1/sessions`, `GET /v1/sessions/{id}`,
-`POST /v1/sessions/{id}/runs`, `GET /v1/runs/{id}`,
-`POST /v1/runs/{id}/cancel`, `GET /v1/runs/{id}/events` (SSE),
-`GET /v1/models`, `GET /v1/tools`, `GET /v1/health`,
-`GET /v1/metrics` (Prometheus text, no auth).
+Primary API: `/api/v1` (sessions CRUD + executions + SSE/WebSocket + headless
+permission decisions; see `docs/guides/server.md` and the served contract at
+`/api/v1/openapi.json`). Executions are server-owned: they queue under bounded
+limits (`maxConcurrentRuns`/`maxQueuedRuns` → `503` + `Retry-After` on
+saturation), continue after client disconnects, stream with per-execution
+sequence numbers (update from `Last-Event-ID`), and persist durably — restart
+recovery marks interrupted runs rather than silently resuming them. The old
+Phase-3 `/v1` paths remain as a compatibility surface over the same services.
 
 ```rust
 // Register a custom provider and use it by prefix

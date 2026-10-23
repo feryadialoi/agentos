@@ -1,0 +1,526 @@
+//! Server-side permission broker (brief §13).
+//!
+//! Headless operation has no interactive terminal: the runtime's
+//! `ApprovalHandler` contract is satisfied by this broker, which turns
+//! `Decision::Ask` into a durable, addressable permission request:
+//!
+//! ```text
+//! tool needs approval → runtime calls ScopedApproval (per run)
+//!   → broker mints a permission id, persists `pending`
+//!   → execution.status = waiting_permission, permission.requested emitted
+//!   → an authorized client POSTs a decision (allow_once/allow_session/deny)
+//!   → the runtime resumes or the tool is rejected
+//! ```
+//!
+//! Default behavior is **deny** on timeout and on run cancellation. There
+//! is no implicit auto-approval when no client is connected. Policy
+//! evaluation stays in the runtime; the broker only resolves `ask`.
+//!
+//! All emission happens from the run's own task (the approval pass is
+//! sequential), so per-execution sequence numbers stay monotonic without
+//! cross-task coordination.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex};
+
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+use agentos_core::permission::{ApprovalHandler, PermissionRequest};
+use agentos_core::tool::SideEffect;
+
+use crate::api::{ApiError, RunStatus};
+use crate::config::PermissionSettings;
+use crate::events::{ExecutionEvent, PermissionOutcome};
+use crate::persist::{ExecutionStore, now_ms};
+use crate::registry::{ExecutionEntry, ExecutionRegistry};
+
+/// Which client decision the API carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    AllowOnce,
+    AllowSession,
+    Deny,
+}
+
+impl Decision {
+    /// Parses the API wire form (`allow_once` | `allow_session` | `deny`).
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "allow_once" => Some(Self::AllowOnce),
+            "allow_session" => Some(Self::AllowSession),
+            "deny" => Some(Self::Deny),
+            _ => None,
+        }
+    }
+
+    pub fn as_text(&self) -> &'static str {
+        match self {
+            Self::AllowOnce => "allow_once",
+            Self::AllowSession => "allow_session",
+            Self::Deny => "deny",
+        }
+    }
+
+    /// Stored state column text ("allowed_session" is the persistent hint).
+    fn state_text(self) -> &'static str {
+        match self {
+            Self::AllowOnce => "allowed_once",
+            Self::AllowSession => "allowed_session",
+            Self::Deny => "denied",
+        }
+    }
+}
+
+/// Outcome of a decided or auto-resolved permission request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolution {
+    Allowed(Option<Decision>),
+    Denied(Option<Decision>),
+    Timeout,
+    Cancelled,
+}
+
+/// The broker: pending bookkeeping, durable records, audit and events.
+pub struct PermissionBroker {
+    store: Arc<ExecutionStore>,
+    registry: Arc<ExecutionRegistry>,
+    settings: PermissionSettings,
+    /// Pending requests keyed by permission id; a resolved channel is
+    /// removed by the resolving task, so clients can never decide twice.
+    pending: tokio::sync::Mutex<HashMap<String, Arc<PendingGrip>>>,
+    /// Session-scoped approvals (tool + canonical args) serving
+    /// `allow_session`; consulted before a request becomes pending.
+    session_cache: tokio::sync::Mutex<HashMap<String, ()>>,
+}
+
+struct PendingGrip {
+    execution_id: String,
+    session_id: String,
+    tool: String,
+    input_json: String,
+    response: StdMutex<Option<oneshot::Sender<PermissionOutcome>>>,
+}
+
+impl PendingGrip {
+    /// Attempts the (single-use) decision delivery.
+    fn deliver(&self, outcome: PermissionOutcome) -> bool {
+        self.response
+            .lock()
+            .expect("pending channel lock")
+            .take()
+            .map(|sender| sender.send(outcome).is_ok())
+            .unwrap_or(false)
+    }
+}
+
+impl PermissionBroker {
+    pub fn new(
+        store: Arc<ExecutionStore>,
+        registry: Arc<ExecutionRegistry>,
+        settings: PermissionSettings,
+    ) -> Self {
+        Self {
+            store,
+            registry,
+            settings,
+            pending: tokio::sync::Mutex::new(HashMap::new()),
+            session_cache: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Builds the per-run handler; every ask carries the run identity.
+    pub fn scoped(
+        self: &Arc<Self>,
+        execution_id: String,
+        session_id: String,
+        cancel: CancellationToken,
+    ) -> Arc<dyn ApprovalHandler> {
+        Arc::new(ScopedApproval {
+            broker: self.clone(),
+            execution_id,
+            session_id,
+            cancel,
+        })
+    }
+
+    /// Seeds the session cache after an `allow_session` decision.
+    async fn seed_session_cache(&self, key: &str) {
+        self.session_cache.lock().await.insert(key.to_owned(), ());
+    }
+
+    /// Clears a session's cached approvals (session deletion).
+    pub async fn clear_session(&self, session_id: &str) {
+        let prefix = format!("{session_id}|");
+        self.session_cache
+            .lock()
+            .await
+            .retain(|key, _| !key.starts_with(&prefix));
+    }
+
+    /// Cleanup on terminal stamping (defensive: anything still pending for
+    /// a finished run was cancelled via its own await already).
+    pub async fn finish_execution(&self, execution_id: &str) {
+        let mut pending = self.pending.lock().await;
+        let doomed: Vec<String> = pending
+            .iter()
+            .filter(|(_, grip)| grip.execution_id == execution_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in doomed {
+            if let Some(grip) = pending.remove(&id) {
+                let _ = grip.deliver(PermissionOutcome::Cancelled);
+            }
+        }
+    }
+
+    /// Applies a client decision (API).
+    ///
+    /// Atomic and idempotent: the first decision wins; a repeating caller
+    /// that sends the *same* decision gets the recorded outcome; a
+    /// conflicting or expired request cannot be approved.
+    pub async fn decide(
+        self: &Arc<Self>,
+        execution_id: &str,
+        permission_id: &str,
+        decision: Decision,
+    ) -> Result<PermissionOutcome, ApiError> {
+        // Registration order: pending entries are inserted before the
+        // event is even broadcast, so lookup cannot race the runtime.
+        let grip = {
+            let pending = self.pending.lock().await;
+            pending.get(permission_id).cloned()
+        };
+        let Some(grip) = grip else {
+            // Not pending: resolve idempotency from the durable record.
+            return self
+                .replay_decision(execution_id, permission_id, decision)
+                .await;
+        };
+        if grip.execution_id != execution_id {
+            return Err(ApiError::permission_unknown(permission_id));
+        }
+
+        let outcome = match decision {
+            Decision::AllowOnce | Decision::AllowSession => PermissionOutcome::Allowed,
+            Decision::Deny => PermissionOutcome::Denied,
+        };
+        if !grip.deliver(outcome) {
+            // Lost the single-use channel: someone decided (or the run
+            // resolved) meanwhile; fall back to the durable record.
+            return self
+                .replay_decision(execution_id, permission_id, decision)
+                .await;
+        }
+        let _ = self
+            .store
+            .resolve_permission_request(permission_id, decision.state_text(), now_ms(), Some("api"))
+            .await;
+        self.pending.lock().await.remove(permission_id);
+        if decision == Decision::AllowSession {
+            let key = format!("{}|{}|{}", grip.session_id, grip.tool, grip.input_json);
+            self.seed_session_cache(&key).await;
+        }
+        self.audit_decision(
+            execution_id,
+            &grip.session_id,
+            permission_id,
+            &grip.tool,
+            outcome,
+        )
+        .await;
+        Ok(outcome)
+    }
+
+    /// Idempotent replay against the durable record: same decision → its
+    /// recorded outcome; a different decision or an approved-after-expiry
+    /// attempt → conflict.
+    async fn replay_decision(
+        self: &Arc<Self>,
+        execution_id: &str,
+        permission_id: &str,
+        decision: Decision,
+    ) -> Result<PermissionOutcome, ApiError> {
+        match self.store.get_permission(execution_id, permission_id).await {
+            Ok(Some(row)) => {
+                let recorded = match row.state.as_str() {
+                    "allowed_once" | "allowed_session" => Some(true),
+                    "denied" => Some(false),
+                    // timeout/canceled/pending rows are decided history.
+                    _ => None,
+                };
+                match (recorded, decision) {
+                    (Some(true), Decision::AllowOnce | Decision::AllowSession) => {
+                        Ok(PermissionOutcome::Allowed)
+                    }
+                    (Some(false), Decision::Deny) => Ok(PermissionOutcome::Denied),
+                    (None, _) => Err(ApiError::permission_expired(permission_id, &row.state)),
+                    _ => Err(ApiError::decision_conflict(permission_id)),
+                }
+            }
+            Ok(None) => Err(ApiError::permission_unknown(permission_id)),
+            Err(message) => Err(ApiError::internal(message)),
+        }
+    }
+
+    /// Logs a security-relevant decision (audit trail, brief §13).
+    async fn audit_decision(
+        self: &Arc<Self>,
+        execution_id: &str,
+        session_id: &str,
+        permission_id: &str,
+        tool: &str,
+        outcome: PermissionOutcome,
+    ) {
+        self.store
+            .audit(
+                "permission",
+                "client",
+                Some(execution_id),
+                Some(session_id),
+                outcome.as_text(),
+                Some(&serde_json::json!({
+                    "permissionId": permission_id,
+                    "tool": tool,
+                })),
+            )
+            .await
+            .ok();
+    }
+
+    /// The runtime path: persist a pending request, notify subscribers,
+    /// wait for decision/timeout/cancellation and resolve.
+    async fn request(
+        self: &Arc<Self>,
+        execution_id: &str,
+        session_id: &str,
+        request: &PermissionRequest,
+        cancel: CancellationToken,
+    ) -> PermissionOutcome {
+        let permission_id = uuid::Uuid::now_v7().to_string();
+        let input_json = serde_json::to_string(&request.input).unwrap_or_else(|_| "{}".into());
+
+        // Order matters: the decision grip is registered BEFORE anything
+        // (row, event) tells the world this request exists, so a fast
+        // client's decision can never race the registration.
+        let (tx, rx) = oneshot::channel();
+        let grip = PendingGrip {
+            execution_id: execution_id.to_owned(),
+            session_id: session_id.to_owned(),
+            tool: request.tool.clone(),
+            input_json: input_json.clone(),
+            response: StdMutex::new(Some(tx)),
+        };
+        self.pending
+            .lock()
+            .await
+            .insert(permission_id.clone(), Arc::new(grip));
+
+        let row = crate::persist::PermissionRow {
+            id: permission_id.clone(),
+            execution_id: execution_id.to_owned(),
+            session_id: session_id.to_owned(),
+            tool: request.tool.clone(),
+            input_json: input_json.clone(),
+            side_effect: side_effect_text(request.side_effect).to_owned(),
+            state: "pending".into(),
+            created_ms: now_ms(),
+            decided_ms: None,
+        };
+        if let Err(message) = self.store.insert_permission_request(&row).await {
+            tracing::error!(%message, %permission_id, "persisting permission request");
+        }
+
+        let entry = self.registry.get(execution_id).await;
+        // Overlay the execution status and broadcast the request event.
+        if let Some(entry) = &entry {
+            if entry
+                .transition_to(RunStatus::WaitingPermission)
+                .await
+                .is_ok()
+            {
+                let _ = self.store.mark_waiting_permission(execution_id).await;
+            }
+            let envelope = entry
+                .stamp(ExecutionEvent::PermissionRequested {
+                    permission_id: permission_id.clone(),
+                    tool: request.tool.clone(),
+                    input: request.input.clone(),
+                    side_effect: side_effect_text(request.side_effect).to_owned(),
+                    timeout_seconds: self.settings.timeout.as_secs(),
+                })
+                .await;
+            self.emit(entry, envelope).await;
+        }
+
+        agentos_core::metrics::global().approval_requested();
+        self.store
+            .audit(
+                "permission",
+                "runtime",
+                Some(execution_id),
+                Some(session_id),
+                "requested",
+                Some(&serde_json::json!({
+                    "permissionId": permission_id,
+                    "tool": request.tool,
+                })),
+            )
+            .await
+            .ok();
+
+        let timeout = self.settings.timeout;
+        let outcome = tokio::select! {
+            resolved = rx => resolved.unwrap_or(PermissionOutcome::Cancelled),
+            _ = tokio::time::sleep(timeout) => PermissionOutcome::Timeout,
+            _ = cancel.cancelled() => PermissionOutcome::Cancelled,
+        };
+
+        self.finish_request(
+            &permission_id,
+            execution_id,
+            session_id,
+            &request.tool,
+            outcome,
+        )
+        .await;
+        outcome
+    }
+
+    /// Resolves one request: durable state, audit, overlay restore, event.
+    async fn finish_request(
+        self: &Arc<Self>,
+        permission_id: &str,
+        execution_id: &str,
+        session_id: &str,
+        tool: &str,
+        outcome: PermissionOutcome,
+    ) {
+        let state_text = match outcome {
+            PermissionOutcome::Allowed => "allowed_once",
+            PermissionOutcome::Denied => "denied",
+            PermissionOutcome::Timeout => "timeout",
+            PermissionOutcome::Cancelled => "cancelled",
+        };
+        let _ = self
+            .store
+            .resolve_permission_request(permission_id, state_text, now_ms(), None)
+            .await;
+        self.pending.lock().await.remove(permission_id);
+        if outcome != PermissionOutcome::Cancelled {
+            self.store
+                .audit(
+                    "permission",
+                    "system",
+                    Some(execution_id),
+                    Some(session_id),
+                    outcome.as_text(),
+                    Some(&serde_json::json!({ "tool": tool, "permissionId": permission_id })),
+                )
+                .await
+                .ok();
+            if matches!(
+                outcome,
+                PermissionOutcome::Denied | PermissionOutcome::Timeout
+            ) {
+                agentos_core::metrics::global().approval_denied();
+            }
+        }
+        if let Some(entry) = self.registry.get(execution_id).await {
+            let live = entry.status_async().await;
+            if live.status == RunStatus::WaitingPermission
+                && entry.transition_to(RunStatus::Running).await.is_ok()
+            {
+                let _ = self.store.mark_running_again(execution_id).await;
+            }
+            let envelope = entry
+                .stamp(ExecutionEvent::PermissionDecided {
+                    permission_id: permission_id.to_owned(),
+                    outcome,
+                })
+                .await;
+            self.emit(&entry, envelope).await;
+        }
+    }
+
+    /// Persist + fan out (broker-time events ride the same pipeline).
+    async fn emit(&self, entry: &Arc<ExecutionEntry>, envelope: crate::events::EventEnvelope) {
+        let json = serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".into());
+        if let Err(message) = self
+            .store
+            .append_event(&entry.spec.id, envelope.seq, envelope.ts_ms, &json)
+            .await
+        {
+            tracing::error!(%message, "persisting permission event");
+        }
+        entry.broadcast(Arc::new(envelope));
+    }
+
+    /// Live pending requests of one execution (API listing supplement).
+    pub async fn pending_permission_ids(&self, execution_id: &str) -> Vec<String> {
+        let pending = self.pending.lock().await;
+        pending
+            .iter()
+            .filter(|(_, grip)| grip.execution_id == execution_id)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+}
+
+/// One per-run approval handler; the runtime only sees `ApprovalHandler`.
+struct ScopedApproval {
+    broker: Arc<PermissionBroker>,
+    execution_id: String,
+    session_id: String,
+    cancel: CancellationToken,
+}
+
+#[async_trait::async_trait]
+impl ApprovalHandler for ScopedApproval {
+    async fn request_approval(&self, request: &PermissionRequest) -> bool {
+        // Session-scoped approvals apply before a request becomes pending.
+        let input_json = serde_json::to_string(&request.input).unwrap_or_else(|_| "{}".into());
+        let key = format!("{}|{}|{}", self.session_id, request.tool, input_json);
+        if self.broker.session_cache.lock().await.contains_key(&key) {
+            self.broker
+                .store
+                .audit(
+                    "permission",
+                    "session_cache",
+                    Some(&self.execution_id),
+                    Some(&self.session_id),
+                    "allowed_session",
+                    Some(&serde_json::json!({ "tool": request.tool })),
+                )
+                .await
+                .ok();
+            return true;
+        }
+
+        let outcome = self
+            .broker
+            .request(
+                &self.execution_id,
+                &self.session_id,
+                request,
+                self.cancel.clone(),
+            )
+            .await;
+        matches!(outcome, PermissionOutcome::Allowed)
+    }
+}
+
+/// Stable side-effect text (matches the tools' classification vocabulary).
+pub fn side_effect_text(side_effect: SideEffect) -> &'static str {
+    match side_effect {
+        SideEffect::ReadOnly => "read_only",
+        SideEffect::MutatesWorkspace => "mutates_workspace",
+        SideEffect::ExternalProcess => "external_process",
+        SideEffect::Network => "network",
+    }
+}
+
+/// Deterministic cache key: session + tool + canonical args text.
+pub fn cache_key(session_id: &str, tool: &str, input_json: &str) -> String {
+    format!("{session_id}|{tool}|{input_json}")
+}

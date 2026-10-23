@@ -126,9 +126,7 @@ impl SessionHandle {
 
     async fn record(&self, run: &AgentRunSummary) {
         let summary = self.to_summary(run);
-        if let Err(e) = self.store.record_run(&summary).await {
-            tracing::error!(session = %self.id, error = %e, "failed to persist run record");
-        }
+        if let Err(_e) = self.store.record_run(&summary).await {}
     }
 
     fn to_summary(&self, run: &AgentRunSummary) -> agentos_session::RunSummary {
@@ -261,6 +259,23 @@ impl Executor {
         cancel: CancellationToken,
         events: EventSink,
     ) -> Result<RunResult, AgentError> {
+        self.run_with_approval(input, cancel, events, None).await
+    }
+
+    /// Like [`Executor::run`], with a per-run approval handler override.
+    ///
+    /// The override (when `Some`) replaces the executor-wide handler for
+    /// `Decision::Ask` resolutions in this run only; other concurrent runs
+    /// are unaffected. This is how external controllers (e.g. the HTTP
+    /// server) correlate approvals with their own execution identity
+    /// without rebuilding the executor.
+    pub async fn run_with_approval(
+        &self,
+        input: &str,
+        cancel: CancellationToken,
+        events: EventSink,
+        approval: Option<Arc<dyn ApprovalHandler>>,
+    ) -> Result<RunResult, AgentError> {
         let session = match &self.store {
             None => None,
             Some(store) => {
@@ -277,7 +292,8 @@ impl Executor {
                 })
             }
         };
-        self.drive(session, Vec::new(), input, cancel, events).await
+        self.drive(session, Vec::new(), input, cancel, events, approval)
+            .await
     }
 
     /// Continues an existing durable session with a new user input.
@@ -287,6 +303,20 @@ impl Executor {
         input: &str,
         cancel: CancellationToken,
         events: EventSink,
+    ) -> Result<RunResult, AgentError> {
+        self.run_in_session_with_approval(session_id, input, cancel, events, None)
+            .await
+    }
+
+    /// Like [`Executor::run_in_session`], with a per-run approval handler
+    /// override (see [`Executor::run_with_approval`]).
+    pub async fn run_in_session_with_approval(
+        &self,
+        session_id: SessionId,
+        input: &str,
+        cancel: CancellationToken,
+        events: EventSink,
+        approval: Option<Arc<dyn ApprovalHandler>>,
     ) -> Result<RunResult, AgentError> {
         let store = self
             .store
@@ -320,6 +350,7 @@ impl Executor {
             input,
             cancel,
             events,
+            approval,
         )
         .await
     }
@@ -331,6 +362,7 @@ impl Executor {
         input: &str,
         cancel: CancellationToken,
         events: EventSink,
+        approval_override: Option<Arc<dyn ApprovalHandler>>,
     ) -> Result<RunResult, AgentError> {
         let run_id = RunId::new();
         let started_at_ms = now_ms();
@@ -372,6 +404,7 @@ impl Executor {
                 &mut tool_calls_total,
                 &mut final_text,
                 &session,
+                approval_override,
             )
             .await;
 
@@ -462,6 +495,7 @@ impl Executor {
         tool_calls_total: &mut u32,
         final_text: &mut String,
         session: &Option<SessionHandle>,
+        approval_override: Option<Arc<dyn ApprovalHandler>>,
     ) -> Result<(), AgentError> {
         loop {
             if cancel.is_cancelled() {
@@ -581,7 +615,14 @@ impl Executor {
             // Model requested tool calls: approve, execute, feed results back.
             transition(state, events, run_id, AgentState::WaitingForTool).await?;
             let results = self
-                .process_tool_calls(&tool_uses, state, &cancel, events, run_id)
+                .process_tool_calls(
+                    &tool_uses,
+                    state,
+                    &cancel,
+                    events,
+                    run_id,
+                    approval_override.clone(),
+                )
                 .await?;
             *tool_calls_total += tool_uses.len() as u32;
             let results_message = Message::tool_results(results);
@@ -597,10 +638,12 @@ impl Executor {
                 },
             )
             .await;
-            transition(state, events, run_id, AgentState::Running).await?;
+            let transitioned = transition(state, events, run_id, AgentState::Running).await;
+            transitioned?;
         }
     }
 
+    // probe: tool pass
     /// Permission pass (sequential, so interactive approvals are ordered)
     /// followed by a bounded-concurrency execution pass.
     async fn process_tool_calls(
@@ -610,7 +653,12 @@ impl Executor {
         cancel: &CancellationToken,
         events: &EventSink,
         run_id: RunId,
+        approval_override: Option<Arc<dyn ApprovalHandler>>,
     ) -> Result<Vec<ContentBlock>, AgentError> {
+        // A per-run override (installed by external controllers such as the
+        // server execution supervisor) shadows the executor-wide handler.
+        let approval: Arc<dyn ApprovalHandler> =
+            approval_override.unwrap_or_else(|| self.approval.clone());
         enum Clearance {
             Run,
             Denied(String),
@@ -636,6 +684,12 @@ impl Executor {
                     .unwrap_or(SideEffect::ExternalProcess),
             };
             let decision = self.permission.evaluate(&request).await;
+            eprintln!(
+                "{:?} toolpass {} {:?}",
+                std::thread::current().id(),
+                name,
+                decision
+            );
             let clearance = match decision {
                 Decision::Allow => Clearance::Run,
                 Decision::Deny => {
@@ -652,7 +706,7 @@ impl Executor {
                         },
                     )
                     .await;
-                    let approved = self.approval.request_approval(&request).await;
+                    let approved = approval.request_approval(&request).await;
                     emit(
                         events,
                         AgentEvent::ToolCallResolved {

@@ -1,0 +1,217 @@
+//! Server settings: transport, execution limits, event and permission
+//! knobs, and security posture.
+//!
+//! Settings are validated with [`ServerSettings::validate`] before the
+//! server binds any port: insecure combinations (e.g. remote binding
+//! without authentication) are startup errors, never runtime warnings.
+
+/// Execution-plane limits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionLimits {
+    /// Cap on concurrently running executions across all sessions.
+    pub max_concurrent_runs: usize,
+    /// Cap on executions waiting for a concurrency slot. When the queue is
+    /// full the server answers `503 execution_queue_full` with a
+    /// `Retry-After` header; nothing is silently dropped.
+    pub max_queued_runs: usize,
+    /// How long active executions have to finish when a shutdown signal is
+    /// received; the remainder is cancelled.
+    pub shutdown_grace: std::time::Duration,
+}
+
+impl Default for ExecutionLimits {
+    fn default() -> Self {
+        Self {
+            max_concurrent_runs: 4,
+            max_queued_runs: 32,
+            shutdown_grace: std::time::Duration::from_secs(30),
+        }
+    }
+}
+
+/// Event pipeline and streaming behavior.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventSettings {
+    /// Durable event rows older than this are pruned by the retention
+    /// sweep. `0` prunes everything older than the sweep itself.
+    pub retention_hours: u64,
+    /// Live subscriber channel capacity per execution (SSE and WebSocket).
+    pub subscriber_buffer_size: usize,
+    /// Interval between SSE keep-alive comments.
+    pub heartbeat: std::time::Duration,
+}
+
+impl Default for EventSettings {
+    fn default() -> Self {
+        Self {
+            retention_hours: 24,
+            subscriber_buffer_size: 512,
+            heartbeat: std::time::Duration::from_secs(15),
+        }
+    }
+}
+
+/// Permission broker behavior.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionSettings {
+    /// An unapproved permission request is **denied** after this long.
+    /// There is no implicit auto-approval when no client is connected.
+    pub timeout: std::time::Duration,
+}
+
+impl Default for PermissionSettings {
+    fn default() -> Self {
+        Self {
+            timeout: std::time::Duration::from_secs(300),
+        }
+    }
+}
+
+/// Full server settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerSettings {
+    pub host: String,
+    pub port: u16,
+    /// Bearer token. `None` means unauthenticated local development only.
+    pub api_key: Option<String>,
+    /// Deliberate acknowledgment required for a non-loopback bind together
+    /// with an api key.
+    pub remote_bind_acknowledged: bool,
+    /// Serve `/v1/metrics` and `/api/v1/metrics` without the bearer check
+    /// (default: metrics require authentication when a key is configured).
+    pub metrics_public: bool,
+    /// Explicit CORS allow-list; empty means same-origin only (no CORS).
+    pub cors_origins: Vec<String>,
+    /// Maximum request body size (JSON APIs).
+    pub body_limit_bytes: usize,
+    /// Per-request timeout for JSON APIs. Streaming endpoints (SSE, SSE
+    /// upgrades) are exempt.
+    pub request_timeout: std::time::Duration,
+    pub execution: ExecutionLimits,
+    pub events: EventSettings,
+    pub permissions: PermissionSettings,
+}
+
+impl Default for ServerSettings {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".into(),
+            port: 4096,
+            api_key: None,
+            remote_bind_acknowledged: false,
+            metrics_public: false,
+            cors_origins: Vec::new(),
+            body_limit_bytes: 1024 * 1024,
+            request_timeout: std::time::Duration::from_secs(30),
+            execution: ExecutionLimits::default(),
+            events: EventSettings::default(),
+            permissions: PermissionSettings::default(),
+        }
+    }
+}
+
+impl ServerSettings {
+    /// Applies a JSONC `[server]` section over the defaults.
+    ///
+    /// Flags (CLI) are applied by the caller afterwards so they always win.
+    pub fn from_config_section(section: &agentos::config::ServerSection) -> Self {
+        let mut settings = Self::default();
+        if let Some(host) = &section.host {
+            settings.host = host.clone();
+        }
+        if let Some(port) = section.port {
+            settings.port = port;
+        }
+        if let Some(api_key) = &section.api_key {
+            settings.api_key = Some(api_key.clone());
+        }
+        if let Some(ack) = section.security_acknowledge_remote_bind {
+            settings.remote_bind_acknowledged = ack;
+        }
+        if let Some(metrics_public) = section.metrics_public {
+            settings.metrics_public = metrics_public;
+        }
+        if let Some(cors) = &section.cors_origins {
+            settings.cors_origins = cors.clone();
+        }
+        if let Some(body_limit) = section.body_limit_bytes {
+            settings.body_limit_bytes = body_limit as usize;
+        }
+        if let Some(timeout_secs) = section.request_timeout_seconds {
+            settings.request_timeout = std::time::Duration::from_secs(timeout_secs.max(1));
+        }
+        if let Some(exec) = &section.execution {
+            if let Some(max_concurrent) = exec.max_concurrent_runs {
+                settings.execution.max_concurrent_runs = max_concurrent.max(1);
+            }
+            if let Some(max_queued) = exec.max_queued_runs {
+                settings.execution.max_queued_runs = max_queued;
+            }
+            if let Some(grace) = exec.shutdown_grace_seconds {
+                settings.execution.shutdown_grace = std::time::Duration::from_secs(grace.max(1));
+            }
+        }
+        if let Some(events) = &section.events {
+            if let Some(retention) = events.retention_hours {
+                settings.events.retention_hours = retention;
+            }
+            if let Some(buffer) = events.subscriber_buffer_size {
+                settings.events.subscriber_buffer_size = buffer.max(16);
+            }
+            if let Some(heartbeat) = events.heartbeat_seconds {
+                settings.events.heartbeat = std::time::Duration::from_secs(heartbeat.max(1));
+            }
+        }
+        if let Some(permissions) = &section.permissions {
+            if let Some(timeout) = permissions.timeout_seconds {
+                settings.permissions.timeout = std::time::Duration::from_secs(timeout.max(1));
+            }
+        }
+        settings
+    }
+
+    /// Rejects insecure combinations before anything binds to a socket.
+    pub fn validate(&self) -> Result<(), SettingsError> {
+        if self.is_loopback_bind() {
+            return Ok(());
+        }
+        if self.api_key.is_none() {
+            return Err(SettingsError::RemoteWithoutAuth);
+        }
+        if !self.remote_bind_acknowledged {
+            return Err(SettingsError::RemoteWithoutAcknowledgment);
+        }
+        Ok(())
+    }
+
+    /// Whether the configured host binds to a loopback interface only.
+    pub fn is_loopback_bind(&self) -> bool {
+        let host = self
+            .host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        if host.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        host.parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(true) // unix-socket-ish or unresolvable → let bind() fail
+    }
+}
+
+/// Settings validation failures.
+#[derive(Debug, thiserror::Error)]
+pub enum SettingsError {
+    #[error(
+        "binding a non-loopback interface without authentication is refused; \
+         configure `server.api_key` (or pass --api-key) to require a bearer token"
+    )]
+    RemoteWithoutAuth,
+    #[error(
+        "binding a non-loopback interface requires the deliberate security \
+         acknowledgment: set `server.securityAcknowledgeRemoteBind = true` in the \
+         config (or pass --acknowledge-remote-bind)"
+    )]
+    RemoteWithoutAcknowledgment,
+}

@@ -85,6 +85,15 @@ enum Command {
         /// config `[server].api_key`).
         #[arg(long)]
         api_key: Option<String>,
+        /// Deliberate acknowledgment required for a non-loopback bind
+        /// (also accepted from the config as
+        /// `server.securityAcknowledgeRemoteBind`).
+        #[arg(long)]
+        acknowledge_remote_bind: bool,
+        /// Explicit configuration source (a file or directory);
+        /// defaults to config discovery in the workspace.
+        #[arg(long)]
+        config: Option<std::path::PathBuf>,
     },
     /// Check that the environment is ready.
     Doctor,
@@ -252,7 +261,9 @@ async fn main() -> Result<()> {
             host,
             port,
             api_key,
-        }) => serve(host, port, api_key).await,
+            acknowledge_remote_bind,
+            config,
+        }) => serve(host, port, api_key, acknowledge_remote_bind, config).await,
         Some(Command::Doctor) => doctor().await,
         None => {
             // No subcommand: print the CLI usage instead of an
@@ -632,16 +643,37 @@ async fn print_event_stream(mut stream: EventStream) -> Result<()> {
 }
 
 async fn serve(
-    host: Option<String>,
-    port: Option<u16>,
+    host_flag: Option<String>,
+    port_flag: Option<u16>,
     api_key_flag: Option<String>,
+    acknowledge_remote_bind: bool,
+    config_flag: Option<std::path::PathBuf>,
 ) -> Result<()> {
-    use agentos_server::{ServerConfig, ServerState};
+    use agentos_server::{ProviderMeta, ServerConfig, ServerSettings, ServerState};
+
+    // An explicit --config pins the config source: a file means its parent
+    // directory is the config root; a directory is used as-is.
+    let config_root: Option<std::path::PathBuf> = match &config_flag {
+        Some(path) => {
+            let canonical = path.canonicalize().context("resolving --config")?;
+            if canonical.is_file() {
+                Some(
+                    canonical
+                        .parent()
+                        .context("config file parent")?
+                        .to_path_buf(),
+                )
+            } else {
+                Some(canonical)
+            }
+        }
+        None => None,
+    };
 
     // The server requires durable sessions so run events and session
     // detail are always available.
-    let resolved =
-        ResolvedConfig::resolve(None, None, None, false, false).map_err(|e| anyhow::anyhow!(e))?;
+    let resolved = ResolvedConfig::resolve(config_root, None, None, false, false)
+        .map_err(|e| anyhow::anyhow!(e))?;
     let store = open_session_store(&resolved)
         .await
         .ok_or_else(|| anyhow::anyhow!("the server requires sessions; enable [sessions]"))?;
@@ -680,47 +712,77 @@ async fn serve(
         build_agent(&resolved_for_agent, Some(store.clone())).await?
     };
 
-    let api_key = api_key_flag
-        .or_else(|| std::env::var("AGENTOS_API_KEY").ok())
-        .or_else(|| {
-            agentos::Config::load(&resolved.workspace)
-                .ok()
-                .and_then(|c| c.server.and_then(|s| s.api_key))
-        });
-    if api_key.is_none() {
+    let config_file = agentos::Config::load(&resolved.workspace).ok();
+    let settings = {
+        let mut loaded = config_file
+            .as_ref()
+            .and_then(|c| c.server.as_ref())
+            .map(ServerSettings::from_config_section)
+            .unwrap_or_default();
+        if let Some(host) = host_flag {
+            loaded.host = host;
+        }
+        if let Some(port) = port_flag {
+            loaded.port = port;
+        }
+        if let Some(api_key) = api_key_flag.or_else(|| std::env::var("AGENTOS_API_KEY").ok()) {
+            loaded.api_key = Some(api_key);
+        }
+        if acknowledge_remote_bind {
+            loaded.remote_bind_acknowledged = true;
+        }
+        loaded
+    };
+    settings
+        .validate()
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    if settings.api_key.is_none() && settings.is_loopback_bind() {
         eprintln!(
             "warning: no api key configured — the server accepts unauthenticated local requests"
         );
     }
 
-    let host = host
-        .or_else(|| {
-            agentos::Config::load(&resolved.workspace)
-                .ok()
-                .and_then(|c| c.server.and_then(|s| s.host))
+    let providers: Vec<ProviderMeta> = resolved
+        .providers
+        .iter()
+        .map(|(name, entry)| ProviderMeta {
+            name: name.clone(),
+            kind: match entry.kind {
+                Some(agentos::config::ProviderKind::Openai) => "openai".into(),
+                Some(agentos::config::ProviderKind::Anthropic) => "anthropic".into(),
+                Some(agentos::config::ProviderKind::OpenAiCompatible) => "openai-compatible".into(),
+                None => "unknown".into(),
+            },
+            base_url: entry.base_url.clone(),
         })
-        .unwrap_or_else(|| "127.0.0.1".into());
-    let port = port
-        .or_else(|| {
-            agentos::Config::load(&resolved.workspace)
-                .ok()
-                .and_then(|c| c.server.and_then(|s| s.port))
-        })
-        .unwrap_or(8089);
+        .collect();
 
-    let state = Arc::new(ServerState::new(ServerConfig {
+    let state = ServerState::start(ServerConfig::new(
         agent,
         store,
-        api_key,
-    }));
-    let app = agentos_server::routes::router(state);
+        resolved.session_db.clone(),
+        settings.clone(),
+        providers,
+    ))
+    .await
+    .map_err(|error| anyhow::anyhow!("server state: {error}"))?;
 
-    let listener = tokio::net::TcpListener::bind((host.as_str(), port))
+    let bind_host = settings.host.clone();
+    let bind_port = settings.port;
+    let app = agentos_server::routes::router(state.clone());
+
+    let listener = tokio::net::TcpListener::bind((bind_host.as_str(), bind_port))
         .await
-        .with_context(|| format!("binding {host}:{port}"))?;
-    println!("agentos server listening on http://{host}:{port}");
+        .with_context(|| format!("binding {bind_host}:{bind_port}"))?;
+    println!(
+        "agentos server listening on http://{}:{} (api: /api/v1, health: /health/ready)",
+        bind_host, bind_port
+    );
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            state.shutdown().await;
+        })
         .await
         .context("server loop")?;
     Ok(())

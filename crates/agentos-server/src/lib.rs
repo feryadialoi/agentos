@@ -1,32 +1,60 @@
-//! HTTP control surface for AgentOS.
+//! HTTP control surface for AgentOS Server Mode.
 //!
-//! The server is a thin layer over the SDK: it builds an [`Agent`] at
-//! startup, manages a run registry with cancellation and event fan-out
-//! (in-memory replay buffer + broadcast), and exposes a versioned REST +
-//! SSE API. It never holds business logic that belongs to the runtime.
+//! The server is a thin layer over the SDK: it builds one [`Agent`] at
+//! startup (same builder as the CLI), supervises executions through a
+//! bounded queue + concurrency slots, persists execution history and
+//! replayable events, and exposes a versioned REST + SSE + WebSocket API.
+//! It never holds business logic that belongs to the runtime.
 //!
-//! Endpoints (all under `/v1`):
+//! Primary surface (all under `/api/v1`, brief §8):
 //!
 //! ```text
-//! POST   /v1/sessions                — create a session
-//! GET    /v1/sessions                — list sessions
-//! GET    /v1/sessions/{id}           — session detail (with messages)
-//! POST   /v1/sessions/{id}/runs      — start a run
-//! GET    /v1/runs/{id}               — run status
-//! POST   /v1/runs/{id}/cancel        — cancel a run
-//! GET    /v1/runs/{id}/events        — SSE event stream (replay + live)
-//! GET    /v1/models                  — configured models
-//! GET    /v1/tools                   — registered tool definitions
-//! GET    /v1/health                  — liveness
+//! GET    /health/live                              — liveness (no auth)
+//! GET    /health/ready                             — readiness  (no auth)
+//! POST   /api/v1/sessions                          — create a session
+//! GET    /api/v1/sessions                          — list sessions
+//! GET    /api/v1/sessions/{id}                     — session detail
+//! DELETE /api/v1/sessions/{id}                     — delete a session
+//! GET    /api/v1/sessions/{id}/messages            — message history
+//! POST   /api/v1/sessions/{id}/executions          — start an execution (202)
+//! GET    /api/v1/executions/{id}                   — execution status
+//! POST   /api/v1/executions/{id}/cancel            — explicit cancellation
+//! GET    /api/v1/executions/{id}/events            — SSE (replay + live)
+//! GET    /api/v1/executions/{id}/permissions       — pending + decided
+//! POST   /api/v1/executions/{id}/permissions/{pid}/decision
+//! GET    /api/v1/models | /api/v1/providers        — metadata (no secrets)
+//! GET    /api/v1/tools                             — tool metadata
+//! GET    /api/v1/openapi.json                      — API contract
+//! GET    /api/v1/ws                                — WebSocket (secondary)
 //! ```
 //!
-//! The server must not be exposed without authentication
-//! (`ServerConfig::api_key` enables Bearer checks); loopback-only binding
-//! is the default posture.
+//! The legacy Phase-3 surface (`/v1/...`) remains as a compatibility
+//! layer over the same services; see `docs/guides/server.md`.
+//!
+//! Security posture: loopback binding by default; every non-health
+//! endpoint authenticates when a bearer key is configured; non-loopback
+//! binds refuse to start without a key **and** an explicit
+//! `security_acknowledge_remote_bind` acknowledgment.
+//!
+//! Execution lifetime is independent of client connections (brief §2.4/5):
+//! the supervisor owns run tasks; SSE/WebSocket are views over the same
+//! durable event pipeline.
 
 pub mod api;
+pub mod broker;
+pub mod config;
+pub mod events;
+pub mod persist;
+pub mod registry;
 pub mod routes;
 pub mod sse;
 pub mod state;
+pub mod supervisor;
+pub mod websocket;
 
-pub use state::{ServerConfig, ServerState};
+pub use api::{ApiError, RunDto, RunStatus};
+pub use config::{
+    EventSettings, ExecutionLimits, PermissionSettings, ServerSettings, SettingsError,
+};
+pub use persist::ExecutionStore;
+pub use state::{ProviderMeta, ServerConfig, ServerState};

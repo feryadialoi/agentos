@@ -456,6 +456,17 @@
             }
           ]
         },
+        "headers": {
+          "description": "Extra HTTP headers attached to every request of this instance\n(gateway routing/session headers, e.g.\n`\"x-opencode-session\": \"<stable-id>\"`).",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": null
+        },
         "type": {
           "anyOf": [
             {
@@ -489,6 +500,94 @@
         }
       ]
     },
+    "ServerEventsSection": {
+      "type": "object",
+      "properties": {
+        "heartbeat_seconds": {
+          "description": "SSE heartbeat interval seconds (default 15).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "retention_hours": {
+          "description": "Durable event retention in hours (default 24; 0 = current sweep only).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "subscriber_buffer_size": {
+          "description": "Per-execution live subscriber buffer (default 512).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "default": null,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "ServerExecutionSection": {
+      "type": "object",
+      "properties": {
+        "max_concurrent_runs": {
+          "description": "Maximum concurrently running executions (default 4).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "default": null,
+          "minimum": 0
+        },
+        "max_queued_runs": {
+          "description": "Maximum queued executions; saturation answers 503 (default 32).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "default": null,
+          "minimum": 0
+        },
+        "shutdown_grace_seconds": {
+          "description": "Grace period for active executions on shutdown, seconds (default 30).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "ServerPermissionsSection": {
+      "type": "object",
+      "properties": {
+        "timeout_seconds": {
+          "description": "Headless approval timeout seconds; default deny (default 300).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
     "ServerSection": {
       "type": "object",
       "properties": {
@@ -499,12 +598,74 @@
           ],
           "default": null
         },
+        "body_limit_bytes": {
+          "description": "Maximum request body size in bytes (JSON APIs default 1 MiB).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "cors_origins": {
+          "description": "Explicit CORS allow-list; empty/absent means same-origin only.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        },
+        "events": {
+          "description": "Event pipeline and streaming behavior.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServerEventsSection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "execution": {
+          "description": "Execution-plane limits.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServerExecutionSection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "host": {
           "type": [
             "string",
             "null"
           ],
           "default": null
+        },
+        "metrics_public": {
+          "description": "Expose the metrics endpoints without authentication (loopback\ndeployments). Metrics require a bearer token when unset.",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "permissions": {
+          "description": "Headless permission broker behavior.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServerPermissionsSection"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "port": {
           "type": [
@@ -515,6 +676,24 @@
           "default": null,
           "maximum": 65535,
           "minimum": 0
+        },
+        "request_timeout_seconds": {
+          "description": "Per-request JSON timeout in seconds (default 30; SSE/WS exempt).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "security_acknowledge_remote_bind": {
+          "description": "Deliberate acknowledgment permitting a non-loopback bind together\nwith an api key (the server refuses otherwise).",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
         }
       },
       "additionalProperties": false

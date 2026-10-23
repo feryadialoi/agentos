@@ -1,0 +1,302 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "AgentOS Server API",
+    "version": "1.0.0",
+    "description": "Headless AgentOS server mode. Authentication: `Authorization: Bearer <key>` on every endpoint except /health/*. Identifiers are UUIDv7; timestamps are Unix epoch milliseconds. Events carry per-execution monotonic sequence numbers and schema version (v=1)."
+  },
+  "servers": [{ "url": "http://127.0.0.1:4096" }],
+  "security": [{ "bearerAuth": [] }],
+  "paths": {
+    "/health/live": {
+      "get": {
+        "summary": "Liveness (no auth)",
+        "security": [],
+        "responses": { "200": { "description": "process alive" } }
+      }
+    },
+    "/health/ready": {
+      "get": {
+        "summary": "Readiness (no auth); false while shutting down. Provider availability does not affect readiness.",
+        "security": [],
+        "responses": {
+          "200": { "description": "ready" },
+          "503": { "description": "shutting down" }
+        }
+      }
+    },
+    "/api/v1/sessions": {
+      "post": {
+        "summary": "Create a session",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateSessionRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Session created",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Session" } }
+            }
+          },
+          "400": { "description": "unsupported_model | workspace_mismatch | bad_request", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+        }
+      },
+      "get": {
+        "summary": "List sessions",
+        "responses": {
+          "200": {
+            "description": "Sessions",
+            "content": {
+              "application/json": {
+                "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Session" } }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sessions/{id}": {
+      "get": {
+        "summary": "Session detail",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "responses": {
+          "200": { "description": "Session", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Session" } } } },
+          "404": { "description": "not_found / invalid_id", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+        }
+      },
+      "delete": {
+        "summary": "Delete a session and its history (409 while executions are active)",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "responses": {
+          "204": { "description": "deleted" },
+          "409": { "description": "session_busy", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "404": { "description": "not_found", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+        }
+      }
+    },
+    "/api/v1/sessions/{id}/messages": {
+      "get": {
+        "summary": "Message history",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "responses": {
+          "200": { "description": "Messages" },
+          "404": { "description": "not_found" }
+        }
+      }
+    },
+    "/api/v1/sessions/{id}/executions": {
+      "post": {
+        "summary": "Start an execution (asynchronous; continues after the request completes)",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } },
+          { "name": "Idempotency-Key", "in": "header", "required": false, "schema": { "type": "string" }, "description": "Scopes to the authenticated principal + operation; retries replay the original execution, a different body is a conflict." }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/StartExecutionRequest" }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted (queued); Location header carries the execution URL",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ExecutionAccepted" } } },
+            "headers": { "Location": { "schema": { "type": "string" } } }
+          },
+          "409": { "description": "session_busy (one active execution per session) | idempotency_conflict", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "503": { "description": "execution_queue_full (Retry-After) | shutting_down", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+        }
+      }
+    },
+    "/api/v1/executions/{id}": {
+      "get": {
+        "summary": "Execution status",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "responses": {
+          "200": { "description": "Execution", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Execution" } } } },
+          "404": { "description": "not_found" }
+        }
+      }
+    },
+    "/api/v1/executions/{id}/cancel": {
+      "post": {
+        "summary": "Cancel; terminal executions answer 409 already_terminal",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "responses": {
+          "200": { "description": "cancelling" },
+          "409": { "description": "already_terminal" }
+        }
+      }
+    },
+    "/api/v1/executions/{id}/events": {
+      "get": {
+        "summary": "SSE stream (replay via Last-Event-ID, then live; terminal event last, then `closed`)",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } },
+          { "name": "Last-Event-ID", "in": "header", "required": false, "schema": { "type": "integer" }, "description": "Resume from the sequence after this value." }
+        ],
+        "responses": {
+          "200": {
+            "description": "text/event-stream",
+            "content": {
+              "text/event-stream": {
+                "schema": { "$ref": "#/components/schemas/SseEvent" }
+              }
+            }
+          },
+          "404": { "description": "not_found" }
+        }
+      }
+    },
+    "/api/v1/executions/{id}/permissions": {
+      "get": {
+        "summary": "Permission requests for an execution (pending first)",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "responses": { "200": { "description": "Permissions" }, "404": { "description": "not_found" } }
+      }
+    },
+    "/api/v1/executions/{id}/permissions/{permissionId}/decision": {
+      "post": {
+        "summary": "Decide a permission request (allow_once | allow_session | deny). Atomic and idempotent: same decision replays, a conflicting or expired one answers 409. Unanswered requests deny on timeout.",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } },
+          { "name": "permissionId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/DecisionRequest" },
+              "example": { "decision": "allow_once" }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Recorded outcome" },
+          "409": { "description": "permission_expired | decision_conflict" },
+          "404": { "description": "permission_not_found | not_found" }
+        }
+      }
+    },
+    "/api/v1/models": { "get": { "summary": "Configured models (no credentials returned)", "responses": { "200": { "description": "Models" } } } },
+    "/api/v1/providers": { "get": { "summary": "Configured provider instances (no credentials returned)", "responses": { "200": { "description": "Providers" } } } },
+    "/api/v1/tools": { "get": { "summary": "Registered tool metadata; execution stays inside runtime permissions", "responses": { "200": { "description": "Tools" } } } },
+    "/api/v1/openapi.json": { "get": { "summary": "This document", "responses": { "200": { "description": "OpenAPI document" } } } },
+    "/api/v1/ws": {
+      "get": {
+        "summary": "WebSocket (secondary transport). Auth at upgrade. Messages: hello{protocolVersion}, execution.subscribe{executionId,lastSeq}, execution.event{envelope}, execution.ended, permission.decide{executionId,permissionId,decision}, permission.decided, ping/pong. A saturated outbound queue closes the connection; reconnect and replay from your cursor.",
+        "responses": { "101": { "description": "upgrade" } }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": { "type": "http", "scheme": "bearer" }
+    },
+    "schemas": {
+      "Session": {
+        "type": "object",
+        "required": ["id", "title", "createdAtMs", "updatedAtMs", "messageCount"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "title": { "type": "string" },
+          "createdAtMs": { "type": "integer" },
+          "updatedAtMs": { "type": "integer" },
+          "messageCount": { "type": "integer" }
+        }
+      },
+      "CreateSessionRequest": {
+        "type": "object",
+        "properties": {
+          "title": { "type": "string" },
+          "model": { "type": "string", "description": "must equal the deployment-configured model in this release" },
+          "workingDirectory": { "type": "string", "description": "must resolve inside the deployment workspace root" }
+        }
+      },
+      "ExecutionInput": {
+        "type": "object",
+        "required": ["type", "content"],
+        "properties": {
+          "type": { "type": "string", "enum": ["text"] },
+          "content": { "type": "string", "minLength": 1 }
+        }
+      },
+      "StartExecutionRequest": {
+        "type": "object",
+        "required": ["input"],
+        "properties": { "input": { "$ref": "#/components/schemas/ExecutionInput" } }
+      },
+      "ExecutionAccepted": {
+        "type": "object",
+        "required": ["executionId", "sessionId", "status", "eventsUrl"],
+        "properties": {
+          "executionId": { "type": "string" },
+          "sessionId": { "type": "string" },
+          "status": { "type": "string", "enum": ["queued", "running", "waiting_permission", "cancelling"] },
+          "eventsUrl": { "type": "string" }
+        }
+      },
+      "Execution": {
+        "type": "object",
+        "required": ["executionId", "sessionId", "status", "createdAtMs"],
+        "properties": {
+          "executionId": { "type": "string" },
+          "sessionId": { "type": "string" },
+          "status": { "type": "string", "enum": ["queued", "running", "waiting_permission", "cancelling", "completed", "failed", "cancelled"] },
+          "model": { "type": "string" },
+          "createdAtMs": { "type": "integer" },
+          "startedAtMs": { "type": "integer" },
+          "finishedAtMs": { "type": "integer" },
+          "turns": { "type": "integer" },
+          "toolCalls": { "type": "integer" },
+          "inputTokens": { "type": "integer" },
+          "outputTokens": { "type": "integer" },
+          "finalText": { "type": "string" },
+          "errorClass": { "type": "string" },
+          "error": { "type": "string" },
+          "cancelReason": { "type": "string" },
+          "eventsUrl": { "type": "string" }
+        }
+      },
+      "DecisionRequest": {
+        "type": "object",
+        "required": ["decision"],
+        "properties": {
+          "decision": { "type": "string", "enum": ["allow_once", "allow_session", "deny"] }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": ["code", "message"],
+            "properties": {
+              "code": { "type": "string", "description": "stable machine code, e.g. not_found, session_busy, execution_queue_full, idempotency_conflict, permission_expired" },
+              "message": { "type": "string" }
+            }
+          }
+        }
+      },
+      "SseEvent": {
+        "type": "object",
+        "description": "SSE frame: `id: <seq>`, `event: <name>`, `data: <envelope json>`. Envelope fields: v (schema version, always 1), seq, ts_ms, executionId, type (e.g. execution.started | message.delta | tool.started | tool.completed | permission.requested | permission.decided | execution.completed | execution.failed | execution.cancelled), plus payload fields of the event.",
+        "properties": {
+          "v": { "type": "integer" },
+          "seq": { "type": "integer" },
+          "ts_ms": { "type": "integer" },
+          "executionId": { "type": "string" },
+          "type": { "type": "string" }
+        }
+      }
+    }
+  }
+}

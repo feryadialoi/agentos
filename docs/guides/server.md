@@ -1,0 +1,171 @@
+# AgentOS Server Mode guide
+
+Run AgentOS as a headless, long-lived service. The server reuses the same
+runtime (executor, tools, providers, permissions) as the CLI and the SDK —
+there is no second agent loop.
+
+## Running
+
+```bash
+agentos serve                                  # loopback:4096, JSONC [server] section
+agentos serve --host 127.0.0.1 --port 4096
+agentos serve --config ./agentos.jsonc         # config discovery starts here
+agentos serve --api-key $SECRET                # bearer token (AGENTOS_API_KEY env works)
+```
+
+Remote (non-loopback) binding **refuses to start** unless a bearer key is
+configured AND the acknowledgment is explicit:
+
+```jsonc
+{ "server": {
+    "securityAcknowledgeRemoteBind": true,
+    "api_key": "…"   // or AGENTOS_API_KEY
+} }
+```
+
+(or `--acknowledge-remote-bind` flag).
+
+## Configuration (JSONC, `[server]`)
+
+```jsonc
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 4096,
+    "api_key": null,                    // or env AGENTOS_API_KEY (preferred for secrets)
+    "securityAcknowledgeRemoteBind": false,
+    "metricsPublic": false,             // protected by default
+    "corsOrigins": [],                  // same-origin only when empty
+    "bodyLimitBytes": 1048576,
+    "requestTimeoutSeconds": 30,        // JSON APIs; SSE/WS exempt
+    "execution": {
+      "maxConcurrentRuns": 4,
+      "maxQueuedRuns": 32,              // saturation → 503 + Retry-After
+      "shutdownGraceSeconds": 30
+    },
+    "events": {
+      "retentionHours": 24,
+      "subscriberBufferSize": 512,
+      "heartbeatSeconds": 15
+    },
+    "permissions": {
+      "timeoutSeconds": 300             // unanswered approvals ⇒ deny
+    }
+  }
+}
+```
+
+Validation is startup-fatal for insecure combinations.
+
+## Health
+
+```bash
+curl http://127.0.0.1:4096/health/live   # liveness
+curl http://127.0.0.1:4096/health/ready  # readiness (false ⇒ shutting down)
+```
+
+An unreachable model provider does NOT flip readiness.
+
+## Walkthrough
+
+```bash
+export AGENTOS_TOKEN=$SECRET
+
+# 1. session
+SESSION=$(curl -s -X POST \
+  -H "authorization: Bearer $AGENTOS_TOKEN" -H "content-type: application/json" \
+  -d '{"title":"JWT investigation"}' \
+  http://127.0.0.1:4096/api/v1/sessions | jq -r .id)
+
+# 2. execution (asynchronous; survives disconnects; idempotent via the key)
+EXE=$(curl -s -i -X POST \
+  -H "authorization: Bearer $AGENTOS_TOKEN" -H "content-type: application/json" \
+  -H "idempotency-key: first-try" \
+  -d '{"input":{"type":"text","content":"Inspect auth middleware"}}' \
+  http://127.0.0.1:4096/api/v1/sessions/$SESSION/executions
+  | grep -i '^location:' | tr -d '\r' | cut -d' ' -f2)
+ID=${EXE#/api/v1/executions/}
+
+# 3. status
+curl -s -H "authorization: Bearer $AGENTOS_TOKEN" \
+  http://127.0.0.1:4096/api/v1/executions/$ID
+
+# 4. events (SSE; replay cursor via Last-Event-ID)
+curl -N -H "authorization: Bearer $AGENTOS_TOKEN" \
+  http://127.0.0.1:4096/api/v1/executions/$ID/events
+
+# 5. headless permissions (when a tool asks)
+PERM=$(curl -s -H "authorization: Bearer $AGENTOS_TOKEN" \
+  http://127.0.0.1:4096/api/v1/executions/$ID/permissions | jq -r '.permissions[0].id')
+curl -s -X POST -H "authorization: Bearer $AGENTOS_TOKEN" -H "content-type: application/json" \
+  -d '{"decision":"allow_once"}' \
+  http://127.0.0.1:4096/api/v1/executions/$ID/permissions/$PERM/decision
+
+# 6. history + delete
+curl -s -H "authorization: Bearer $AGENTOS_TOKEN" \
+  http://127.0.0.1:4096/api/v1/sessions/$SESSION/messages
+curl -s -X DELETE -H "authorization: Bearer $AGENTOS_TOKEN" \
+  http://127.0.0.1:4096/api/v1/sessions/$SESSION
+```
+
+## Events (SSE)
+
+Frame shape:
+
+```text
+id: 12
+event: message.delta
+data: {"seq":12,"ts_ms":1792…,"executionId":"…","v":1,"type":"message.delta","delta":"…"}
+```
+
+Event catalog (type tags in `data`, SSE event names identical):
+`execution.queued`, `execution.started`, `turn.started`, `model.request_started`,
+`message.delta`, `tool.call_requested`, `tool.started`, `tool.completed`,
+`tool.failed`, `tool.approval_requested`, `tool.resolved`,
+`permission.requested`, `permission.deciding`, `permission.decided`,
+`context.compacted`, and exactly one terminal of `execution.completed` |
+`execution.failed` | `execution.cancelled` — followed by the `closed` sentinel.
+
+Reconnection: reconnect to the same URL with `Last-Event-ID: <last seq>` (or
+the browser default) — the server replays durable rows after that sequence and
+then tails live delivery without gaps.
+
+## WebSocket (`/api/v1/ws`, secondary transport)
+
+Authenticate at upgrade (bearer). Frames: `hello{protocolVersion}`,
+`execution.subscribe{executionId,lastSeq}` → `subscribed` + replayed
+`execution.event` frames + `execution.ended`; decisions via
+`permission.decide{executionId, permissionId, decision}`; `ping`/`pong`.
+A saturated outbound queue closes the connection with `outbound_saturated`;
+clients reconnect and replay from their cursor.
+
+## Execution lifecycle
+
+`queued → running → completed|failed|cancelled`, with the transient
+`waiting_permission` and `cancelling` overlays. Terminal states are immutable
+and serve their stored result. With shutdown, accepted-but-queued work is
+cancelled with reason `shutdown`.
+
+## Operations notes
+
+- Durable state: sessions/messages, execution metadata + terminal results,
+  replayable events (retention), permission decisions, audit rows — one SQLite
+  file (shared pool, WAL).
+- Metrics: `GET /api/v1/metrics` (Prometheus; protected by default). Label-free
+  counters/gauges only.
+- Request correlation: `x-request-id` (echoed or minted), tracing spans with
+  request/session/execution ids.
+- Restart semantics: in-flight executions become `failed` with error class
+  `interrupted_by_restart`; completed history, events and messages survive.
+  Executions are NOT resumed (no durable tool checkpoints).
+- Legacy `/v1` endpoints live for compatibility (old JSON field names); prefer
+  `/api/v1`.
+
+## Security
+
+Loopback default; bearer-token authentication on all non-health endpoints;
+workspace-validating `workingDirectory`; no provider keys or secrets ever
+leave the process; Request body limit + JSON timeouts; CORS opt-in;
+WebSocket origins validated when a browser origin list is configured.
+CORS is not authentication. The first release runs a single shared-token
+principal — remote multi-user deployments need a real ownership model.

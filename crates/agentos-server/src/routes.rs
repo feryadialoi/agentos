@@ -387,6 +387,62 @@ fn view_of_row(row: &ExecutionRow) -> ExecutionView {
     }
 }
 
+/// Execution failure classification for API consumers: a stable
+/// machine code, a human message that names the *outcome* rather than
+/// leaking internal prefixes, the raw diagnostic as `detail`, and a
+/// `retryable` hint the client can act on. History rows recorded by
+/// older builds map at read time, so the shape is uniform across the
+/// durable log.
+fn execution_error_payload(
+    error_class: Option<&str>,
+    detail: Option<&str>,
+) -> Option<serde_json::Value> {
+    let (code, message, retryable) = match error_class? {
+        "provider" => (
+            "provider.protocol_error",
+            "the model gateway returned an unusable response; retry the run",
+            true,
+        ),
+        "max_turns" => (
+            "execution.max_turns_exceeded",
+            "the run hit its turn limit before finishing",
+            true,
+        ),
+        "context_overflow" => (
+            "execution.context_overflow",
+            "the conversation exceeded the model's context budget; shorten the input",
+            false,
+        ),
+        "max_output_tokens" => (
+            "execution.max_output_tokens",
+            "the run hit the output token cap before finishing",
+            true,
+        ),
+        "cancelled" => ("execution.cancelled", "the run was cancelled", false),
+        "internal" => (
+            "service.internal_error",
+            "an internal error interrupted the run; retry it",
+            true,
+        ),
+        "interrupted_by_restart" => (
+            "service.interrupted_by_restart",
+            "the run was interrupted by a server restart",
+            true,
+        ),
+        _ => (
+            "service.unclassified_error",
+            "the run failed without a known classification",
+            false,
+        ),
+    };
+    Some(serde_json::json!({
+        "code": code,
+        "message": message,
+        "detail": detail,
+        "retryable": retryable,
+    }))
+}
+
 /// `/api/v1` rendering (camelCase JSON per brief §8 examples).
 fn render_new_api(view: &ExecutionView) -> serde_json::Value {
     serde_json::json!({
@@ -403,7 +459,10 @@ fn render_new_api(view: &ExecutionView) -> serde_json::Value {
         "outputTokens": view.output_tokens,
         "finalText": view.text,
         "errorClass": view.error_class,
-        "error": view.error_message,
+        "error": execution_error_payload(
+            view.error_class.as_deref(),
+            view.error_message.as_deref(),
+        ),
         "cancelReason": view.cancel_reason,
         "eventsUrl": format!("/api/v1/executions/{}/events", view.id),
     })
@@ -1083,4 +1142,63 @@ fn legacy_session_json(summary: &SessionSummary) -> serde_json::Value {
         "updated_at_ms": summary.updated_at_ms,
         "message_count": summary.message_count,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::execution_error_payload;
+
+    #[test]
+    fn successful_runs_render_no_error_key() {
+        assert!(execution_error_payload(None, None).is_none());
+    }
+
+    #[test]
+    fn provider_class_maps_to_retryable_protocol_code() {
+        // The exact shape of the historical row that motivated the
+        // change: a raw internal prefix chain in `error_message`.
+        let err = execution_error_payload(
+            Some("provider"),
+            Some(
+                "provider error: protocol error: \
+                 malformed tool input JSON (expected value at line 1 column 1)",
+            ),
+        )
+        .unwrap();
+        assert_eq!(err["code"], "provider.protocol_error");
+        assert_eq!(err["retryable"], true);
+        assert!(err["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("the model gateway"));
+        // Detail preserves the raw diagnostic verbatim.
+        assert!(err["detail"]
+            .as_str()
+            .unwrap()
+            .contains("malformed tool input JSON"));
+    }
+
+    #[test]
+    fn internal_and_restart_classes_are_retryable_service_errors() {
+        for class in ["internal", "interrupted_by_restart"] {
+            let err = execution_error_payload(Some(class), Some("x")).unwrap();
+            assert_eq!(err["retryable"], true, "{class}");
+            assert!(err["code"].as_str().unwrap().starts_with("service."));
+        }
+    }
+
+    #[test]
+    fn non_retryable_classes_are_flagged() {
+        for class in ["context_overflow", "cancelled"] {
+            let err = execution_error_payload(Some(class), Some("x")).unwrap();
+            assert_eq!(err["retryable"], false, "{class}");
+        }
+    }
+
+    #[test]
+    fn unknown_class_falls_back_without_panicking() {
+        let err = execution_error_payload(Some("bogus_class"), None).unwrap();
+        assert_eq!(err["code"], "service.unclassified_error");
+        assert!(err["detail"].is_null());
+    }
 }

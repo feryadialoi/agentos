@@ -259,8 +259,18 @@
           "inputTokens": { "type": "integer" },
           "outputTokens": { "type": "integer" },
           "finalText": { "type": "string" },
-          "errorClass": { "type": "string" },
-          "error": { "type": "string" },
+          "errorClass": { "type": "string", "description": "raw classification; kept for compatibility, prefer error.code" },
+          "error": {
+              "type": "object",
+              "description": "present only on failed executions; same shape as the API-level Error envelope plus a retryable hint",
+              "required": ["code", "message"],
+              "properties": {
+                "code": { "type": "string", "description": "stable machine code, e.g. provider.protocol_error, execution.max_turns_exceeded, service.internal_error" },
+                "message": { "type": "string" },
+                "detail": { "type": "string", "description": "raw diagnostic preserved from the run" },
+                "retryable": { "type": "boolean" }
+              }
+          },
           "cancelReason": { "type": "string" },
           "eventsUrl": { "type": "string" }
         }

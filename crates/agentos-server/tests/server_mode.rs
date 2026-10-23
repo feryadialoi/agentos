@@ -569,7 +569,16 @@ async fn execution_fails_on_turn_budget_with_classification() {
     let id = body["executionId"].as_str().unwrap().to_owned();
     let final_body = await_terminal(&client, &base, &id).await;
     assert_eq!(final_body["status"], "failed");
-    assert_eq!(final_body["errorClass"], "max_turns", "{final_body}");
+    assert_eq!(
+        final_body["error"]["code"],
+        "execution.max_turns_exceeded",
+        "{final_body}"
+    );
+    assert_eq!(final_body["error"]["retryable"], true, "{final_body}");
+    assert!(
+        final_body["error"]["detail"].is_string(),
+        "{final_body}"
+    );
 }
 
 #[tokio::test]

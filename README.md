@@ -20,7 +20,7 @@ Phase 1 complete — see [`plans/progress.md`](plans/progress.md) and the
 | Phase 3 — SDK and server | ✅ done |
 | Phase 4 — extensibility | ✅ done (OTLP export + CLI polish → Phase 6) |
 | Phase 5 — multi-agent runtime | ✅ done ([agents] config + CLI wiring → Phase 6) |
-| Phase 6 — production hardening | ✅ done (Ratatui TUI descoped; OTLP export on demand) |
+| Phase 6 — production hardening | ✅ done (interactive TUI removed; non-interactive CLI + HTTP API) |
 
 ## Quickstart
 
@@ -37,7 +37,6 @@ Run the CLI (any provider: set `model` in `agentos.jsonc` or use
 
 ```bash
 export ANTHROPIC_API_KEY=sk-ant-...
-agentos --model anthropic/claude-sonnet-4-5          # interactive TUI (v0.4)
 agentos run --model anthropic/claude-sonnet-4-5 "Explain this repository"
 agentos run --auto-approve "Fix the failing test"
 agentos run --session <id> "Now also update the docs"   # continue a session
@@ -49,22 +48,10 @@ agentos models list --provider openrouter
 agentos doctor                   # provider-neutral environment checks
 ```
 
-### Terminal UI (v0.4)
-
-Running `agentos` with no subcommand opens the new interactive terminal
-UI (architecture: `docs/architecture/tui.md`, design tokens:
-`docs/design/tui-design-system.md`). Highlights:
-
-- searchable model picker (`/model`, `Ctrl+P`), command palette (`Ctrl+K`)
-- multiline composer (Enter submits, Ctrl+J adds a newline, `@` mentions)
-- markdown rendering with code highlighting and diff coloring
-- live streaming, tool activity rows and token usage from the runtime
-- interactive permission dialogs and session picker (`Ctrl+R`)
-- three themes (`/theme`): `agentos-dark` (default), `agentos-light`,
-  `high-contrast`; persisted in `.agentos/tui.jsonc`
-
-`agentos tui repl` (or `/repl` inside the TUI) still runs the classic
-line-based REPL for scripting-friendly environments.
+Running `agentos` with no subcommand prints the usage. The CLI is
+non-interactive: each invocation runs one prompt (or one management
+command). Long-form work goes through `run --session <id>`, the HTTP
+control API (`agentos serve`), or the SDK embedding.
 
 ### Configuration
 

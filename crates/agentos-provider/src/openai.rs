@@ -425,13 +425,8 @@ impl ResponseAccumulator {
             match block {
                 BlockBuilder::Text(text) => content.push(ContentBlock::Text { text }),
                 BlockBuilder::ToolUse { id, name, json } => {
-                    let input = if json.trim().is_empty() {
-                        json!({})
-                    } else {
-                        serde_json::from_str(&json).map_err(|e| {
-                            ProviderError::Protocol(format!("malformed tool input JSON: {e}"))
-                        })?
-                    };
+                    let input = crate::tool_input::parse_tool_input(&json)
+                        .map_err(ProviderError::Protocol)?;
                     content.push(ContentBlock::ToolUse { id, name, input });
                 }
             }

@@ -1,3 +1,5 @@
+> **Status: the interactive TUI was removed on 2026-10-23** (crates/agentos-tui deleted; CLI is non-interactive, no REPL). Entries below are the historical record of that work.
+
 # TUI Spec Progress
 
 The design specification in the project conversation (and its visual
@@ -26,8 +28,60 @@ inspection at 80x24, 120x35 and 160x45 before it is marked done.
 | M4 interactive workflows | permission dialog, command palette, session picker vs spec | done |
 | M5 multi-agent | agent hierarchy panel / sidebar data wiring | done |
 | M6 polish + regression | full snapshot pass, real-terminal capture, gates | done |
+| M7 design recovery pass | wireframe-faithful layout, message grammar, failure card, tool rows, composer/iconography, provider boundary hardening | done |
 
 ## Log
+
+- 2026-10-22 — M7 done (wireframe recovery pass against the v0.4 design
+  contract's ASDL-referenced snapshots; snapshot fix took two点上). No
+  behavior change in the runtime or permission path; layers touched are
+  state + TUI + provider boundary. Deltas healed from the eyeballed
+  before/after snapshot set (docs/tui/compare):
+  1. Layout: center-float removed. Conversation and composer share one
+     left-aligned content column (110-col cap, 3-cell gutter, 22-26 col
+     sidebar at >=140 cols) — composer no longer cants out of line with
+     the transcript, and the never-centered rule is a layout property
+     (`content_column`), not a per-render decision.
+  2. Header: rebuilt to the one-row contract — brand + workspace +
+     branch left, readiness chip (spinner+phase while running, success
+     `Ready` while idle) + model right, plus a hairline divider row.
+     Old two-line scattered cluster replaced.
+  3. Sidebar: sessions-only (static tool/agent listings dropped to
+     on-demand `/tools` and `/agents`), `+ New session` affordance,
+     current-session dot with `now` timestamp headline; clipping rows
+     and the active-session anchor now covered by tests.
+  4. Composer: `Message` block with pad/blank/hint anatomy, italic
+     placeholder (`Ask AgentOS anything…`), running-state anatomy
+     (`◌ Agent working · Ns` left / `Ctrl+C Cancel` right), hint keys
+     (`/ Commands  @ Files` + model + `↵ Send`), height from the same
+     content-column width as render (fixed a wide/narrow breakpoint
+     mismatch that built the box at one width and painted it at
+     another). Terminal cursor x corrected to the de-guttered body.
+  5. Conversation grammar: `YOU` (primary, bold) / `◆ AGENTOS · model`
+     (violet, short model name; provider prefix trimmed), body flush
+     with label, tool rows one-line with right-aligned durations
+     (400ms/1.4s formats), notice glyphs ✕/⚠, compact per-run footer
+     `✓ Completed · N tools · Kk tokens` counting the trailing agent
+     turn (`tools_in_turn`) — the old "✓ run completed …" banner is
+     gone.
+  6. Errors: one structured failure card per failed run — headline,
+     humanized cause (`humanize_failure` classifications), provider/
+     model grid, validation-message detail clipped to 3 rows. no
+     repeated dumps; `/retry` re-sends the last real prompt.
+  7. Code blocks: contained left-rule + code background.
+  8. Status bar: branch + Context tokens left, contextual keys right;
+     no phase repetition (header owns it).
+  9. Root cause (spec §8): tool-call argument assembly hard-failures on
+     truncated streams. New `agentos-provider/src/tool_input.rs`
+     boundary — strict parse, bounded truncation repair (open-string
+     close + LIFO bracket balance, never invents bytes), still fails
+     with context for irreparable garbage. Wired into both the
+     Anthropic and OpenAI build_response paths; tests cover truncation,
+     escape edges, garbage pass-through.
+  Gates: fmt + clippy --workspace 0 warnings + cargo test --workspace
+  green (110 lib tests + 33 test-binary tests incl. the mandated
+  80x24/120x35/160x45 snapshot sizes and four scenario snapshots:
+  empty session, streaming, tool activity, failure card).
 
 - 2026-10-22 — M6 done. Evidence checklist over the jev-classified
   spec deltas (each backed by a named test or this session's snapshot

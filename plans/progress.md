@@ -113,7 +113,9 @@
 
 **Known limitations / deferred**
 
-- Ratatui TUI descoped (documented in roadmap scope discipline).
+- Ratatui TUI removed entirely (2026-10-23; the CLI is
+  non-interactive — no TUI, no REPL. Both were deleted rather than
+  descoped).
 - OTLP export intentionally absent; Prometheus counters cover basics.
 - Sandbox profiles are broad on reads/exec; production untrusted use
   should pin down the profile.
@@ -236,7 +238,7 @@ config + CLI wiring, release pipeline.
 - OTLP/metrics export deferred to Phase 6 (tracing spans are in place).
 - MCP calls serialize per server connection; Streamable HTTP transport and
   MCP server capability deferred (revisit criteria in ADR 0011).
-- CLI polish/Ratatui deferred to Phase 6.
+- CLI polish/Ratatui — resolved 2026-10-23: TUI removed; CLI is non-interactive.
 - SummarizingCompactor uses the agent's own provider for summaries; a
   dedicated cheap summarizer model is a config follow-up.
 

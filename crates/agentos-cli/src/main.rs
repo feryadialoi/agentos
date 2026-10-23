@@ -10,7 +10,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use futures::StreamExt;
 use uuid::Uuid;
 
@@ -24,27 +24,14 @@ use crate::config_resolve::ResolvedConfig;
 
 /// Inspect this repository, invoke tools, and produce a grounded answer.
 #[derive(Parser)]
-#[command(
-    name = "agentos",
-    version,
-    about = "Rust-native coding agent",
-    after_help = "Run `agentos` alone for the interactive terminal UI."
-)]
+#[command(name = "agentos", version, about = "Rust-native coding agent")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
-    /// Session to continue (TUI mode).
-    #[arg(long, global = true)]
-    session: Option<String>,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Interactive terminal UI (default when run without a subcommand).
-    Tui {
-        #[command(subcommand)]
-        command: Option<TuiCommand>,
-    },
     /// Run a single prompt through the agent.
     Run {
         prompt: String,
@@ -101,22 +88,6 @@ enum Command {
     },
     /// Check that the environment is ready.
     Doctor,
-}
-
-#[derive(Subcommand)]
-enum TuiCommand {
-    /// Launch the interactive terminal UI.
-    Start {
-        /// Session to continue.
-        #[arg(long)]
-        session: Option<String>,
-    },
-    /// Fall back to the classic text REPL.
-    Repl {
-        /// Session to continue.
-        #[arg(long)]
-        session: Option<String>,
-    },
 }
 
 #[derive(Subcommand)]
@@ -210,23 +181,6 @@ async fn main() -> Result<()> {
                 (None, _) => run_streaming(&agent, &prompt).await,
             }
         }
-        Some(Command::Tui { command }) => {
-            let repl_fallback = match &command {
-                Some(TuiCommand::Start { session }) => (session.clone(), false),
-                Some(TuiCommand::Repl { session }) => (session.clone(), true),
-                None => (None, false),
-            };
-            let (session, repl_flag) = repl_fallback;
-            let session_id = match session.as_deref() {
-                Some(text) => Some(parse_session_id(text)?),
-                None => None,
-            };
-            if repl_flag {
-                repl(session_id).await
-            } else {
-                launch_tui(session_id).await
-            }
-        }
         Some(Command::Tools) => {
             let resolved = ResolvedConfig::resolve(None, None, None, false, false)
                 .map_err(|e| anyhow::anyhow!(e))?;
@@ -300,12 +254,12 @@ async fn main() -> Result<()> {
             api_key,
         }) => serve(host, port, api_key).await,
         Some(Command::Doctor) => doctor().await,
-        None if cli.session.is_some() => {
-            // `agentos --session <id>` continues a session in the new TUI.
-            let session_id = parse_session_id(cli.session.as_deref().expect("checked"))?;
-            launch_tui(Some(session_id)).await
+        None => {
+            // No subcommand: print the CLI usage instead of an
+            // interactive surface.
+            Cli::command().print_help().ok();
+            Ok(())
         }
-        None => launch_tui(None).await,
     }
 }
 
@@ -313,82 +267,6 @@ fn parse_session_id(text: &str) -> Result<SessionId> {
     let uuid = Uuid::from_str(text.trim())
         .map_err(|e| anyhow::anyhow!("invalid session id {text:?}: {e}"))?;
     Ok(SessionId::from_uuid(uuid))
-}
-
-/// Assembles the TUI context from resolved configuration and launches
-/// the interactive terminal UI. Sessions are optional: the picker and
-/// resume features degrade gracefully when persistence is disabled.
-async fn launch_tui(session: Option<SessionId>) -> Result<()> {
-    let resolved =
-        ResolvedConfig::resolve(None, None, None, false, false).map_err(|e| anyhow::anyhow!(e))?;
-    let store = open_session_store(&resolved).await;
-
-    let make_agent: agentos_tui::MakeAgentFn = {
-        let resolved = resolved.clone();
-        let store = store.clone();
-        Arc::new(move |spec, approvals| {
-            let mut resolved = resolved.clone();
-            if let Some(spec) = spec {
-                resolved.model = Some(spec);
-            }
-            let store = store.clone();
-            Box::pin(async move {
-                let builder = crate::build_agent_builder(&resolved, store, Some(approvals))
-                    .await
-                    .map_err(|e| format!("{e:#}"))?;
-                builder.build().map_err(|e| format!("{e:#}"))
-            })
-        })
-    };
-
-    let workspace_title = resolved
-        .workspace
-        .canonicalize()
-        .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-        .unwrap_or_else(|| resolved.workspace.display().to_string());
-
-    let agent_identities = resolved
-        .agents
-        .as_ref()
-        .map(|agents| agents.specs.keys().cloned().collect())
-        .unwrap_or_default();
-
-    let mut summaries: Vec<(String, String)> = default_tool_summaries()
-        .into_iter()
-        .map(|(name, description)| (name.to_owned(), description.to_owned()))
-        .collect();
-    for server in resolved.mcp_servers.keys() {
-        summaries.push((format!("mcp[{server}]"), "MCP server tools".to_owned()));
-    }
-
-    let config = agentos::Config::load(&resolved.workspace).unwrap_or_default();
-    let ctx = agentos_tui::TuiContext {
-        workspace: resolved.workspace.clone(),
-        workspace_title,
-        agent_name: resolved.agent_name.clone(),
-        providers: resolved.providers.clone(),
-        store,
-        make_agent,
-        initial_model: resolved.model.clone(),
-        config_theme: config.tui.as_ref().and_then(|t| t.theme.clone()),
-        config_tui: config.tui.clone(),
-        initial_session: session,
-        tool_summaries: summaries,
-        agent_identities,
-    };
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let fallback = agentos_tui::run(ctx, shutdown).await.map_err(|e| {
-        anyhow::anyhow!(
-            "{e:#}; the interactive UI needs a real terminal — \
-                 use `agentos run \"<prompt>\"` for one-shot invocations or \
-                 `agentos tui repl` for the classic row-based REPL"
-        )
-    })?;
-    if fallback {
-        return repl(session).await;
-    }
-    Ok(())
 }
 
 /// Opens the durable session store if enabled; a failure degrades to no
@@ -993,112 +871,6 @@ async fn session_command(command: SessionCommand) -> Result<()> {
     }
 }
 
-async fn repl(resume: Option<SessionId>) -> Result<()> {
-    println!("agentos {} — interactive mode", env!("CARGO_PKG_VERSION"));
-    let mut resolved = match ResolvedConfig::resolve(None, None, None, false, false) {
-        Ok(resolved) => resolved,
-        Err(e) => {
-            eprintln!("error: {e:#}");
-            std::process::exit(1);
-        }
-    };
-    let store = open_session_store(&resolved).await;
-    if resume.is_some() && store.is_none() {
-        anyhow::bail!("sessions are disabled; cannot resume a session");
-    }
-    // Model selection may be deferred: the REPL starts even when no model
-    // is configured yet (`/model` lists and selects; see below).
-    let mut agent: Option<Arc<Agent>> = match try_build_agent(&resolved, store.clone()).await {
-        Ok(Some(agent)) => Some(Arc::new(agent)),
-        Ok(None) => None,
-        Err(e) => {
-            eprintln!("error: {e:#}");
-            std::process::exit(1);
-        }
-    };
-
-    println!(
-        "Type a prompt, /exit to quit. Permissions: default={:?}, remember={}",
-        resolved.permission_default, resolved.remember_approvals
-    );
-    println!();
-    if agent.is_none() {
-        println!(
-            "no model selected yet — run /model to list options, then /model <provider/model-id>"
-        );
-        println!();
-    }
-
-    let mut current_session: Option<SessionId> = resume;
-    if let Some(session) = current_session {
-        println!("resuming session {session}");
-    }
-
-    loop {
-        print!("» ");
-        let _ = std::io::stdout().flush();
-        let line = read_line().await.unwrap_or_default();
-        let line = line.trim().to_owned();
-        if line.is_empty() {
-            continue;
-        }
-        match line.as_str() {
-            "/exit" | "/quit" | ":q" => break,
-            "/session" => match current_session {
-                Some(session) => println!("{session}"),
-                None => println!("(no session yet)"),
-            },
-            "/help" => {
-                println!(
-                    "/exit — quit; /model — list or select the model; /session — show current \
-                     session id; anything else is a prompt"
-                );
-            }
-            spec if spec == "/model" || spec.starts_with("/model ") => {
-                let argument = spec.strip_prefix("/model").unwrap_or("").trim();
-                handle_model_command(argument, &mut resolved, store.clone(), &mut agent).await;
-            }
-            _ => {
-                let Some(agent) = agent.as_ref() else {
-                    println!(
-                        "no model selected yet — run /model to list options, then /model \
-                         <provider/model-id>"
-                    );
-                    continue;
-                };
-                // First prompt opens a durable session when persistence is
-                // configured; every later prompt continues it.
-                if current_session.is_none() {
-                    if let Some(store) = store.as_ref() {
-                        let title: String = line.trim_start().chars().take(80).collect();
-                        match store.create_session(&title).await {
-                            Ok(session) => current_session = Some(session),
-                            Err(e) => {
-                                eprintln!("error: {e:#}");
-                                continue;
-                            }
-                        }
-                    }
-                }
-                let outcome = match current_session {
-                    Some(session) => agent.stream_resuming(session, &line).await,
-                    None => agent.stream(&line).await,
-                };
-                match outcome {
-                    Ok(stream) => {
-                        if let Err(e) = print_event_stream(stream).await {
-                            eprintln!("error: {e:#}");
-                        }
-                    }
-                    Err(e) => eprintln!("error: {e:#}"),
-                }
-            }
-        }
-        println!();
-    }
-    Ok(())
-}
-
 fn truncate_for_display(s: &str) -> String {
     if s.len() <= 120 {
         s.to_owned()
@@ -1208,72 +980,6 @@ async fn doctor() -> Result<()> {
 /// `/model` in the REPL: with no argument, lists the inventory of every
 /// configured provider instance; with `<provider>/<model-id>` selects it
 /// and validates the choice by rebuilding the agent.
-async fn handle_model_command(
-    argument: &str,
-    resolved: &mut ResolvedConfig,
-    store: Option<Arc<dyn SessionStore>>,
-    agent: &mut Option<Arc<Agent>>,
-) {
-    if argument.is_empty() {
-        print_model_inventory(resolved).await;
-        return;
-    }
-    if argument.split('/').count() != 2 {
-        println!("usage: /model <provider>/<model-id> — run /model to list options");
-        return;
-    }
-    let previous = resolved.model.clone();
-    resolved.model = Some(argument.to_owned());
-    match try_build_agent(resolved, store.clone()).await {
-        Ok(Some(new_agent)) => {
-            *agent = Some(Arc::new(new_agent));
-            println!("model set to {argument}");
-        }
-        outcome => {
-            resolved.model = previous;
-            let error = outcome
-                .err()
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "agent build unexpectedly skipped model selection".to_owned());
-            eprintln!("error: cannot select {argument:?}: {error}");
-        }
-    }
-}
-
-/// Lists the model inventory of every configured provider instance, so
-/// `provider/model-id` specs can be copied from the output.
-async fn print_model_inventory(resolved: &ResolvedConfig) {
-    println!(
-        "current model: {}",
-        resolved.model.as_deref().unwrap_or("(unset)")
-    );
-    if resolved.providers.is_empty() {
-        println!("no provider instances configured in agentos.jsonc; run `agentos provider add`");
-        return;
-    }
-    for (instance, entry) in &resolved.providers {
-        println!("\n{instance}:");
-        match agentos::config::construct_provider(instance, entry) {
-            Ok(provider) => match provider.list_models().await {
-                Ok(models) if !models.is_empty() => {
-                    for model in &models {
-                        println!("  {instance}/{model}");
-                    }
-                }
-                _ => println!(
-                    "  (no inventory available; reference models explicitly as \
-                     {instance}/<model-id>)"
-                ),
-            },
-            Err(e) => println!("  (misconfigured: {e})"),
-        }
-    }
-}
-
-/// Model listing. Discovery is per provider instance and only performed
-/// when the endpoint exposes an inventory (`modelDiscovery` capability);
-/// providers without discovery produce an actionable note instead of an
-/// error.
 async fn models_list(provider: Option<String>) -> Result<()> {
     let resolved =
         ResolvedConfig::resolve(None, None, None, false, false).map_err(|e| anyhow::anyhow!(e))?;
@@ -1503,17 +1209,4 @@ async fn provider_test(name: String, model_flag: Option<String>) -> Result<()> {
     }
     println!("ok; responded: {}", truncate_for_display(text.trim()));
     Ok(())
-}
-
-async fn read_line() -> Option<String> {
-    tokio::task::spawn_blocking(|| {
-        let mut buf = String::new();
-        match std::io::stdin().read_line(&mut buf) {
-            Ok(0) => None,
-            Ok(_) => Some(buf),
-            Err(_) => None,
-        }
-    })
-    .await
-    .unwrap_or(None)
 }

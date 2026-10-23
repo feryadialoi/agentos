@@ -139,8 +139,9 @@ usage, error mapping).
 
 Scope note: OpenTelemetry *export* (OTLP/metrics) moves to Phase 6
 production hardening; `tracing` instrumentation points already exist at
-tool execution, compaction, retries, and MCP connections. The remaining
-Phase 4 scope (CLI polish/Ratatui) also lands with Phase 6.
+tool execution, compaction, retries, and MCP connections. The Phase 4
+CLI-polish/Ratatui item resolved on 2026-10-23 with the TUI's removal;
+the CLI ships non-interactive.
 
 ## Phase 5 — Multi-Agent Runtime — COMPLETED
 
@@ -211,6 +212,8 @@ all of the above; a crashed run resumes (repair path asserted at the
 provider-request level); shell commands run sandboxed with network and
 out-of-workspace writes denied; counters move during real runs.
 
-Scope discipline: Ratatui TUI is descoped (REPL is the CLI surface; a
-TUI is reconsidered post-1.0); OTLP export stays out until an operator
-asks; sandbox profiles are experimental defaults — tighten on demand.
+Scope discipline: the Ratatui TUI and the line-based REPL were both
+removed (2026-10-23) — the CLI is non-interactive (`agentos run …`,
+`agentos serve`, management commands); a TUI is reconsidered post-1.0.
+OTLP export stays out until an operator asks; sandbox profiles are
+experimental defaults — tighten on demand.

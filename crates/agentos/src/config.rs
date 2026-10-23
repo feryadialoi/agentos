@@ -93,34 +93,6 @@ pub struct Config {
     /// Named provider instances, keyed by the prefix used in
     /// `<instance>/<model-id>` model specs.
     pub providers: Option<std::collections::BTreeMap<String, ProviderEntry>>,
-    /// Terminal UI preferences (see `agentos-tui`).
-    pub tui: Option<TuiSection>,
-}
-
-/// Optional `[tui]` section controlling the interactive terminal UI.
-///
-/// ```jsonc
-/// {
-///   "tui": {
-///     "theme": "agentos-dark",   // agentos-dark | agentos-light | high-contrast
-///     "animations": true,
-///     "showStatusBar": true,
-///     "showToolDetails": true,
-///     "showAgentPanel": false
-///   }
-/// }
-/// ```
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields, default)]
-pub struct TuiSection {
-    pub theme: Option<String>,
-    pub animations: Option<bool>,
-    #[serde(rename = "showStatusBar")]
-    pub show_status_bar: Option<bool>,
-    #[serde(rename = "showToolDetails")]
-    pub show_tool_details: Option<bool>,
-    #[serde(rename = "showAgentPanel")]
-    pub show_agent_panel: Option<bool>,
 }
 
 /// Accepts `model: "openai/gpt-5"` (string) or `model: { name = ... }`
@@ -441,7 +413,6 @@ fn merge_layered(
             .providers
             .clone()
             .or_else(|| global.providers.clone()),
-        tui: project.tui.clone().or_else(|| global.tui.clone()),
     })
 }
 

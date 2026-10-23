@@ -14,6 +14,7 @@ pub mod mock;
 pub mod openai;
 pub mod retry;
 mod sse;
+pub mod tool_input;
 
 pub use anthropic::{AnthropicConfig, AnthropicProvider, Secret};
 pub use mock::{MockProvider, MockTurn};

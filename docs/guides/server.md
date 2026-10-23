@@ -82,7 +82,7 @@ EXE=$(curl -s -i -X POST \
   -H "authorization: Bearer $AGENTOS_TOKEN" -H "content-type: application/json" \
   -H "idempotency-key: first-try" \
   -d '{"input":{"type":"text","content":"Inspect auth middleware"}}' \
-  http://127.0.0.1:4096/api/v1/sessions/$SESSION/executions
+  http://127.0.0.1:4096/api/v1/sessions/$SESSION/executions \
   | grep -i '^location:' | tr -d '\r' | cut -d' ' -f2)
 ID=${EXE#/api/v1/executions/}
 

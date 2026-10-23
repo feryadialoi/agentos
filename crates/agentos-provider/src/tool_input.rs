@@ -15,6 +15,9 @@
 
 use serde_json::Value;
 
+/// Bound on any provider-sent text embedded in an error message.
+const ERROR_PREVIEW_MAX: usize = 256;
+
 /// Parses a tool call's assembled argument string into a JSON value.
 ///
 /// `""` and whitespace parse as an empty object (providers synthesise
@@ -35,10 +38,37 @@ pub fn parse_tool_input(raw: &str) -> Result<Value, String> {
             } else {
                 balance_truncated(raw)
             };
-            serde_json::from_str(&repaired)
-                .map_err(|_| format!("malformed tool input JSON ({strict_error})"))
+            serde_json::from_str(&repaired).map_err(|_| {
+                // The provider sent text we cannot parse into tool
+                // arguments. Attach a bounded preview so the failure is
+                // diagnosable from the execution record alone
+                // (truncated stream vs. non-JSON junk vs. reasoning
+                // text leaked into `arguments`).
+                let preview = preview_for_error(raw);
+                format!("malformed tool input JSON ({strict_error}; got: {preview})")
+            })
         }
     }
+}
+
+/// Flattened, length-bounded view of the raw arguments for an error
+/// message. Never invented content: only what the provider sent.
+fn preview_for_error(raw: &str) -> String {
+    let mut preview = String::with_capacity(raw.len().min(ERROR_PREVIEW_MAX));
+    for ch in raw.chars() {
+        if ch.is_control() || (ch.is_whitespace() && ch != ' ') {
+            preview.push(' ');
+        } else {
+            preview.push(ch);
+        }
+        if preview.len() >= ERROR_PREVIEW_MAX {
+            break;
+        }
+    }
+    if preview.len() < raw.len() {
+        preview.push_str("…");
+    }
+    preview
 }
 
 /// Extracts the first complete JSON document from a stream of bytes
@@ -145,5 +175,23 @@ mod tests {
         // "trailing characters"; recovery keeps the leading document.
         let value = parse_tool_input(r#"{"path": "x"}{"cmd""#).unwrap();
         assert_eq!(value, json!({"path": "x"}));
+    }
+
+    #[test]
+    fn failure_error_carries_bounded_preview() {
+        let err = parse_tool_input("undefined").unwrap_err();
+        assert!(err.contains("got: undefined"), "{err}");
+
+        let long: String = "x".repeat(ERROR_PREVIEW_MAX + 40);
+        let err = parse_tool_input(&long).unwrap_err();
+        assert!(err.contains('…'), "{err}");
+        // Bounded: never ship the whole payload in an error message.
+        assert!(err.len() < 400, "error too long: {}", err.len());
+    }
+
+    #[test]
+    fn preview_flattens_control_characters() {
+        let err = parse_tool_input("{'a': 1\u{0001}}").unwrap_err();
+        assert!(!err.contains('\u{0001}'), "{err}");
     }
 }

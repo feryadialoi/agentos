@@ -195,6 +195,7 @@ impl Provider for OpenAiProvider {
             bytes: idle::ByteStream::new(byte_stream, self.config.stream_idle_timeout),
             decoder: sse::SseDecoder::new(),
             pending: VecDeque::new(),
+            ready: VecDeque::new(),
             acc: ResponseAccumulator::default(),
             saw_completed: false,
             done: false,
@@ -294,6 +295,10 @@ struct StreamState {
     bytes: idle::ByteStream,
     decoder: sse::SseDecoder,
     pending: VecDeque<sse::SseEvent>,
+    /// Provider events decoded but not yet handed to the stream; one
+    /// SSE chunk can carry several tool-call entries, so an event
+    /// mapping may produce many events at once.
+    ready: VecDeque<ProviderEvent>,
     acc: ResponseAccumulator,
     saw_completed: bool,
     done: bool,
@@ -301,13 +306,19 @@ struct StreamState {
 
 impl StreamState {
     fn pop_event(&mut self) -> Option<Result<ProviderEvent, ProviderError>> {
+        if let Some(ev) = self.ready.pop_front() {
+            self.saw_completed = matches!(ev, ProviderEvent::Completed(_));
+            return Some(Ok(ev));
+        }
         while let Some(event) = self.pending.pop_front() {
             match handle_event(&mut self.acc, &event) {
-                Ok(Some(ev)) => {
-                    self.saw_completed = matches!(ev, ProviderEvent::Completed(_));
-                    return Some(Ok(ev));
+                Ok(mut events) => {
+                    if let Some(first) = events.pop_front() {
+                        self.ready.extend(events);
+                        self.saw_completed = matches!(first, ProviderEvent::Completed(_));
+                        return Some(Ok(first));
+                    }
                 }
-                Ok(None) => continue,
                 Err(e) => return Some(Err(e)),
             }
         }
@@ -318,12 +329,14 @@ impl StreamState {
 fn handle_event(
     acc: &mut ResponseAccumulator,
     event: &sse::SseEvent,
-) -> Result<Option<ProviderEvent>, ProviderError> {
+) -> Result<VecDeque<ProviderEvent>, ProviderError> {
     let data = event.data.trim();
     if data == "[DONE]" {
         // Nothing remains: the stream assembly finishes here.
         let response = acc.build_response()?;
-        return Ok(Some(ProviderEvent::Completed(Box::new(response))));
+        return Ok(VecDeque::from([ProviderEvent::Completed(Box::new(
+            response,
+        ))]));
     }
     let value: Value = serde_json::from_str(data)
         .map_err(|e| ProviderError::Protocol(format!("bad SSE data: {e}")))?;
@@ -365,41 +378,74 @@ fn handle_event(
             if let Some(BlockBuilder::Text(buffer)) = acc.blocks.last_mut() {
                 buffer.push_str(text);
             }
-            return Ok(Some(ProviderEvent::TextDelta {
+            return Ok(VecDeque::from([ProviderEvent::TextDelta {
                 text: text.to_owned(),
-            }));
+            }]));
         }
     }
 
     if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+        // One chunk can carry several tool-call entries (parallel
+        // calls, or args for an already-opened call). Every entry must
+        // produce its event; dropping later entries here corrupted
+        // argument assembly (empty-name calls, fragment garbage).
+        let mut events = VecDeque::new();
         for call in tool_calls {
             let index = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-            if !acc.indices_chat.contains_key(&index) {
-                // New tool call: emit start and open a block.
-                let id = call
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(|s| s.to_owned())
-                    .unwrap_or_else(|| format!("call_{index}"));
-                let name = call
-                    .pointer("/function/name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                acc.blocks.push(BlockBuilder::ToolUse {
-                    id: id.clone(),
-                    name: name.clone(),
-                    json: String::new(),
-                });
-                let slot = acc.blocks.len() - 1;
-                acc.indices_chat.insert(index, slot);
-                return Ok(Some(ProviderEvent::ToolUseStarted {
-                    index: slot,
-                    id,
-                    name,
-                }));
-            }
-            let slot = acc.indices_chat[&index];
+            let slot = match acc.indices_chat.get(&index) {
+                Some(&slot) => slot,
+                None => {
+                    // New tool call: open a block and emit its start.
+                    let id = call
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(|s| s.to_owned())
+                        .unwrap_or_else(|| format!("call_{index}"));
+                    let name = call
+                        .pointer("/function/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    acc.blocks.push(BlockBuilder::ToolUse {
+                        id: id.clone(),
+                        name: name.clone(),
+                        json: String::new(),
+                    });
+                    let slot = acc.blocks.len() - 1;
+                    acc.indices_chat.insert(index, slot);
+                    tracing::debug!(
+                        tool = %name,
+                        call_id = %id,
+                        index,
+                        "stream: tool call opened"
+                    );
+                    events.push_back(ProviderEvent::ToolUseStarted {
+                        index: slot,
+                        id,
+                        name,
+                    });
+                    // The opening entry may already carry fragments of
+                    // its arguments (complete calls arrive unsplit on
+                    // some gateways); dropping them lost whole inputs.
+                    let arguments = call
+                        .pointer("/function/arguments")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if !arguments.is_empty() {
+                        if let Some(BlockBuilder::ToolUse { json, name, .. }) =
+                            acc.blocks.get_mut(slot)
+                        {
+                            json.push_str(arguments);
+                            tracing::debug!(tool = %name, "stream: tool call args in opening entry");
+                        }
+                        events.push_back(ProviderEvent::ToolUseInputDelta {
+                            index: slot,
+                            delta: arguments.to_owned(),
+                        });
+                    }
+                    continue;
+                }
+            };
             let arguments = call
                 .pointer("/function/arguments")
                 .and_then(Value::as_str)
@@ -408,14 +454,15 @@ fn handle_event(
                 if let Some(BlockBuilder::ToolUse { json, .. }) = acc.blocks.get_mut(slot) {
                     json.push_str(arguments);
                 }
-                return Ok(Some(ProviderEvent::ToolUseInputDelta {
+                events.push_back(ProviderEvent::ToolUseInputDelta {
                     index: slot,
                     delta: arguments.to_owned(),
-                }));
+                });
             }
         }
+        return Ok(events);
     }
-    Ok(None)
+    Ok(VecDeque::new())
 }
 
 impl ResponseAccumulator {
@@ -425,8 +472,19 @@ impl ResponseAccumulator {
             match block {
                 BlockBuilder::Text(text) => content.push(ContentBlock::Text { text }),
                 BlockBuilder::ToolUse { id, name, json } => {
-                    let input = crate::tool_input::parse_tool_input(&json)
-                        .map_err(ProviderError::Protocol)?;
+                    let input = match crate::tool_input::parse_tool_input(&json) {
+                        Ok(input) => input,
+                        Err(e) => {
+                            tracing::debug!(
+                                tool = %name,
+                                call_id = %id,
+                                raw_len = json.len(),
+                                raw = %json,
+                                "tool input assembly failed"
+                            );
+                            return Err(ProviderError::Protocol(e));
+                        }
+                    };
                     content.push(ContentBlock::ToolUse { id, name, input });
                 }
             }
@@ -615,16 +673,17 @@ pub mod frame_helpers_for_tests {
     ) {
         let mut decoder = sse::SseDecoder::new();
         let mut acc = ResponseAccumulator::default();
-        let mut events = Vec::new();
+        let mut results = Vec::new();
         let mut errors = Vec::new();
         for event in decoder.push(frames.as_bytes()) {
             match handle_event(&mut acc, &event) {
-                Ok(Some(ev)) => events.push(Ok(ev)),
-                Ok(None) => {}
+                Ok(events) => {
+                    results.extend(events.into_iter().map(Ok));
+                }
                 Err(e) => errors.push(e),
             }
         }
-        (events, errors)
+        (results, errors)
     }
 
     pub fn build_request_body(request: &ModelRequest) -> Value {

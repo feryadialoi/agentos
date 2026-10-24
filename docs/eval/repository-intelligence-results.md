@@ -1,7 +1,9 @@
 # AgentOS v0.6.2b — All-Rust Repository Intelligence Campaign (results)
 
-Campaign date: 2026-10-24 · AgentOS revision `c7aaebe` (recorded in run
-manifests via `AGENTOS_COMMIT`) · live gateway: opencode Zen Go
+Campaign date: 2026-10-24 · AgentOS revision `c7aaebe` at first execution
+; hardening fixes (mid-stream retry, `provider_error` class,
+`--concurrency`, q3 rewording) landed in `944caeb` and were validated
+live under it (recorded in run manifests via `AGENTOS_COMMIT`) · live gateway: opencode Zen Go
 (`x-opencode-session: agentos-eval-v062b`), credential from env only
 (`AGENTOS_OPENCODE_GO_API_KEY`). Successor to the v0.6.2 Python-fixture
 campaign (`docs/eval/repo-intel-results.md`) with **std-only Rust

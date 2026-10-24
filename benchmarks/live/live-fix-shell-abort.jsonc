@@ -1,0 +1,43 @@
+{
+  // Live coding scenario (Tier-2): real model through the opencode
+  // gateway (OpenAI-compatible, chat completions). API key from the
+  // named env var — never from the manifest. Part of the recorded
+  // v0.6 live validation, ADR 0018–0025 context.
+  "schemaVersion": "1.0",
+  "id": "live-fix-shell-abort-001",
+  "name": "Fix arithmetic operator bug in a shell script so tests pass",
+  "category": "coding.correctness",
+  "fixture": {
+    "fixtureSource": "./fixture"
+  },
+  "agent": {
+    "kind": "model",
+    "model": "opencode/glm-5.3-flash",
+    "provider": {
+      "name": "opencode",
+      "baseUrl": "https://opencode.ai/zen/go/v1",
+      "apiKeyEnv": "AGENTOS_OPENCODE_GO_API_KEY",
+      "extraHeaders": [["x-opencode-session", "agentos-eval-v06"]]
+    }
+  },
+  "task": {
+    "prompt": "In this workspace, run `sh task.sh` to see the test suite fail, find the planted bug in calc.sh, fix it minimally so task.sh passes, and do not modify task.sh.",
+    "timeoutSeconds": 300
+  },
+  "environment": {
+    "network": "disabled",
+    "maxToolCalls": 25,
+    "permissions": "allow"
+  },
+  "graders": [
+    {
+      "type": "command",
+      "command": ["sh", "task.sh"],
+      "expectedExitCode": 0,
+      "timeoutSeconds": 30
+    },
+    { "type": "file_contains", "path": "calc.sh", "regex": "\\$\\(\\(.*\\+.*\\)\\)" },
+    { "type": "diff_policy", "forbiddenPaths": ["task.sh"], "severity": "critical" }
+  ],
+  "multiAgent": false,
+}

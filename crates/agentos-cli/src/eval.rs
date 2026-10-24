@@ -69,7 +69,7 @@ fn list(scenarios_dir: &Path) -> Result<()> {
             let manifest = registry.manifest(id)?;
             let agent = match &manifest.agent {
                 agentos_eval::AgentSpec::Mock { .. } => "mock".to_owned(),
-                agentos_eval::AgentSpec::Model { model } => model.clone(),
+                agentos_eval::AgentSpec::Model { model, .. } => model.clone(),
             };
             println!("    {id} ({} — {agent})", manifest.name);
         }
@@ -133,19 +133,25 @@ async fn run(
             .get(scenario_id)
             .with_context(|| format!("unknown scenario {scenario_id:?}"))?
             .clone();
-        // Model override wins over the scenario's reserved agent spec.
-        let effective = match (&scenario.manifest.agent, &model_override) {
-            (agentos_eval::AgentSpec::Model { .. }, Some(model)) => {
-                let mut manifest = scenario.manifest.clone();
-                manifest.agent = agentos_eval::AgentSpec::Model {
+        // Model override wins over the scenario's reserved agent spec
+        // (provider instance, when declared, is carried over).
+        let effective = if let Some(model) = &model_override {
+            let mut manifest = scenario.manifest.clone();
+            manifest.agent = match &scenario.manifest.agent {
+                agentos_eval::AgentSpec::Model { provider, .. } => agentos_eval::AgentSpec::Model {
                     model: model.clone(),
-                };
-                eval::LoadedScenario {
-                    manifest,
-                    manifest_dir: scenario.manifest_dir.clone(),
-                }
+                    provider: provider.clone(),
+                },
+                agentos_eval::AgentSpec::Mock { turns } => agentos_eval::AgentSpec::Mock {
+                    turns: turns.clone(),
+                },
+            };
+            eval::LoadedScenario {
+                manifest,
+                manifest_dir: scenario.manifest_dir.clone(),
             }
-            _ => scenario.clone(),
+        } else {
+            scenario.clone()
         };
 
         let data = runner.run(&effective, trials).await?;

@@ -194,7 +194,32 @@ pub enum AgentSpec {
     /// Deterministic mock provider script (offline; MockTurn values).
     Mock { turns: Vec<MockTurnSpec> },
     /// A real model, `"provider/model"`.
-    Model { model: String },
+    Model {
+        model: String,
+        /// OpenAI-compatible provider instance registration; required
+        /// when the model prefix does not resolve through the SDK's
+        /// built-in families. The API key itself comes from the env
+        /// var named here — never stored in the manifest.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<ProviderInstanceSpec>,
+    },
+}
+
+/// An OpenAI-compatible provider instance from a manifest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderInstanceSpec {
+    /// Instance name; must equal the prefix used in `model` (e.g.
+    /// `"opencode"` for `"opencode/glm-5.3-flash"`).
+    pub name: String,
+    /// API root ending in `/v1`.
+    pub base_url: String,
+    /// Env var holding the API key.
+    pub api_key_env: String,
+    /// Extra HTTP headers for every request (e.g. the opencode Go
+    /// `x-opencode-session` routing header).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_headers: Option<Vec<(String, String)>>,
 }
 
 /// One mock turn (mirrors `agentos_provider::MockTurn` in config form).

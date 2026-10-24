@@ -64,9 +64,13 @@ pub enum AgentAdapter {
     /// Deterministic offline agent: real runtime + real tools, mock
     /// provider (Tier-1 CI).
     Mock(MockScript),
-    /// Live model routed through the existing provider registry
-    /// (credential picked up by the SDK from configuration/env).
-    Model(String),
+    /// Live model, `"provider/model"`, optionally routed through an
+    /// explicitly registered openai-compatible instance (ADR 0018:
+    /// the SDK's existing provider registry, credentials from env).
+    Model {
+        model: String,
+        provider: Option<crate::scenario::ProviderInstanceSpec>,
+    },
 }
 
 /// Scripted mock turns.
@@ -82,7 +86,10 @@ impl AgentAdapter {
             AgentSpec::Mock { turns } => Self::Mock(MockScript {
                 turns: turns.clone(),
             }),
-            AgentSpec::Model { model } => Self::Model(model.clone()),
+            AgentSpec::Model { model, provider } => Self::Model {
+                model: model.clone(),
+                provider: provider.clone(),
+            },
         }
     }
 
@@ -96,7 +103,7 @@ impl AgentAdapter {
                     MockTurnSpec::ToolUses { calls } => MockTurn::ToolUses(calls.clone()),
                 })
                 .collect(),
-            Self::Model(_) => Vec::new(),
+            Self::Model { .. } => Vec::new(),
         }
     }
 }
@@ -115,16 +122,60 @@ impl AgentRuntimeAdapter for AgentAdapter {
         if ctx.permissions == "allow" {
             builder = builder.auto_approve_all();
         }
+        // Reasoning models spend output tokens on thinking; the eval
+        // default (8192) can truncate mid-reasoning before any tool
+        // call exists (finish=length with null content). Give
+        // scenarios room: any model run gets 24k.
+        builder = builder.max_output_tokens(24_576);
         builder = match self {
             Self::Mock(_) => builder
                 .model("mock/mock")
                 .with_mock_provider(self.mock_turns()),
-            Self::Model(model) => builder.model(model.clone()),
+            Self::Model { model, provider } => {
+                if let Some(spec) = provider {
+                    builder = builder.with_named_provider(
+                        spec.name.clone(),
+                        Arc::new(Self::openai_instance(spec)?),
+                    );
+                }
+                builder.model(model.clone())
+            }
         };
         let agent = builder
             .build()
             .map_err(|e| EvalError::Adapter(e.to_string()))?;
         run_agent(&agent, ctx).await
+    }
+}
+
+impl AgentAdapter {
+    /// Instantiates an OpenAI-compatible provider from a manifest
+    /// spec. Missing credential = honest failure (never silently
+    /// configured).
+    fn openai_instance(
+        spec: &crate::scenario::ProviderInstanceSpec,
+    ) -> Result<agentos_provider::OpenAiProvider, EvalError> {
+        use agentos_provider::OpenAiConfig;
+        let api_key = std::env::var(&spec.api_key_env).map_err(|_| {
+            EvalError::Adapter(format!(
+                "missing credential: env {} (declared in scenario manifest) not set",
+                spec.api_key_env
+            ))
+        })?;
+        if api_key.trim().is_empty() {
+            return Err(EvalError::Adapter(format!(
+                "missing credential: env {} is empty",
+                spec.api_key_env
+            )));
+        }
+        agentos_provider::OpenAiProvider::new(OpenAiConfig {
+            name: spec.name.clone(),
+            api_key,
+            base_url: spec.base_url.clone(),
+            extra_headers: spec.extra_headers.clone().unwrap_or_default(),
+            ..OpenAiConfig::default()
+        })
+        .map_err(|e| EvalError::Adapter(format!("provider instance: {e}")))
     }
 }
 

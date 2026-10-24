@@ -22,6 +22,7 @@ Phase 1 complete — see [`plans/progress.md`](plans/progress.md) and the
 | Phase 5 — multi-agent runtime | ✅ done ([agents] config + CLI wiring → Phase 6) |
 | Phase 6 — production hardening | ✅ done (interactive TUI removed; non-interactive CLI + HTTP API) |
 | v0.6 — evaluation & benchmarking | ✅ done (eval engine, graders, quality vector, regression gates, CI tier-1; ADR 0018–0025) |
+| v0.6.2 — repository intelligence campaign | ✅ done (2 repo-level live scenarios, offline twin in tier-1, 20-trial live campaign, failure taxonomy; see `docs/eval/repo-intel-results.md`) |
 
 ## Quickstart
 

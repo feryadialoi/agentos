@@ -3,7 +3,17 @@
   {
     "id": "offline-core",
     "scenarios": [
-      "rust-fixture-write-doc"
+      "rust-fixture-write-doc",
+      "offline-shiplog-locate-answer"
+    ]
+  },
+  // v0.6.2 repository-intelligence campaign (Tier-2 live): the two
+  // repo-level scenarios; execute per model with --model override.
+  {
+    "id": "repo-intel-core",
+    "scenarios": [
+      "live-opsqueue-cross-file-repair-001",
+      "live-shiplog-locate-answer-001"
     ]
   },
 ]

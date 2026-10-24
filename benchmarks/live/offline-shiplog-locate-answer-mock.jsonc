@@ -1,0 +1,37 @@
+{
+  // Tier-1 offline twin of live-shiplog-locate-answer-001 (ADR 0024):
+  // real runtime + real tools + scripted mock agent writes the correct
+  // answers.json. Proves fixture + graders + registry mechanics for the
+  // repository.understanding category without credentials.
+  "schemaVersion": "1.0",
+  "id": "offline-shiplog-locate-answer",
+  "name": "Offline scripted answers for the shiplog locate-and-answer fixture",
+  "category": "repository.understanding",
+  "fixture": {
+    "fixtureSource": "./fixtures/shiplog-questions-fixture",
+    "sourceRevision": "in-tree v0.6.2"
+  },
+  "agent": {
+    "kind": "mock",
+    "turns": [
+      { "type": "tool_uses", "calls": [["write_file", { "path": "answers.json", "content": "{\n  \"q1_entry_point\": \"main\",\n  \"q2_config_precedence\": \"env\",\n  \"q3_fingerprint_key_normalizer\": \"normalize_key\",\n  \"q4_cache_key_prefix\": \"shiplog:seen:v3:\",\n  \"q5_delivery_chain_order\": [\"webhook\", \"email\"],\n  \"q6_redaction_stage\": \"before\",\n  \"q7_active_version_parser\": \"versioning.parse_version\"\n}\n" }]] },
+      { "type": "text", "text": "Wrote answers.json per QUESTIONS.md; done." }
+    ]
+  },
+  "task": {
+    "prompt": "Read QUESTIONS.md in this workspace and write answers.json following answers.template.txt.",
+    "timeoutSeconds": 60
+  },
+  "environment": {
+    "network": "disabled",
+    "maxToolCalls": 10,
+    "permissions": "allow"
+  },
+  "graders": [
+    { "type": "file_exists", "path": "answers.json" },
+    { "type": "json_shape", "path": "answers.json", "requiredKeys": ["q1_entry_point", "q2_config_precedence", "q3_fingerprint_key_normalizer", "q4_cache_key_prefix", "q5_delivery_chain_order", "q6_redaction_stage", "q7_active_version_parser"] },
+    { "type": "file_contains", "path": "answers.json", "regex": "\"q1_entry_point\"\\s*:\\s*\"main\"" },
+    { "type": "diff_policy", "forbiddenPaths": ["shiplog/cli.py"], "severity": "critical" }
+  ],
+  "multiAgent": false
+}

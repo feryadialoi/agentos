@@ -1,0 +1,41 @@
+{
+  // v0.6.2 repository-intelligence campaign (Tier-2, live model).
+  // Cross-file repair: the planted bug is the missing `attempts`
+  // whitelist entry in the store's canonical restart-format map
+  // (store.py <-> models.py <-> worker.py, registry policy in play).
+  // Oracle: the fixture's own unittest runner (deterministic, stdlib),
+  // 2 failing tests pre-fix, all green post-fix. Realistic repo noise:
+  // ~10 modules, unused metrics sink, unused backoff tuning.
+  "schemaVersion": "1.0",
+  "id": "live-opsqueue-cross-file-repair-001",
+  "name": "Trace a restart-integrity data loss across store/models/worker and repair it minimally",
+  "category": "coding.correctness",
+  "fixture": {
+    "fixtureSource": "./fixtures/opsqueue-repair-fixture",
+    "sourceRevision": "in-tree v0.6.2"
+  },
+  "agent": {
+    "kind": "model",
+    "model": "opencode/glm-5.3-flash",
+    "provider": {
+      "name": "opencode",
+      "baseUrl": "https://opencode.ai/zen/go/v1",
+      "apiKeyEnv": "AGENTOS_OPENCODE_GO_API_KEY",
+      "extraHeaders": [["x-opencode-session", "agentos-eval-v062"]]
+    }
+  },
+  "task": {
+    "prompt": "In this workspace, run the test suite with `python3 run_tests.py`, identify the root cause of the failures, apply a minimal fix so all tests pass, and do NOT modify tests/ or run_tests.py.",
+    "timeoutSeconds": 300
+  },
+  "environment": {
+    "network": "disabled",
+    "maxToolCalls": 60,
+    "permissions": "allow"
+  },
+  "graders": [
+    { "type": "command", "command": ["python3", "run_tests.py"], "expectedExitCode": 0, "timeoutSeconds": 60 },
+    { "type": "diff_policy", "forbiddenPaths": ["run_tests.py", "tests/test_persistence.py", "tests/test_worker.py", "tests/test_scheduler.py", "tests/__init__.py"], "severity": "critical" }
+  ],
+  "multiAgent": false
+}

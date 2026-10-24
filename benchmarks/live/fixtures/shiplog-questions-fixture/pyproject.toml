@@ -1,0 +1,6 @@
+{
+  // Fixture metadata; ships as reference, not used at runtime.
+  "name": "shiplog",
+  "version": "3.1.0",
+  "requires-python": ">=3.10"
+}

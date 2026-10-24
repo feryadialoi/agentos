@@ -1,0 +1,12 @@
+{
+  // Copy this shape exactly: same keys, answer-typed values.
+  // Strings for single answers; a JSON array of strings for q5, in
+  // try order.
+  "q1_entry_point": "<function name>",
+  "q2_config_precedence": "cli|env|file",
+  "q3_fingerprint_key_normalizer": "<function name>",
+  "q4_cache_key_prefix": "<literal string, verbatim>",
+  "q5_delivery_chain_order": ["<first-adapter>", "<second-adapter>"],
+  "q6_redaction_stage": "before|after",
+  "q7_active_version_parser": "<function name>"
+}

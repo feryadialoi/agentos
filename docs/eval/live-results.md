@@ -53,3 +53,10 @@ doing its job: count plus failure/recovery, not raw counts alone.
    next benchmark-registry work.
 4. glm trace shows one odd first-trial latency spike (16.1s) — visible
    in the recorded distribution; medians absorb it (deliberate).
+
+## Successor campaign
+
+Repository-level intelligence (v0.6.2): two new scenarios
+(cross-file repair oracle, repository-understanding exam), 20 valid
+live trials — results, Jev provenance and prioritized improvements in
+[`repo-intel-results.md`](repo-intel-results.md).

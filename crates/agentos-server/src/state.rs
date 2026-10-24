@@ -151,6 +151,24 @@ impl ServerState {
             Ok(_) => {}
             Err(message) => tracing::error!(%message, "event retention sweep failed"),
         }
+        // Audit rows and resolved/unresolved permission requests age out on
+        // the same window: the audit trail is a bounded diagnostic ring, not
+        // an accounting system. Execution rows themselves are kept (one row
+        // per execution, answers GET + idempotency replay after pruning).
+        match self.executions.prune_audit_log(older_than).await {
+            Ok(count) if count > 0 => {
+                tracing::debug!(count, "audit retention sweep pruned rows");
+            }
+            Ok(_) => {}
+            Err(message) => tracing::error!(%message, "audit retention sweep failed"),
+        }
+        match self.executions.prune_permission_requests(older_than).await {
+            Ok(count) if count > 0 => {
+                tracing::debug!(count, "permission retention sweep pruned rows");
+            }
+            Ok(_) => {}
+            Err(message) => tracing::error!(%message, "permission retention sweep failed"),
+        }
     }
 
     /// Readiness = process alive, accepting work; an unavailable model

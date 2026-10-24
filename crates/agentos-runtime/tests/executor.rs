@@ -1,10 +1,14 @@
+use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use agentos_core::Usage;
 use agentos_core::events::AgentEvent;
 use agentos_core::message::{ContentBlock, Message};
+use agentos_core::model::{ModelRequest, ModelResponse, ProviderEvent, StopReason};
 use agentos_core::permission::{ApprovalHandler, Decision, PermissionPolicy, PermissionRequest};
-use agentos_core::provider::Provider;
+use agentos_core::provider::{ModelStream, Provider, ProviderError};
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 use agentos_provider::{MockProvider, MockTurn};
 use agentos_runtime::{AgentError, Executor};
@@ -223,14 +227,8 @@ async fn sequential_approval_asks_share_one_waiting_overlay() {
     let (_dir, registry, root) = workspace_with_readme();
     let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![
         MockTurn::ToolUses(vec![
-            (
-                "read_file".into(),
-                serde_json::json!({"path": "README.md"}),
-            ),
-            (
-                "read_file".into(),
-                serde_json::json!({"path": "README.md"}),
-            ),
+            ("read_file".into(), serde_json::json!({"path": "README.md"})),
+            ("read_file".into(), serde_json::json!({"path": "README.md"})),
         ]),
         MockTurn::Text("both reviewed".into()),
     ]));
@@ -741,8 +739,832 @@ async fn compaction_runs_on_budget_pressure() {
     // `<= keep_last` message count) and the run still finishes.
     assert_eq!(result.turns, 1);
 
-    // Negative case: a longer scripted history through repeated runs in a
-    // session would emit ContextCompacted; assert the event plumbing here
-    // with a pre-seeded session store instead.
+    // The channel is kept alive past the run only to document that a slow
+    // consumer does not corrupt the run; assert nothing on it.
     let _ = rx;
+}
+
+// ---------------------------------------------------------------------------
+// Reliability-hardening regression tests.
+//
+// These use inline provider/tool implementations (not agentos-provider) so
+// they stay independent of that crate's mock surface: duplicated tool-call
+// ids, mid-stream failures, silent stream ends, and cancellation races are
+// scenarios the stock mocks cannot script.
+// ---------------------------------------------------------------------------
+
+/// Inline provider where each script entry is one complete model stream,
+/// served one per request in order. Covers the scenarios MockProvider
+/// cannot express: duplicate tool-use ids, error stream items, and streams
+/// that end without the terminal `Completed` event.
+struct ScriptedProvider {
+    streams: Mutex<VecDeque<Vec<Result<ProviderEvent, ProviderError>>>>,
+    requests: AtomicUsize,
+}
+
+impl ScriptedProvider {
+    fn new(streams: Vec<Vec<Result<ProviderEvent, ProviderError>>>) -> Self {
+        Self {
+            streams: Mutex::new(streams.into()),
+            requests: AtomicUsize::new(0),
+        }
+    }
+
+    /// One stream made of a single terminal `Completed` event.
+    fn response(
+        content: Vec<ContentBlock>,
+        stop_reason: StopReason,
+    ) -> Vec<Result<ProviderEvent, ProviderError>> {
+        vec![Ok(ProviderEvent::Completed(Box::new(ModelResponse {
+            content,
+            stop_reason,
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 20,
+            },
+        })))]
+    }
+
+    fn text_response(text: &str) -> Vec<Result<ProviderEvent, ProviderError>> {
+        Self::response(
+            vec![ContentBlock::Text {
+                text: text.to_owned(),
+            }],
+            StopReason::EndTurn,
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl Provider for ScriptedProvider {
+    fn name(&self) -> &str {
+        "scripted"
+    }
+
+    async fn complete_stream(&self, _request: ModelRequest) -> Result<ModelStream, ProviderError> {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        let next = self
+            .streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front();
+        match next {
+            Some(items) => Ok(Box::pin(futures::stream::iter(items))),
+            None => Err(ProviderError::Protocol(
+                "scripted provider has no scripted streams left".into(),
+            )),
+        }
+    }
+}
+
+/// Read-only side-effecting tool that counts how many times it actually
+/// executed (not how many times it was requested).
+#[derive(Default)]
+struct CountingTool {
+    executions: AtomicU32,
+}
+
+#[async_trait::async_trait]
+impl Tool for CountingTool {
+    fn name(&self) -> &str {
+        "counting"
+    }
+    fn description(&self) -> &str {
+        "counts its own executions"
+    }
+    fn input_schema(&self) -> &serde_json::Value {
+        static EMPTY_SCHEMA: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+        EMPTY_SCHEMA.get_or_init(|| serde_json::json!({}))
+    }
+    fn side_effect(&self) -> SideEffect {
+        SideEffect::ReadOnly
+    }
+    async fn execute(
+        &self,
+        _input: &serde_json::Value,
+        _ctx: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        self.executions.fetch_add(1, Ordering::SeqCst);
+        Ok(ToolOutput::text("ok"))
+    }
+}
+
+/// A tool that cancels the run's token and completes at the same instant.
+struct CancelsWhileCompletingTool {
+    run_cancel: CancellationToken,
+}
+
+#[async_trait::async_trait]
+impl Tool for CancelsWhileCompletingTool {
+    fn name(&self) -> &str {
+        "race"
+    }
+    fn description(&self) -> &str {
+        "completes at the same moment cancellation is armed"
+    }
+    fn input_schema(&self) -> &serde_json::Value {
+        static EMPTY_SCHEMA: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+        EMPTY_SCHEMA.get_or_init(|| serde_json::json!({}))
+    }
+    fn side_effect(&self) -> SideEffect {
+        SideEffect::ReadOnly
+    }
+    async fn execute(
+        &self,
+        _input: &serde_json::Value,
+        _ctx: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        self.run_cancel.cancel();
+        Ok(ToolOutput::text("completed in the same poll"))
+    }
+}
+
+/// Pends forever once reached: the run can only escape via cancellation.
+struct NeverApproves;
+
+#[async_trait::async_trait]
+impl ApprovalHandler for NeverApproves {
+    async fn request_approval(&self, _req: &PermissionRequest) -> bool {
+        futures::future::pending::<()>().await;
+        unreachable!()
+    }
+}
+
+/// A registry holding one `CountingTool`, plus the counting handle used to
+/// assert how often the tool actually executed.
+fn counting_registry() -> (Arc<ToolRegistry>, Arc<CountingTool>) {
+    let counting = Arc::new(CountingTool::default());
+    let mut registry = ToolRegistry::new();
+    registry.register(counting.clone()).expect("register");
+    (Arc::new(registry), counting)
+}
+
+fn empty_workspace_root() -> std::path::PathBuf {
+    tempfile::tempdir().map(|dir| dir.keep()).expect("tempdir")
+}
+
+/// (run_completed, run_failed, run_cancelled) event counts.
+fn terminal_counts(events: &[AgentEvent]) -> (usize, usize, usize) {
+    let completed = events
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::RunCompleted { .. }))
+        .count();
+    let failed = events
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::RunFailed { .. }))
+        .count();
+    let cancelled = events
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::RunCancelled { .. }))
+        .count();
+    (completed, failed, cancelled)
+}
+
+/// The summary of the single run persisted in a store with one session.
+async fn recorded_run_state(
+    store: Arc<dyn agentos_session::SessionStore>,
+) -> agentos_session::RunSummary {
+    let sessions = store.list_sessions().await.expect("sessions");
+    assert_eq!(sessions.len(), 1, "exactly one session recorded");
+    let mut runs = store.list_runs(sessions[0].id).await.expect("runs");
+    assert_eq!(runs.len(), 1, "exactly one run recorded");
+    runs.pop().expect("run summary")
+}
+
+/// Fix 2: a model turn may emit two tool-use blocks sharing one id. The
+/// duplicate must be rejected with an error result and never executed a
+/// second time.
+#[tokio::test]
+async fn duplicate_tool_call_id_is_rejected_without_double_execution() {
+    use agentos_session::SessionStore;
+
+    let (registry, counting) = counting_registry();
+    let provider = ScriptedProvider::new(vec![
+        ScriptedProvider::response(
+            vec![
+                ContentBlock::ToolUse {
+                    id: "same".into(),
+                    name: "counting".into(),
+                    input: serde_json::json!({}),
+                },
+                ContentBlock::ToolUse {
+                    id: "same".into(),
+                    name: "counting".into(),
+                    input: serde_json::json!({}),
+                },
+            ],
+            StopReason::ToolUse,
+        ),
+        ScriptedProvider::text_response("done"),
+    ]);
+
+    let store: Arc<dyn SessionStore> = Arc::new(agentos_session::memory::MemoryStore::new());
+    let executor = Executor::new(
+        Arc::new(provider),
+        registry,
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        empty_workspace_root(),
+        None,
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig::default(),
+        Some(store.clone()),
+        None,
+    );
+
+    let result = executor
+        .run("do the thing twice", CancellationToken::new(), None)
+        .await
+        .expect("run completes despite the duplicate call");
+    assert_eq!(result.text(), "done");
+    // The counter reflects requested model uses.
+    assert_eq!(result.tool_calls, 2);
+    // But the side-effecting tool ran exactly once.
+    assert_eq!(counting.executions.load(Ordering::SeqCst), 1);
+
+    // Result-message pairing is intact: one result block per tool-use id,
+    // and the duplicate produced an error result, not a second execution.
+    let session_id = result.session_id.expect("durable session");
+    let messages = store.load_messages(session_id).await.expect("messages");
+    assert_eq!(messages.len(), 4);
+    let blocks = &messages[2].content;
+    assert_eq!(blocks.len(), 2);
+    let ContentBlock::ToolResult {
+        tool_use_id,
+        content,
+        is_error,
+    } = &blocks[0]
+    else {
+        panic!("expected a tool result block");
+    };
+    assert_eq!(tool_use_id, "same");
+    assert!(!is_error);
+    assert_eq!(content, "ok");
+    let ContentBlock::ToolResult {
+        tool_use_id,
+        content,
+        is_error,
+    } = &blocks[1]
+    else {
+        panic!("expected a tool result block");
+    };
+    assert_eq!(tool_use_id, "same");
+    assert!(is_error, "the duplicate call must produce an error result");
+    assert_eq!(content, "duplicate tool_call id rejected");
+
+    // Wiring of the new provider/execution counters.
+    let snapshot = agentos_core::metrics::global().snapshot();
+    assert!(snapshot.provider_requests_total >= 2);
+    assert!(snapshot.execution_duration_millis_count >= 1);
+}
+
+/// Fix 7: the `ToolError::Timeout` branch must produce a timeout-shaped
+/// error result and complete the run with the model able to react. Paused
+/// time keeps the 50ms timeout deterministic.
+#[tokio::test(start_paused = true)]
+async fn tool_timeout_produces_error_result_and_completes_run() {
+    use agentos_session::SessionStore;
+
+    struct NeverCompletesTool {
+        entered: AtomicU32,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for NeverCompletesTool {
+        fn name(&self) -> &str {
+            "never_completes"
+        }
+        fn description(&self) -> &str {
+            "pends until the runtime timeout fires"
+        }
+        fn input_schema(&self) -> &serde_json::Value {
+            static EMPTY_SCHEMA: std::sync::OnceLock<serde_json::Value> =
+                std::sync::OnceLock::new();
+            EMPTY_SCHEMA.get_or_init(|| serde_json::json!({}))
+        }
+        fn side_effect(&self) -> SideEffect {
+            SideEffect::ReadOnly
+        }
+        fn timeout(&self) -> std::time::Duration {
+            std::time::Duration::from_millis(50)
+        }
+        async fn execute(
+            &self,
+            _input: &serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> Result<ToolOutput, ToolError> {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            futures::future::pending::<()>().await;
+            unreachable!()
+        }
+    }
+
+    let provider = ScriptedProvider::new(vec![
+        ScriptedProvider::response(
+            vec![ContentBlock::ToolUse {
+                id: "call_0".into(),
+                name: "never_completes".into(),
+                input: serde_json::json!({}),
+            }],
+            StopReason::ToolUse,
+        ),
+        ScriptedProvider::text_response("recovered"),
+    ]);
+
+    let tool = Arc::new(NeverCompletesTool {
+        entered: AtomicU32::new(0),
+    });
+    let mut registry = ToolRegistry::new();
+    registry.register(tool.clone()).expect("register");
+
+    let store: Arc<dyn SessionStore> = Arc::new(agentos_session::memory::MemoryStore::new());
+    let executor = Executor::new(
+        Arc::new(provider),
+        Arc::new(registry),
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        empty_workspace_root(),
+        None,
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig::default(),
+        Some(store.clone()),
+        None,
+    );
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentEvent>(64);
+    let run = executor.run("go", CancellationToken::new(), Some(tx));
+    let (result, events) = tokio::join!(run, async {
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        events
+    });
+
+    let result = result.expect("run completes after the timeout");
+    assert_eq!(result.text(), "recovered");
+    // The tool was entered exactly once and the timeout branch fired.
+    assert_eq!(tool.entered.load(Ordering::SeqCst), 1);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::ToolExecutionFailed { error, .. } if error.contains("timed out")
+        )),
+        "timeout branch must surface via ToolExecutionFailed"
+    );
+
+    // The persisted tool result carries the timeout error to the model.
+    let messages = store
+        .load_messages(result.session_id.expect("session"))
+        .await
+        .expect("messages");
+    let ContentBlock::ToolResult {
+        content, is_error, ..
+    } = &messages[2].content[0]
+    else {
+        panic!("expected a tool result block");
+    };
+    assert!(is_error);
+    assert!(content.contains("timed out"), "got {content:?}");
+}
+
+/// Fix 8: a tool completing at the same instant cancellation is armed may
+/// only produce ONE terminal outcome, and the durable summary must agree
+/// with the event stream.
+#[tokio::test]
+async fn completion_racing_cancellation_records_one_terminal_outcome() {
+    use agentos_session::SessionStore;
+
+    let cancel = CancellationToken::new();
+    let provider = ScriptedProvider::new(vec![
+        ScriptedProvider::response(
+            vec![ContentBlock::ToolUse {
+                id: "call_0".into(),
+                name: "race".into(),
+                input: serde_json::json!({}),
+            }],
+            StopReason::ToolUse,
+        ),
+        ScriptedProvider::text_response("unreachable"),
+    ]);
+
+    let mut registry = ToolRegistry::new();
+    registry
+        .register(Arc::new(CancelsWhileCompletingTool {
+            run_cancel: cancel.clone(),
+        }) as Arc<dyn Tool>)
+        .expect("register");
+
+    let store: Arc<dyn SessionStore> = Arc::new(agentos_session::memory::MemoryStore::new());
+    let executor = Executor::new(
+        Arc::new(provider),
+        Arc::new(registry),
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        empty_workspace_root(),
+        None,
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig::default(),
+        Some(store.clone()),
+        None,
+    );
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentEvent>(64);
+    let run = executor.run("race it", cancel, Some(tx));
+    let (result, events) = tokio::join!(run, async {
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        events
+    });
+
+    // Whichever branch of the race resolves, the run ends cancelled and
+    // records exactly one terminal event, never a completion as well.
+    let result = result.expect_err("cancel wins at the next loop check");
+    assert!(matches!(result, AgentError::Cancelled), "got {result:?}");
+    assert_eq!(terminal_counts(&events), (0, 0, 1));
+
+    // The durable summary agrees with the event stream.
+    let summary = recorded_run_state(store).await;
+    assert_eq!(summary.state, agentos_core::state::AgentState::Cancelled);
+}
+
+/// Fix 9: for a simple two-turn run the event stream must present the
+/// established phase ordering, checked by containment over the known
+/// variant classes (first-occurrence monotonicity plus per-turn
+/// is_sorted), not by an exact closure.
+#[tokio::test]
+async fn event_stream_phase_ordering_is_preserved() {
+    fn phase_rank(event: &AgentEvent) -> Option<u8> {
+        match event {
+            AgentEvent::RunStarted { .. } => Some(0),
+            AgentEvent::TurnStarted { .. } => Some(1),
+            AgentEvent::ModelResponseChunk { .. } => Some(2),
+            AgentEvent::ToolCallRequested { .. } => Some(3),
+            AgentEvent::ToolExecutionStarted { .. } => Some(4),
+            AgentEvent::ToolExecutionCompleted { .. } => Some(5),
+            AgentEvent::TurnCompleted { .. } => Some(6),
+            AgentEvent::RunCompleted { .. } => Some(7),
+            _ => None,
+        }
+    }
+
+    let (registry, _counting) = counting_registry();
+    // Turn one carries a streamed text delta AND a tool call so a chunk
+    // precedes the tool request; turn two is the plain text completion.
+    let mut turn_one = vec![Ok(ProviderEvent::TextDelta {
+        text: "thinking aloud".into(),
+    })];
+    turn_one.extend(ScriptedProvider::response(
+        vec![
+            ContentBlock::Text {
+                text: "thinking aloud".into(),
+            },
+            ContentBlock::ToolUse {
+                id: "call_0".into(),
+                name: "counting".into(),
+                input: serde_json::json!({}),
+            },
+        ],
+        StopReason::ToolUse,
+    ));
+    let provider = ScriptedProvider::new(vec![turn_one, ScriptedProvider::text_response("done")]);
+
+    let executor = executor_with(
+        Arc::new(provider),
+        registry,
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        &empty_workspace_root(),
+    );
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentEvent>(64);
+    let run = executor.run("phase me", CancellationToken::new(), Some(tx));
+    let (result, events) = tokio::join!(run, async {
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        events
+    });
+
+    let result = result.expect("run completes");
+    assert_eq!(result.text(), "done");
+
+    let ranks: Vec<u8> = events.iter().filter_map(phase_rank).collect();
+    assert_eq!(ranks.first(), Some(&0), "RunStarted first, ranks {ranks:?}");
+    assert_eq!(ranks.last(), Some(&7), "RunCompleted last, ranks {ranks:?}");
+    assert!(
+        !matches!(
+            events.last(),
+            Some(AgentEvent::RunFailed { .. } | AgentEvent::RunCancelled { .. })
+        ),
+        "no terminal failure tail"
+    );
+
+    // Pattern containment: each phase's first occurrence precedes the next
+    // phase's first occurrence.
+    for rank in 0..7u8 {
+        let a = ranks.iter().position(|&x| x == rank);
+        let b = ranks.iter().position(|&x| x == rank + 1);
+        assert!(
+            a.zip(b).is_some_and(|(a, b)| a < b),
+            "phase {rank} must precede phase {} in {ranks:?}",
+            rank + 1
+        );
+    }
+
+    // Enumeration containment (is_sorted within each turn's phases): the
+    // prefix up to the first TurnCompleted (turn one) and the remainder
+    // (turn two up to RunCompleted) are each non-decreasing.
+    let first_turn_completed = ranks
+        .iter()
+        .position(|&r| r == 6)
+        .expect("a turn completed");
+    let (head, tail) = ranks.split_at(first_turn_completed + 1);
+    assert!(
+        head.windows(2).all(|w| w[0] <= w[1]),
+        "turn-one phases sorted: {head:?}"
+    );
+    assert!(
+        tail.windows(2).all(|w| w[0] <= w[1]),
+        "turn-two phases sorted: {tail:?}"
+    );
+    assert_eq!(tail.last(), Some(&7));
+}
+
+/// Fix 1: cancelling while an approval waits must resolve the call as a
+/// cancellation denial, finish the run (never trap it in
+/// WaitingForApproval), and never execute the tool — even though the
+/// approval handler never resolves.
+#[tokio::test]
+async fn cancel_during_approval_wait_resolves_denial_and_finishes_run() {
+    let (registry, counting) = counting_registry();
+    let provider = ScriptedProvider::new(vec![
+        ScriptedProvider::response(
+            vec![ContentBlock::ToolUse {
+                id: "call_0".into(),
+                name: "counting".into(),
+                input: serde_json::json!({}),
+            }],
+            StopReason::ToolUse,
+        ),
+        ScriptedProvider::text_response("unreachable"),
+    ]);
+
+    let executor = Executor::new(
+        Arc::new(provider),
+        registry,
+        Arc::new(FixedPolicy(Decision::Ask)),
+        Arc::new(NeverApproves),
+        empty_workspace_root(),
+        None,
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig::default(),
+        None,
+        None,
+    );
+
+    let cancel = CancellationToken::new();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentEvent>(64);
+    let run = executor.run("needs approval", cancel.clone(), Some(tx));
+    let (result, events) = tokio::join!(run, async {
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            // Deterministic trigger: cancel exactly when the approval was
+            // requested, then drain the rest of the stream.
+            if matches!(event, AgentEvent::ToolApprovalRequested { .. }) {
+                cancel.cancel();
+            }
+            events.push(event);
+        }
+        events
+    });
+
+    let result = result.expect_err("cancelled approval must finish the run, not trap it");
+    assert!(matches!(result, AgentError::Cancelled), "got {result:?}");
+    assert_eq!(terminal_counts(&events), (0, 0, 1));
+
+    // Denial-with-cancellation resolution is observable, and the tool
+    // whose approval was interrupted never executed.
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::ToolCallResolved {
+                approved: false,
+                ..
+            }
+        )),
+        "approval must resolve as a cancellation denial"
+    );
+    assert_eq!(counting.executions.load(Ordering::SeqCst), 0);
+}
+
+/// Fix 3: a final text-only response truncated by the output token limit
+/// fails the run with the typed error instead of returning truncated
+/// output marked as success.
+#[tokio::test]
+async fn max_tokens_final_text_fails_the_run() {
+    use agentos_session::SessionStore;
+
+    let provider = ScriptedProvider::new(vec![ScriptedProvider::response(
+        vec![ContentBlock::Text {
+            text: "truncated mid-sent".into(),
+        }],
+        StopReason::MaxTokens,
+    )]);
+
+    let store: Arc<dyn SessionStore> = Arc::new(agentos_session::memory::MemoryStore::new());
+    let executor = Executor::new(
+        Arc::new(provider),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        empty_workspace_root(),
+        None,
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig::default(),
+        Some(store.clone()),
+        None,
+    );
+
+    let result = executor
+        .run("answer within budget", CancellationToken::new(), None)
+        .await;
+    assert!(
+        matches!(result, Err(AgentError::MaxOutputTokens)),
+        "truncated final text must fail, not succeed: {result:?}"
+    );
+
+    let summary = recorded_run_state(store).await;
+    assert_eq!(summary.state, agentos_core::state::AgentState::Failed);
+}
+
+/// Fix 3 (counter-case): a MaxTokens response that still carries tool uses
+/// is not a truncated final — the loop must continue past its results.
+#[tokio::test]
+async fn max_tokens_with_tool_calls_continues_executing() {
+    let (registry, _counting) = counting_registry();
+    let provider = ScriptedProvider::new(vec![
+        ScriptedProvider::response(
+            vec![ContentBlock::ToolUse {
+                id: "call_0".into(),
+                name: "counting".into(),
+                input: serde_json::json!({}),
+            }],
+            StopReason::MaxTokens,
+        ),
+        ScriptedProvider::text_response("done"),
+    ]);
+
+    let executor = executor_with(
+        Arc::new(provider),
+        registry,
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        &empty_workspace_root(),
+    );
+
+    let result = executor
+        .run("tool-first budget", CancellationToken::new(), None)
+        .await
+        .expect("tool-carrying MaxTokens response must continue");
+    assert_eq!(result.text(), "done");
+    assert_eq!(result.tool_calls, 1);
+}
+
+/// Fix 10: a mid-stream provider error item maps to the typed provider
+/// error, the error counter moves, and the run summary records Failed.
+#[tokio::test]
+async fn provider_error_stream_item_maps_to_typed_error() {
+    use agentos_session::SessionStore;
+
+    let failing = ScriptedProvider::new(vec![vec![Err(ProviderError::Network(
+        "connection reset mid-stream".into(),
+    ))]]);
+
+    let store: Arc<dyn SessionStore> = Arc::new(agentos_session::memory::MemoryStore::new());
+    let executor = Executor::new(
+        Arc::new(failing),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        empty_workspace_root(),
+        None,
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig::default(),
+        Some(store.clone()),
+        None,
+    );
+
+    let result = executor
+        .run("go", CancellationToken::new(), None)
+        .await
+        .expect_err("provider failure surfaces");
+    assert!(
+        matches!(result, AgentError::Provider(ProviderError::Network(_))),
+        "typed provider mapping: {result:?}"
+    );
+
+    let metrics = agentos_core::metrics::global().snapshot();
+    assert!(metrics.provider_errors_total >= 1);
+
+    let summary = recorded_run_state(store).await;
+    assert_eq!(summary.state, agentos_core::state::AgentState::Failed);
+}
+
+/// Fix 10: a provider stream that ends without the terminal Completed
+/// event is an internal protocol violation with structured context, and
+/// the run summary records Failed.
+#[tokio::test]
+async fn stream_ending_without_terminal_event_is_internal_and_fails_run() {
+    use agentos_session::SessionStore;
+
+    let provider = ScriptedProvider::new(vec![vec![Ok(ProviderEvent::TextDelta {
+        text: "partial answer".into(),
+    })]]);
+
+    let store: Arc<dyn SessionStore> = Arc::new(agentos_session::memory::MemoryStore::new());
+    let executor = Executor::new(
+        Arc::new(provider),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        empty_workspace_root(),
+        None,
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig::default(),
+        Some(store.clone()),
+        None,
+    );
+
+    let result = executor
+        .run("go", CancellationToken::new(), None)
+        .await
+        .expect_err("silent stream end surfaces");
+    let AgentError::Internal(message) = &result else {
+        panic!("expected Internal error, got {result:?}");
+    };
+    assert!(
+        message.contains("without a terminal event"),
+        "structured context expected: {message:?}"
+    );
+    assert!(
+        message.contains("deltas=1"),
+        "delta count reported: {message:?}"
+    );
+
+    let summary = recorded_run_state(store).await;
+    assert_eq!(summary.state, agentos_core::state::AgentState::Failed);
+}
+
+/// Fix 10 (establishment failure): an error returned before any stream
+/// item also maps to the typed provider error and marks the run Failed.
+#[tokio::test]
+async fn provider_establishment_failure_maps_to_typed_error() {
+    use agentos_session::SessionStore;
+
+    struct RejectingProvider;
+    #[async_trait::async_trait]
+    impl Provider for RejectingProvider {
+        fn name(&self) -> &str {
+            "rejecting"
+        }
+        async fn complete_stream(
+            &self,
+            _request: ModelRequest,
+        ) -> Result<ModelStream, ProviderError> {
+            Err(ProviderError::RateLimited { retry_after: None })
+        }
+    }
+
+    let store: Arc<dyn SessionStore> = Arc::new(agentos_session::memory::MemoryStore::new());
+    let executor = Executor::new(
+        Arc::new(RejectingProvider),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        empty_workspace_root(),
+        None,
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig::default(),
+        Some(store.clone()),
+        None,
+    );
+
+    let result = executor
+        .run("go", CancellationToken::new(), None)
+        .await
+        .expect_err("establishment failure surfaces");
+    assert!(
+        matches!(
+            result,
+            AgentError::Provider(ProviderError::RateLimited { .. })
+        ),
+        "got {result:?}"
+    );
+
+    let summary = recorded_run_state(store).await;
+    assert_eq!(summary.state, agentos_core::state::AgentState::Failed);
 }

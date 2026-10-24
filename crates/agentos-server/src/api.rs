@@ -186,6 +186,17 @@ impl ApiError {
         }
     }
 
+    /// The per-request timeout elapsed before the handler finished (408).
+    /// Streaming endpoints (SSE/WS) are exempt from the timeout at all.
+    pub fn request_timeout() -> Self {
+        Self {
+            status: StatusCode::REQUEST_TIMEOUT,
+            code: "request_timeout",
+            message: "request exceeded the per-request timeout".into(),
+            retry_after: None,
+        }
+    }
+
     pub fn internal(message: String) -> Self {
         tracing::error!(message = %message, "internal server error");
         Self {

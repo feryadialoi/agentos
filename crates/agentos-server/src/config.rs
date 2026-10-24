@@ -135,7 +135,10 @@ impl ServerSettings {
             settings.cors_origins = cors.clone();
         }
         if let Some(body_limit) = section.body_limit_bytes {
-            settings.body_limit_bytes = body_limit as usize;
+            // Body limits below one byte-sized page invite request RCEs in
+            // both directions: a zero limit rejects everything, an
+            // unbounded limit invites memory pressure. Clamp to sane bounds.
+            settings.body_limit_bytes = body_limit.clamp(1024, 64 * 1024 * 1024) as usize;
         }
         if let Some(timeout_secs) = section.request_timeout_seconds {
             settings.request_timeout = std::time::Duration::from_secs(timeout_secs.max(1));
@@ -145,7 +148,9 @@ impl ServerSettings {
                 settings.execution.max_concurrent_runs = max_concurrent.max(1);
             }
             if let Some(max_queued) = exec.max_queued_runs {
-                settings.execution.max_queued_runs = max_queued;
+                // A zero-capacity queue cannot ever accept a submission;
+                // clamp to the floor so the bounded queue stays usable.
+                settings.execution.max_queued_runs = max_queued.max(1);
             }
             if let Some(grace) = exec.shutdown_grace_seconds {
                 settings.execution.shutdown_grace = std::time::Duration::from_secs(grace.max(1));
@@ -214,4 +219,53 @@ pub enum SettingsError {
          config (or pass --acknowledge-remote-bind)"
     )]
     RemoteWithoutAcknowledgment,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ServerSettings;
+    use agentos::config::{ServerExecutionSection, ServerSection};
+
+    #[test]
+    fn zero_limits_clamp_to_usable_minimums() {
+        let section = ServerSection {
+            body_limit_bytes: Some(0),
+            execution: Some(ServerExecutionSection {
+                max_queued_runs: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let settings = ServerSettings::from_config_section(&section);
+        assert_eq!(
+            settings.execution.max_queued_runs, 1,
+            "a zero queue can accept nothing"
+        );
+        assert_eq!(settings.body_limit_bytes, 1024, "below 1 KiB clamps up");
+    }
+
+    #[test]
+    fn oversized_body_limit_clamps_to_sane_maximum() {
+        let section = ServerSection {
+            body_limit_bytes: Some(u64::MAX),
+            ..Default::default()
+        };
+        let settings = ServerSettings::from_config_section(&section);
+        assert_eq!(settings.body_limit_bytes, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn in_range_values_pass_through() {
+        let section = ServerSection {
+            body_limit_bytes: Some(4096),
+            execution: Some(ServerExecutionSection {
+                max_queued_runs: Some(7),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let settings = ServerSettings::from_config_section(&section);
+        assert_eq!(settings.body_limit_bytes, 4096);
+        assert_eq!(settings.execution.max_queued_runs, 7);
+    }
 }

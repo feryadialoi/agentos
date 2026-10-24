@@ -9,6 +9,9 @@ use std::time::Duration;
 use agentos::MockTurn;
 use agentos::prelude::*;
 use agentos::session::SessionStore;
+// Model/provider types are re-exported at agentos's crate root, not in its
+// prelude module.
+use agentos::{ModelRequest, ProviderEvent};
 use agentos_server::{ServerConfig, ServerSettings, ServerState, routes};
 use futures::StreamExt;
 
@@ -543,6 +546,9 @@ async fn execution_completes_with_usage_and_history() {
         .expect("db")
         .expect("row");
     assert_eq!(row.status, agentos_server::RunStatus::Completed);
+    // Terminal invariant: durable log ends with the completed terminal
+    // event, matching the row (transactional stamp path).
+    assert_terminal_log_matches_row(&state, &id).await;
 }
 
 #[tokio::test]
@@ -570,15 +576,11 @@ async fn execution_fails_on_turn_budget_with_classification() {
     let final_body = await_terminal(&client, &base, &id).await;
     assert_eq!(final_body["status"], "failed");
     assert_eq!(
-        final_body["error"]["code"],
-        "execution.max_turns_exceeded",
+        final_body["error"]["code"], "execution.max_turns_exceeded",
         "{final_body}"
     );
     assert_eq!(final_body["error"]["retryable"], true, "{final_body}");
-    assert!(
-        final_body["error"]["detail"].is_string(),
-        "{final_body}"
-    );
+    assert!(final_body["error"]["detail"].is_string(), "{final_body}");
 }
 
 #[tokio::test]
@@ -622,6 +624,9 @@ async fn cancel_propagates_and_terminal_is_locked() {
         cancel_reason, "cancelled",
         "cancel reason recorded: {final_body}"
     );
+    // Terminal invariant: durable log ends with the cancelled terminal
+    // event, matching the row (transactional stamp path).
+    assert_terminal_log_matches_row(&state, &id).await;
 
     // Cancelling a terminal execution is a conflict, not a silent no-op.
     let response = client
@@ -891,6 +896,32 @@ async fn sse_replays_with_last_event_id_cursor() {
     }
 }
 
+/// Satisfaction of the durable-log invariant: the LAST durable event of a
+/// finished execution is terminal and matches the row's status.
+async fn assert_terminal_log_matches_row(state: &Arc<ServerState>, id: &str) {
+    let row = state
+        .executions
+        .get_execution(id)
+        .await
+        .expect("row read")
+        .expect("row present");
+    assert!(row.status.is_terminal(), "row must be terminal: {row:?}");
+    let events = state.executions.load_events(id, 0).await.expect("events");
+    let last = events.last().expect("terminal event");
+    let envelope: serde_json::Value = serde_json::from_str(&last.event).expect("envelope");
+    let expected = match row.status {
+        agentos_server::RunStatus::Completed => "execution.completed",
+        agentos_server::RunStatus::Failed => "execution.failed",
+        agentos_server::RunStatus::Cancelled => "execution.cancelled",
+        other => panic!("unexpected status {other:?}"),
+    };
+    assert_eq!(
+        envelope["type"].as_str(),
+        Some(expected),
+        "log's last event must match row.status: {envelope}"
+    );
+}
+
 #[tokio::test]
 async fn events_survive_restart_and_recover_in_flight() {
     let (_dir, root) = workspace();
@@ -925,7 +956,7 @@ async fn events_survive_restart_and_recover_in_flight() {
     ))
     .await
     .expect("restarted state");
-    let app2 = routes::router(state2);
+    let app2 = routes::router(state2.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -950,6 +981,60 @@ async fn events_survive_restart_and_recover_in_flight() {
             envelope["type"] == "execution.completed"
         }),
         "terminal event replays after restart"
+    );
+    // Terminal invariant across process restarts.
+    assert_terminal_log_matches_row(&state2, &id).await;
+}
+
+#[tokio::test]
+async fn sse_replay_db_error_surfaces_error_event() {
+    let (_dir, root) = workspace();
+    let (base, state) = spawn(
+        default_settings(),
+        scripted_agent(&root, vec![MockTurn::Text("history".to_owned())], false).await,
+        &root,
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let session = create_session(&client, &base, serde_json::json!({})).await;
+    let response = start_execution(
+        &client,
+        &base,
+        &session,
+        "failed load",
+        serde_json::json!({}),
+    )
+    .await;
+    let body: serde_json::Value = response.json().await.expect("json");
+    let id = body["executionId"].as_str().unwrap().to_owned();
+    let _ = await_terminal(&client, &base, &id).await;
+
+    // Force replay failure: drop the events table via the shared pool (the
+    // execution row stays, so the stream opens and only the replay errors).
+    let pool: sqlx::SqlitePool = state.store.sqlite_pool_handle().expect("sqlite pool");
+    sqlx::query("DROP TABLE execution_events")
+        .execute(&pool)
+        .await
+        .expect("drop table");
+
+    let response = client
+        .get(format!("{base}/api/v1/executions/{id}/events"))
+        .send()
+        .await
+        .expect("sse connect");
+    assert_eq!(response.status(), 200);
+    let text = response.text().await.expect("sse body");
+    assert!(
+        text.contains("event: error"),
+        "error event must surface: {text}"
+    );
+    assert!(
+        text.contains("event_store_error"),
+        "stable error code present: {text}"
+    );
+    assert!(
+        !text.contains("event: closed"),
+        "a failed replay must not emit the clean-closure sentinel: {text}"
     );
 }
 
@@ -977,6 +1062,22 @@ async fn retention_prunes_replayable_events() {
     let count = state.executions.max_event_seq(&id).await.expect("max seq");
     // Retention 0 prunes every stored event.
     assert_eq!(count, 0, "events pruned by the retention sweep");
+    // The same window bounds the audit log: a bounded diagnostic ring, not
+    // an accounting system.
+    let pool: sqlx::SqlitePool = state.store.sqlite_pool_handle().expect("sqlite pool");
+    let audits = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM audit_log")
+        .fetch_one(&pool)
+        .await
+        .expect("audit count");
+    assert_eq!(audits, 0, "audit rows pruned by the retention sweep");
+    let perms = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM permission_requests")
+        .fetch_one(&pool)
+        .await
+        .expect("permission count");
+    assert_eq!(
+        perms, 0,
+        "permission requests pruned by the retention sweep"
+    );
 }
 
 #[tokio::test]
@@ -1209,4 +1310,165 @@ async fn permission_decision_is_atomic_and_expired_requests_fail() {
     assert_eq!(replay_body["outcome"], "denied");
 
     let _ = await_terminal(&client, &base, &id).await;
+}
+
+/// Regression (pump panic trap, run-task variant): a provider whose model
+/// stream panics kills the runtime's run task; the supervisor must still
+/// converge the execution to a terminal `failed` stamp and free the
+/// session — no non-terminal entries or permanent session-busy.
+#[tokio::test]
+async fn provider_panic_still_terminates_the_execution() {
+    // A stream that panics the moment it is first polled.
+    struct PanickingProvider;
+
+    const INJECTED: &str = "pump panic injection";
+
+    #[async_trait::async_trait]
+    impl Provider for PanickingProvider {
+        fn name(&self) -> &str {
+            "panic"
+        }
+        fn capabilities(&self) -> agentos_core::provider::Capabilities {
+            agentos_core::provider::Capabilities::verified_protocol_defaults()
+        }
+        async fn complete_stream(
+            &self,
+            _request: ModelRequest,
+        ) -> Result<agentos_core::provider::ModelStream, ProviderError> {
+            use std::task::Poll;
+            Ok(Box::pin(futures::stream::poll_fn(
+                move |_cx| -> Poll<Option<Result<ProviderEvent, ProviderError>>> {
+                    panic!("{INJECTED}");
+                },
+            )))
+        }
+    }
+
+    let (_dir, root) = workspace();
+    let mut builder = Agent::builder()
+        .name("panic-agent")
+        .workspace(&root)
+        .model("panic/model")
+        .with_session_store(store_for(&root).await);
+    builder = builder.with_provider(Arc::new(PanickingProvider));
+    let (base, state) = spawn(default_settings(), builder.build().expect("agent"), &root).await;
+    let client = reqwest::Client::new();
+    let session = create_session(&client, &base, serde_json::json!({})).await;
+
+    let response = start_execution(&client, &base, &session, "kaboom", serde_json::json!({})).await;
+    assert_eq!(response.status(), 202);
+    let body: serde_json::Value = response.json().await.expect("json");
+    let id = body["executionId"].as_str().unwrap().to_owned();
+
+    let final_body = await_terminal(&client, &base, &id).await;
+    assert_eq!(final_body["status"], "failed", "{final_body}");
+    assert_eq!(final_body["errorClass"], "internal", "{final_body}");
+
+    // Registry drained to terminal-only (the pump stamped terminal despite
+    // the panicked run task), so the session accepts new work immediately.
+    let (active, queued) = state.supervisor.registry.counts().await;
+    assert_eq!((active, queued), (0, 0), "{final_body}");
+    let response = start_execution(
+        &client,
+        &base,
+        &session,
+        "works again",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(response.status(), 202, "session must free after the panic");
+}
+
+/// Regression (delete/submit serialization): deleting a session with an
+/// active (queued or running) execution answers 409; after the execution
+/// turns terminal the delete succeeds and the session is gone (also after
+/// a restart). The true TOCTOU window is closed by construction
+/// (submit_lock serialization, see supervisor::submit_serialization) —
+/// racing it deterministically from a black-box test is not feasible.
+#[tokio::test]
+async fn delete_session_rejects_active_and_succeeds_after_terminal() {
+    let (_dir, root) = workspace();
+    let turns = vec![MockTurn::ToolUses(vec![(
+        "slow".into(),
+        serde_json::json!({}),
+    )])];
+    let mut builder = Agent::builder()
+        .name("delete-busy")
+        .workspace(&root)
+        .model("mock/server")
+        .with_default_tools()
+        .with_tool(Arc::new(SlowTool))
+        .with_policy(Arc::new(agentos::policies::SideEffectPolicy))
+        .auto_approve_all()
+        .with_session_store(store_for(&root).await);
+    builder = builder.with_mock_provider(turns);
+    let settings = default_settings();
+    let (base, _state) = spawn(settings.clone(), builder.build().expect("agent"), &root).await;
+    let client = reqwest::Client::new();
+    let session = create_session(&client, &base, serde_json::json!({})).await;
+
+    let response =
+        start_execution(&client, &base, &session, "busy me", serde_json::json!({})).await;
+    assert_eq!(response.status(), 202);
+    let body: serde_json::Value = response.json().await.expect("json");
+    let id = body["executionId"].as_str().unwrap().to_owned();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Active execution → session busy, nothing disposed.
+    let response = client
+        .delete(format!("{base}/api/v1/sessions/{session}"))
+        .send()
+        .await
+        .expect("delete busy");
+    assert_eq!(response.status(), 409, "active execution must block delete");
+
+    // Turn terminal, then delete.
+    client
+        .post(format!("{base}/api/v1/executions/{id}/cancel"))
+        .send()
+        .await
+        .expect("cancel");
+    let final_body = await_terminal(&client, &base, &id).await;
+    assert_eq!(final_body["status"], "cancelled", "{final_body}");
+    let response = client
+        .delete(format!("{base}/api/v1/sessions/{session}"))
+        .send()
+        .await
+        .expect("delete after terminal");
+    assert_eq!(response.status(), 204);
+    let response = client
+        .get(format!("{base}/api/v1/sessions/{session}"))
+        .send()
+        .await
+        .expect("detail");
+    assert_eq!(response.status(), 404);
+
+    // Restart on the same DB: the session stays deleted.
+    let agent2 = scripted_agent(&root, vec![], false).await;
+    init_tracing();
+    let db_path = root.join(".agentos").join("sessions.sqlite3");
+    let state2 = ServerState::start(ServerConfig::new(
+        agent2,
+        store_for(&root).await,
+        db_path,
+        settings,
+        Vec::new(),
+    ))
+    .await
+    .expect("restarted state");
+    let app2 = routes::router(state2);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app2).await.expect("serve");
+    });
+    let base2 = format!("http://{addr}");
+    let response = client
+        .get(format!("{base2}/api/v1/sessions/{session}"))
+        .send()
+        .await
+        .expect("detail after restart");
+    assert_eq!(response.status(), 404, "deletion survives restart");
 }

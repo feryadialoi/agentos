@@ -369,12 +369,19 @@ impl PermissionBroker {
             .await
             .ok();
 
+        // Sample starts before the resolve points: client decisions,
+        // timeouts and cancellations each contribute one sample with the
+        // full pending wait, whatever path resolved them.
+        let wait_started = std::time::Instant::now();
         let timeout = self.settings.timeout;
         let outcome = tokio::select! {
             resolved = rx => resolved.unwrap_or(PermissionOutcome::Cancelled),
             _ = tokio::time::sleep(timeout) => PermissionOutcome::Timeout,
             _ = cancel.cancelled() => PermissionOutcome::Cancelled,
         };
+        agentos_core::metrics::global().permission_decision_millis(
+            u64::try_from(wait_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        );
 
         self.finish_request(
             &permission_id,

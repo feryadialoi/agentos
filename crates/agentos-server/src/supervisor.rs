@@ -177,7 +177,10 @@ impl Supervisor {
         self.emit(&entry, envelope).await;
         agentos_core::metrics::global().execution_queued();
 
-        // Enqueue. A saturated queue rolls back cleanly and answers 503.
+        // Enqueue. A saturated queue rolls back cleanly and answers 503:
+        // the durable row is stamped terminal AND a terminal `failed`
+        // event is appended in one transaction, so the execution's
+        // durable log never ends non-terminally.
         if self
             .queue_tx
             .try_send(Arc::new(Job {
@@ -185,37 +188,55 @@ impl Supervisor {
             }))
             .is_err()
         {
-            self.registry.drop_entry(&entry.spec.id).await;
-            let _ = self
-                .store
-                .finish_execution(
-                    &entry.spec.id,
-                    RunStatus::Failed,
-                    now_ms(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some("queue_full"),
-                    Some("submission rejected: execution queue at capacity"),
-                    None,
-                )
-                .await;
-            self.store
-                .audit(
-                    "execution",
-                    principal,
-                    Some(&entry.spec.id),
-                    Some(&session_id),
-                    "queue_full",
-                    None,
-                )
-                .await
-                .ok();
+            self.rollback_queue_full(&entry).await;
             return Err(ApiError::queue_full());
         }
 
         Ok(Submission::Created(entry))
+    }
+
+    /// Rolls back a saturated-queue rejection: untracks the entry, then
+    /// stamps the durable row terminal-failed and appends the terminal
+    /// event via the transactional stamp (a plain row update would leave
+    /// the durable log ending non-terminally).
+    async fn rollback_queue_full(&self, entry: &Arc<ExecutionEntry>) {
+        self.registry.drop_entry(&entry.spec.id).await;
+        terminal_stamp(
+            self,
+            entry,
+            TerminalSnapshot {
+                status: RunStatus::Failed,
+                finished_ms: now_ms(),
+                turns: 0,
+                tool_calls: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                final_text: String::new(),
+                error_class: Some("queue_full".into()),
+                error_message: Some("submission rejected: execution queue at capacity".into()),
+                cancel_reason: None,
+            },
+        )
+        .await;
+        self.store
+            .audit(
+                "execution",
+                &entry.spec.principal,
+                Some(&entry.spec.id),
+                Some(&entry.spec.session_id),
+                "queue_full",
+                None,
+            )
+            .await
+            .ok();
+    }
+
+    /// Exposes the submission serialization gate for callers that must be
+    /// mutually exclusive with in-flight submissions (session DELETE
+    /// guards its busy-check + teardown so a concurrent submit cannot
+    /// slip past mid-deletion; see routes::delete_session).
+    pub async fn submit_serialization(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.submit_lock.lock().await
     }
 
     /// Idempotent replay: same key + same body → the original execution.
@@ -467,51 +488,86 @@ async fn dispatcher(supervisor: Arc<Supervisor>, mut queue_rx: mpsc::Receiver<Ar
             continue;
         };
 
-        tokio::spawn(run_pump(supervisor.clone(), job.entry.clone(), permit));
+        let entry = job.entry.clone();
+        let handle = tokio::spawn(run_pump(supervisor.clone(), entry.clone(), permit));
+        // Panic witness: a panicked pump never stamps terminal itself, so
+        // the entry would sit non-terminal forever (registry eviction only
+        // reaps terminal entries) and the session would stay busy. The
+        // witness converges it to a terminal `failed` stamp.
+        tokio::spawn(pump_witness(supervisor.clone(), entry, handle));
     }
+}
+
+/// Joins the spawned pump; a panic is converted into the same terminal
+/// stamp the failure paths use (`execution.failed`, error class
+/// `execution_pump_panicked`) plus the registry terminal snapshot, so no
+/// execution can linger non-terminal after an unexpected unwind.
+async fn pump_witness(
+    supervisor: Arc<Supervisor>,
+    entry: Arc<ExecutionEntry>,
+    handle: tokio::task::JoinHandle<()>,
+) {
+    if let Err(join) = handle.await {
+        if !join.is_panic() {
+            return; // task aborted without panicking; not exercised
+        }
+        let message = panic_message(join.into_panic());
+        tracing::error!(
+            execution = %entry.spec.id,
+            message = %message,
+            "execution pump panicked; forcing terminal failed stamp"
+        );
+        terminal_stamp(
+            &supervisor,
+            &entry,
+            TerminalSnapshot {
+                status: RunStatus::Failed,
+                finished_ms: now_ms(),
+                turns: 0,
+                tool_calls: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                final_text: String::new(),
+                error_class: Some("execution_pump_panicked".into()),
+                error_message: Some(message),
+                cancel_reason: None,
+            },
+        )
+        .await;
+    }
+    // Ok(()) → run_pump stamped terminal itself.
+}
+
+/// Flattens a panic payload into a readable message.
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = payload.downcast_ref::<&'static str>() {
+        return (*text).to_owned();
+    }
+    if let Some(text) = payload.downcast_ref::<String>() {
+        return text.clone();
+    }
+    "unknown panic payload".into()
 }
 
 /// Marks a never-started job as cancelled due to shutdown.
 async fn shutdown_cancel(supervisor: &Arc<Supervisor>, entry: &Arc<ExecutionEntry>) {
-    if let Err(current) = entry.transition_to(RunStatus::Cancelled).await {
-        tracing::warn!(execution = %entry.spec.id, "shutdown cancel raced with {current:?}");
-        return;
-    }
-    let finished_ms = now_ms();
-    *entry.terminal_snapshot.lock().await = Some(TerminalSnapshot {
-        status: RunStatus::Cancelled,
-        finished_ms,
-        turns: 0,
-        tool_calls: 0,
-        input_tokens: 0,
-        output_tokens: 0,
-        final_text: String::new(),
-        error_class: None,
-        error_message: None,
-        cancel_reason: Some("shutdown".into()),
-    });
-    let _ = supervisor
-        .store
-        .finish_execution(
-            &entry.spec.id,
-            RunStatus::Cancelled,
-            finished_ms,
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-            None,
-            None,
-            Some("shutdown"),
-        )
-        .await;
-    let envelope = entry
-        .stamp(ExecutionEvent::ExecutionCancelled {
-            reason: "shutdown".into(),
-        })
-        .await;
-    supervisor.emit(entry, envelope).await;
-    agentos_core::metrics::global().execution_cancelled();
+    terminal_stamp(
+        supervisor,
+        entry,
+        TerminalSnapshot {
+            status: RunStatus::Cancelled,
+            finished_ms: now_ms(),
+            turns: 0,
+            tool_calls: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            final_text: String::new(),
+            error_class: None,
+            error_message: None,
+            cancel_reason: Some("shutdown".into()),
+        },
+    )
+    .await;
 }
 
 /// Drives one execution end-to-end: stamp started → persist + fan out
@@ -582,20 +638,24 @@ async fn run_pump(
         Err(agent_error) => Err(agent_error),
     };
 
-    // Flush the writer so the terminal event can never precede its
-    // predecessors in the durable log.
+    // Flush the writer so the terminal stamp can never precede its
+    // predecessors in the durable log. The persistence writer is
+    // panic-surveyed: if it panics, the terminal append below still lands
+    // (it bypasses the writer), but the loss must be loud.
     drop(writer_tx);
-    let _ = writer_task.await;
+    if let Err(join) = writer_task.await {
+        if join.is_panic() {
+            tracing::error!(execution = %entry.spec.id, "event persistence writer panicked");
+        }
+    }
 
     let finished_ms = now_ms();
     match outcome {
-        Ok(result) => finish_completed(supervisor.clone(), entry, result).await,
+        Ok(result) => finish_completed(&supervisor, &entry, result).await,
         Err(agent_error) if agent_error.is_cancellation() => {
-            finish_cancelled(supervisor.clone(), entry, finished_ms, "cancelled".into()).await
+            finish_cancelled(&supervisor, &entry, finished_ms, "cancelled".into()).await
         }
-        Err(agent_error) => {
-            finish_failed(supervisor.clone(), entry, finished_ms, agent_error).await
-        }
+        Err(agent_error) => finish_failed(&supervisor, &entry, finished_ms, agent_error).await,
     }
 }
 
@@ -622,31 +682,36 @@ async fn publish(
 
 #[allow(clippy::too_many_arguments)]
 async fn terminal_stamp(
-    supervisor: &Arc<Supervisor>,
+    supervisor: &Supervisor,
     entry: &Arc<ExecutionEntry>,
     snapshot: TerminalSnapshot,
 ) {
     // The transition is validated: cancellations converge on `cancelled`,
-    // other runs on completed/failed; terminal states are immutable.
+    // other runs on completed/failed; terminal states are immutable. A
+    // raced terminal stamp must not emit a duplicate terminal event —
+    // note a self-transition (terminal → same state) is legal in the
+    // state machine, so the guard is an explicit current-state check.
+    let live = entry.status_async().await;
+    if live.status.is_terminal() {
+        tracing::warn!(
+            execution = %entry.spec.id,
+            current = ?live.status,
+            "terminal stamp raced an existing terminal state; emitting nothing"
+        );
+        return;
+    }
+    // Non-terminal conflicts (e.g. queued → failed on the queue-full
+    // rollback path) proceed despite the rejected transition.
     let _ = entry.transition_to(snapshot.status).await;
     *entry.terminal_snapshot.lock().await = Some(snapshot.clone());
-    let status = snapshot.status;
-    let _ = supervisor
-        .store
-        .finish_execution(
-            &entry.spec.id,
-            status,
-            snapshot.finished_ms,
-            Some(snapshot.turns),
-            Some(snapshot.tool_calls),
-            Some(snapshot.input_tokens),
-            Some(snapshot.output_tokens),
-            snapshot.error_class.as_deref(),
-            snapshot.error_message.as_deref(),
-            snapshot.cancel_reason.as_deref(),
-        )
-        .await;
     supervisor.broker.finish_execution(&entry.spec.id).await;
+    let status = snapshot.status;
+    match status {
+        RunStatus::Completed => agentos_core::metrics::global().execution_completed(),
+        RunStatus::Failed => agentos_core::metrics::global().execution_failed(),
+        RunStatus::Cancelled => agentos_core::metrics::global().execution_cancelled(),
+        _ => {}
+    }
     let event = match status {
         RunStatus::Completed => ExecutionEvent::ExecutionCompleted {
             usage: Usage {
@@ -670,14 +735,38 @@ async fn terminal_stamp(
         },
         _ => return,
     };
-    match status {
-        RunStatus::Completed => agentos_core::metrics::global().execution_completed(),
-        RunStatus::Failed => agentos_core::metrics::global().execution_failed(),
-        RunStatus::Cancelled => agentos_core::metrics::global().execution_cancelled(),
-        _ => {}
+    // Row update + terminal event append happen in one transaction so the
+    // durable log always ends terminally with its row.
+    let outcome = crate::persist::TerminalOutcome {
+        status,
+        finished_ms: snapshot.finished_ms,
+        turns: snapshot.turns,
+        tool_calls: snapshot.tool_calls,
+        input_tokens: snapshot.input_tokens,
+        output_tokens: snapshot.output_tokens,
+        error_class: snapshot.error_class.clone(),
+        error_message: snapshot.error_message.clone(),
+        cancel_reason: snapshot.cancel_reason.clone(),
+    };
+    let appended = supervisor
+        .store
+        .finish_and_emit(&entry.spec.id, &outcome, &event)
+        .await;
+    match appended {
+        Ok(seq) => {
+            // Fan out the same terminal event the durable log recorded.
+            let envelope = crate::events::EventEnvelope::new(
+                seq,
+                snapshot.finished_ms,
+                entry.spec.id.clone(),
+                event,
+            );
+            entry.broadcast(Arc::new(envelope));
+        }
+        Err(message) => {
+            tracing::error!(execution = %entry.spec.id, %message, "terminal stamp persistence");
+        }
     }
-    let envelope = entry.stamp(event).await;
-    supervisor.emit(entry, envelope).await;
 }
 
 /// Session ids are always stored as UUID text; parse centrally.
@@ -689,8 +778,8 @@ fn parse_session_id(text: &str) -> SessionId {
 }
 
 async fn finish_completed(
-    supervisor: Arc<Supervisor>,
-    entry: Arc<ExecutionEntry>,
+    supervisor: &Arc<Supervisor>,
+    entry: &Arc<ExecutionEntry>,
     result: RunResult,
 ) {
     let snapshot = TerminalSnapshot {
@@ -705,12 +794,12 @@ async fn finish_completed(
         error_message: None,
         cancel_reason: None,
     };
-    terminal_stamp(&supervisor, &entry, snapshot).await;
+    terminal_stamp(supervisor, entry, snapshot).await;
 }
 
 async fn finish_cancelled(
-    supervisor: Arc<Supervisor>,
-    entry: Arc<ExecutionEntry>,
+    supervisor: &Arc<Supervisor>,
+    entry: &Arc<ExecutionEntry>,
     finished_ms: u64,
     reason: String,
 ) {
@@ -726,12 +815,12 @@ async fn finish_cancelled(
         error_message: None,
         cancel_reason: Some(reason),
     };
-    terminal_stamp(&supervisor, &entry, snapshot).await;
+    terminal_stamp(supervisor, entry, snapshot).await;
 }
 
 async fn finish_failed(
-    supervisor: Arc<Supervisor>,
-    entry: Arc<ExecutionEntry>,
+    supervisor: &Arc<Supervisor>,
+    entry: &Arc<ExecutionEntry>,
     finished_ms: u64,
     error: AgentError,
 ) {
@@ -748,5 +837,250 @@ async fn finish_failed(
         error_message: Some(error.to_string()),
         cancel_reason: None,
     };
-    terminal_stamp(&supervisor, &entry, snapshot).await;
+    terminal_stamp(supervisor, entry, snapshot).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_util::sync::CancellationToken;
+
+    async fn test_supervisor() -> (Arc<Supervisor>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db.sqlite3");
+        let session_store: Arc<dyn SessionStore> = Arc::new(
+            agentos::session::sqlite::SqliteSessionStore::open(&path)
+                .await
+                .expect("session store"),
+        );
+        let agent = Agent::builder()
+            .name("witness-test")
+            .model("mock/server")
+            .with_mock_provider(vec![])
+            .build()
+            .expect("agent");
+        let store = Arc::new(ExecutionStore::open(&path).await.expect("store"));
+        (
+            Supervisor::start(
+                ServerSettings::default(),
+                agent,
+                session_store,
+                store,
+                CancellationToken::new(),
+            )
+            .await,
+            dir,
+        )
+    }
+
+    fn entry_for(supervisor: &Supervisor, session_id: String) -> Arc<ExecutionEntry> {
+        let id = uuid::Uuid::now_v7().to_string();
+        let spec = ExecutionSpec {
+            id: id.clone(),
+            session_id: session_id.clone(),
+            input_text: "kaboom".into(),
+            model: "mock/server".into(),
+            working_directory: None,
+            created_ms: now_ms(),
+            principal: "local".into(),
+        };
+        let entry = Arc::new(ExecutionEntry::new(spec, RunStatus::Queued, 16));
+        let row = crate::persist::ExecutionRow {
+            id,
+            session_id,
+            status: RunStatus::Running,
+            model: Some("mock/server".into()),
+            input_text: "kaboom".into(),
+            error_class: None,
+            error_message: None,
+            cancel_reason: None,
+            created_ms: now_ms(),
+            started_ms: Some(now_ms()),
+            finished_ms: None,
+            turns: None,
+            tool_calls: None,
+            input_tokens: None,
+            output_tokens: None,
+            working_directory: None,
+        };
+        futures::executor::block_on(supervisor.registry.track(entry.clone()));
+        // Inserted at test-set-up time; failure to insert means the test
+        // target (finish_and_emit) cannot verify the row side.
+        futures::executor::block_on(async {
+            supervisor
+                .store
+                .insert_execution(&row, "local", None, None)
+                .await
+                .expect("insert execution row");
+        });
+        let _ = futures::executor::block_on(entry.transition_to(RunStatus::Running));
+        entry
+    }
+
+    /// The panic witness converges a panicked pump to a terminal FAILED
+    /// stamp: row status, error class, terminal event in the durable log,
+    /// registry snapshot, and a non-busy session afterwards.
+    #[tokio::test]
+    async fn pump_panic_witness_converges_to_terminal_failed() {
+        let (supervisor, _dir) = test_supervisor().await;
+        let session_id = uuid::Uuid::now_v7().to_string();
+        let entry = entry_for(&supervisor, session_id.clone());
+        let id = entry.spec.id.clone();
+
+        let handle = tokio::spawn(async {
+            panic!("kaboom");
+        });
+        pump_witness(supervisor.clone(), entry.clone(), handle).await;
+
+        let row = supervisor
+            .store
+            .get_execution(&id)
+            .await
+            .expect("store read")
+            .expect("row present");
+        assert_eq!(row.status, RunStatus::Failed);
+        assert_eq!(row.error_class.as_deref(), Some("execution_pump_panicked"));
+        assert_eq!(row.error_message.as_deref(), Some("kaboom"));
+
+        let events = supervisor.store.load_events(&id, 0).await.expect("events");
+        let last = events.last().expect("terminal event present");
+        let envelope: crate::events::EventEnvelope =
+            serde_json::from_str(&last.event).expect("envelope parses");
+        assert!(
+            matches!(envelope.data.event, ExecutionEvent::ExecutionFailed { .. }),
+            "durable log must end with the terminal failed event"
+        );
+        assert!(entry.status_async().await.status.is_terminal());
+        assert!(
+            !supervisor.registry.session_is_busy(&session_id).await,
+            "a panicked pump must free the session"
+        );
+        assert_eq!(
+            entry
+                .terminal_snapshot
+                .lock()
+                .await
+                .as_ref()
+                .expect("snapshot")
+                .error_class
+                .as_deref(),
+            Some("execution_pump_panicked")
+        );
+    }
+
+    /// terminal_stamp never emits twice: a second stamp on an already
+    /// terminal entry is dropped (durable log keeps a single terminal
+    /// event).
+    #[tokio::test]
+    async fn terminal_stamp_does_not_emit_duplicate_terminal_events() {
+        let (supervisor, _dir) = test_supervisor().await;
+        let session_id = uuid::Uuid::now_v7().to_string();
+        let entry = entry_for(&supervisor, session_id);
+
+        terminal_stamp(
+            &supervisor,
+            &entry,
+            TerminalSnapshot {
+                status: RunStatus::Failed,
+                finished_ms: now_ms(),
+                turns: 0,
+                tool_calls: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                final_text: String::new(),
+                error_class: Some("test".into()),
+                error_message: Some("first".into()),
+                cancel_reason: None,
+            },
+        )
+        .await;
+        let count_after_first = supervisor
+            .store
+            .load_events(entry.spec.id.as_str(), 0)
+            .await
+            .expect("events")
+            .len();
+
+        terminal_stamp(
+            &supervisor,
+            &entry,
+            TerminalSnapshot {
+                status: RunStatus::Failed,
+                finished_ms: now_ms(),
+                turns: 0,
+                tool_calls: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                final_text: String::new(),
+                error_class: Some("test".into()),
+                error_message: Some("second".into()),
+                cancel_reason: None,
+            },
+        )
+        .await;
+        let events = supervisor
+            .store
+            .load_events(entry.spec.id.as_str(), 0)
+            .await
+            .expect("events");
+        assert_eq!(
+            events.len(),
+            count_after_first,
+            "duplicate terminal stamp must be refused: {events:?}"
+        );
+        assert!(matches!(
+            serde_json::from_str::<crate::events::EventEnvelope>(
+                events.last().expect("last").event.as_str()
+            )
+            .expect("envelope")
+            .data
+            .event,
+            ExecutionEvent::ExecutionFailed { .. }
+        ));
+    }
+
+    /// The queue-full rollback (try_send failure path) leaves the durable
+    /// row terminal-failed and the log ends queued → failed, in one
+    /// transaction (mirrors the restart recovery's terminal append).
+    #[tokio::test]
+    async fn queue_full_rollback_stamps_terminal_failed_log() {
+        let (supervisor, _dir) = test_supervisor().await;
+        let session_id = uuid::Uuid::now_v7().to_string();
+        let entry = entry_for(&supervisor, session_id.clone());
+
+        // Mirror the submit path: the queued event is persisted before the
+        // (failed) enqueue attempt, so the log is queued → failed.
+        let queued_envelope = entry.stamp(ExecutionEvent::ExecutionQueued).await;
+        supervisor.emit(&entry, queued_envelope).await;
+
+        supervisor.rollback_queue_full(&entry).await;
+
+        let row = supervisor
+            .store
+            .get_execution(&entry.spec.id)
+            .await
+            .expect("store read")
+            .expect("row present");
+        assert_eq!(row.status, RunStatus::Failed);
+        assert_eq!(row.error_class.as_deref(), Some("queue_full"));
+
+        let events = supervisor
+            .store
+            .load_events(&entry.spec.id, 0)
+            .await
+            .expect("events");
+        assert_eq!(events.len(), 2, "queued then failed: {events:?}");
+        let first: crate::events::EventEnvelope =
+            serde_json::from_str(&events[0].event).expect("envelope");
+        assert!(matches!(first.data.event, ExecutionEvent::ExecutionQueued));
+        let last: crate::events::EventEnvelope =
+            serde_json::from_str(&events[1].event).expect("envelope");
+        assert_eq!(last.seq, 2, "terminal event at MAX(seq)+1");
+        assert!(matches!(
+            last.data.event,
+            ExecutionEvent::ExecutionFailed { .. }
+        ));
+        // The registry entry was dropped: the session accepts work again.
+        assert!(!supervisor.registry.session_is_busy(&session_id).await);
+    }
 }

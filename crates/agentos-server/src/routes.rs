@@ -193,9 +193,7 @@ async fn timeout_middleware(
     }
     match tokio::time::timeout(state.settings.request_timeout, next.run(request)).await {
         Ok(response) => response,
-        Err(_elapsed) => {
-            ApiError::bad_request("request exceeded the per-request timeout").into_response()
-        }
+        Err(_elapsed) => ApiError::request_timeout().into_response(),
     }
 }
 
@@ -267,27 +265,36 @@ async fn health_ready(State(state): State<Arc<ServerState>>) -> Response {
     }
 }
 
-/// Prometheus text: global counters plus live server gauges (label-free;
-/// session/execution ids never appear in metrics, brief §16).
+/// Renders the global counters plus the four live gauges, sampled from
+/// the supervisor registry and the WS connection gauge. The samples are
+/// stored in the core registry first so `snapshot()` sees the same values
+/// the scrape exposes (label-free; ids never appear, brief §16).
+pub fn render_prometheus_with_gauges(
+    active: u64,
+    queued: u64,
+    subscribers: u64,
+    ws_connections: u64,
+) -> String {
+    let metrics = agentos_core::metrics::global();
+    metrics.set_gauge(agentos_core::metrics::Gauge::ExecutionsActive, active);
+    metrics.set_gauge(agentos_core::metrics::Gauge::ExecutionsQueued, queued);
+    metrics.set_gauge(
+        agentos_core::metrics::Gauge::EventSubscribersActive,
+        subscribers,
+    );
+    metrics.set_gauge(agentos_core::metrics::Gauge::WsConnections, ws_connections);
+    metrics.render_prometheus()
+}
+
 async fn metrics(State(state): State<Arc<ServerState>>) -> Response {
-    let mut text = agentos_core::metrics::global().render_prometheus();
     let (active, queued) = state.supervisor.registry.counts().await;
-    text.push_str(&format!(
-        "# HELP agentos_executions_active Executions currently in flight.\n\
-         # TYPE agentos_executions_active gauge\n\
-         agentos_executions_active {active}\n\
-         # HELP agentos_executions_queued Executions waiting for a slot.\n\
-         # TYPE agentos_executions_queued gauge\n\
-         agentos_executions_queued {queued}\n\
-         # HELP agentos_event_subscribers_active Live SSE/WS subscriptions.\n\
-         # TYPE agentos_event_subscribers_active gauge\n\
-         agentos_event_subscribers_active {}\n\
-         # HELP agentos_ws_connections_active Live WebSocket connections.\n\
-         # TYPE agentos_ws_connections_active gauge\n\
-         agentos_ws_connections_active {}\n",
-        state.supervisor.registry.subscribers().await,
+    let subscribers = state.supervisor.registry.subscribers().await;
+    let text = render_prometheus_with_gauges(
+        active,
+        queued,
+        subscribers,
         state.ws_connections.load(Ordering::Relaxed),
-    ));
+    );
     (
         StatusCode::OK,
         [(
@@ -594,6 +601,10 @@ async fn delete_session(State(state): State<Arc<ServerState>>, Path(id): Path<St
         return ApiError::invalid_id(&id).into_response();
     };
     let session = agentos::SessionId::from_uuid(uuid);
+    // Serialize against in-flight submissions: without this, a concurrent
+    // submit could pass its session-busy check (not serialized with this
+    // handler before) and complete after the session was deleted.
+    let _submission_guard = state.supervisor.submit_serialization().await;
     if !state
         .supervisor
         .registry
@@ -739,13 +750,20 @@ async fn start_execution(
     }
 }
 
-/// Deterministic fingerprint over canonical serialization bytes.
+/// Deterministic fingerprint over the canonical serialization bytes:
+/// full SHA-256 hex (64 chars). Idempotency only ever compares hashes, so
+/// a digest-format change is invisible to clients — but a full 256-bit
+/// digest removes the collision risk the old 64-bit `DefaultHasher`
+/// carried (a hash collision would replay the wrong execution).
 fn body_fingerprint(bytes: &[u8]) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::Hasher;
-    let mut hasher = DefaultHasher::new();
-    hasher.write(bytes);
-    format!("{:016x}", hasher.finish())
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
 async fn execution_detail(
@@ -1006,9 +1024,10 @@ async fn websocket_upgrade(
     let executions = state.executions.clone();
     let broker = state.broker.clone();
     let connections = state.ws_connections.clone();
+    let heartbeat = state.settings.events.heartbeat;
     ws.on_upgrade(move |socket| async move {
         connections.fetch_add(1, Ordering::Relaxed);
-        crate::websocket::serve_socket(socket, registry, executions, broker).await;
+        crate::websocket::serve_socket(socket, registry, executions, broker, heartbeat).await;
         connections.fetch_sub(1, Ordering::Relaxed);
     })
 }
@@ -1146,7 +1165,26 @@ fn legacy_session_json(summary: &SessionSummary) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
-    use super::execution_error_payload;
+    use super::{body_fingerprint, execution_error_payload};
+
+    #[test]
+    fn body_fingerprint_is_full_sha256_hex() {
+        // Known digest pins the algorithm (was a 16-char DefaultHasher
+        // digest; a collision could replay the wrong execution).
+        assert_eq!(
+            body_fingerprint(b"hello"),
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        assert_eq!(body_fingerprint(b"hello"), body_fingerprint(b"hello"));
+        assert_ne!(body_fingerprint(b"hello"), body_fingerprint(b"hellp"));
+        let fingerprint = body_fingerprint(b"");
+        assert_eq!(fingerprint.len(), 64);
+        assert!(
+            fingerprint
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+    }
 
     #[test]
     fn successful_runs_render_no_error_key() {
@@ -1167,15 +1205,19 @@ mod tests {
         .unwrap();
         assert_eq!(err["code"], "provider.protocol_error");
         assert_eq!(err["retryable"], true);
-        assert!(err["message"]
-            .as_str()
-            .unwrap()
-            .starts_with("the model gateway"));
+        assert!(
+            err["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("the model gateway")
+        );
         // Detail preserves the raw diagnostic verbatim.
-        assert!(err["detail"]
-            .as_str()
-            .unwrap()
-            .contains("malformed tool input JSON"));
+        assert!(
+            err["detail"]
+                .as_str()
+                .unwrap()
+                .contains("malformed tool input JSON")
+        );
     }
 
     #[test]

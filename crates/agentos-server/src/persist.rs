@@ -93,6 +93,22 @@ pub struct ExecutionRow {
     pub working_directory: Option<String>,
 }
 
+/// Terminal outcome fields for the transactional terminal stamp
+/// ([`ExecutionStore::finish_and_emit`]); mirrors the registry's
+/// terminal snapshot so the supervisor's finish paths wire one struct.
+#[derive(Debug, Clone)]
+pub struct TerminalOutcome {
+    pub status: RunStatus,
+    pub finished_ms: u64,
+    pub turns: u32,
+    pub tool_calls: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub error_class: Option<String>,
+    pub error_message: Option<String>,
+    pub cancel_reason: Option<String>,
+}
+
 /// A stored replayable event.
 #[derive(Debug, Clone)]
 pub struct PersistedEvent {
@@ -308,6 +324,114 @@ impl ExecutionStore {
         .await
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Stamps a terminal row state AND appends the terminal event in ONE
+    /// transaction, so the two can never diverge (a terminal row without
+    /// a terminal event would break the replay invariant "the durable log
+    /// always ends terminally"). The row update keeps the existing
+    /// terminal-immutability guard (`status NOT IN terminal`); the event
+    /// is appended at MAX(seq)+1 read inside the transaction. The
+    /// process-global write lock is held across the transaction.
+    ///
+    /// Like [`Self::finish_execution`], an already-terminal row is left
+    /// as-is while the event append still proceeds — the no-duplicate-
+    /// terminal guarantee lives in the supervisor's terminal stamp.
+    ///
+    /// Returns the sequence number used for the terminal event.
+    pub async fn finish_and_emit(
+        &self,
+        id: &str,
+        outcome: &TerminalOutcome,
+        event: &crate::events::ExecutionEvent,
+    ) -> Result<u64, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| format!("acquiring connection: {e}"))?;
+        // BEGIN IMMEDIATE: take the write lock up front so the row update
+        // and the event append cannot interleave with another writer's
+        // event row between the two statements.
+        sqlx::raw_sql("BEGIN IMMEDIATE")
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| format!("beginning terminal stamp: {e}"))?;
+        let work = async {
+            sqlx::query(
+                "UPDATE executions SET \
+                    status = ?, finished_ms = ?, turns = ?, tool_calls = ?, \
+                    input_tokens = ?, output_tokens = ?, error_class = ?, \
+                    error_message = ?, cancel_reason = ? \
+                 WHERE id = ? AND status NOT IN ('completed', 'failed', 'cancelled')",
+            )
+            .bind(status_text(outcome.status))
+            .bind(outcome.finished_ms as i64)
+            .bind(Some(outcome.turns as i64))
+            .bind(Some(outcome.tool_calls as i64))
+            .bind(Some(outcome.input_tokens as i64))
+            .bind(Some(outcome.output_tokens as i64))
+            .bind(outcome.error_class.as_deref())
+            .bind(outcome.error_message.as_deref())
+            .bind(outcome.cancel_reason.as_deref())
+            .bind(id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| format!("stamping terminal row: {e}"))?;
+            let last_seq: Option<i64> =
+                sqlx::query_scalar("SELECT MAX(seq) FROM execution_events WHERE execution_id = ?")
+                    .bind(id)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(|e| format!("reading terminal seq: {e}"))?;
+            let seq = last_seq.unwrap_or(0).max(0) as u64 + 1;
+            let json = format_execution_event(id, seq, outcome.finished_ms, event);
+            sqlx::query(
+                "INSERT OR IGNORE INTO execution_events (execution_id, seq, ts_ms, event) \
+                 VALUES (?, ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(seq as i64)
+            .bind(outcome.finished_ms as i64)
+            .bind(&json)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| format!("appending terminal event: {e}"))?;
+            sqlx::raw_sql("COMMIT")
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| format!("committing terminal stamp: {e}"))?;
+            Ok::<u64, String>(seq)
+        };
+        match work.await {
+            Ok(seq) => Ok(seq),
+            Err(message) => {
+                let _ = sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await;
+                Err(message)
+            }
+        }
+    }
+
+    /// The most recent execution row recorded for a session (code-only uses:
+    /// introspecting a submission the HTTP layer answered without
+    /// surfacing its id, e.g. a queue-saturation rejection).
+    pub async fn latest_execution_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<ExecutionRow>, String> {
+        let row: Option<ExecRowRaw> = sqlx::query_as(
+            "SELECT id, session_id, status, model, input_text, error_class, error_message, \
+                    cancel_reason, created_ms, started_ms, finished_ms, turns, tool_calls, \
+                    input_tokens, output_tokens, working_directory \
+             FROM executions WHERE session_id = ? \
+             ORDER BY created_ms DESC, id DESC LIMIT 1",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(row.map(ExecutionRow::from))
     }
 
     pub async fn get_execution(&self, id: &str) -> Result<Option<ExecutionRow>, String> {
@@ -552,6 +676,28 @@ impl ExecutionStore {
             .map_err(|e| e.to_string())?;
         Ok(result.rows_affected())
     }
+
+    /// Retention sweep for audit-log rows. Returns rows pruned.
+    pub async fn prune_audit_log(&self, older_than_ms: u64) -> Result<u64, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let result = sqlx::query("DELETE FROM audit_log WHERE ts_ms < ?")
+            .bind(older_than_ms as i64)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(result.rows_affected())
+    }
+
+    /// Retention sweep for permission-request rows. Returns rows pruned.
+    pub async fn prune_permission_requests(&self, older_than_ms: u64) -> Result<u64, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let result = sqlx::query("DELETE FROM permission_requests WHERE created_ms < ?")
+            .bind(older_than_ms as i64)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(result.rows_affected())
+    }
 }
 
 struct ExecRowRaw {
@@ -707,4 +853,126 @@ pub fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ExecutionRow, ExecutionStore, RunStatus, TerminalOutcome, now_ms};
+    use crate::events::ExecutionEvent;
+
+    fn row(id: &str, status: RunStatus) -> ExecutionRow {
+        ExecutionRow {
+            id: id.into(),
+            session_id: "00000000-0000-0000-0000-000000009999".into(),
+            status,
+            model: Some("mock/test".into()),
+            input_text: "test input".into(),
+            error_class: None,
+            error_message: None,
+            cancel_reason: None,
+            created_ms: now_ms(),
+            started_ms: None,
+            finished_ms: None,
+            turns: None,
+            tool_calls: None,
+            input_tokens: None,
+            output_tokens: None,
+            working_directory: None,
+        }
+    }
+
+    /// The transactional terminal stamp writes the row and the terminal
+    /// event together: log max seq is terminal and matches row.status.
+    #[tokio::test]
+    async fn finish_and_emit_stamps_row_and_terminal_event_together() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExecutionStore::open(&dir.path().join("db.sqlite3"))
+            .await
+            .expect("store");
+
+        let queued = row("00000000-0000-0000-0000-000000000001", RunStatus::Queued);
+        assert!(
+            store
+                .insert_execution(&queued, "local", None, None)
+                .await
+                .expect("insert")
+        );
+
+        let seq = store
+            .finish_and_emit(
+                &queued.id,
+                &TerminalOutcome {
+                    status: RunStatus::Failed,
+                    finished_ms: 1234,
+                    turns: 0,
+                    tool_calls: 0,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    error_class: Some("queue_full".into()),
+                    error_message: Some("rejected".into()),
+                    cancel_reason: None,
+                },
+                &ExecutionEvent::ExecutionFailed {
+                    error_class: "queue_full".into(),
+                    error: "rejected".into(),
+                },
+            )
+            .await
+            .expect("finish_and_emit");
+        assert_eq!(seq, 1, "first terminal event lands at MAX(seq)+1");
+
+        let stored = store
+            .get_execution(&queued.id)
+            .await
+            .expect("store row")
+            .expect("row present");
+        assert_eq!(stored.status, RunStatus::Failed);
+        assert_eq!(stored.finished_ms, Some(1234));
+        assert_eq!(stored.error_class.as_deref(), Some("queue_full"));
+
+        let events = store.load_events(&queued.id, 0).await.expect("events");
+        let last = events.last().expect("terminal event present");
+        let envelope: crate::events::EventEnvelope =
+            serde_json::from_str(&last.event).expect("envelope parses");
+        assert!(matches!(
+            envelope.data.event,
+            ExecutionEvent::ExecutionFailed { .. }
+        ));
+        assert_eq!(envelope.seq, last.seq, "log max seq == event seq");
+
+        // A second stamp counts as attempted duplicate-terminal: the row
+        // immutability guard keeps the FAILED status, while the event
+        // append still proceeds (supervisor-side transition checks are
+        // what prevent duplicate terminal *emissions*).
+        store
+            .finish_and_emit(
+                &queued.id,
+                &TerminalOutcome {
+                    status: RunStatus::Cancelled,
+                    finished_ms: 5678,
+                    turns: 0,
+                    tool_calls: 0,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    error_class: None,
+                    error_message: None,
+                    cancel_reason: Some("shutdown".into()),
+                },
+                &ExecutionEvent::ExecutionCancelled {
+                    reason: "shutdown".into(),
+                },
+            )
+            .await
+            .expect("second stamp");
+        let unchanged = store
+            .get_execution(&queued.id)
+            .await
+            .expect("store row")
+            .expect("row present");
+        assert_eq!(
+            unchanged.status,
+            RunStatus::Failed,
+            "terminal rows are immutable"
+        );
+    }
 }

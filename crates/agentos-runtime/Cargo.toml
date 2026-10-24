@@ -23,8 +23,10 @@ tracing.workspace = true
 agentos-provider.workspace = true
 async-trait.workspace = true
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+proptest = "1"
 tempfile.workspace = true
-tokio.workspace = true
+# `test-util` enables start_paused time for deterministic timeout tests.
+tokio = { workspace = true, features = ["test-util"] }
 tokio-util.workspace = true
 
 [[bench]]

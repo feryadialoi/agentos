@@ -41,25 +41,57 @@ impl SseSource {
     ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
         let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(256);
         tokio::spawn(async move {
-            if stream_loop(&self, &tx).await {
-                // The terminal event precedes closure; send the sentinel so
-                // clients can rely on a final frame.
-                if self.new_api {
-                    let _ = tx.send(Ok(Event::default().event("closed"))).await;
-                } else {
-                    let _ = tx
-                        .send(Ok(Event::default().event("closed").data("{}")))
-                        .await;
+            match stream_loop(&self, &tx).await {
+                StreamEnd::Completed => {
+                    // The terminal event precedes closure; send the sentinel so
+                    // clients can rely on a final frame.
+                    if self.new_api {
+                        let _ = tx.send(Ok(Event::default().event("closed"))).await;
+                    } else {
+                        let _ = tx
+                            .send(Ok(Event::default().event("closed").data("{}")))
+                            .await;
+                    }
                 }
+                // A store-failed replay already delivered an `error` event;
+                // withholding the `closed` sentinel keeps "clean end" and
+                // "delivery failure" distinguishable on the wire.
+                StreamEnd::DeliveryFailed => {}
+                StreamEnd::ClientGone => {}
             }
-            // Otherwise the client went away; the channel closes.
         });
         Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::new().interval(heartbeat).text(""))
     }
 }
 
-/// Drives replay + live tail. Returns `true` when the stream closes.
-async fn stream_loop(source: &SseSource, tx: &mpsc::Sender<Result<Event, Infallible>>) -> bool {
+/// How the stream ended (drives the `closed` sentinel policy).
+enum StreamEnd {
+    /// Terminal delivered; a clean closure follows.
+    Completed,
+    /// The durable-log read failed; an `error` event was delivered and the
+    /// stream ends without the `closed` sentinel.
+    DeliveryFailed,
+    /// The subscriber went away; nothing meaningful remains to send.
+    ClientGone,
+}
+
+/// Surfaces a durable-log failure as a distinct SSE event.
+async fn send_stream_error(tx: &mpsc::Sender<Result<Event, Infallible>>, execution: &str) -> bool {
+    let body = serde_json::json!({
+        "code": "event_store_error",
+        "message": "replaying the durable event log failed; reconnect to retry",
+        "executionId": execution,
+    });
+    tx.send(Ok(Event::default().event("error").data(body.to_string())))
+        .await
+        .is_ok()
+}
+
+/// Drives replay + live tail. Returns the stream's end state.
+async fn stream_loop(
+    source: &SseSource,
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+) -> StreamEnd {
     let mut last_sent = source.after_seq;
 
     // Live channel first: nothing after this point can be missed; the
@@ -73,7 +105,12 @@ async fn stream_loop(source: &SseSource, tx: &mpsc::Sender<Result<Event, Infalli
             Ok(batch) => batch,
             Err(message) => {
                 tracing::error!(%message, execution = %source.record.id, "event replay failed");
-                break;
+                // A failed load must NEVER masquerade as empty history
+                // (the `closed`-swept clean end): surface the error.
+                if send_stream_error(tx, &source.record.id).await {
+                    return StreamEnd::DeliveryFailed;
+                }
+                return StreamEnd::ClientGone;
             }
         };
         if batch.is_empty() {
@@ -91,7 +128,7 @@ async fn stream_loop(source: &SseSource, tx: &mpsc::Sender<Result<Event, Infalli
                         terminal_seen = true;
                     }
                     if tx.send(frame(&envelope, source)).await.is_err() {
-                        return false; // client went away
+                        return StreamEnd::ClientGone; // client went away
                     }
                 }
                 Err(message) => {
@@ -107,13 +144,13 @@ async fn stream_loop(source: &SseSource, tx: &mpsc::Sender<Result<Event, Infalli
     // The replay delivers the terminal event last; no live tail follows a
     // finished execution (event without an open hub would hang forever).
     if terminal_seen {
-        return true;
+        return StreamEnd::Completed;
     }
 
     // No live channel means the execution is finished (or evicted): the
     // bootstrap replay above already delivered everything durably stored.
     let Some(receiver) = live else {
-        return true;
+        return StreamEnd::Completed;
     };
     let mut receiver = receiver;
 
@@ -124,11 +161,16 @@ async fn stream_loop(source: &SseSource, tx: &mpsc::Sender<Result<Event, Infalli
                 // Slow subscriber: re-bootstrap from the durable log so no
                 // required event is lost, then continue tailing.
                 agentos_core::metrics::global().event_delivery_failure();
-                let batch = source
-                    .store
-                    .load_events(&source.record.id, last_sent)
-                    .await
-                    .unwrap_or_default();
+                let batch = match source.store.load_events(&source.record.id, last_sent).await {
+                    Ok(batch) => batch,
+                    Err(message) => {
+                        tracing::error!(%message, execution = %source.record.id, "lag replay failed");
+                        if send_stream_error(tx, &source.record.id).await {
+                            return StreamEnd::DeliveryFailed;
+                        }
+                        return StreamEnd::ClientGone;
+                    }
+                };
                 for persisted in batch {
                     if persisted.seq <= last_sent {
                         continue;
@@ -136,13 +178,13 @@ async fn stream_loop(source: &SseSource, tx: &mpsc::Sender<Result<Event, Infalli
                     last_sent = persisted.seq;
                     if let Ok(replayed) = serde_json::from_str::<EventEnvelope>(&persisted.event) {
                         if tx.send(frame(&replayed, source)).await.is_err() {
-                            return false;
+                            return StreamEnd::ClientGone;
                         }
                     }
                 }
                 continue;
             }
-            Err(_closed) => return true, // hub channel closed (evicted entry)
+            Err(_closed) => return StreamEnd::Completed, // hub channel closed (evicted entry)
         };
 
         if envelope.seq <= last_sent {
@@ -151,7 +193,7 @@ async fn stream_loop(source: &SseSource, tx: &mpsc::Sender<Result<Event, Infalli
         last_sent = envelope.seq;
         if tx.send(frame(&envelope, source)).await.is_err() {
             agentos_core::metrics::global().event_delivery_failure();
-            return false; // subscriber gone; delivery failure recorded
+            return StreamEnd::ClientGone; // subscriber gone; delivery failure recorded
         }
         // Terminal event is the last execution frame of every stream.
         if matches!(
@@ -160,7 +202,7 @@ async fn stream_loop(source: &SseSource, tx: &mpsc::Sender<Result<Event, Infalli
                 | ExecutionEvent::ExecutionFailed { .. }
                 | ExecutionEvent::ExecutionCancelled { .. }
         ) {
-            return true;
+            return StreamEnd::Completed;
         }
     }
 }

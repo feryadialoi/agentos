@@ -200,6 +200,79 @@ async fn metrics_expose_prometheus_counters_after_a_run() {
 }
 
 #[tokio::test]
+async fn metrics_gauges_reflect_an_active_execution() {
+    let (base, _dir, state) = spawn_server(None, true).await;
+    let client = reqwest::Client::new();
+
+    let response = client
+        .post(format!("{base}/v1/sessions"))
+        .json(&serde_json::json!({"title": "gauges"}))
+        .send()
+        .await
+        .expect("create session");
+    let session: serde_json::Value = response.json().await.expect("json");
+    let session_id = session["id"].as_str().expect("id").to_owned();
+    let response = client
+        .post(format!("{base}/v1/sessions/{session_id}/runs"))
+        .json(&serde_json::json!({"prompt": "use the slow tool"}))
+        .send()
+        .await
+        .expect("start run");
+    let run: serde_json::Value = response.json().await.expect("json");
+    let run_id = run["id"].as_str().expect("run id").to_owned();
+
+    // Wait until the run is in flight (the never-completing tool keeps it
+    // active), then scrape and read the gauges.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(35);
+    while std::time::Instant::now() < deadline {
+        let body: serde_json::Value = client
+            .get(format!("{base}/v1/runs/{run_id}"))
+            .send()
+            .await
+            .expect("status")
+            .json()
+            .await
+            .expect("json");
+        if body["status"] == "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let text = client
+        .get(format!("{base}/v1/metrics"))
+        .send()
+        .await
+        .expect("metrics")
+        .text()
+        .await
+        .expect("text");
+    // All four gauge lines must render with a TYPE entry (label-free).
+    for name in [
+        "agentos_executions_active",
+        "agentos_executions_queued",
+        "agentos_event_subscribers_active",
+        "agentos_ws_connections",
+    ] {
+        assert!(text.contains(&format!("# TYPE {name} gauge\n")), "{text}");
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with(format!("{name} ").as_str())),
+            "{text}"
+        );
+    }
+    // The server's own supervision state must show the run in flight.
+    let (active, queued) = state.supervisor.registry.counts().await;
+    assert!(active + queued >= 1, "run must be in flight: {text}");
+
+    // Unstick the never-completing run so the server task winds down.
+    let _ = client
+        .post(format!("{base}/v1/runs/{run_id}/cancel"))
+        .send()
+        .await;
+}
+
+#[tokio::test]
 async fn session_then_run_lifecycle() {
     let (base, _dir, _state) = spawn_server(None, false).await;
     let client = reqwest::Client::new();

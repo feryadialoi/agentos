@@ -19,8 +19,14 @@
 //! Bounded outbound queue: a saturated connection is closed with an
 //! explicit error frame; the client reconnects and replays from its own
 //! cursor. Bounded server memory is preferred over unbounded growth.
+//!
+//! Liveness: protocol-level pings run on the configured heartbeat
+//! interval; a peer that sends nothing for twice that interval (no
+//! frames at all — an RFC-compliant client answers pings with pongs) is
+//! closed, releasing its tasks and queues.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
@@ -37,6 +43,11 @@ pub const WS_PROTOCOL_VERSION: u32 = 1;
 
 /// Outbound queue capacity (bounded per connection).
 const OUTBOUND_CAPACITY: usize = 256;
+
+/// Maximum concurrently open live subscriptions per connection; further
+/// subscribes are refused with an error frame (bounded per-connection
+/// task and memory footprint; the client reconnects or uses fewer scopes).
+const MAX_SCOPES_PER_CONNECTION: usize = 64;
 
 /// Client messages; unknown types receive an error frame.
 #[derive(Debug, Deserialize)]
@@ -78,19 +89,26 @@ struct DecidePayload {
     decision: String,
 }
 
-/// Serves one connection until it closes.
+/// Serves one connection until it closes or goes quiet.
+///
+/// `ping_interval` also drives the dead-peer policy: the reader closes
+/// the connection when nothing arrives from the client for
+/// `2 * ping_interval` (an alive client either sends frames or pongs).
 pub async fn serve_socket(
     socket: WebSocket,
     registry: Arc<crate::registry::ExecutionRegistry>,
     store: Arc<crate::persist::ExecutionStore>,
     broker: Arc<PermissionBroker>,
+    ping_interval: Duration,
 ) {
+    let idle_window = ping_interval.saturating_mul(2);
+    let scopes = Arc::new(AtomicUsize::new(0));
     let (mut sink, mut source) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(OUTBOUND_CAPACITY);
 
     // Writer: forwards queued frames plus periodic protocol-level pings.
     let writer = tokio::spawn(async move {
-        let mut ping = tokio::time::interval(Duration::from_secs(30));
+        let mut ping = tokio::time::interval(ping_interval);
         ping.reset();
         loop {
             tokio::select! {
@@ -118,8 +136,14 @@ pub async fn serve_socket(
         })))
         .await;
 
-    // Reader: handle subscription and decision messages until close.
-    while let Some(frame) = source.next().await {
+    // Reader: handle subscription and decision messages until the client
+    // closes or goes quiet. Every inbound frame (including pongs) refreshes the
+    // idle timer; a silent peer is closed to release its tasks.
+    while let Some(frame) = tokio::time::timeout(idle_window, source.next())
+        .await
+        .ok()
+        .flatten()
+    {
         let payload = match frame {
             Ok(Message::Text(text)) => text.to_string(),
             Ok(Message::Binary(bytes)) => {
@@ -135,7 +159,7 @@ pub async fn serve_socket(
                 }
             }
             Ok(Message::Close(_)) | Err(_) => break,
-            // Pong and other control frames are transport-level noise.
+            // Pong and other control frames count as inbound liveness.
             _ => continue,
         };
 
@@ -164,7 +188,7 @@ pub async fn serve_socket(
                 request_id,
                 payload,
             } => {
-                handle_subscribe(&registry, &store, &out_tx, request_id, payload).await;
+                handle_subscribe(&registry, &store, &out_tx, &scopes, request_id, payload).await;
             }
             ClientMessage::PermissionDecide {
                 request_id,
@@ -181,10 +205,17 @@ pub async fn serve_socket(
 
 /// Replays from the durable log then hands live tailing to a per-scope
 /// task; frames multiplex by execution id.
+///
+/// The live hub subscription is taken BEFORE the bootstrap replay: events
+/// the hub receives during the replay window land in the (bounded)
+/// receiver and are deduped against the replay cursor by the tail loop,
+/// so the client told `fromSeq: cursor` never misses events between
+/// replay completion and the live handoff.
 async fn handle_subscribe(
     registry: &Arc<crate::registry::ExecutionRegistry>,
     store: &Arc<crate::persist::ExecutionStore>,
     out_tx: &mpsc::Sender<Message>,
+    scopes: &Arc<AtomicUsize>,
     request_id: Option<Value>,
     payload: SubscribePayload,
 ) {
@@ -192,6 +223,19 @@ async fn handle_subscribe(
         execution_id,
         last_seq,
     } = payload;
+
+    // Reader loop is serialized, so check-then-increment here is atomic
+    // in practice; the increment happens when the scope task is spawned.
+    if scopes.load(Ordering::Relaxed) >= MAX_SCOPES_PER_CONNECTION {
+        let _ = out_tx
+            .send(text_frame(serde_json::json!({
+                "type": "error",
+                "code": "subscription_limit",
+                "requestId": request_id,
+            })))
+            .await;
+        return;
+    }
 
     let entry = match registry.get(&execution_id).await {
         Some(entry) => Some(entry),
@@ -213,13 +257,28 @@ async fn handle_subscribe(
         }
     };
 
+    // Live hub BEFORE replay (no subscribe-window event loss).
+    let receiver = entry.as_ref().map(|entry| entry.subscribe());
+
     // Bootstrap replay from the durable log (ordered, cursor-respecting).
     let mut cursor = last_seq;
     loop {
-        let batch = store
-            .load_events(&execution_id, cursor)
-            .await
-            .unwrap_or_default();
+        let batch = match store.load_events(&execution_id, cursor).await {
+            Ok(batch) => batch,
+            Err(message) => {
+                // A failed durable read must never masquerade as "no
+                // history"; the client retries with a new subscribe.
+                tracing::error!(%message, execution = %execution_id, "event replay failed");
+                let _ = out_tx
+                    .send(text_frame(serde_json::json!({
+                        "type": "error",
+                        "code": "event_store_error",
+                        "requestId": request_id,
+                    })))
+                    .await;
+                return;
+            }
+        };
         if batch.is_empty() {
             break;
         }
@@ -260,7 +319,7 @@ async fn handle_subscribe(
         return;
     }
 
-    let Some(entry) = entry else {
+    let Some(_entry) = entry else {
         // Terminal record fully replayed; end the scope.
         let _ = out_tx
             .send(text_frame(serde_json::json!({
@@ -293,8 +352,15 @@ async fn handle_subscribe(
         return;
     }
 
-    let mut receiver = entry.subscribe();
+    let mut receiver = match receiver {
+        Some(receiver) => receiver,
+        // Unreachable: a receiver was taken exactly when `entry` existed.
+        None => return,
+    };
+
     let out_tx = out_tx.clone();
+    let scopes = scopes.clone();
+    scopes.fetch_add(1, Ordering::Relaxed);
     tokio::spawn(async move {
         let mut cursor = cursor;
         loop {
@@ -318,7 +384,7 @@ async fn handle_subscribe(
                                 "code": "outbound_saturated",
                             })))
                             .await;
-                        return;
+                        break;
                     }
                     if is_terminal(&envelope) {
                         let _ = out_tx
@@ -327,7 +393,7 @@ async fn handle_subscribe(
                                 "payload": { "executionId": envelope.execution_id },
                             })))
                             .await;
-                        return;
+                        break;
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
@@ -340,11 +406,12 @@ async fn handle_subscribe(
                             "code": "client_lagged",
                         })))
                         .await;
-                    return;
+                    break;
                 }
-                Err(_) => return, // hub closed (evicted or finished)
+                Err(_) => break, // hub closed (evicted or finished)
             }
         }
+        scopes.fetch_sub(1, Ordering::Relaxed);
     });
 }
 

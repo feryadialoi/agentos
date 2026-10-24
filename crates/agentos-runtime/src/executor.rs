@@ -1,5 +1,6 @@
 //! The agent execution loop.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -10,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use agentos_core::events::{AgentEvent, ToolCallView};
 use agentos_core::ids::{RunId, SessionId, ToolCallId};
 use agentos_core::message::{ContentBlock, Message};
-use agentos_core::model::{ModelRequest, ModelResponse, ProviderEvent, Usage};
+use agentos_core::model::{ModelRequest, ModelResponse, ProviderEvent, StopReason, Usage};
 use agentos_core::permission::{ApprovalHandler, Decision, PermissionPolicy, PermissionRequest};
 use agentos_core::provider::Provider;
 use agentos_core::state::AgentState;
@@ -105,7 +106,9 @@ async fn transition(
             .await;
             Ok(())
         }
-        Err(e) => Err(AgentError::Internal(e.to_string())),
+        Err(e) => Err(AgentError::Internal(format!(
+            "state transition failed: {e}"
+        ))),
     }
 }
 
@@ -366,7 +369,11 @@ impl Executor {
     ) -> Result<RunResult, AgentError> {
         let run_id = RunId::new();
         let started_at_ms = now_ms();
+        let started_instant = Instant::now();
         let mut state = AgentState::Created;
+        // Every tool-call id ever requested in this run; duplicates are
+        // rejected instead of re-executed (double side effects).
+        let mut seen_call_ids = HashSet::new();
 
         transition(&mut state, &events, run_id, AgentState::Ready).await?;
         agentos_core::metrics::global().run_started();
@@ -404,9 +411,12 @@ impl Executor {
                 &mut tool_calls_total,
                 &mut final_text,
                 &session,
+                &mut seen_call_ids,
                 approval_override,
             )
             .await;
+
+        agentos_core::metrics::global().execution_duration_millis(elapsed_ms(started_instant));
 
         let summary = AgentRunSummary {
             run_id,
@@ -458,7 +468,23 @@ impl Executor {
                 } else {
                     AgentState::Failed
                 };
-                let _ = state.transition(terminal).map(|next| state = next);
+                match state.transition(terminal) {
+                    Ok(_) => {
+                        // Legal: the state mirror is updated and the run
+                        // result below carries the same outcome.
+                    }
+                    Err(e) => {
+                        // Never panic on an illegal terminal transition —
+                        // the Err return already carries the outcome — but
+                        // never lose the illegality either.
+                        tracing::error!(
+                            from = ?e.from,
+                            to = ?e.to,
+                            run = %run_id,
+                            "illegal terminal state transition; summary already reflects the outcome"
+                        );
+                    }
+                }
                 if let Some(handle) = &session {
                     handle.record(&summary).await;
                 }
@@ -495,6 +521,7 @@ impl Executor {
         tool_calls_total: &mut u32,
         final_text: &mut String,
         session: &Option<SessionHandle>,
+        seen_call_ids: &mut HashSet<ToolCallId>,
         approval_override: Option<Arc<dyn ApprovalHandler>>,
     ) -> Result<(), AgentError> {
         loop {
@@ -520,9 +547,13 @@ impl Executor {
                             .await
                             .map_err(|e| AgentError::Internal(e.to_string()))?;
                         if !pairing_is_intact(&compacted) {
-                            return Err(AgentError::Internal(
-                                "compactor broke tool-use/result pairing".into(),
-                            ));
+                            return Err(AgentError::Internal(format!(
+                                "compactor broke tool-use/result pairing: before={} messages, \
+                                 after={} messages, keep_last={}",
+                                messages.len(),
+                                compacted.len(),
+                                self.config.compact_keep_last,
+                            )));
                         }
                         let after = estimate_conversation(&compacted, self.system.as_deref());
                         agentos_core::metrics::global().compaction();
@@ -568,21 +599,37 @@ impl Executor {
                 temperature: self.config.temperature,
             };
 
-            let mut stream = self
-                .provider
-                .complete_stream(request)
-                .await
-                .map_err(AgentError::from)?;
+            let metrics = agentos_core::metrics::global();
+            metrics.provider_request();
+            let mut stream = match self.provider.complete_stream(request).await {
+                Ok(stream) => stream,
+                Err(e) => {
+                    metrics.provider_error();
+                    return Err(AgentError::from(e));
+                }
+            };
 
+            let mut deltas: u32 = 0;
             let response: ModelResponse = loop {
                 tokio::select! {
                     _ = cancel.cancelled() => return Err(AgentError::Cancelled),
                     item = stream.next() => match item {
-                        None => return Err(AgentError::Internal(
-                            "provider stream ended without a terminal event".into(),
-                        )),
-                        Some(Err(e)) => return Err(e.into()),
+                        None => {
+                            metrics.provider_error();
+                            return Err(AgentError::Internal(format!(
+                                "provider stream ended without a terminal event: \
+                                 provider={} turn={} deltas={}",
+                                self.provider.name(),
+                                *turn,
+                                deltas,
+                            )));
+                        }
+                        Some(Err(e)) => {
+                            metrics.provider_error();
+                            return Err(AgentError::from(e));
+                        }
                         Some(Ok(ProviderEvent::TextDelta { text })) => {
+                            deltas += 1;
                             emit(events, AgentEvent::ModelResponseChunk { text }).await;
                         }
                         Some(Ok(ProviderEvent::Completed(response))) => break *response,
@@ -600,6 +647,15 @@ impl Executor {
             messages.push(assistant_message);
 
             if tool_uses.is_empty() {
+                // Truncation semantics (reliability hardening): a final
+                // text-only response cut off by the output token limit is
+                // never returned as silent success — the run fails with a
+                // typed error so callers can retry with a larger budget.
+                // Responses that still carry tool uses are not truncated
+                // finals; the loop continues past their results.
+                if response.stop_reason == StopReason::MaxTokens {
+                    return Err(AgentError::MaxOutputTokens);
+                }
                 *final_text = messages.last().map(Message::text).unwrap_or_default();
                 emit(
                     events,
@@ -617,6 +673,7 @@ impl Executor {
             let results = self
                 .process_tool_calls(
                     &tool_uses,
+                    seen_call_ids,
                     state,
                     &cancel,
                     events,
@@ -643,12 +700,15 @@ impl Executor {
         }
     }
 
-    // probe: tool pass
     /// Permission pass (sequential, so interactive approvals are ordered)
-    /// followed by a bounded-concurrency execution pass.
+    /// followed by a bounded-concurrency execution pass. Duplicate
+    /// tool-call ids are rejected before either pass. Every blocking
+    /// permission/approval await races the run's cancellation token.
+    #[allow(clippy::too_many_arguments)] // mirrors drive_loop's explicit plumbing
     async fn process_tool_calls(
         &self,
         calls: &[(ToolCallId, String, serde_json::Value)],
+        seen_call_ids: &mut HashSet<ToolCallId>,
         state: &mut AgentState,
         cancel: &CancellationToken,
         events: &EventSink,
@@ -663,9 +723,37 @@ impl Executor {
             Run,
             Denied(String),
         }
+        const CANCELLED_REASON: &str = "cancelled while awaiting approval";
 
-        let mut clearances: Vec<Clearance> = Vec::with_capacity(calls.len());
-        for (id, name, input) in calls {
+        // Duplicate tool-call ids (issued on an earlier turn or earlier in
+        // this same turn) are rejected up front: executing them again would
+        // double side effects and emit a second result block for one
+        // tool-use id. No permission check, no execution, no events — the
+        // model only sees an error result for the rejected id.
+        let mut results: Vec<Option<ContentBlock>> = vec![None; calls.len()];
+        let mut fresh: Vec<(usize, &(ToolCallId, String, serde_json::Value))> =
+            Vec::with_capacity(calls.len());
+        for (index, call) in calls.iter().enumerate() {
+            if seen_call_ids.insert(call.0.clone()) {
+                fresh.push((index, call));
+            } else {
+                results[index] = Some(ContentBlock::ToolResult {
+                    tool_use_id: call.0.clone(),
+                    content: "duplicate tool_call id rejected".into(),
+                    is_error: true,
+                });
+            }
+        }
+
+        // Permission pass (sequential, so interactive approvals are
+        // ordered). Every blocking await is raced against the run's
+        // cancellation token: an interrupted wait resolves as a typed
+        // cancellation denial (with a `ToolCallResolved{approved:false}`
+        // event for consumers), and the dropped handler future means a
+        // resolution arriving after cancellation is never observed —
+        // cancellation is idempotent, the tool cannot execute afterwards.
+        let mut clearances: Vec<Clearance> = Vec::with_capacity(fresh.len());
+        for (_, (id, name, input)) in &fresh {
             emit(
                 events,
                 AgentEvent::ToolCallRequested {
@@ -683,21 +771,42 @@ impl Executor {
                     .map(|t| t.side_effect())
                     .unwrap_or(SideEffect::ExternalProcess),
             };
-            let decision = self.permission.evaluate(&request).await;
+            let metrics = agentos_core::metrics::global();
+            let decision = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                decision = self.permission.evaluate(&request) => Some(decision),
+            };
             let clearance = match decision {
-                Decision::Allow => Clearance::Run,
-                Decision::Deny => {
-                    agentos_core::metrics::global().denied();
+                // Cancellation won the race (also covers a cancel that
+                // landed before evaluation began): resolve as a typed
+                // cancellation denial so the run proceeds to its normal
+                // cancellation exit. The dropped evaluate future cannot
+                // resurrect.
+                None => {
+                    emit(
+                        events,
+                        AgentEvent::ToolCallResolved {
+                            call_id: id.clone(),
+                            approved: false,
+                        },
+                    )
+                    .await;
+                    Clearance::Denied(CANCELLED_REASON.into())
+                }
+                Some(Decision::Allow) => Clearance::Run,
+                Some(Decision::Deny) => {
+                    metrics.denied();
                     Clearance::Denied("denied by permission policy".into())
                 }
-                Decision::Ask => {
+                Some(Decision::Ask) => {
                     // Sequential approvals within one tool pass share a
-                    // single WaitingForApproval overlay: a second Ask
-                    // on top of it is a no-op, not a re-entry.
+                    // single WaitingForApproval overlay: a second Ask on
+                    // top of it is a no-op, not a re-entry.
                     if *state != AgentState::WaitingForApproval {
                         transition(state, events, run_id, AgentState::WaitingForApproval).await?;
                     }
-                    agentos_core::metrics::global().approval_requested();
+                    metrics.approval_requested();
                     emit(
                         events,
                         AgentEvent::ToolApprovalRequested {
@@ -705,35 +814,43 @@ impl Executor {
                         },
                     )
                     .await;
-                    let approved = approval.request_approval(&request).await;
+                    // Racing the approval handler against cancellation: on
+                    // cancel the handler future is dropped, so a resolution
+                    // arriving afterwards is never observed and can never
+                    // execute the tool (cancellation stays idempotent).
+                    let resolved = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => None,
+                        approved = approval.request_approval(&request) => Some(approved),
+                    };
                     emit(
                         events,
                         AgentEvent::ToolCallResolved {
                             call_id: id.clone(),
-                            approved,
+                            approved: resolved.unwrap_or(false),
                         },
                     )
                     .await;
-                    if approved {
-                        Clearance::Run
-                    } else {
-                        agentos_core::metrics::global().approval_denied();
-                        Clearance::Denied("denied by user".into())
+                    match resolved {
+                        Some(true) => Clearance::Run,
+                        Some(false) => {
+                            metrics.approval_denied();
+                            Clearance::Denied("denied by user".into())
+                        }
+                        None => Clearance::Denied(CANCELLED_REASON.into()),
                     }
                 }
             };
             clearances.push(clearance);
         }
 
-        let mut results: Vec<Option<ContentBlock>> = vec![None; calls.len()];
-        let runnable: Vec<(usize, (ToolCallId, String, serde_json::Value))> = calls
+        let runnable: Vec<(usize, (ToolCallId, String, serde_json::Value))> = fresh
             .iter()
-            .enumerate()
             .zip(&clearances)
             .filter_map(|((i, call), clearance)| match clearance {
-                Clearance::Run => Some((i, (call.0.clone(), call.1.clone(), call.2.clone()))),
+                Clearance::Run => Some((*i, (call.0.clone(), call.1.clone(), call.2.clone()))),
                 Clearance::Denied(reason) => {
-                    results[i] = Some(ContentBlock::ToolResult {
+                    results[*i] = Some(ContentBlock::ToolResult {
                         tool_use_id: call.0.clone(),
                         content: reason.clone(),
                         is_error: true,
@@ -801,14 +918,19 @@ impl Executor {
             },
         };
 
+        // One duration sample per execution attempt, success or failure.
+        let duration_ms = elapsed_ms(started);
+        let metrics = agentos_core::metrics::global();
+        metrics.tool_duration_millis(duration_ms);
+
         match outcome {
             Ok(output) => {
-                agentos_core::metrics::global().tool_call(false);
+                metrics.tool_call(false);
                 emit(
                     events,
                     AgentEvent::ToolExecutionCompleted {
                         call_id: id.clone(),
-                        duration_ms: elapsed_ms(started),
+                        duration_ms,
                         output_bytes: output.content.len(),
                     },
                 )
@@ -821,7 +943,7 @@ impl Executor {
             }
             Err(err) => {
                 tracing::warn!(tool = %name, error = %err, "tool execution failed");
-                agentos_core::metrics::global().tool_call(true);
+                metrics.tool_call(true);
                 emit(
                     events,
                     AgentEvent::ToolExecutionFailed {

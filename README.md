@@ -241,6 +241,28 @@ Key design properties:
 See [`docs/architecture/overview.md`](docs/architecture/overview.md), the
 [ADRs](docs/adr/), and the [threat model](docs/security/threat-model.md).
 
+## Reliability (v0.5)
+
+The v0.5 reliability release hardens server-mode execution under failure:
+
+- **Supervised executions**: bounded queue + concurrency semaphore, one
+  active execution per session, pump-panic witness, transactional terminal
+  writes — a panic or queue rollback always converges to exactly one terminal
+  event.
+- **Honest restart recovery**: in-flight executions become
+  `failed(interrupted_by_restart)`; no resume, no repeat side effects.
+- **Defined retry & idempotency**: provider retries are establishment-only
+  (bounded, `Retry-After` honored), submissions replay via idempotency keys
+  (SHA-256 fingerprinted), permission decisions are atomic single-use.
+- **subscribe-first event streams**: SSE/WS replay + live tail without window
+  gaps; corrupted event stores surface `event_store_error` instead of
+  masquerading as empty history.
+- Drilled in the operational [runbook](docs/reliability/runbook.md), the
+  [failure-mode map](docs/reliability/failure-modes.md) (each scenario mapped
+  to its proving test), and the [retry matrix](docs/reliability/retry-matrix.md).
+- Security posture (local vs remote deployments, single-token authority)
+  documented in the [threat model](docs/security/threat-model.md).
+
 ## Development
 
 ```bash

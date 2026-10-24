@@ -1,7 +1,9 @@
 //! The `agentos` command-line coding agent.
 
+/// The `agentos` command-line coding agent.
 mod approval;
 mod config_resolve;
+mod eval;
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -102,6 +104,72 @@ enum Command {
     },
     /// Check that the environment is ready.
     Doctor,
+    /// Evaluation & benchmarking (v0.6, ADR 0018–0025).
+    Eval {
+        #[command(subcommand)]
+        command: EvalCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum EvalCommand {
+    /// List registered scenarios by category.
+    List {
+        /// Scenario directory (default `benchmarks`).
+        #[arg(long, default_value = "benchmarks")]
+        scenarios: PathBuf,
+    },
+    /// Execute one scenario or a suite and persist the run.
+    Run {
+        /// Single scenario id.
+        #[arg(long)]
+        scenario: Option<String>,
+        /// Suite id resolved against the registry.
+        #[arg(long)]
+        suite: Option<String>,
+        /// Scenario directory (default `benchmarks`).
+        #[arg(long, default_value = "benchmarks")]
+        scenarios: PathBuf,
+        /// Trials per scenario (default 1; ≥5 for baseline-quality data).
+        #[arg(long, default_value_t = 1)]
+        trials: u32,
+        /// Model spec override (`provider/model`); scenarios otherwise
+        /// use their reserved agent spec.
+        #[arg(long)]
+        model: Option<String>,
+        /// Max scheduled trials across the run (budget, §18).
+        #[arg(long, default_value_t = 16)]
+        max_trials: u32,
+        /// Batch price table for cost estimation (USD per 1M tokens):
+        /// `input,output` (e.g. `2.0,8.0`).
+        #[arg(long)]
+        prices: Option<String>,
+    },
+    /// Render a persisted run's report (markdown default).
+    Report {
+        run: String,
+        #[arg(long, default_value = "markdown")]
+        format: String,
+    },
+    /// Resolve regression gates of a candidate against a baseline.
+    Compare {
+        baseline: String,
+        candidate: String,
+        /// Regression policy jsonc (optional; defaults apply).
+        #[arg(long)]
+        policy: Option<PathBuf>,
+    },
+    /// Promote a run to the comparison baseline (explicit action).
+    Baseline {
+        #[command(subcommand)]
+        command: BaselineCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum BaselineCommand {
+    /// Point the baseline at a completed run.
+    Promote { run: String },
 }
 
 #[derive(Subcommand)]
@@ -309,6 +377,7 @@ async fn main() -> Result<()> {
             ..
         }) => serve(host, port, api_key, acknowledge_remote_bind, config).await,
         Some(Command::Doctor) => doctor().await,
+        Some(Command::Eval { command }) => crate::eval::dispatch(command).await,
         None => {
             // No subcommand: print the CLI usage instead of an
             // interactive surface.

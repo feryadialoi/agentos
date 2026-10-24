@@ -32,6 +32,7 @@ version = "0.1.0"
 dependencies = [
  "agentos",
  "agentos-core",
+ "agentos-eval",
  "agentos-mcp",
  "agentos-multi",
  "agentos-provider",
@@ -43,6 +44,7 @@ dependencies = [
  "axum",
  "clap",
  "futures",
+ "json5",
  "serde_json",
  "tempfile",
  "tokio",
@@ -63,6 +65,29 @@ dependencies = [
  "thiserror",
  "tokio-util",
  "uuid",
+]
+
+[[package]]
+name = "agentos-eval"
+version = "0.1.0"
+dependencies = [
+ "agentos",
+ "agentos-core",
+ "agentos-provider",
+ "agentos-runtime",
+ "async-trait",
+ "futures",
+ "json5",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "walkdir",
 ]
 
 [[package]]

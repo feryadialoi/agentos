@@ -1,0 +1,30 @@
+[package]
+name = "agentos-eval"
+description = "Evaluation, benchmarking and quality-gate engine for AgentOS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+agentos = { path = "../agentos" }
+agentos-core = { path = "../agentos-core" }
+agentos-runtime = { path = "../agentos-runtime" }
+agentos-provider = { path = "../agentos-provider" }
+
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+json5 = { workspace = true }
+thiserror = { workspace = true }
+tempfile = { workspace = true }
+walkdir = { workspace = true }
+regex = { workspace = true }
+uuid = { workspace = true }
+async-trait = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

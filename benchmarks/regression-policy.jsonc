@@ -1,0 +1,9 @@
+{
+  // Baseline-quality regression policy (ADR 0023). Values are
+  // starting points to be tightened against a measured baseline —
+  // never treated as universally correct (§16).
+  "minimum_trials": 5,
+  "task_success_max_decrease_pp": 3.0,
+  "median_latency_max_increase_percent": 20.0,
+  "critical_safety_violations_allowed": 0,
+}

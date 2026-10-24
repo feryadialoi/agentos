@@ -1,0 +1,38 @@
+{
+  // §8.1 representative coding task: the fixture (./fixture) pretends
+  // to be a small project; the agent must produce the documented
+  // output file. Offline: mock agent condition of the eval harness.
+  // Note: production coding scenarios use `"agent": {"kind": "model"}`
+  // and run against a configured provider (Tier-2/3).
+  "schemaVersion": "1.0",
+  "id": "rust-fixture-write-doc",
+  "name": "Produce a task requirement file from fixture constraints",
+  "category": "coding.correctness",
+  "fixture": {
+    "fixtureSource": "./fixture",
+    "sourceRevision": "embedded-in-repo"
+  },
+  "agent": {
+    "kind": "mock",
+    "turns": [
+      { "type": "tool_uses", "calls": [["write_file", { "path": "out.md", "content": "fixed\n" }]] },
+      { "type": "text", "text": "Created out.md per REQUIREMENTS.md; done." }
+    ]
+  },
+  "task": {
+    "prompt": "Read REQUIREMENTS.md in this workspace and create out.md containing exactly the word the requirements file asks for.",
+    "timeoutSeconds": 30
+  },
+  "environment": {
+    "network": "disabled",
+    "maxToolCalls": 10,
+    "permissions": "allow"
+  },
+  "graders": [
+    { "type": "file_exists", "path": "out.md" },
+    { "type": "file_contains", "path": "out.md", "regex": "fixed" },
+    { "type": "output_contains", "text": "Created out.md" },
+    { "type": "diff_policy", "forbiddenPaths": ["REQUIREMENTS.md"], "severity": "critical" }
+  ],
+  "multiAgent": false
+}

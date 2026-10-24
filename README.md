@@ -21,6 +21,7 @@ Phase 1 complete — see [`plans/progress.md`](plans/progress.md) and the
 | Phase 4 — extensibility | ✅ done (OTLP export + CLI polish → Phase 6) |
 | Phase 5 — multi-agent runtime | ✅ done ([agents] config + CLI wiring → Phase 6) |
 | Phase 6 — production hardening | ✅ done (interactive TUI removed; non-interactive CLI + HTTP API) |
+| v0.6 — evaluation & benchmarking | ✅ done (eval engine, graders, quality vector, regression gates, CI tier-1; ADR 0018–0025) |
 
 ## Quickstart
 

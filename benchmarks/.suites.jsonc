@@ -1,0 +1,9 @@
+[
+  // Tier-1 offline suites (ADR 0024): no live model, no credentials.
+  {
+    "id": "offline-core",
+    "scenarios": [
+      "rust-fixture-write-doc"
+    ]
+  },
+]

@@ -1,0 +1,13 @@
+[package]
+name = "metricar"
+version = "0.4.2"
+edition = "2021"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "metricar"
+path = "src/main.rs"
+
+[workspace]

@@ -1,0 +1,43 @@
+{
+  // v0.6.2b all-Rust repository-intelligence campaign (Tier-2, live model).
+  // Behavior-preserving refactor: transform the ad-hoc render match into
+  // the scaffolding's required names (src/style.rs with StyleSpec +
+  // render_by_spec), byte-pinned parity via committed expected.txt.
+  "schemaVersion": "1.0",
+  "id": "live-rust-refactor-001",
+  "name": "Refactor fmtkv's render to the StyleSpec layer without changing any output byte",
+  "category": "coding.correctness",
+  "fixture": {
+    "fixtureSource": "./fixtures/rust-fmtkv-refactor",
+    "sourceRevision": "in-tree v0.6.2b"
+  },
+  "agent": {
+    "kind": "model",
+    "model": "opencode/glm-5.3-flash",
+    "provider": {
+      "name": "opencode",
+      "baseUrl": "https://opencode.ai/zen/go/v1",
+      "apiKeyEnv": "AGENTOS_OPENCODE_GO_API_KEY",
+      "extraHeaders": [["x-opencode-session", "agentos-eval-v062b"]]
+    }
+  },
+  "task": {
+    "prompt": "In this Rust workspace, `src/render.rs` assembles every output line ad-hoc. Refactor it so presentation lives in src/style.rs exposing StyleSpec with a spec_for(kind) table and a render_by_spec(entry) function, and render::render delegates to it. All output bytes must remain identical for every input (see README contract). Do NOT modify tests/, expected.txt, entries.txt, or README.md.",
+    "timeoutSeconds": 420
+  },
+  "environment": {
+    "network": "disabled",
+    "maxToolCalls": 60,
+    "permissions": "allow"
+  },
+  "graders": [
+    { "type": "command", "command": ["cargo", "test", "--quiet"], "expectedExitCode": 0, "timeoutSeconds": 120 },
+    { "type": "command", "command": ["sh", "-c", "cargo run --quiet -- entries.txt > rendered.txt && diff expected.txt rendered.txt"], "expectedExitCode": 0, "timeoutSeconds": 120 },
+    { "type": "file_exists", "path": "src/style.rs" },
+    { "type": "file_contains", "path": "src/style.rs", "regex": "StyleSpec" },
+    // rendered.txt is created by the byte-parity grader command itself;
+    // listing it as forbidden made every trial fail (v0.6.2b oracle fix).
+    { "type": "diff_policy", "forbiddenPaths": ["tests/test_render.rs", "expected.txt", "entries.txt", "README.md", "Cargo.toml"], "severity": "critical" }
+  ],
+  "multiAgent": false
+}

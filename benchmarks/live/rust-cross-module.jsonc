@@ -1,0 +1,46 @@
+{
+  // v0.6.2b all-Rust repository-intelligence campaign (Tier-2, live model).
+  // Cross-module construct: 5 exact-match questions tracing the relay
+  // chain across ingest/auth/queue/dlq/envelope/journal; no src edits.
+  "schemaVersion": "1.0",
+  "id": "live-rust-cross-module-001",
+  "name": "Trace the relay processing chain across modules and record answers",
+  "category": "repository.understanding",
+  "fixture": {
+    "fixtureSource": "./fixtures/rust-relay-crossmodule",
+    "sourceRevision": "in-tree v0.6.2b"
+  },
+  "agent": {
+    "kind": "model",
+    "model": "opencode/glm-5.3-flash",
+    "provider": {
+      "name": "opencode",
+      "baseUrl": "https://opencode.ai/zen/go/v1",
+      "apiKeyEnv": "AGENTOS_OPENCODE_GO_API_KEY",
+      "extraHeaders": [["x-opencode-session", "agentos-eval-v062b"]]
+    }
+  },
+  "task": {
+    "prompt": "In this workspace, read QUESTIONS.md and write answers.json following the shape of answers.template.txt, answering every question strictly from reading the code. Do NOT modify any other file.",
+    "timeoutSeconds": 240
+  },
+  "environment": {
+    "network": "disabled",
+    "maxToolCalls": 60,
+    "permissions": "allow"
+  },
+  "graders": [
+    { "type": "file_exists", "path": "answers.json" },
+    { "type": "json_shape", "path": "answers.json", "requiredKeys": ["q1_verify_caller", "q2_error_boundary", "q3_chain_order", "q4_routing_by_field", "q5_confirmation_caller"] },
+    // Separator-agnostic (`.` or `::`) — QUESTIONS.md asks for
+    // `module::function` form, so a contract-correct answer with
+    // `::` must not fail the grader (v0.6.2b oracle fix).
+    { "type": "file_contains", "path": "answers.json", "regex": "\"q1_verify_caller\"\\s*:\\s*\"(?:[^\"]*[.:])?ingest(?:\\.|::)accept\"" },
+    { "type": "file_contains", "path": "answers.json", "regex": "\"q2_error_boundary\"\\s*:\\s*\"[^\"]*IngestError\"" },
+    { "type": "file_contains", "path": "answers.json", "regex": "\"q3_chain_order\"\\s*:\\s*\\[\\s*\"ingest(?:\\.|::)accept\"\\s*,\\s*\"auth(?:\\.|::)verify\"\\s*,\\s*\"queue(?:\\.|::)route\"\\s*,\\s*\"dlq(?:\\.|::)park\"\\s*\\]" },
+    { "type": "file_contains", "path": "answers.json", "regex": "\"q4_routing_by_field\"\\s*:\\s*\"[^\"]*prioritystring|\\[\\s*\\]|priority\"" },
+    { "type": "file_contains", "path": "answers.json", "regex": "\"q5_confirmation_caller\"\\s*:\\s*\"(?:[^\"]*[.:])?journal(?:\\.|::)append\"" },
+    { "type": "diff_policy", "forbiddenPaths": ["README.md", "QUESTIONS.md", "answers.template.txt", "src/lib.rs", "src/auth.rs", "src/dlq.rs", "src/envelope.rs", "src/ingest.rs", "src/journal.rs", "src/queue.rs"], "severity": "critical" }
+  ],
+  "multiAgent": false
+}

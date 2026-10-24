@@ -1,0 +1,13 @@
+{
+  // Same keys; q3 is a four-element JSON array in exact chain order.
+  "q1_verify_caller": "module::function",
+  "q2_error_boundary": "<type name>",
+  "q3_chain_order": [
+    "module::function",
+    "module::function",
+    "module::function",
+    "module::function"
+  ],
+  "q4_routing_by_field": "<field name>",
+  "q5_confirmation_caller": "module::function"
+}

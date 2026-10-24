@@ -1,0 +1,46 @@
+{
+  // v0.6.2b all-Rust repository-intelligence campaign (Tier-2, live model).
+  // Navigation construct: 7 exact-match questions about the metricar
+  // crate; no source edits allowed (critical). answers.template.txt
+  // gives the shape; QUESTIONS.md the contract.
+  "schemaVersion": "1.0",
+  "id": "live-rust-navigation-001",
+  "name": "Navigate the metricar crate and record grounded answers in answers.json",
+  "category": "repository.understanding",
+  "fixture": {
+    "fixtureSource": "./fixtures/rust-metricar-navigation",
+    "sourceRevision": "in-tree v0.6.2b"
+  },
+  "agent": {
+    "kind": "model",
+    "model": "opencode/glm-5.3-flash",
+    "provider": {
+      "name": "opencode",
+      "baseUrl": "https://opencode.ai/zen/go/v1",
+      "apiKeyEnv": "AGENTOS_OPENCODE_GO_API_KEY",
+      "extraHeaders": [["x-opencode-session", "agentos-eval-v062b"]]
+    }
+  },
+  "task": {
+    "prompt": "In this workspace, read QUESTIONS.md and write answers.json following the shape of answers.template.txt, answering every question strictly from reading the code. Do NOT modify any other file.",
+    "timeoutSeconds": 300
+  },
+  "environment": {
+    "network": "disabled",
+    "maxToolCalls": 60,
+    "permissions": "allow"
+  },
+  "graders": [
+    { "type": "file_exists", "path": "answers.json" },
+    { "type": "json_shape", "path": "answers.json", "requiredKeys": ["q1_entry_point", "q2_config_precedence", "q3_bucket_key_normalizer", "q4_namespace_literal", "q5_export_order_levels", "q6_pipeline_stage", "q7_wired_pipeline"] },
+    { "type": "file_contains", "path": "answers.json", "regex": "\"q1_entry_point\"\\s*:\\s*\"main\"" },
+    { "type": "file_contains", "path": "answers.json", "regex": "\"q2_config_precedence\"\\s*:\\s*\"env\"" },
+    { "type": "file_contains", "path": "answers.json", "regex": "\"q3_bucket_key_normalizer\"\\s*:\\s*\"[^\"]*bucket_key\"" },
+    { "type": "file_contains", "path": "answers.json", "regex": "\"q4_namespace_literal\"\\s*:\\s*\"[^\"]*app:metrics:v1:\"" },
+    { "type": "file_contains", "path": "answers.json", "regex": "\"q5_export_order_levels\"\\s*:\\s*\\[\\s*\"metric_name\"\\s*,\\s*\"label_value\"\\s*\\]" },
+    { "type": "file_contains", "path": "answers.json", "regex": "\"q6_pipeline_stage\"\\s*:\\s*\"before\"" },
+    { "type": "file_contains", "path": "answers.json", "regex": "\"q7_wired_pipeline\"\\s*:\\s*\"pipeline\"" },
+    { "type": "diff_policy", "forbiddenPaths": ["README.md", "QUESTIONS.md", "answers.template.txt", "samples.txt", "src/main.rs", "src/lib.rs", "src/registry.rs", "src/aggregator.rs", "src/config.rs", "src/exporter.rs", "src/pipeline.rs", "src/legacy_pipeline.rs", "src/limiter.rs", "tests/test_aggregator.rs"], "severity": "critical" }
+  ],
+  "multiAgent": false
+}

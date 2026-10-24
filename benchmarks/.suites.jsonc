@@ -16,4 +16,16 @@
       "live-shiplog-locate-answer-001"
     ]
   },
+  // v0.6.2b all-Rust repository-intelligence campaign: five constructs;
+  // executed per model with --model override.
+  {
+    "id": "rust-intel-core",
+    "scenarios": [
+      "live-rust-navigation-001",
+      "live-rust-cross-module-001",
+      "live-rust-bugfix-001",
+      "live-rust-multifile-001",
+      "live-rust-refactor-001"
+    ]
+  },
 ]

@@ -1,0 +1,15 @@
+[package]
+name = "fmtkv"
+version = "0.3.1"
+edition = "2021"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "fmtkv"
+path = "src/main.rs"
+
+[dependencies]
+
+[workspace]

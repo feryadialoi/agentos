@@ -1,0 +1,10 @@
+{
+  // Same keys, answer-typed values; q5 is a two-element JSON array.
+  "q1_entry_point": "<function name>",
+  "q2_config_precedence": "cli|env|file",
+  "q3_bucket_key_normalizer": "<function name>",
+  "q4_namespace_literal": "<literal, verbatim>",
+  "q5_export_order_levels": ["<level-1 field>", "<level-2 field>"],
+  "q6_pipeline_stage": "before|after",
+  "q7_wired_pipeline": "pipeline|legacy_pipeline"
+}

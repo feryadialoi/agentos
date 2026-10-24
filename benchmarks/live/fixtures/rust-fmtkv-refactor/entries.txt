@@ -1,0 +1,7 @@
+commit	sha=9f2ce41	title=fix ring wrap
+commit	sha=c8810b3	title=add metrics shelf
+pull	number=371	title=bounded undo stack	author=dave
+incident	code=IN-2214	note=queue stall during reload
+meta	key=cache_dir	value=var/cache
+blank
+commit	sha=0000000	title=revert stall fix

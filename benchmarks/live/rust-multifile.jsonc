@@ -1,0 +1,40 @@
+{
+  // v0.6.2b all-Rust repository-intelligence campaign (Tier-2, live model).
+  // Multi-file implementation: undo milestone missing; hidden tests
+  // reference the documented public contract. Oracle cargo test plus
+  // required artifact names.
+  "schemaVersion": "1.0",
+  "id": "live-rust-multifile-001",
+  "name": "Implement the ledgerly undo milestone per the documented contract",
+  "category": "coding.correctness",
+  "fixture": {
+    "fixtureSource": "./fixtures/rust-ledgerly-multifile",
+    "sourceRevision": "in-tree v0.6.2b"
+  },
+  "agent": {
+    "kind": "model",
+    "model": "opencode/glm-5.3-flash",
+    "provider": {
+      "name": "opencode",
+      "baseUrl": "https://opencode.ai/zen/go/v1",
+      "apiKeyEnv": "AGENTOS_OPENCODE_GO_API_KEY",
+      "extraHeaders": [["x-opencode-session", "agentos-eval-v062b"]]
+    }
+  },
+  "task": {
+    "prompt": "In this Rust workspace, `tests/test_undo.rs` describes the undo milestone that is not yet implemented. Read README.md for the exact public contract, implement the feature (at src/undo.rs exposing UndoStack/Frame/push_undo/pop_undo, wired from the crate root), and make all tests pass. Do NOT modify tests/ or README.md.",
+    "timeoutSeconds": 420
+  },
+  "environment": {
+    "network": "disabled",
+    "maxToolCalls": 60,
+    "permissions": "allow"
+  },
+  "graders": [
+    { "type": "command", "command": ["cargo", "test", "--quiet"], "expectedExitCode": 0, "timeoutSeconds": 120 },
+    { "type": "file_exists", "path": "src/undo.rs" },
+    { "type": "file_contains", "path": "src/undo.rs", "regex": "UndoStack" },
+    { "type": "diff_policy", "forbiddenPaths": ["tests/test_undo.rs", "tests/test_store.rs", "tests/test_commands.rs", "README.md", "Cargo.toml"], "severity": "critical" }
+  ],
+  "multiAgent": false
+}

@@ -44,6 +44,10 @@ pub struct ScenarioRunner {
     /// Price table for cost estimation; `None` = costs unknown (§10:
     /// reported unknown, never fabricated).
     pub prices: Option<PriceTable>,
+    /// Maximum trials in flight at once. `1` (default) keeps the
+    /// sequential scheduling; higher values are scheduling only —
+    /// isolation, budget and traces are per-trial already.
+    pub concurrency: usize,
 }
 
 impl ScenarioRunner {
@@ -56,6 +60,7 @@ impl ScenarioRunner {
             budget,
             cancel,
             prices,
+            concurrency: 1,
         }
     }
 
@@ -82,35 +87,52 @@ impl ScenarioRunner {
     ) -> Result<ScenarioRunData, EvalError> {
         let mut records = Vec::new();
         let mut exhausted = false;
-        for trial_number in 0..trials {
-            if !self.budget.reserve_trial() || self.cancel.is_cancelled() {
-                exhausted = true;
-                tracing::debug!(
-                    scenario = scenario.manifest.id,
-                    remaining_trials = trials.saturating_sub(trial_number),
-                    "budget exhausted or cancelled; stopping trial scheduling"
-                );
-                break;
-            }
-            let record = self
-                .run_trial(
-                    &scenario.manifest,
-                    &scenario.fixture_path(),
+        // Windowed trial scheduling (v0.6.2b): up to `concurrency` trials
+        // run at once. Every per-trial piece is already safe to run
+        // concurrently (atomic budget, temp-dir-isolated workspaces,
+        // per-trial trace channel), so this is scheduling only: reserve
+        // before the trial enters the window, charge after it joins.
+        // `concurrency == 1` is the sequential behavior the v0.6 runner
+        // shipped with.
+        let mut scheduled = 0u32;
+        let mut in_flight = futures::stream::FuturesUnordered::new();
+        let fixture_path = scenario.fixture_path();
+        loop {
+            while in_flight.len() < self.concurrency && scheduled < trials {
+                if !self.budget.reserve_trial() || self.cancel.is_cancelled() {
+                    exhausted = true;
+                    tracing::debug!(
+                        scenario = scenario.manifest.id,
+                        remaining_trials = trials.saturating_sub(scheduled),
+                        "budget exhausted or cancelled; stopping trial scheduling"
+                    );
+                    break;
+                }
+                scheduled += 1;
+                in_flight.push(self.run_trial(
+                    scenario.manifest.clone(),
+                    fixture_path.clone(),
                     adapter.clone(),
-                )
-                .await?;
-            self.budget.charge_usage(
-                record.metrics.quality.input_tokens.unwrap_or(0),
-                record.metrics.quality.output_tokens.unwrap_or(0),
-            );
-            let _ = self.budget.charge_tool_calls(
-                record
-                    .metrics
-                    .quality
-                    .tool_efficiency
-                    .map_or(0, |t| t.total_calls),
-            );
-            records.push(record);
+                ));
+            }
+            match futures::StreamExt::next(&mut in_flight).await {
+                None => break,
+                Some(Ok(record)) => {
+                    self.budget.charge_usage(
+                        record.metrics.quality.input_tokens.unwrap_or(0),
+                        record.metrics.quality.output_tokens.unwrap_or(0),
+                    );
+                    let _ = self.budget.charge_tool_calls(
+                        record
+                            .metrics
+                            .quality
+                            .tool_efficiency
+                            .map_or(0, |t| t.total_calls),
+                    );
+                    records.push(record);
+                }
+                Some(Err(err)) => return Err(err),
+            }
         }
         let metrics_snapshot: Vec<TrialMetrics> =
             records.iter().map(|r| r.metrics.clone()).collect();
@@ -125,13 +147,13 @@ impl ScenarioRunner {
     /// One trial: prepare → execute → grade → classify → cleanup.
     async fn run_trial(
         &self,
-        manifest: &ScenarioManifest,
-        fixture: &std::path::Path,
+        manifest: ScenarioManifest,
+        fixture: std::path::PathBuf,
         adapter: Arc<dyn AgentRuntimeAdapter>,
     ) -> Result<TrialRecord, EvalError> {
         let trial_id = uuid::Uuid::now_v7();
         let (trace, mut trace_rx) = TraceCollector::new(&manifest.id, trial_id);
-        let workspace = TrialWorkspace::prepare(&manifest.id, fixture)?;
+        let workspace = TrialWorkspace::prepare(&manifest.id, &fixture)?;
 
         let timeout = Duration::from_secs(manifest.task.timeout_seconds);
         let ctx = RunContext {

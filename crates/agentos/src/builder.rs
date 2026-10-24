@@ -150,6 +150,7 @@ pub struct AgentBuilder {
     max_context_tokens: Option<u64>,
     compaction: Option<CompactionChoice>,
     compaction_threshold: Option<u64>,
+    midstream_retry_attempts: u32,
 }
 
 impl Default for AgentBuilder {
@@ -176,6 +177,7 @@ impl Default for AgentBuilder {
             max_context_tokens: None,
             compaction: None,
             compaction_threshold: None,
+            midstream_retry_attempts: 2,
         }
     }
 }
@@ -320,6 +322,13 @@ impl AgentBuilder {
         self
     }
 
+    /// Overrides how often a mid-stream provider failure (SSE truncation,
+    /// transport drop) may re-request the *same* turn. `0` disables.
+    pub fn midstream_retry_attempts(mut self, attempts: u32) -> Self {
+        self.midstream_retry_attempts = attempts;
+        self
+    }
+
     /// Configures durable sessions with the given store. Runs then create
     /// or resume sessions automatically (see [`Agent::run_resuming`]).
     pub fn with_session_store(mut self, store: Arc<dyn SessionStore>) -> Self {
@@ -458,6 +467,7 @@ impl AgentBuilder {
                 max_context_tokens: self.max_context_tokens,
                 compaction_threshold: self.compaction_threshold,
                 compact_keep_last: 8,
+                midstream_retry_attempts: self.midstream_retry_attempts,
             },
             self.session_store,
             compactor,

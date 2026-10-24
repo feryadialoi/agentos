@@ -1453,7 +1453,12 @@ async fn provider_error_stream_item_maps_to_typed_error() {
         empty_workspace_root(),
         None,
         "mock/test-model".into(),
-        agentos_runtime::ExecutionConfig::default(),
+        // v0.6.2b: mid-stream failures now retry; this test pins the
+        // typed-error mapping path, so retrying is disabled.
+        agentos_runtime::ExecutionConfig {
+            midstream_retry_attempts: 0,
+            ..agentos_runtime::ExecutionConfig::default()
+        },
         Some(store.clone()),
         None,
     );
@@ -1494,7 +1499,12 @@ async fn stream_ending_without_terminal_event_is_internal_and_fails_run() {
         empty_workspace_root(),
         None,
         "mock/test-model".into(),
-        agentos_runtime::ExecutionConfig::default(),
+        // v0.6.2b: silent stream ends now retry; this test pins the
+        // structured-context error path, so retrying is disabled.
+        agentos_runtime::ExecutionConfig {
+            midstream_retry_attempts: 0,
+            ..agentos_runtime::ExecutionConfig::default()
+        },
         Some(store.clone()),
         None,
     );
@@ -1519,8 +1529,88 @@ async fn stream_ending_without_terminal_event_is_internal_and_fails_run() {
     assert_eq!(summary.state, agentos_core::state::AgentState::Failed);
 }
 
-/// Fix 10 (establishment failure): an error returned before any stream
-/// item also maps to the typed provider error and marks the run Failed.
+/// v0.6.2b midstream retry: a truncated stream (deltas, no terminal
+/// event) re-requests the same turn against the next scripted stream and
+/// the run completes — one retry consumed, success not faked.
+#[tokio::test]
+async fn midstream_truncation_retries_same_turn_and_completes() {
+    use agentos_session::SessionStore;
+
+    let provider = ScriptedProvider::new(vec![
+        vec![Ok(ProviderEvent::TextDelta {
+            text: "partial answer".into(),
+        })],
+        ScriptedProvider::text_response("recovered"),
+    ]);
+    let provider = Arc::new(provider);
+
+    let executor = Executor::new(
+        provider.clone(),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        empty_workspace_root(),
+        None,
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig::default(),
+        None,
+        None,
+    );
+
+    let result = executor
+        .run("go", CancellationToken::new(), None)
+        .await
+        .expect("retry after truncation must complete the run");
+    assert_eq!(result.text(), "recovered");
+    assert_eq!(result.turns, 1, "the retried turn is still one turn");
+
+    // Both scripted streams were consumed: the retry re-requested, and
+    // only the second attempt produced the terminal event.
+    assert_eq!(provider.requests.load(Ordering::SeqCst), 2);
+
+    let metrics = agentos_core::metrics::global().snapshot();
+    assert!(metrics.provider_errors_total >= 1);
+}
+
+/// v0.6.2b midstream retry: attempts are bounded. With the scripted
+/// streams exhausted, the run fails with the typed provider error —
+/// exhaustion is surfaced, not hidden by silent deadline waiting.
+#[tokio::test]
+async fn midstream_retry_attempts_are_bounded() {
+    use agentos_session::SessionStore;
+
+    let provider = ScriptedProvider::new(vec![vec![Err(ProviderError::Protocol(
+        "bad SSE data: EOF while parsing a value at line 1 column 0".into(),
+    ))]]);
+    let provider = Arc::new(provider);
+
+    let executor = Executor::new(
+        provider.clone(),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        empty_workspace_root(),
+        None,
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig::default(),
+        None,
+        None,
+    );
+
+    let result = executor
+        .run("go", CancellationToken::new(), None)
+        .await
+        .expect_err("exhausted retries fail the run");
+    assert!(
+        matches!(result, AgentError::Provider(ProviderError::Protocol(_))),
+        "typed provider error on exhaustion: {result:?}"
+    );
+
+    // Initial request + 1 default retry = 2 model requests; attempt 2
+    // had no scripted stream, so exhaustion surfaced at establishment
+    // (not mid-stream) and failed the run without another retry.
+    assert_eq!(provider.requests.load(Ordering::SeqCst), 2);
+}
 #[tokio::test]
 async fn provider_establishment_failure_maps_to_typed_error() {
     use agentos_session::SessionStore;

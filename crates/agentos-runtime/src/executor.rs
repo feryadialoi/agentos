@@ -2,18 +2,20 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 use std::time::Instant;
 
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 use agentos_core::events::{AgentEvent, ToolCallView};
 use agentos_core::ids::{RunId, SessionId, ToolCallId};
 use agentos_core::message::{ContentBlock, Message};
 use agentos_core::model::{ModelRequest, ModelResponse, ProviderEvent, StopReason, Usage};
 use agentos_core::permission::{ApprovalHandler, Decision, PermissionPolicy, PermissionRequest};
-use agentos_core::provider::Provider;
+use agentos_core::provider::{Provider, ProviderError};
 use agentos_core::state::AgentState;
 use agentos_core::tool::{SideEffect, ToolContext, ToolError};
 
@@ -47,6 +49,13 @@ pub struct ExecutionConfig {
     pub compaction_threshold: Option<u64>,
     /// How many trailing messages compaction always keeps.
     pub compact_keep_last: usize,
+    /// Bounded re-requests of the *same* turn when a mid-stream provider
+    /// failure kills the stream before `Completed` (SSE truncation,
+    /// transport drops, early stream end). Safe by construction: no
+    /// assistant message exists yet for the failed turn, deltas were
+    /// display-only. `0` disables. Establishment failures are retried by
+    /// [`agentos_provider::retry::RetryingProvider`] instead.
+    pub midstream_retry_attempts: u32,
 }
 
 impl Default for ExecutionConfig {
@@ -59,8 +68,45 @@ impl Default for ExecutionConfig {
             max_context_tokens: None,
             compaction_threshold: None,
             compact_keep_last: 8,
+            midstream_retry_attempts: 2,
         }
     }
+}
+
+/// Whether a mid-stream provider error is a transport-class condition
+/// the same turn may survive by re-requesting: network failures and
+/// gateway stream truncations (`bad SSE data`, `malformed SSE data`
+/// — parse deaths of otherwise valid protocol resumes). Request-shape
+/// and authentication failures are not: they fail fast.
+fn midstream_retryable(err: &ProviderError) -> bool {
+    match err {
+        ProviderError::RateLimited { .. }
+        | ProviderError::Overloaded
+        | ProviderError::Network(_) => true,
+        ProviderError::Protocol(message) => {
+            message.starts_with("bad SSE data") || message.starts_with("malformed SSE data")
+        }
+        ProviderError::Auth(_) | ProviderError::InvalidRequest(_) => false,
+    }
+}
+
+/// Exponential backoff for mid-stream retries: 500 ms, 1 s, 2 s, …
+/// capped at 8 s (mirrors `RetryPolicy` defaults without depending on
+/// the provider crate).
+fn midstream_backoff(attempt: u32) -> Duration {
+    Duration::from_millis(500)
+        .checked_mul(1 << (attempt.saturating_sub(1)).min(4))
+        .unwrap_or(Duration::from_secs(8))
+        .min(Duration::from_secs(8))
+}
+
+fn warn_midstream_retry(provider: &dyn Provider, attempt: u32, error: impl std::fmt::Display) {
+    warn!(
+        provider = provider.name(),
+        attempt,
+        error = %error,
+        "retrying model stream after mid-stream failure"
+    );
 }
 
 /// Outcome of a successful run.
@@ -599,41 +645,79 @@ impl Executor {
                 temperature: self.config.temperature,
             };
 
+            // Midstream retry (v0.6.2b hardening): a mid-stream provider
+            // failure before `Completed` re-requests the same turn. No
+            // assistant message exists yet for the turn, so the re-request
+            // is a faithful replay — the run API contract of
+            // `RetryingProvider` ("the agent loop re-invokes") kept here,
+            // where the whole request context is still in scope. Attempts
+            // are bounded; cancellation and non-transient errors fail the
+            // run immediately without wasting the budget.
             let metrics = agentos_core::metrics::global();
-            metrics.provider_request();
-            let mut stream = match self.provider.complete_stream(request).await {
-                Ok(stream) => stream,
-                Err(e) => {
-                    metrics.provider_error();
-                    return Err(AgentError::from(e));
-                }
-            };
+            let mut attempt: u32 = 0;
+            let response: ModelResponse = 'request: loop {
+                attempt += 1;
+                metrics.provider_request();
+                let mut stream = match self.provider.complete_stream(request.clone()).await {
+                    Ok(stream) => stream,
+                    Err(e) => {
+                        metrics.provider_error();
+                        if e.is_retryable() && attempt <= self.config.midstream_retry_attempts {
+                            warn_midstream_retry(self.provider.as_ref(), attempt, &e);
+                            tokio::time::sleep(midstream_backoff(attempt)).await;
+                            // Retry means a NEW stream: continue the outer
+                            // attempt loop, never poll the dead stream.
+                            continue;
+                        }
+                        return Err(AgentError::from(e));
+                    }
+                };
 
-            let mut deltas: u32 = 0;
-            let response: ModelResponse = loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => return Err(AgentError::Cancelled),
-                    item = stream.next() => match item {
-                        None => {
-                            metrics.provider_error();
-                            return Err(AgentError::Internal(format!(
-                                "provider stream ended without a terminal event: \
-                                 provider={} turn={} deltas={}",
-                                self.provider.name(),
-                                *turn,
-                                deltas,
-                            )));
+                let mut deltas: u32 = 0;
+                // Diverging consumer: its only exits are `return Err`,
+                // `continue 'request` (retry), or breaking the outer
+                // labeled loop with the completed response.
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+                        item = stream.next() => match item {
+                            None => {
+                                // Truncated stream: no terminal event. Treat
+                                // exactly like a mid-stream transport death
+                                // under the same bounded retry.
+                                metrics.provider_error();
+                                let err = AgentError::Internal(format!(
+                                    "provider stream ended without a terminal event: \
+                                     provider={} turn={} deltas={}",
+                                    self.provider.name(),
+                                    *turn,
+                                    deltas,
+                                ));
+                                if attempt <= self.config.midstream_retry_attempts {
+                                    warn_midstream_retry(self.provider.as_ref(), attempt, &err);
+                                    tokio::time::sleep(midstream_backoff(attempt)).await;
+                                    continue 'request;
+                                }
+                                return Err(err);
+                            }
+                            Some(Err(e)) => {
+                                metrics.provider_error();
+                                if midstream_retryable(&e)
+                                    && attempt <= self.config.midstream_retry_attempts
+                                {
+                                    warn_midstream_retry(self.provider.as_ref(), attempt, &e);
+                                    tokio::time::sleep(midstream_backoff(attempt)).await;
+                                    continue 'request;
+                                }
+                                return Err(AgentError::from(e));
+                            }
+                            Some(Ok(ProviderEvent::TextDelta { text })) => {
+                                deltas += 1;
+                                emit(events, AgentEvent::ModelResponseChunk { text }).await;
+                            }
+                            Some(Ok(ProviderEvent::Completed(response))) => break 'request *response,
+                            Some(Ok(_)) => {}
                         }
-                        Some(Err(e)) => {
-                            metrics.provider_error();
-                            return Err(AgentError::from(e));
-                        }
-                        Some(Ok(ProviderEvent::TextDelta { text })) => {
-                            deltas += 1;
-                            emit(events, AgentEvent::ModelResponseChunk { text }).await;
-                        }
-                        Some(Ok(ProviderEvent::Completed(response))) => break *response,
-                        Some(Ok(_)) => {}
                     }
                 }
             };

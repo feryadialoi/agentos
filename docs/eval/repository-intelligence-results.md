@@ -136,7 +136,56 @@ already written the correct fix before the connection died.
    question; amb-low priority because it leaves every eval consumer
    with a known-bad grader today.
 
-## Reproduce
+## Post-fix hardening and validation (same day, same revision chain)
+
+The two oracle/infra failures above were fixed and the fixed cells
+re-validated with live trials (`AGENTOS_COMMIT` recorded per run):
+
+**Fixes (no new abstractions — existing types only):**
+
+1. *Bounded mid-stream retry* in `agentos-runtime::executor`: a stream
+   dying before `Completed` (`bad SSE data` truncation, transport
+   drop, silent early end) re-requests the same turn, up to
+   `ExecutionConfig::midstream_retry_attempts` (default 2, exponential
+   backoff 500 ms→8 s). Safe by construction — no assistant message
+   exists yet for the failed turn. Establishing-stage failures stay
+   with `RetryingProvider` (its contract comment said the agent loop
+   re-invokes mid-stream; the loop now actually does). Non-transient
+   errors (`Auth`, `InvalidRequest`) fail fast without consuming
+   attempts.
+2. *Honest provider reliability class* in `agentos-eval`: `RunFailed`
+   no longer forces `interrupted`; the joined typed `AgentError`
+   classifies, so gateway deaths surface as `provider_error` in the
+   quality vector and compare gates.
+3. *q3 oracle ambiguity removed* in the cross-module fixture: the
+   question now traces one envelope **from `ingest::accept` until it
+   is parked in the DLQ**, excluding journaling explicitly — the pinned
+   expected chain and the fixture's own ordering comment no longer
+   disagree.
+4. *Windowed concurrent trial scheduling* in the eval runner
+   (`--concurrency`, default 1): the per-trial machinery was already
+   concurrency-safe (atomic budget, temp-dir isolation, per-trial
+   trace channel); scheduling was the only gap. Budget reservation
+   happens before a trial enters the window, charges join after it.
+
+**Post-fix validation (live trials, deterministic graders):**
+
+| Cell | Before fix | After fix | Notes from traces |
+|---|---|---|---|
+| cross-module glm | 1/5 (q3 fails 4/5) | **5/5** (`run-01a16ec0…`, 135.6 s) | all completed, no infra deaths |
+| cross-module deepseek | 1/5 (same) | **5/5** (`run-01a16ec2…`, 184.6 s) | same |
+| glm refactor | 3/5 + 2 SSE deaths | **5/5** (parallel, ~37–114 s/trial) | retry absorber observed in logs: two consecutive `bad SSE data` truncations recovered (attempt 1, attempt 2) before the trial completed |
+| glm bugfix | 4/5 + 1 SSE death | **5/5** twice: sequential re-run and `--concurrency 5` run in **47.8 s** (was ~130 s sequential) — with one live `bad SSE data` truncation absorbed mid-run (executor WARN at attempt 1) | the pre-fix failure was pure infra |
+| deepseek refactor | 5/5 (oracle had excluded grader artifact) | **5/5** re-confirm under hardened runtime | throughput-only check |
+
+Capability-shaped takeaway: with clean oracles, every task-success
+failure this campaign has left standing is attributable to
+infrastructure, and that class of failure is now both *visible*
+(`provider_error`) and *largely absorbed* (bounded retry). The
+`Successes=0`/`1` cells from pre-fix runs are retained in
+`.agentos/eval/runs/` as evidence, not deleted.
+
+
 
 ```bash
 cargo build -p agentos-cli

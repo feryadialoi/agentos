@@ -144,6 +144,10 @@ enum EvalCommand {
         /// `input,output` (e.g. `2.0,8.0`).
         #[arg(long)]
         prices: Option<String>,
+        /// Trials running concurrently within one run. 1 = sequential.
+        /// Scheduling only: isolation, budget and traces are per-trial.
+        #[arg(long, default_value_t = 1)]
+        concurrency: usize,
     },
     /// Render a persisted run's report (markdown default).
     Report {

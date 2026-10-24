@@ -138,6 +138,31 @@ fn executor_for(
     )
 }
 
+/// Same as [`executor_for`] but with mid-stream retrying disabled, for
+/// fixtures that pin the failure path itself (v0.6.2b change of the
+/// default mid-stream contract).
+fn executor_for_retry_off(
+    provider: Arc<dyn Provider>,
+    registry: Arc<ToolRegistry>,
+    store: Option<Arc<dyn SessionStore>>,
+) -> Executor {
+    Executor::new(
+        provider,
+        registry,
+        Arc::new(AllowAll),
+        Arc::new(AllowAll),
+        std::fs::canonicalize(std::env::temp_dir()).expect("workspace"),
+        None,
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig {
+            midstream_retry_attempts: 0,
+            ..agentos_runtime::ExecutionConfig::default()
+        },
+        store,
+        None,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Fault (a): provider connection drop mid-deltas
 // ---------------------------------------------------------------------------
@@ -181,6 +206,14 @@ impl Provider for ScriptedProvider {
 /// Completed from a partial stream); exactly ONE terminal event; no tool
 /// executes (none was requested); the durable summary records Failed,
 /// agreeing with the event stream.
+///
+/// v0.6.2b: mid-stream failures now retry by default (`ExecutionConfig`,
+/// tests in executor.rs), so this fixture pins the disabled-retry
+/// failure path; the success-after-retry and bounded-attempts paths live
+/// in `midstream_truncation_retries_same_turn_and_completes` and
+/// `midstream_retry_attempts_are_bounded`. The no-tool-execution
+/// invariant holds with retrying enabled too: execution happens only
+/// after `Completed`.
 #[tokio::test]
 async fn connection_drop_after_deltas_fails_the_run_without_tool_execution() {
     let counting = Arc::new(CountingTool::default());
@@ -200,7 +233,8 @@ async fn connection_drop_after_deltas_fails_the_run_without_tool_execution() {
     ]]);
 
     let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
-    let executor = executor_for(Arc::new(provider), Arc::new(registry), Some(store.clone()));
+    let executor =
+        executor_for_retry_off(Arc::new(provider), Arc::new(registry), Some(store.clone()));
     let (result, events) = observed(&executor, "go").await;
 
     let result = result.expect_err("a dropped connection must fail the run");

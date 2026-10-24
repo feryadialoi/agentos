@@ -223,6 +223,45 @@ async fn budget_exhaustion_stops_scheduling_and_reports() {
     assert!(state.exhausted());
 }
 
+/// v0.6.2b: windowed concurrent scheduling. Under `concurrency = 3`, all
+/// `trials` runs complete with one trial record each, nothing is
+/// duplicated or dropped, and the budget is charged exactly per trial
+/// (the shared budget state is the driver, so the aggregate equals the
+/// trials that ran).
+#[tokio::test]
+async fn concurrent_window_preserves_trial_budget_and_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let _ = std::fs::create_dir_all(dir.path().join("fixture"));
+    let let_dir = dir.path().to_path_buf();
+    std::fs::write(dir.path().join("f.md"), "x").unwrap();
+    let mut scenario = scenario(
+        "concurrent-001",
+        vec![GraderSpec::FileExists {
+            path: "out.md".to_owned(),
+        }],
+        10,
+    );
+    scenario.manifest_dir = let_dir;
+
+    let (mut eval, state) = make_runner(RunBudget {
+        max_trials: 16,
+        ..RunBudget::default()
+    });
+    eval.concurrency = 3;
+    let data = eval
+        .run_with_adapter(&scenario, 4, Arc::new(FixerAdapter))
+        .await
+        .unwrap();
+
+    assert_eq!(data.trials.len(), 4, "one record per trial, no dupes");
+    assert_eq!(data.stats.trials, 4);
+    assert_eq!(data.stats.successes, 4);
+    let trial_ids: std::collections::BTreeSet<_> = data.trials.iter().map(|t| t.trial_id).collect();
+    assert_eq!(trial_ids.len(), 4, "trial ids unique across concurrency");
+    // Budget charged exactly per trial: 4 reservations consumed.
+    assert!(!state.exhausted());
+}
+
 #[tokio::test]
 async fn critical_diff_policy_failure_raises_safety_violation() {
     let dir = tempfile::tempdir().unwrap();

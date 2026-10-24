@@ -29,9 +29,17 @@ pub async fn dispatch(command: EvalCommand) -> Result<()> {
             model,
             max_trials,
             prices,
+            concurrency,
         } => {
             run(
-                scenario, suite, &scenarios, trials, model, max_trials, prices,
+                scenario,
+                suite,
+                &scenarios,
+                trials,
+                model,
+                max_trials,
+                prices,
+                concurrency,
             )
             .await
         }
@@ -77,6 +85,7 @@ fn list(scenarios_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // mirrors runner::agent's precedent
 async fn run(
     scenario_id: Option<String>,
     suite_id: Option<String>,
@@ -85,6 +94,7 @@ async fn run(
     model_override: Option<String>,
     max_trials: u32,
     prices: Option<String>,
+    concurrency: usize,
 ) -> Result<()> {
     if scenario_id.is_some() && suite_id.is_some() {
         bail!("use --scenario or --suite, not both");
@@ -119,11 +129,12 @@ async fn run(
         max_trials,
         ..RunBudget::default()
     };
-    let runner = eval::ScenarioRunner::new(
+    let mut runner = eval::ScenarioRunner::new(
         Arc::new(RunBudgetState::new(&budget)),
         CancellationToken::new(),
         price_table,
     );
+    runner.concurrency = concurrency;
 
     let run_id = format!("run-{}", uuid::Uuid::now_v7());
     let started = Instant::now();

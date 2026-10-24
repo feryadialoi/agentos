@@ -299,7 +299,13 @@ pub async fn run_agent(agent: &agentos::Agent, ctx: &RunContext) -> Result<RunOu
                     }
                     AgentEvent::RunFailed { run_id: id, error } => {
                         push_with(&trace, ctx, crate::TraceKind::AgentFailed, Some(id), None, None, Some(error));
-                        interrupted = Some(Reliability::Interrupted);
+                        // Do not classify from the event string: the run
+                        // task is finished, so join it below and let
+                        // `result()` hand back the *typed* AgentError —
+                        // `Provider` then classifies as ProviderError
+                        // (e.g. gateway SSE truncation) instead of the
+                        // misleading Interrupted.
+                        break;
                     }
                     _ => {}
                 },

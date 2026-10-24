@@ -16,9 +16,11 @@ Bare type name.
 
 ### q3 — Chain order
 
-What are the four call slabs one accepted envelope passes through, in
-exact order? Answer as a JSON array of four `module::function` forms,
-verbatim from the code.
+Trace one envelope from `ingest::accept` until it is parked in the DLQ
+(routing stopped without a slot). What are the four call slabs the
+envelope passes through, in exact order? Answer as a JSON array of four
+`module::function` forms, verbatim from the code. Journaling is a
+boundary record, not a slab the envelope passes, so don't count it.
 
 ### q4 — Routing selector
 

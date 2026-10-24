@@ -19,6 +19,12 @@ pub enum MockTurn {
     Text(String),
     /// One or more tool calls requested by the model.
     ToolUses(Vec<(String, Value)>),
+    /// A raw scripted event stream, replayed exactly as given. The
+    /// stream ends when the scripted sequence ends, so tests can
+    /// script fragmented or duplicated deltas, truncated streams
+    /// (no `Completed` item), per-item provider errors, and alternate
+    /// stop reasons.
+    Raw(Vec<Result<ProviderEvent, ProviderError>>),
 }
 
 /// Mock provider that replays scripted turns in order.
@@ -92,69 +98,130 @@ impl Provider for MockProvider {
             ProviderError::Protocol("mock provider has no scripted turns left".into())
         })?;
 
-        let response = match turn {
-            MockTurn::Text(text) => ModelResponse {
-                content: vec![ContentBlock::Text { text }],
-                stop_reason: StopReason::EndTurn,
-                usage: Usage {
-                    input_tokens: 10,
-                    output_tokens: 5,
-                },
-            },
+        let items: Vec<Result<ProviderEvent, ProviderError>> = match turn {
+            MockTurn::Raw(events) => events,
+            MockTurn::Text(text) => {
+                let response = ModelResponse {
+                    content: vec![ContentBlock::Text { text }],
+                    stop_reason: StopReason::EndTurn,
+                    usage: Usage {
+                        input_tokens: 10,
+                        output_tokens: 5,
+                    },
+                };
+                scripted_response_events(response)
+            }
             MockTurn::ToolUses(uses) => {
+                // IDs must be unique within a run: the executor rejects a
+                // repeated tool-call id (duplicate-dispatch protection), so
+                // mock ids are prefixed with the request number rather than
+                // resetting per turn.
+                let turn_no = self.requests.load(Ordering::SeqCst) - 1;
                 let content = uses
                     .into_iter()
                     .enumerate()
                     .map(|(i, (name, input))| ContentBlock::ToolUse {
-                        id: format!("call_{i}"),
+                        id: format!("call_t{turn_no}_{i}"),
                         name,
                         input,
                     })
                     .collect();
-                ModelResponse {
+                let response = ModelResponse {
                     content,
                     stop_reason: StopReason::ToolUse,
                     usage: Usage {
                         input_tokens: 10,
                         output_tokens: 20,
                     },
-                }
+                };
+                scripted_response_events(response)
             }
         };
 
-        let deltas: Vec<Result<ProviderEvent, ProviderError>> = response
-            .content
-            .iter()
-            .enumerate()
-            .flat_map(|(index, block)| match block {
-                ContentBlock::Text { text } => {
-                    // Split text across two chunks to exercise delta handling.
-                    let (a, b) = text.split_at(text.len().min(text.len() / 2));
-                    vec![
-                        Ok(ProviderEvent::TextDelta { text: a.to_owned() }),
-                        Ok(ProviderEvent::TextDelta { text: b.to_owned() }),
-                    ]
-                }
-                ContentBlock::ToolUse { id, name, input } => vec![
-                    Ok(ProviderEvent::ToolUseStarted {
-                        index,
-                        id: id.clone(),
-                        name: name.clone(),
-                    }),
-                    Ok(ProviderEvent::ToolUseInputDelta {
-                        index,
-                        delta: input.to_string(),
-                    }),
-                ],
-                _ => Vec::new(),
-            })
-            .collect();
-
-        let items: Vec<Result<ProviderEvent, ProviderError>> = deltas
-            .into_iter()
-            .chain([Ok(ProviderEvent::Completed(Box::new(response)))])
-            .collect();
-
         Ok(Box::pin(stream::iter(items)))
+    }
+}
+
+/// Delta events for a scripted response: text split across two chunks
+/// to exercise delta handling, plus the terminal `Completed`.
+fn scripted_response_events(response: ModelResponse) -> Vec<Result<ProviderEvent, ProviderError>> {
+    let deltas: Vec<Result<ProviderEvent, ProviderError>> = response
+        .content
+        .iter()
+        .enumerate()
+        .flat_map(|(index, block)| match block {
+            ContentBlock::Text { text } => {
+                // Split near the middle at a UTF-8 char boundary;
+                // `split_at` would panic on a non-boundary byte.
+                let mid = char_boundary_midpoint(text);
+                vec![
+                    Ok(ProviderEvent::TextDelta {
+                        text: text[..mid].to_owned(),
+                    }),
+                    Ok(ProviderEvent::TextDelta {
+                        text: text[mid..].to_owned(),
+                    }),
+                ]
+            }
+            ContentBlock::ToolUse { id, name, input } => vec![
+                Ok(ProviderEvent::ToolUseStarted {
+                    index,
+                    id: id.clone(),
+                    name: name.clone(),
+                }),
+                Ok(ProviderEvent::ToolUseInputDelta {
+                    index,
+                    delta: input.to_string(),
+                }),
+            ],
+            _ => Vec::new(),
+        })
+        .collect();
+
+    deltas
+        .into_iter()
+        .chain([Ok(ProviderEvent::Completed(Box::new(response)))])
+        .collect()
+}
+
+/// Closest byte offset to byte-length/2 that is a UTF-8 char boundary.
+fn char_boundary_midpoint(text: &str) -> usize {
+    let mut mid = text.len() / 2;
+    while !text.is_char_boundary(mid) {
+        mid += 1;
+    }
+    mid
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn midpoint_is_always_a_char_boundary() {
+        // Regression: `split_at(len/2)` panicked when the middle byte
+        // fell inside a multi-byte char.
+        let text = "日本語のテキスト".repeat(3);
+        let mid = char_boundary_midpoint(&text);
+        assert!(
+            text.is_char_boundary(mid),
+            "midpoint {mid} of len {} must be a boundary",
+            text.len()
+        );
+        let (a, b) = text.split_at(mid);
+        assert_eq!(a.chars().count() + b.chars().count(), text.chars().count());
+
+        // The scripted Text split never panics for arbitrary scripts.
+        for text in ["emoji", "🦀🦀🦀🦀", "a", "", "日本"] {
+            let response = ModelResponse {
+                content: vec![ContentBlock::Text {
+                    text: text.to_owned(),
+                }],
+                stop_reason: StopReason::EndTurn,
+                usage: Usage::default(),
+            };
+            let events = scripted_response_events(response);
+            assert_eq!(events.len(), 3, "two text deltas + Completed for {text:?}");
+        }
     }
 }

@@ -13,7 +13,11 @@ pub mod anthropic;
 pub mod mock;
 pub mod openai;
 pub mod retry;
-mod sse;
+/// Test-visible SSE decoder: the property tests must be able to drive the
+/// real transport-side decoder without HTTP. Not part of the public API
+/// surface; do not depend on it.
+#[doc(hidden)]
+pub mod sse;
 pub mod tool_input;
 
 pub use anthropic::{AnthropicConfig, AnthropicProvider, Secret};

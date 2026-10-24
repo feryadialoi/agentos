@@ -229,9 +229,16 @@ impl Provider for AnthropicProvider {
                 }
 
                 match st.bytes.next().await {
-                    Some(Ok(chunk)) => {
-                        st.pending.extend(st.decoder.push(&chunk));
-                    }
+                    Some(Ok(chunk)) => match st.decoder.push(&chunk) {
+                        Ok(events) => st.pending.extend(events),
+                        Err(e) => {
+                            st.done = true;
+                            return Some((
+                                Err(ProviderError::Protocol(format!("malformed SSE data: {e}"))),
+                                st,
+                            ));
+                        }
+                    },
                     Some(Err(e)) => {
                         st.done = true;
                         return Some((Err(ProviderError::Network(stream_fail_text(e))), st));
@@ -240,7 +247,18 @@ impl Provider for AnthropicProvider {
                         // Flush any trailing partial block, then surface a
                         // protocol error if the stream ended without a
                         // terminal `message_stop`.
-                        st.pending.extend(st.decoder.finish());
+                        match st.decoder.finish() {
+                            Ok(events) => st.pending.extend(events),
+                            Err(e) => {
+                                st.done = true;
+                                return Some((
+                                    Err(ProviderError::Protocol(format!(
+                                        "malformed SSE data: {e}"
+                                    ))),
+                                    st,
+                                ));
+                            }
+                        }
                         if let Some(item) = st.pop_event() {
                             if st.saw_completed || item.is_err() {
                                 st.done = true;
@@ -360,9 +378,19 @@ fn handle_sse_event(
                     };
                     Ok(Some(ProviderEvent::ToolUseStarted { index, id, name }))
                 }
-                other => Err(ProviderError::Protocol(format!(
-                    "unsupported content block type {other:?}"
-                ))),
+                other => {
+                    // thinking, redacted_thinking, server_tool_use,
+                    // web_search_tool_result, ... Reasoning and server
+                    // tool blocks are real Anthropic stream content;
+                    // hard-failing killed the whole run on streams the
+                    // API genuinely produces. Observe and continue.
+                    tracing::debug!(
+                        block_type = ?other,
+                        index,
+                        "content block type not supported by this adapter; ignored"
+                    );
+                    Ok(None)
+                }
             }
         }
         "content_block_delta" => {
@@ -375,27 +403,69 @@ fn handle_sse_event(
                         .get("text")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
-                    if let Some(BlockBuilder::Text(buf)) = acc.blocks.get_mut(index) {
-                        buf.push_str(text);
+                    match acc.blocks.get_mut(index) {
+                        Some(BlockBuilder::Text(buf)) => {
+                            buf.push_str(text);
+                            Ok(Some(ProviderEvent::TextDelta {
+                                text: text.to_owned(),
+                            }))
+                        }
+                        // A delta landing on the wrong block kind (or
+                        // an index that was never started) used to be
+                        // silently dropped from the accumulator while
+                        // still emitted to the consumer, letting the
+                        // two diverge. Emit nothing instead.
+                        Some(_) => {
+                            tracing::warn!(
+                                index,
+                                "text delta landed on a non-text block; consumer event dropped"
+                            );
+                            Ok(None)
+                        }
+                        None => {
+                            tracing::warn!(
+                                index,
+                                "text delta references a block index that was never started; \
+                                 consumer event dropped"
+                            );
+                            Ok(None)
+                        }
                     }
-                    Ok(Some(ProviderEvent::TextDelta {
-                        text: text.to_owned(),
-                    }))
                 }
                 Some("input_json_delta") => {
                     let partial = delta
                         .get("partial_json")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
-                    if let Some(BlockBuilder::ToolUse { json, .. }) = acc.blocks.get_mut(index) {
-                        json.push_str(partial);
+                    match acc.blocks.get_mut(index) {
+                        Some(BlockBuilder::ToolUse { json, .. }) => {
+                            json.push_str(partial);
+                            Ok(Some(ProviderEvent::ToolUseInputDelta {
+                                index,
+                                delta: partial.to_owned(),
+                            }))
+                        }
+                        // Same consumer/accumulator divergence guard as
+                        // for text deltas above.
+                        Some(_) => {
+                            tracing::warn!(
+                                index,
+                                "input_json delta landed on a non-tool block; \
+                                 consumer event dropped"
+                            );
+                            Ok(None)
+                        }
+                        None => {
+                            tracing::warn!(
+                                index,
+                                "input_json delta references a block index that was never \
+                                 started; consumer event dropped"
+                            );
+                            Ok(None)
+                        }
                     }
-                    Ok(Some(ProviderEvent::ToolUseInputDelta {
-                        index,
-                        delta: partial.to_owned(),
-                    }))
                 }
-                Some("thinking_delta") => {
+                Some("thinking_delta") | Some("signature_delta") => {
                     // Reasoning content is observed but not surfaced as text.
                     Ok(None)
                 }
@@ -435,8 +505,17 @@ fn build_response(acc: &mut ResponseAccumulator) -> Result<ModelResponse, Provid
         match block {
             BlockBuilder::Text(text) => content.push(ContentBlock::Text { text }),
             BlockBuilder::ToolUse { id, name, json } => {
-                let input =
-                    crate::tool_input::parse_tool_input(&json).map_err(ProviderError::Protocol)?;
+                let (input, recovery) = crate::tool_input::parse_tool_input_reported(&json)
+                    .map_err(ProviderError::Protocol)?;
+                if recovery == crate::tool_input::Recovery::Repaired {
+                    tracing::warn!(
+                        tool = %name,
+                        call_id = %id,
+                        preview = %crate::tool_input::bounded_preview(&json),
+                        "tool arguments were recovered from a malformed or truncated \
+                         stream; the final tool input may be incomplete"
+                    );
+                }
                 content.push(ContentBlock::ToolUse { id, name, input });
             }
         }
@@ -620,12 +699,17 @@ mod tests {
         let mut acc = ResponseAccumulator::default();
         let mut events = Vec::new();
         let mut errors = Vec::new();
-        for event in decoder.push(frames.as_bytes()) {
-            match handle_sse_event(&mut acc, &event) {
-                Ok(Some(ev)) => events.push(Ok(ev)),
-                Ok(None) => {}
-                Err(e) => errors.push(e),
+        match decoder.push(frames.as_bytes()) {
+            Ok(complete) => {
+                for event in complete {
+                    match handle_sse_event(&mut acc, &event) {
+                        Ok(Some(ev)) => events.push(Ok(ev)),
+                        Ok(None) => {}
+                        Err(e) => errors.push(e),
+                    }
+                }
             }
+            Err(e) => errors.push(ProviderError::Protocol(format!("malformed SSE data: {e}"))),
         }
         (events, errors)
     }
@@ -717,6 +801,130 @@ mod tests {
         let (events, errors) = feed_frames(frames);
         assert!(events.is_empty());
         assert!(matches!(errors.first(), Some(ProviderError::Overloaded)));
+    }
+
+    #[test]
+    fn thinking_block_start_ignores_and_stream_continues() {
+        // Regression: thinking blocks hard-failed the whole stream even
+        // though the API emits them on ordinary successful responses.
+        let frames = "event: message_start\n\
+                      data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n\
+                      event: content_block_start\n\
+                      data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n\
+                      event: content_block_delta\n\
+                      data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"reasoning...\"}}\n\n\
+                      event: content_block_delta\n\
+                      data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig\"}}\n\n\
+                      event: content_block_start\n\
+                      data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+                      event: content_block_delta\n\
+                      data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n\
+                      event: content_block_stop\n\
+                      data: {\"type\":\"content_block_stop\",\"index\":1}\n\n\
+                      event: message_delta\n\
+                      data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n\
+                      event: message_stop\n\
+                      data: {\"type\":\"message_stop\"}\n\n";
+
+        let (events, errors) = feed_frames(frames);
+        assert!(
+            errors.is_empty(),
+            "stream must survive thinking blocks: {errors:?}"
+        );
+
+        let completed = events
+            .into_iter()
+            .filter_map(|item| item.ok())
+            .find_map(|ev| match ev {
+                ProviderEvent::Completed(resp) => Some(resp),
+                _ => None,
+            })
+            .expect("completed event");
+        assert_eq!(completed.text(), "Hello");
+    }
+
+    #[test]
+    fn delta_on_mismatched_or_unknown_block_drops_consumer_event() {
+        // Regression: text/input_json deltas landing on the wrong block
+        // kind (or a never-started index) were dropped from the
+        // accumulator but still emitted to the consumer — the two
+        // silently diverged. The consumer event must be dropped too,
+        // and the stream must keep going.
+        let frames = "event: content_block_start\n\
+                      data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+                      event: content_block_start\n\
+                      data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read_file\"}}\n\n\
+                      event: content_block_delta\n\
+                      data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\"}}\n\n\
+                      event: content_block_delta\n\
+                      data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"leak\"}}\n\n\
+                      event: content_block_delta\n\
+                      data: {\"type\":\"content_block_delta\",\"index\":9,\"delta\":{\"type\":\"text_delta\",\"text\":\"ghost\"}}\n\n\
+                      event: content_block_delta\n\
+                      data: {\"type\":\"content_block_delta\",\"index\":9,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n\
+                      event: content_block_delta\n\
+                      data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\": \\\"x\\\"}\"}}\n\n\
+                      event: message_delta\n\
+                      data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n\
+                      event: message_stop\n\
+                      data: {\"type\":\"message_stop\"}\n\n";
+
+        let (events, errors) = feed_frames(frames);
+        assert!(
+            errors.is_empty(),
+            "mismatched deltas must not fail the stream: {errors:?}"
+        );
+
+        let committed: Vec<ProviderEvent> =
+            events.into_iter().filter_map(|item| item.ok()).collect();
+        // Only the internally consistent events survive.
+        assert!(
+            committed.iter().all(|ev| match ev {
+                ProviderEvent::TextDelta { text } => text != "leak" && text != "ghost",
+                ProviderEvent::ToolUseInputDelta { index, delta } => *index == 1 && delta != "{}",
+                _ => true,
+            }),
+            "mismatched/beyond-end deltas must not reach consumers: {committed:?}"
+        );
+
+        let completed = committed
+            .into_iter()
+            .find_map(|ev| match ev {
+                ProviderEvent::Completed(resp) => Some(resp),
+                _ => None,
+            })
+            .expect("completed event");
+        let uses = completed.tool_uses();
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].2, serde_json::json!({"path": "x"}));
+    }
+
+    #[test]
+    fn malformed_tool_args_on_valid_stream_fail_as_protocol_error() {
+        // The stream is protocol-valid; the assembled arguments are not
+        // JSON: build_response must surface the typed protocol error.
+        let frames = "event: content_block_start\n\
+                      data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read_file\"}}\n\n\
+                      event: content_block_delta\n\
+                      data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"not json at all\"}}\n\n\
+                      event: message_stop\n\
+                      data: {\"type\":\"message_stop\"}\n\n";
+
+        let (events, errors) = feed_frames(frames);
+        assert!(
+            !events
+                .iter()
+                .any(|item| matches!(item, Ok(ProviderEvent::Completed(_))))
+        );
+        match errors.first() {
+            Some(ProviderError::Protocol(message)) => {
+                assert!(
+                    message.starts_with("malformed tool input JSON"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected a typed protocol error, got: {other:?}"),
+        }
     }
 
     #[test]

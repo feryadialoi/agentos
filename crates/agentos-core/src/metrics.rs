@@ -23,6 +23,24 @@ pub struct Metrics {
     approvals_requested: AtomicU64,
     context_compactions: AtomicU64,
 
+    // Model + execution timing plane.
+    provider_requests: AtomicU64,
+    provider_errors: AtomicU64,
+    tool_duration_millis_sum: AtomicU64,
+    tool_duration_millis_count: AtomicU64,
+    execution_duration_millis_sum: AtomicU64,
+    execution_duration_millis_count: AtomicU64,
+    permission_decision_millis_sum: AtomicU64,
+    permission_decision_millis_count: AtomicU64,
+
+    // Fixed, label-free gauges (ADR 0015/0017): sampled at scrape time by
+    // the server. Four known names behind atomics — never a string-keyed
+    // map, never per-run labels.
+    executions_active: AtomicU64,
+    executions_queued: AtomicU64,
+    event_subscribers_active: AtomicU64,
+    ws_connections: AtomicU64,
+
     // Server plane (ADR 0017). Counters only; gauges are sampled by the
     // server itself from its live supervision state.
     http_requests: AtomicU64,
@@ -84,6 +102,70 @@ impl Metrics {
     #[doc(hidden)]
     pub fn compaction(&self) {
         self.context_compactions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one model request dispatched to a provider.
+    #[doc(hidden)]
+    pub fn provider_request(&self) {
+        self.provider_requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one provider interaction that ended in an error (failed
+    /// stream establishment, error item, or stream ended without a
+    /// terminal event).
+    #[doc(hidden)]
+    pub fn provider_error(&self) {
+        self.provider_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Accumulates one tool execution's wall time in milliseconds.
+    #[doc(hidden)]
+    pub fn tool_duration_millis(&self, millis: u64) {
+        self.tool_duration_millis_sum
+            .fetch_add(millis, Ordering::Relaxed);
+        self.tool_duration_millis_count
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Accumulates one run's total wall time in milliseconds.
+    #[doc(hidden)]
+    pub fn execution_duration_millis(&self, millis: u64) {
+        self.execution_duration_millis_sum
+            .fetch_add(millis, Ordering::Relaxed);
+        self.execution_duration_millis_count
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Accumulates one permission decision's wait time in milliseconds
+    /// (pending registration to resolution, whatever resolved it).
+    #[doc(hidden)]
+    pub fn permission_decision_millis(&self, millis: u64) {
+        self.permission_decision_millis_sum
+            .fetch_add(millis, Ordering::Relaxed);
+        self.permission_decision_millis_count
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    // ---- gauges ----
+
+    /// Stores one gauge sample. The server calls this at scrape time with
+    /// values from its live supervision state.
+    pub fn set_gauge(&self, gauge: Gauge, value: u64) {
+        self.cell_of(gauge).store(value, Ordering::Relaxed);
+    }
+
+    /// Reads one gauge (introspection; the scrape path uses the snapshot).
+    pub fn gauge(&self, gauge: Gauge) -> u64 {
+        self.cell_of(gauge).load(Ordering::Relaxed)
+    }
+
+    fn cell_of(&self, gauge: Gauge) -> &AtomicU64 {
+        match gauge {
+            Gauge::ExecutionsActive => &self.executions_active,
+            Gauge::ExecutionsQueued => &self.executions_queued,
+            Gauge::EventSubscribersActive => &self.event_subscribers_active,
+            Gauge::WsConnections => &self.ws_connections,
+        }
     }
 
     // ---- server plane ----
@@ -155,6 +237,26 @@ impl Metrics {
             permission_denials: self.permission_denials.load(Ordering::Relaxed),
             approvals_requested: self.approvals_requested.load(Ordering::Relaxed),
             context_compactions: self.context_compactions.load(Ordering::Relaxed),
+            provider_requests_total: self.provider_requests.load(Ordering::Relaxed),
+            provider_errors_total: self.provider_errors.load(Ordering::Relaxed),
+            tool_duration_millis_sum: self.tool_duration_millis_sum.load(Ordering::Relaxed),
+            tool_duration_millis_count: self.tool_duration_millis_count.load(Ordering::Relaxed),
+            execution_duration_millis_sum: self
+                .execution_duration_millis_sum
+                .load(Ordering::Relaxed),
+            execution_duration_millis_count: self
+                .execution_duration_millis_count
+                .load(Ordering::Relaxed),
+            permission_decision_millis_sum: self
+                .permission_decision_millis_sum
+                .load(Ordering::Relaxed),
+            permission_decision_millis_count: self
+                .permission_decision_millis_count
+                .load(Ordering::Relaxed),
+            executions_active: self.gauge(Gauge::ExecutionsActive),
+            executions_queued: self.gauge(Gauge::ExecutionsQueued),
+            event_subscribers_active: self.gauge(Gauge::EventSubscribersActive),
+            ws_connections: self.gauge(Gauge::WsConnections),
             http_requests: self.http_requests.load(Ordering::Relaxed),
             http_request_millis: self.http_request_millis.load(Ordering::Relaxed),
             http_client_errors: self.http_4xx.load(Ordering::Relaxed),
@@ -202,6 +304,30 @@ impl Metrics {
                 "# HELP agentos_context_compactions_total Context compactions performed.\n",
                 "# TYPE agentos_context_compactions_total counter\n",
                 "agentos_context_compactions_total {context_compactions}\n",
+                "# HELP agentos_provider_requests_total Model requests dispatched to a provider.\n",
+                "# TYPE agentos_provider_requests_total counter\n",
+                "agentos_provider_requests_total {provider_requests_total}\n",
+                "# HELP agentos_provider_errors_total Provider interactions that ended in an error.\n",
+                "# TYPE agentos_provider_errors_total counter\n",
+                "agentos_provider_errors_total {provider_errors_total}\n",
+                "# HELP agentos_tool_duration_millis_sum Cumulative tool execution wall time (milliseconds).\n",
+                "# TYPE agentos_tool_duration_millis_sum counter\n",
+                "agentos_tool_duration_millis_sum {tool_duration_millis_sum}\n",
+                "# HELP agentos_tool_duration_millis_count Tool executions (duration sample).\n",
+                "# TYPE agentos_tool_duration_millis_count counter\n",
+                "agentos_tool_duration_millis_count {tool_duration_millis_count}\n",
+                "# HELP agentos_execution_duration_millis_sum Cumulative run wall time (milliseconds).\n",
+                "# TYPE agentos_execution_duration_millis_sum counter\n",
+                "agentos_execution_duration_millis_sum {execution_duration_millis_sum}\n",
+                "# HELP agentos_execution_duration_millis_count Runs (duration sample).\n",
+                "# TYPE agentos_execution_duration_millis_count counter\n",
+                "agentos_execution_duration_millis_count {execution_duration_millis_count}\n",
+                "# HELP agentos_permission_decision_millis_sum Cumulative permission-decision wait time (milliseconds).\n",
+                "# TYPE agentos_permission_decision_millis_sum counter\n",
+                "agentos_permission_decision_millis_sum {permission_decision_millis_sum}\n",
+                "# HELP agentos_permission_decision_millis_count Permission decisions (duration sample).\n",
+                "# TYPE agentos_permission_decision_millis_count counter\n",
+                "agentos_permission_decision_millis_count {permission_decision_millis_count}\n",
                 "# HELP agentos_http_requests_total HTTP requests served.\n",
                 "# TYPE agentos_http_requests_total counter\n",
                 "agentos_http_requests_total {http_requests}\n",
@@ -235,6 +361,18 @@ impl Metrics {
                 "# HELP agentos_event_delivery_failures_total Stream deliveries that failed (subscriber gone or saturated).\n",
                 "# TYPE agentos_event_delivery_failures_total counter\n",
                 "agentos_event_delivery_failures_total {event_delivery_failures_total}\n",
+                "# HELP agentos_executions_active Executions currently in flight.\n",
+                "# TYPE agentos_executions_active gauge\n",
+                "agentos_executions_active {executions_active}\n",
+                "# HELP agentos_executions_queued Executions waiting for a slot.\n",
+                "# TYPE agentos_executions_queued gauge\n",
+                "agentos_executions_queued {executions_queued}\n",
+                "# HELP agentos_event_subscribers_active Live SSE/WS subscriptions.\n",
+                "# TYPE agentos_event_subscribers_active gauge\n",
+                "agentos_event_subscribers_active {event_subscribers_active}\n",
+                "# HELP agentos_ws_connections Live WebSocket connections.\n",
+                "# TYPE agentos_ws_connections gauge\n",
+                "agentos_ws_connections {ws_connections}\n",
             ),
             runs_started = snapshot.runs_started,
             runs_completed = snapshot.runs_completed,
@@ -245,6 +383,14 @@ impl Metrics {
             permission_denials = snapshot.permission_denials,
             approvals_requested = snapshot.approvals_requested,
             context_compactions = snapshot.context_compactions,
+            provider_requests_total = snapshot.provider_requests_total,
+            provider_errors_total = snapshot.provider_errors_total,
+            tool_duration_millis_sum = snapshot.tool_duration_millis_sum,
+            tool_duration_millis_count = snapshot.tool_duration_millis_count,
+            execution_duration_millis_sum = snapshot.execution_duration_millis_sum,
+            execution_duration_millis_count = snapshot.execution_duration_millis_count,
+            permission_decision_millis_sum = snapshot.permission_decision_millis_sum,
+            permission_decision_millis_count = snapshot.permission_decision_millis_count,
             http_requests = snapshot.http_requests,
             http_request_seconds_sum =
                 format!("{:.3}", snapshot.http_request_millis as f64 / 1000.0),
@@ -256,8 +402,22 @@ impl Metrics {
             executions_cancelled_total = snapshot.executions_cancelled_total,
             event_persist_dropped_total = snapshot.event_persist_dropped_total,
             event_delivery_failures_total = snapshot.event_delivery_failures_total,
+            executions_active = snapshot.executions_active,
+            executions_queued = snapshot.executions_queued,
+            event_subscribers_active = snapshot.event_subscribers_active,
+            ws_connections = snapshot.ws_connections,
         )
     }
+}
+
+/// The known gauges: four fixed names, one atomic cell each (no labels,
+/// no name strings — scrape-time samples from the server's live state).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gauge {
+    ExecutionsActive,
+    ExecutionsQueued,
+    EventSubscribersActive,
+    WsConnections,
 }
 
 /// Coarse status class for HTTP metrics (no cardinality explosion).
@@ -295,6 +455,20 @@ pub struct MetricSnapshot {
     pub permission_denials: u64,
     pub approvals_requested: u64,
     pub context_compactions: u64,
+    pub provider_requests_total: u64,
+    pub provider_errors_total: u64,
+    /// Cumulative tool execution wall time, in milliseconds.
+    pub tool_duration_millis_sum: u64,
+    /// Number of tool executions contributing to the duration sum.
+    pub tool_duration_millis_count: u64,
+    /// Cumulative run wall time, in milliseconds.
+    pub execution_duration_millis_sum: u64,
+    /// Number of runs contributing to the duration sum.
+    pub execution_duration_millis_count: u64,
+    /// Cumulative permission-decision wait time, in milliseconds.
+    pub permission_decision_millis_sum: u64,
+    /// Number of permission decisions contributing to the duration sum.
+    pub permission_decision_millis_count: u64,
     pub http_requests: u64,
     /// Cumulative request wall time, in milliseconds.
     pub http_request_millis: u64,
@@ -306,6 +480,10 @@ pub struct MetricSnapshot {
     pub executions_cancelled_total: u64,
     pub event_persist_dropped_total: u64,
     pub event_delivery_failures_total: u64,
+    pub executions_active: u64,
+    pub executions_queued: u64,
+    pub event_subscribers_active: u64,
+    pub ws_connections: u64,
 }
 
 static GLOBAL: OnceLock<Metrics> = OnceLock::new();
@@ -313,4 +491,68 @@ static GLOBAL: OnceLock<Metrics> = OnceLock::new();
 /// The process-wide metrics registry.
 pub fn global() -> &'static Metrics {
     GLOBAL.get_or_init(Metrics::default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_and_duration_metrics_render_prometheus() {
+        let metrics = Metrics::default();
+        metrics.provider_request();
+        metrics.provider_error();
+        metrics.tool_duration_millis(150);
+        metrics.execution_duration_millis(2_500);
+
+        let render = metrics.render_prometheus();
+        assert!(render.contains("agentos_provider_requests_total 1\n"));
+        assert!(render.contains("agentos_provider_errors_total 1\n"));
+        assert!(render.contains("agentos_tool_duration_millis_sum 150\n"));
+        assert!(render.contains("agentos_tool_duration_millis_count 1\n"));
+        assert!(render.contains("agentos_execution_duration_millis_sum 2500\n"));
+        assert!(render.contains("agentos_execution_duration_millis_count 1\n"));
+
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.provider_requests_total, 1);
+        assert_eq!(snapshot.provider_errors_total, 1);
+        assert_eq!(snapshot.tool_duration_millis_sum, 150);
+        assert_eq!(snapshot.tool_duration_millis_count, 1);
+        assert_eq!(snapshot.execution_duration_millis_sum, 2_500);
+        assert_eq!(snapshot.execution_duration_millis_count, 1);
+    }
+
+    #[test]
+    fn gauges_and_permission_durations_render_and_roundtrip() {
+        let metrics = Metrics::default();
+        metrics.set_gauge(Gauge::ExecutionsActive, 3);
+        metrics.set_gauge(Gauge::ExecutionsQueued, 2);
+        metrics.set_gauge(Gauge::EventSubscribersActive, 5);
+        metrics.set_gauge(Gauge::WsConnections, 1);
+        metrics.permission_decision_millis(120);
+
+        let render = metrics.render_prometheus();
+        for (name, value) in [
+            ("agentos_executions_active", 3),
+            ("agentos_executions_queued", 2),
+            ("agentos_event_subscribers_active", 5),
+            ("agentos_ws_connections", 1),
+        ] {
+            assert!(
+                render.contains(&format!("# TYPE {name} gauge\n")),
+                "{render}"
+            );
+            assert!(render.contains(&format!("\n{name} {value}\n")), "{render}");
+        }
+        assert!(render.contains("agentos_permission_decision_millis_sum 120\n"));
+        assert!(render.contains("agentos_permission_decision_millis_count 1\n"));
+
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.executions_active, 3);
+        assert_eq!(snapshot.executions_queued, 2);
+        assert_eq!(snapshot.event_subscribers_active, 5);
+        assert_eq!(snapshot.ws_connections, 1);
+        assert_eq!(snapshot.permission_decision_millis_sum, 120);
+        assert_eq!(snapshot.permission_decision_millis_count, 1);
+    }
 }

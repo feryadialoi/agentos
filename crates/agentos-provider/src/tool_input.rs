@@ -9,51 +9,100 @@
 //!
 //! [`parse_tool_input`] closes that boundary: strict parse first, then
 //! a bounded repair for truncated JSON (close an open string, then
-//! balance open braces/brackets in LIFO order). Bytes beyond the
-//! truncation point are never *invented* — repaired objects contain
-//! only what the provider actually sent.
+//! balance open braces/brackets in LIFO order), or taking the first
+//! complete document when the provider concatenated payloads. Bytes
+//! beyond the truncation point are never *invented* — repaired objects
+//! contain only what the provider actually sent.
 
 use serde_json::Value;
+use serde_json::error::Category;
 
 /// Bound on any provider-sent text embedded in an error message.
 const ERROR_PREVIEW_MAX: usize = 256;
 
+/// How the parsed result was produced.
+///
+/// `Repaired` marks provider input that was not a single, strictly
+/// valid JSON document: bytes were dropped (first complete document on
+/// a concatenated payload) or closers were appended (EOF truncation).
+/// Callers must surface that so a locally truncated model can never be
+/// mistaken for a deliberate answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recovery {
+    /// The assembled arguments parsed as sent.
+    Complete,
+    /// Recovery was applied; the emitted value contains only bytes the
+    /// provider actually sent, but the stream was not clean.
+    Repaired,
+}
+
 /// Parses a tool call's assembled argument string into a JSON value.
 ///
-/// `""` and whitespace parse as an empty object (providers synthesise
+/// Backward-compatible wrapper over [`parse_tool_input_reported`] for
+/// callers that only need the value.
+///
+/// `""` and whitespace parse as an empty object (providers synthesize
 /// zero-ARGUMENT calls that way). Truncated documents are balanced and
 /// retried once; only the balanced parse succeeding recovers the call.
 pub fn parse_tool_input(raw: &str) -> Result<Value, String> {
+    parse_tool_input_reported(raw).map(|(value, _)| value)
+}
+
+/// Like [`parse_tool_input`], but reports whether recovery was applied.
+pub fn parse_tool_input_reported(raw: &str) -> Result<(Value, Recovery), String> {
     if raw.trim().is_empty() {
-        return Ok(Value::Object(Default::default()));
+        return Ok((Value::Object(Default::default()), Recovery::Complete));
     }
     match serde_json::from_str(raw) {
-        Ok(value) => Ok(value),
+        Ok(value) => Ok((value, Recovery::Complete)),
         Err(strict_error) => {
-            let text = strict_error.to_string();
-            let repaired = if text.contains("trailing characters") {
-                // A complete document followed by a duplicated or stray
-                // fragment: take the leading document, discard the rest.
-                first_document(raw)
-            } else {
-                balance_truncated(raw)
-            };
-            serde_json::from_str(&repaired).map_err(|_| {
-                // The provider sent text we cannot parse into tool
-                // arguments. Attach a bounded preview so the failure is
-                // diagnosable from the execution record alone
-                // (truncated stream vs. non-JSON junk vs. reasoning
-                // text leaked into `arguments`).
-                let preview = preview_for_error(raw);
-                format!("malformed tool input JSON ({strict_error}; got: {preview})")
-            })
+            // Structural classification, not error-text matching:
+            // only a genuine EOF (the provider stream was cut) may be
+            // closed by repair. Any other syntax failure is
+            // mid-document corruption; inventing closers there turns
+            // garbage into plausible-but-wrong JSON, so the only
+            // permitted recovery is the FIRST complete document
+            // (duplicated/concatenated payloads) — otherwise fail.
+            match repair_candidate(raw, &strict_error) {
+                Some(repaired) => serde_json::from_str(&repaired)
+                    .map(|value| (value, Recovery::Repaired))
+                    .map_err(|_| recovery_failed_message(&strict_error, raw)),
+                None => Err(recovery_failed_message(&strict_error, raw)),
+            }
         }
     }
 }
 
-/// Flattened, length-bounded view of the raw arguments for an error
-/// message. Never invented content: only what the provider sent.
-fn preview_for_error(raw: &str) -> String {
+/// Chooses the repair candidate for a failed strict parse.
+///
+/// Structural rule, no error-text sniffing: mid-document (non-EOF)
+/// corruption never gets closers invented — the only permitted escape
+/// is the first complete document of a concatenated payload. A
+/// truncated document (parser reported EOF and no leading document
+/// exists — a leading doc would surface as "trailing characters"
+/// instead) may be closed by balancing.
+fn repair_candidate(raw: &str, strict_error: &serde_json::Error) -> Option<String> {
+    if strict_error.classify() == Category::Eof {
+        return Some(balance_truncated(raw));
+    }
+    first_complete_document(raw).map(|doc| doc.to_string())
+}
+
+/// Error message for arguments that cannot be repaired. Bounded
+/// preview so the failure is diagnosable from the execution record
+/// alone (truncated stream vs. non-JSON junk vs. reasoning text
+/// leaked into `arguments`).
+fn recovery_failed_message(strict_error: &serde_json::Error, raw: &str) -> String {
+    format!(
+        "malformed tool input JSON ({strict_error}; got: {})",
+        bounded_preview(raw)
+    )
+}
+
+/// Length-bounded, flattened view of the raw arguments for error
+/// messages and recovery warnings. Never invented content: only what
+/// the provider sent.
+pub(crate) fn bounded_preview(raw: &str) -> String {
     let mut preview = String::with_capacity(raw.len().min(ERROR_PREVIEW_MAX));
     for ch in raw.chars() {
         if ch.is_control() || (ch.is_whitespace() && ch != ' ') {
@@ -66,20 +115,17 @@ fn preview_for_error(raw: &str) -> String {
         }
     }
     if preview.len() < raw.len() {
-        preview.push_str("…");
+        preview.push('…');
     }
     preview
 }
 
 /// Extracts the first complete JSON document from a stream of bytes
 /// that may carry more (or garbage) after it.
-fn first_document(raw: &str) -> String {
+fn first_complete_document(raw: &str) -> Option<Value> {
     let deserializer = serde_json::Deserializer::from_str(raw);
     let mut stream = deserializer.into_iter::<Value>();
-    match stream.next() {
-        Some(Ok(value)) => value.to_string(),
-        _ => raw.to_owned(),
-    }
+    stream.next()?.ok()
 }
 
 /// Bounded repair for stream truncation: closes an open string, then
@@ -193,5 +239,60 @@ mod tests {
     fn preview_flattens_control_characters() {
         let err = parse_tool_input("{'a': 1\u{0001}}").unwrap_err();
         assert!(!err.contains('\u{0001}'), "{err}");
+    }
+
+    #[test]
+    fn truncated_input_reports_repaired_recovery() {
+        let (value, recovery) = parse_tool_input_reported(r#"{"path": "src/"#).unwrap();
+        assert_eq!(recovery, Recovery::Repaired);
+        assert_eq!(value, json!({"path": "src/"}));
+        let (value, recovery) = parse_tool_input_reported(r#"{"a": 1"#).unwrap();
+        assert_eq!(recovery, Recovery::Repaired);
+        assert_eq!(value, json!({"a": 1}));
+    }
+
+    #[test]
+    fn document_reported_provided_as_a_single_correct_piece_gives_proper_answer() {
+        // Strictly valid input must never be marked as recovered:
+        // executor-side diagnostics key on Recovery.
+        let (value, recovery) = parse_tool_input_reported(r#"{"path": "src"}"#).unwrap();
+        assert_eq!(recovery, Recovery::Complete);
+        assert_eq!(value, json!({"path": "src"}));
+    }
+
+    #[test]
+    fn duplicated_payload_reports_first_document_as_recovery() {
+        let (value, recovery) =
+            parse_tool_input_reported(r#"{"path": "x.txt"}{"path": "y.rs"}"#).unwrap();
+        assert_eq!(recovery, Recovery::Repaired);
+        assert_eq!(value, json!({"path": "x.txt"}));
+    }
+
+    #[test]
+    fn mid_document_corruption_fails_instead_of_fabricating() {
+        // Regression for the old text-substring classifier: this
+        // shifted/concatenated fragment used to be fed to
+        // `balance_truncated`, which closed the dangling string and
+        // brace and produced a *plausible-but-wrong* object, dispatching
+        // the tool with garbage. The structural classifier sees a
+        // non-EOF syntax error and rejects outright.
+        let raw = r#"{"path": "},{"path""#;
+        let err = parse_tool_input_reported(raw).unwrap_err();
+        assert!(err.starts_with("malformed tool input JSON"), "{err}");
+
+        // Same shape with a mid-document defect that is not EOF:
+        // a missing colon must not become a repaired object either.
+        let err = parse_tool_input(r#"{"path": "a.rs" "mode": "r"}"#).unwrap_err();
+        assert!(err.starts_with("malformed tool input JSON"), "{err}");
+    }
+
+    #[test]
+    fn concatenated_partial_second_payload_keeps_first_document() {
+        // A complete leading document followed by a re-sent fragment:
+        // the first document wins and the call stays executable with a
+        // *known* argument value.
+        let (value, recovery) = parse_tool_input_reported(r#"{"path": "x.txt"}, {"path""#).unwrap();
+        assert_eq!(recovery, Recovery::Repaired);
+        assert_eq!(value, json!({"path": "x.txt"}));
     }
 }

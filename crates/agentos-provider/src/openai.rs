@@ -232,9 +232,16 @@ async fn unfold_loop(
             return Some((item, st));
         }
         match st.bytes.next().await {
-            Some(Ok(chunk)) => {
-                st.pending.extend(st.decoder.push(&chunk));
-            }
+            Some(Ok(chunk)) => match st.decoder.push(&chunk) {
+                Ok(events) => st.pending.extend(events),
+                Err(e) => {
+                    st.done = true;
+                    return Some((
+                        Err(ProviderError::Protocol(format!("bad SSE data: {e}"))),
+                        st,
+                    ));
+                }
+            },
             Some(Err(e)) => {
                 st.done = true;
                 return Some((Err(ProviderError::Network(stream_fail_text(e))), st));
@@ -242,7 +249,16 @@ async fn unfold_loop(
             None => {
                 // `[DONE]` controls termination; reaching the end without it
                 // only closes after the accumulator supplied a completion.
-                st.pending.extend(st.decoder.finish());
+                match st.decoder.finish() {
+                    Ok(events) => st.pending.extend(events),
+                    Err(e) => {
+                        st.done = true;
+                        return Some((
+                            Err(ProviderError::Protocol(format!("bad SSE data: {e}"))),
+                            st,
+                        ));
+                    }
+                }
                 if let Some(item) = st.pop_event() {
                     if st.saw_completed || item.is_err() {
                         st.done = true;
@@ -279,6 +295,10 @@ struct ResponseAccumulator {
     usage: Usage,
     finish_reason: Option<StopReason>,
     indices_chat: std::collections::HashMap<usize, usize>,
+    /// Slots whose call id is the fabricated `call_{index}` fallback
+    /// (the opening entry carried no id); a real id may still arrive on
+    /// a later entry and replace them.
+    fallback_ids: std::collections::HashSet<usize>,
 }
 
 #[derive(Debug)]
@@ -370,6 +390,12 @@ fn handle_event(
     }
     let delta = choice.get("delta").cloned().unwrap_or(Value::Null);
 
+    // A single delta may carry BOTH `content` and `tool_calls` (and
+    // tool_calls entries); every piece must produce its event. An early
+    // return in the text branch used to drop the whole tool_calls array
+    // of such events.
+    let mut events = VecDeque::new();
+
     if let Some(text) = delta.get("content").and_then(Value::as_str) {
         if !text.is_empty() {
             if !matches!(acc.blocks.last(), Some(BlockBuilder::Text(_))) {
@@ -378,9 +404,9 @@ fn handle_event(
             if let Some(BlockBuilder::Text(buffer)) = acc.blocks.last_mut() {
                 buffer.push_str(text);
             }
-            return Ok(VecDeque::from([ProviderEvent::TextDelta {
+            events.push_back(ProviderEvent::TextDelta {
                 text: text.to_owned(),
-            }]));
+            });
         }
     }
 
@@ -389,18 +415,37 @@ fn handle_event(
         // calls, or args for an already-opened call). Every entry must
         // produce its event; dropping later entries here corrupted
         // argument assembly (empty-name calls, fragment garbage).
-        let mut events = VecDeque::new();
+        let single_entry_in_frame = tool_calls.len() == 1;
         for call in tool_calls {
-            let index = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let index = match call.get("index").and_then(Value::as_u64) {
+                Some(index) => index as usize,
+                None => {
+                    // An entry that opens a new call (it carries its id
+                    // or function name) and is alone in the chunk owns
+                    // the next free provider index; defaulting it to 0
+                    // collapsed unindexed opening calls into slot 0.
+                    // Anything else keeps the wire default of 0 — with
+                    // a diagnostic so the ambiguity is visible.
+                    let opens_new_call = has_own_call_identity(call);
+                    if single_entry_in_frame && opens_new_call {
+                        next_provider_index(acc)
+                    } else {
+                        tracing::debug!("stream: tool call entry missing `index`; defaulting to 0");
+                        0
+                    }
+                }
+            };
             let slot = match acc.indices_chat.get(&index) {
                 Some(&slot) => slot,
                 None => {
                     // New tool call: open a block and emit its start.
-                    let id = call
+                    let provided_id = call
                         .get("id")
                         .and_then(Value::as_str)
-                        .map(|s| s.to_owned())
-                        .unwrap_or_else(|| format!("call_{index}"));
+                        .filter(|id| !id.is_empty())
+                        .map(|s| s.to_owned());
+                    let fallback = provided_id.is_none();
+                    let id = provided_id.unwrap_or_else(|| format!("call_{index}"));
                     let name = call
                         .pointer("/function/name")
                         .and_then(Value::as_str)
@@ -412,6 +457,9 @@ fn handle_event(
                         json: String::new(),
                     });
                     let slot = acc.blocks.len() - 1;
+                    if fallback {
+                        acc.fallback_ids.insert(slot);
+                    }
                     acc.indices_chat.insert(index, slot);
                     tracing::debug!(
                         tool = %name,
@@ -446,6 +494,28 @@ fn handle_event(
                     continue;
                 }
             };
+            // Some gateways open a call without an id and send the real
+            // one on a later entry. The fallback `call_{index}` id was
+            // already emitted in ToolUseStarted (acceptable), but the
+            // FINAL tool use must carry the provider's real id.
+            let late_id = call
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(ToOwned::to_owned);
+            if let Some(late_id) = late_id {
+                if acc.fallback_ids.remove(&slot) {
+                    if let Some(BlockBuilder::ToolUse { id, .. }) = acc.blocks.get_mut(slot) {
+                        tracing::debug!(
+                            call_slot = slot,
+                            from = %id,
+                            to = %late_id,
+                            "stream: late provider id replaced fallback call id"
+                        );
+                        *id = late_id;
+                    }
+                }
+            }
             let arguments = call
                 .pointer("/function/arguments")
                 .and_then(Value::as_str)
@@ -460,9 +530,25 @@ fn handle_event(
                 });
             }
         }
-        return Ok(events);
     }
-    Ok(VecDeque::new())
+    Ok(events)
+}
+
+/// Whether a tool-call entry identifies its own call (real id or named
+/// function) rather than being a bare argument fragment for an open one.
+fn has_own_call_identity(call: &Value) -> bool {
+    let id = call.get("id").and_then(Value::as_str);
+    let name = call.pointer("/function/name").and_then(Value::as_str);
+    id.is_some_and(|id| !id.trim().is_empty()) || name.is_some_and(|name| !name.trim().is_empty())
+}
+
+/// The next free provider index: `max(index)+1`, or 0 when none opened yet.
+fn next_provider_index(acc: &ResponseAccumulator) -> usize {
+    acc.indices_chat
+        .keys()
+        .copied()
+        .max()
+        .map_or(0, |max| max + 1)
 }
 
 impl ResponseAccumulator {
@@ -472,19 +558,29 @@ impl ResponseAccumulator {
             match block {
                 BlockBuilder::Text(text) => content.push(ContentBlock::Text { text }),
                 BlockBuilder::ToolUse { id, name, json } => {
-                    let input = match crate::tool_input::parse_tool_input(&json) {
-                        Ok(input) => input,
-                        Err(e) => {
-                            tracing::debug!(
-                                tool = %name,
-                                call_id = %id,
-                                raw_len = json.len(),
-                                raw = %json,
-                                "tool input assembly failed"
-                            );
-                            return Err(ProviderError::Protocol(e));
-                        }
-                    };
+                    let (input, recovery) =
+                        match crate::tool_input::parse_tool_input_reported(&json) {
+                            Ok(reported) => reported,
+                            Err(e) => {
+                                tracing::debug!(
+                                    tool = %name,
+                                    call_id = %id,
+                                    raw_len = json.len(),
+                                    raw = %json,
+                                    "tool input assembly failed"
+                                );
+                                return Err(ProviderError::Protocol(e));
+                            }
+                        };
+                    if recovery == crate::tool_input::Recovery::Repaired {
+                        tracing::warn!(
+                            tool = %name,
+                            call_id = %id,
+                            preview = %crate::tool_input::bounded_preview(&json),
+                            "tool arguments were recovered from a malformed or truncated \
+                             stream; the final tool input may be incomplete"
+                        );
+                    }
                     content.push(ContentBlock::ToolUse { id, name, input });
                 }
             }
@@ -662,7 +758,6 @@ pub mod frame_helpers_for_tests {
     use super::*;
 
     pub struct WrapInfallible;
-
     /// Feeds raw SSE frames to the accumulator, returning all mapped
     /// events and errors (test-only, mirrors the anthropic module).
     pub fn feed_frames(
@@ -675,18 +770,103 @@ pub mod frame_helpers_for_tests {
         let mut acc = ResponseAccumulator::default();
         let mut results = Vec::new();
         let mut errors = Vec::new();
-        for event in decoder.push(frames.as_bytes()) {
-            match handle_event(&mut acc, &event) {
-                Ok(events) => {
-                    results.extend(events.into_iter().map(Ok));
+        match decoder.push(frames.as_bytes()) {
+            Ok(events) => {
+                for event in events {
+                    match handle_event(&mut acc, &event) {
+                        Ok(events) => {
+                            results.extend(events.into_iter().map(Ok));
+                        }
+                        Err(e) => errors.push(e),
+                    }
                 }
-                Err(e) => errors.push(e),
             }
+            Err(e) => errors.push(ProviderError::Protocol(format!("bad SSE data: {e}"))),
         }
         (results, errors)
     }
 
     pub fn build_request_body(request: &ModelRequest) -> Value {
         super::build_request_body(request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Feeds an SSE frame split at byte offset `split` through a fresh
+    /// decoder + accumulator, returning mapped events and errors. A
+    /// split inside a multi-byte char exercises raw-byte chunk
+    /// boundaries the transport provides.
+    fn feed_chunks(frame: &str, split: usize) -> (Vec<ProviderEvent>, Vec<ProviderError>) {
+        let bytes = frame.as_bytes();
+        let mut decoder = sse::SseDecoder::new();
+        let mut acc = ResponseAccumulator::default();
+        let mut events = Vec::new();
+        let mut errors = Vec::new();
+        for chunk in [&bytes[..split], &bytes[split..]] {
+            match decoder.push(chunk) {
+                Ok(complete) => {
+                    for event in complete {
+                        match handle_event(&mut acc, &event) {
+                            Ok(mapped) => events.extend(mapped),
+                            Err(e) => errors.push(e),
+                        }
+                    }
+                }
+                Err(e) => errors.push(ProviderError::Protocol(format!("bad SSE data: {e}"))),
+            }
+        }
+        (events, errors)
+    }
+
+    #[test]
+    fn multibyte_event_split_inside_a_utf8_char_decodes() {
+        // Regression guard at the wire boundary: SSE chunks are byte
+        // oriented and a provider may split one inside a multibyte
+        // character; nothing may truncate or replace that character.
+        let frame = "data: {\"choices\":[{\"delta\":{\"content\":\"日本語ファイル\"}}]}\n\n";
+        let first_multibyte = frame
+            .char_indices()
+            .find(|(_, ch)| ch.len_utf8() > 1)
+            .expect("a multibyte char exists");
+        let split = first_multibyte.0 + 1; // inside the multibyte char
+        let (events, errors) = feed_chunks(frame, split);
+        assert!(errors.is_empty(), "{errors:?}");
+        match events.first() {
+            Some(ProviderEvent::TextDelta { text }) => {
+                assert_eq!(text, "日本語ファイル");
+            }
+            other => panic!("expected an intact text delta, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unicode_tool_arguments_split_inside_a_unicode_escape() {
+        // The assembled arguments must survive an argument-fragment
+        // boundary that cuts a `\uXXXX` escape in half.
+        let frames = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_u","function":{"name":"read_file","arguments":"{\"path\": \"\\u65"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"e5\\u672c\\u8a9e.md\"}"}}]}}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+"#;
+        let (results, errors) = frame_helpers_for_tests::feed_frames(frames);
+        assert!(errors.is_empty(), "{errors:?}");
+        let completed = results
+            .into_iter()
+            .filter_map(|item| item.ok())
+            .find_map(|event| match event {
+                ProviderEvent::Completed(response) => Some(*response),
+                _ => None,
+            })
+            .expect("completed event");
+        let uses = completed.tool_uses();
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].2, json!({"path": "日本語.md"}));
     }
 }

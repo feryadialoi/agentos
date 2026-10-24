@@ -18,8 +18,8 @@ use futures::StreamExt;
 use agentos_core::message::{ContentBlock, Message};
 use agentos_core::model::{ModelRequest, ProviderEvent, ToolDefinition};
 use agentos_core::provider::Provider;
-use agentos_provider::openai::OpenAiConfig;
 use agentos_provider::OpenAiProvider;
+use agentos_provider::openai::OpenAiConfig;
 
 const DEFAULT_BASE_URL: &str = "https://opencode.ai/zen/go/v1";
 const MODEL: &str = "glm-5.3-flash";

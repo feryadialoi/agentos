@@ -152,3 +152,61 @@ async fn providers_are_object_safe() {
     let provider: Arc<dyn Provider> = Arc::new(agentos_provider::MockProvider::default());
     assert_eq!(provider.name(), "mock");
 }
+
+#[tokio::test]
+async fn raw_turn_replays_scripted_events_exactly() {
+    // Raw scripting: fragmented/duplicated deltas, an in-stream provider
+    // error, and a stream that ends without a Completed event (the
+    // "None" end) — all replayed byte-for-byte for executor tests.
+    let provider =
+        agentos_provider::MockProvider::new(vec![agentos_provider::MockTurn::Raw(vec![
+            Ok(ProviderEvent::ToolUseStarted {
+                index: 0,
+                id: "call_x".into(),
+                name: "read_file".into(),
+            }),
+            Ok(ProviderEvent::ToolUseInputDelta {
+                index: 0,
+                delta: "{\"path\":".into(),
+            }),
+            Ok(ProviderEvent::ToolUseInputDelta {
+                index: 0,
+                delta: "{\"path\":".into(), // duplicated delta, replayed verbatim
+            }),
+            Err(ProviderError::Protocol("wire garbage".into())),
+            Ok(ProviderEvent::TextDelta {
+                text: "after the error".into(),
+            }),
+            // ends here: no Completed item — a truncated stream
+        ])]);
+
+    let mut stream = provider
+        .complete_stream(sample_request())
+        .await
+        .expect("raw turn");
+    let got: Vec<Result<ProviderEvent, ProviderError>> = stream.by_ref().take(10).collect().await;
+    assert_eq!(
+        got.len(),
+        5,
+        "exactly the scripted events, then the stream ends"
+    );
+    assert!(matches!(got[0], Ok(ProviderEvent::ToolUseStarted { .. })));
+    assert!(matches!(
+        got[2],
+        Ok(ProviderEvent::ToolUseInputDelta { .. })
+    ));
+    assert!(
+        matches!(&got[3], Err(ProviderError::Protocol(m)) if m == "wire garbage"),
+        "typed provider error surfaces in-stream: {:?}",
+        got[3]
+    );
+    assert!(matches!(got[4], Ok(ProviderEvent::TextDelta { .. })));
+    assert_eq!(provider.request_count(), 1);
+
+    // A subsequent request falls off the (empty) script.
+    let err = match provider.complete_stream(sample_request()).await {
+        Ok(_) => panic!("no scripted turns left"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, ProviderError::Protocol(_)));
+}

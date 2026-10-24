@@ -29,10 +29,14 @@ impl Fixtures {
     }
 
     fn ctx(&self) -> ToolContext {
-        ToolContext {
-            workspace: self.root.clone(),
-            cancellation: CancellationToken::new(),
-        }
+        ctx_at(&self.root)
+    }
+}
+
+fn ctx_at(root: &std::path::Path) -> ToolContext {
+    ToolContext {
+        workspace: root.to_path_buf(),
+        cancellation: CancellationToken::new(),
     }
 }
 
@@ -97,17 +101,19 @@ async fn edit_file_rejects_symlink_escape() {
         .execute(
             &serde_json::json!({
                 "path": "link.txt",
-                "old_str": "TOP SECRET",
-                "new_str": "LEAKED"
+                "old_string": "TOP SECRET",
+                "new_string": "LEAKED"
             }),
             &fx.ctx(),
         )
         .await
         .expect_err("symlink escape blocked for edits");
-    assert!(matches!(
-        err,
-        ToolError::InvalidInput(_) | ToolError::Execution(_)
-    ));
+    // Tighten to the symlink-containment error: a serde InvalidInput
+    // (missing-field) would mean the containment path was never reached.
+    assert!(
+        matches!(err, ToolError::Execution(ref m) if m.contains("escapes workspace")),
+        "expected symlink-containment error, got: {err}"
+    );
     assert_eq!(
         std::fs::read_to_string(&fx.secret).expect("secret intact"),
         "TOP SECRET"
@@ -145,6 +151,51 @@ async fn grep_and_listing_cannot_escape() {
     assert!(
         !listing.content.contains(".."),
         "listing must stay inside the workspace"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn write_file_rejects_symlinked_parent_escape() {
+    // The target file does not exist yet, but an intermediate component
+    // (`sub`) is a symlink to a directory outside the workspace: the write
+    // must be rejected instead of following the parent link.
+    let hold = tempfile::tempdir().expect("outerdir");
+    let root = hold.path().join("workspace");
+    let outside = hold.path().join("outside");
+    std::fs::create_dir_all(&root).expect("mkdir workspace");
+    std::fs::create_dir_all(&outside).expect("mkdir outside");
+    std::os::unix::fs::symlink(&outside, root.join("sub")).expect("symlink");
+
+    let root = root.canonicalize().expect("canonical");
+    let tool = WriteFileTool::new(&root).expect("tool");
+    let err = tool
+        .execute(
+            &serde_json::json!({"path": "sub/newfile.txt", "content": "escaped"}),
+            &ctx_at(&root),
+        )
+        .await
+        .expect_err("symlinked parent must not stage an outside write");
+    assert!(
+        matches!(err, ToolError::Execution(ref m) if m.contains("escapes workspace")),
+        "expected symlink-containment error, got: {err}"
+    );
+    assert!(
+        !outside.join("newfile.txt").exists(),
+        "no file may be created outside the workspace"
+    );
+    // The temp-file protocol must not leak a sibling temp file outside either.
+    let outside_entries: Vec<_> = std::fs::read_dir(&outside)
+        .expect("outside dir readable")
+        .filter_map(Result::ok)
+        .collect();
+    assert!(
+        outside_entries.is_empty(),
+        "outside dir must remain empty, found {:?}",
+        outside_entries
+            .iter()
+            .map(|e| e.file_name())
+            .collect::<Vec<_>>()
     );
 }
 

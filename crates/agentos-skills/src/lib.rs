@@ -153,7 +153,13 @@ fn scan_all(source: SkillSource, root: &std::path::Path) -> Vec<SkillMetadata> {
 /// (workspace roots first, in listed order).
 pub fn load(roots: &[(SkillSource, &std::path::Path)], name: &str) -> Option<Skill> {
     for (source, root) in roots {
-        let entries = std::fs::read_dir(root).ok()?;
+        // An unreadable root (e.g. no workspace-local `.agents/skills`)
+        // must not abort the search: skip it and keep looking, mirroring
+        // discover()/scan_all().
+        let entries = match std::fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
         for entry in entries.filter_map(Result::ok) {
             let dir = entry.file_name().to_string_lossy().into_owned();
             if dir != name {
@@ -163,7 +169,10 @@ pub fn load(roots: &[(SkillSource, &std::path::Path)], name: &str) -> Option<Ski
             if !file.is_file() {
                 continue;
             }
-            let text = std::fs::read_to_string(&file).ok()?;
+            let text = match std::fs::read_to_string(&file) {
+                Ok(text) => text,
+                Err(_) => continue,
+            };
             return Some(parse_skill_md(&dir, *source, &text));
         }
     }
@@ -173,6 +182,37 @@ pub fn load(roots: &[(SkillSource, &std::path::Path)], name: &str) -> Option<Ski
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_local_root_does_not_abort_global_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global");
+        let skill_dir = global.join("auth");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: auth\ndescription: global\n---\nGLOBAL BODY",
+        )
+        .unwrap();
+
+        // The workspace-local root does not exist; global skills must
+        // still load (the previous `?` on read_dir aborted the search).
+        let local = dir.path().join("nowhere/.agents/skills");
+        let roots = [
+            (SkillSource::Workspace, local.as_path()),
+            (SkillSource::Global, global.as_path()),
+        ];
+        let found = discover(&roots);
+        assert_eq!(
+            found.len(),
+            1,
+            "global skills must still be discovered: {found:?}"
+        );
+        let skill = load(&roots, "auth").expect("global skill must load");
+        assert_eq!(skill.metadata.name, "auth");
+        assert_eq!(skill.metadata.source, SkillSource::Global);
+        assert!(skill.body.contains("GLOBAL BODY"));
+    }
 
     #[test]
     fn parses_frontmatter_and_body() {

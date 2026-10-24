@@ -99,6 +99,33 @@ async fn seatbelt_bounds_writes_outside_workspace() {
     );
 }
 
+#[tokio::test]
+async fn seatbelt_escapes_quotes_in_workspace_path() {
+    // A workspace whose name contains a double quote must produce a
+    // syntactically valid profile (fixed by escaping interpolated paths).
+    if !std::path::Path::new("/usr/bin/sandbox-exec").is_file() {
+        eprintln!("sandbox-exec not present; skipping seatbelt quote test");
+        return;
+    }
+    let base = tempdir().expect("tmp");
+    let workspace = base.path().join("ws \"quoted\" \\dir");
+    std::fs::create_dir_all(&workspace).expect("mkdir");
+    let canonical = workspace.canonicalize().expect("canonical");
+    let config = ShellConfig {
+        sandbox: SandboxPreference::Seatbelt,
+        ..ShellConfig::default()
+    };
+    let tool = ShellTool::with_config(&canonical, config).expect("tool");
+    let output = tool
+        .execute(
+            &serde_json::json!({"command": "echo quoted-ok"}),
+            &ctx(base.path()),
+        )
+        .await
+        .expect("command must run under a quoted-path profile");
+    assert!(output.content.contains("quoted-ok"), "{}", output.content);
+}
+
 #[test]
 fn explicit_missing_backend_is_an_error() {
     // When a backend is configured but its binary is absent, the tool

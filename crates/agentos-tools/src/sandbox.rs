@@ -91,8 +91,19 @@ fn seatbelt(workspace: &Path) -> Result<Option<(String, Vec<String>)>, String> {
             "shell sandbox backend `seatbelt` requested but sandbox-exec is not available".into(),
         );
     }
-    let tmp = std::env::temp_dir();
-    let profile = format!(
+    let profile = seatbelt_profile(
+        &workspace.display().to_string(),
+        &std::env::temp_dir().display().to_string(),
+    );
+    Ok(Some(("sandbox-exec".into(), vec!["-p".into(), profile])))
+}
+
+/// Builds the Seatbelt profile. Paths are escaped so a workspace under a
+/// directory whose name contains `"` or `\` cannot break out of the
+/// profile's string literals (a malformed profile would fail parsing or,
+/// worse, change the deny/allow scoping).
+fn seatbelt_profile(ws: &str, tmp: &str) -> String {
+    format!(
         r#"(version 1)
 (deny default)
 (allow file-read*)
@@ -103,10 +114,16 @@ fn seatbelt(workspace: &Path) -> Result<Option<(String, Vec<String>)>, String> {
 (allow ipc-posix-shm)
 (allow mach-lookup)
 (deny network*)"#,
-        ws = workspace.display(),
-        tmp = tmp.display()
-    );
-    Ok(Some(("sandbox-exec".into(), vec!["-p".into(), profile])))
+        ws = escape_seatbelt(ws),
+        tmp = escape_seatbelt(tmp)
+    )
+}
+
+/// Escapes `"` and `\` for interpolation into a Seatbelt string literal
+/// (`(subpath "...")`). Backslash is escaped first so the quote escape
+/// survives.
+fn escape_seatbelt(path: &str) -> String {
+    path.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn bubblewrap(workspace: &Path) -> Result<Option<(String, Vec<String>)>, String> {
@@ -115,24 +132,33 @@ fn bubblewrap(workspace: &Path) -> Result<Option<(String, Vec<String>)>, String>
             "shell sandbox backend `bubblewrap` requested but bwrap is not available".into(),
         );
     }
-    let ws = workspace.display().to_string();
     Ok(Some((
         "bwrap".into(),
-        vec![
-            "--unshare-net".into(),
-            "--die-with-parent".into(),
-            "--new-session".into(),
-            "--dev".into(),
-            "/dev".into(),
-            "--proc".into(),
-            "/proc".into(),
-            "--bind".into(),
-            ws.clone(),
-            ws,
-            "--tmpfs".into(),
-            "/tmp".into(),
-        ],
+        bwrap_args(&workspace.display().to_string()),
     )))
+}
+
+/// Builds the bwrap argument vector. The root filesystem is bound in
+/// read-only first (toolchains and shared libraries stay visible), `tmpfs`
+/// covers `/tmp`, and the workspace is the only writable bind.
+fn bwrap_args(ws: &str) -> Vec<String> {
+    vec![
+        "--ro-bind".into(),
+        "/".into(),
+        "/".into(),
+        "--unshare-net".into(),
+        "--die-with-parent".into(),
+        "--new-session".into(),
+        "--dev".into(),
+        "/dev".into(),
+        "--proc".into(),
+        "/proc".into(),
+        "--bind".into(),
+        ws.to_owned(),
+        ws.to_owned(),
+        "--tmpfs".into(),
+        "/tmp".into(),
+    ]
 }
 
 /// Locator for the backend binaries without shelling out to `which`.
@@ -150,4 +176,46 @@ fn which(binary: &str) -> bool {
         || std::path::Path::new("/usr/local/bin")
             .join(binary)
             .is_file()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seatbelt_escapes_quotes_and_backslashes() {
+        assert_eq!(escape_seatbelt("/plain/path"), "/plain/path");
+        assert_eq!(escape_seatbelt("a\"b"), "a\\\"b");
+        assert_eq!(escape_seatbelt("a\\b"), "a\\\\b");
+        assert_eq!(escape_seatbelt("a\"\\b"), "a\\\"\\\\b");
+    }
+
+    #[test]
+    fn profile_escapes_interpolated_paths() {
+        let profile = seatbelt_profile("/base/ws \"quoted\" \\dir", "/tmp");
+        // No raw `"` inside the interpolated subpath values: every quote in
+        // the escaped values must be backslash-escaped.
+        assert!(
+            profile.contains(r#"(subpath "/base/ws \"quoted\" \\dir")"#),
+            "profile must escape the workspace path: {profile}"
+        );
+        // The profile's own structural literals keep at least some raw quotes.
+        assert!(profile.contains(r#"(deny default)"#));
+    }
+
+    #[test]
+    fn bwrap_ro_binds_root_first_and_keeps_tmpfs_tmp() {
+        let args = bwrap_args("/ws");
+        assert_eq!(
+            args[..3],
+            ["--ro-bind", "/", "/"],
+            "standard filesystem must be visible read-only, bound first"
+        );
+        let tmpfs = args.iter().position(|a| a == "--tmpfs").expect("tmpfs");
+        assert_eq!(args[tmpfs + 1], "/tmp");
+        let bind = args.iter().position(|a| a == "--bind").expect("bind");
+        assert_eq!(args[bind + 1], "/ws");
+        assert_eq!(args[bind + 2], "/ws");
+        assert!(args.contains(&"--unshare-net".to_string()));
+    }
 }

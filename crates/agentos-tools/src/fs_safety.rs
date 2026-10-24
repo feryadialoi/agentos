@@ -93,7 +93,12 @@ pub(crate) fn normalize_lexical(requested: &str) -> Option<String> {
 /// Containment: lexical normalization rejects traversal/absolutes; if the
 /// target already exists (possibly as a symlink), it is canonicalized and
 /// must resolve inside the workspace, so we never replace a symlink that
-/// points outside.
+/// points outside. The parent directory chain is also verified: the
+/// deepest *existing* ancestor of the target's parent must canonicalize
+/// inside the workspace (rejecting an intermediate symlinked component
+/// such as `sub -> /outside` even when the target itself does not exist
+/// yet), containment is re-verified after parent-directory creation, and
+/// nothing is created before the first check passes.
 pub async fn atomic_write(
     root: &Path,
     requested: &str,
@@ -105,13 +110,19 @@ pub async fn atomic_write(
         return Err(ToolError::InvalidInput("path must be a file".into()));
     }
     let candidate = root.join(normalized);
+    // Callers canonicalize the root at construction, but the signature
+    // takes it raw; canonicalize once per call so containment checks
+    // below compare against the resolved root.
+    let root_canonical = root
+        .canonicalize()
+        .map_err(|e| ToolError::Execution(format!("workspace root {}: {e}", root.display())))?;
 
     if let Ok(existing) = tokio::fs::symlink_metadata(&candidate).await {
         if existing.is_dir() {
             return Err(ToolError::Execution(format!("{requested} is a directory")));
         }
-        if let Ok(canonical) = candidate.canonicalize() {
-            if !canonical.starts_with(root) {
+        if let Ok(canonical) = tokio::fs::canonicalize(&candidate).await {
+            if !canonical.starts_with(&root_canonical) {
                 return Err(ToolError::Execution(format!(
                     "path escapes workspace: {requested}"
                 )));
@@ -120,9 +131,33 @@ pub async fn atomic_write(
     }
 
     if let Some(parent) = candidate.parent() {
+        // Containment before any directory creation: resolve the deepest
+        // existing ancestor so a symlinked intermediate component meeting
+        // the target's parent mid-chain is rejected, not walked through.
+        let ancestor = deepest_existing_canonical(parent)
+            .await
+            .map_err(|e| ToolError::Execution(format!("cannot verify path {requested:?}: {e}")))?;
+        if !ancestor.starts_with(&root_canonical) {
+            return Err(ToolError::Execution(format!(
+                "path escapes workspace: {requested}"
+            )));
+        }
+
         tokio::fs::create_dir_all(parent)
             .await
             .map_err(|e| ToolError::Execution(format!("creating parent dirs: {e}")))?;
+
+        // Re-verify after creation: create_dir_all may have descended
+        // through a raced symlinked component; detached checks must still
+        // hold for the parent that will hold the temp file and rename.
+        let parent_canonical = tokio::fs::canonicalize(parent).await.map_err(|e| {
+            ToolError::Execution(format!("cannot verify parent of {requested:?}: {e}"))
+        })?;
+        if !parent_canonical.starts_with(&root_canonical) {
+            return Err(ToolError::Execution(format!(
+                "path escapes workspace: {requested}"
+            )));
+        }
     }
 
     let unique = format!(
@@ -164,6 +199,31 @@ pub async fn atomic_write(
     })?;
 
     Ok(candidate)
+}
+
+/// Canonicalizes the deepest existing ancestor of `path`.
+///
+/// Walks up while components are missing (`NotFound`) so a target whose
+/// parents do not exist yet is bounded by its nearest existing ancestor;
+/// any other error is returned verbatim.
+async fn deepest_existing_canonical(path: &Path) -> std::io::Result<PathBuf> {
+    let mut current = path.to_path_buf();
+    loop {
+        match tokio::fs::canonicalize(&current).await {
+            Ok(canonical) => return Ok(canonical),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        match current.parent() {
+            Some(next) if next != current => current = next.to_path_buf(),
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no existing ancestor",
+                ));
+            }
+        }
+    }
 }
 
 /// Whether a byte buffer looks like text (no NUL byte anywhere).

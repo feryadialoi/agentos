@@ -13,6 +13,14 @@ use agentos_core::tool::ToolError;
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
+/// Git command result: stdout routed through the shared truncation
+/// helpers, with an explicit truncation flag for tool metadata (the byte
+/// caps on the read side bound how much is ever captured).
+pub(crate) struct GitOutput {
+    pub stdout: String,
+    pub stdout_truncated: bool,
+}
+
 /// Runs `git <args>` in `root` with a bounded environment and output cap.
 ///
 /// Arguments are passed directly (no `sh -c`), so the model cannot inject
@@ -21,7 +29,7 @@ pub(crate) async fn run_git(
     root: &Path,
     args: &[&str],
     cancel: &CancellationToken,
-) -> Result<String, ToolError> {
+) -> Result<GitOutput, ToolError> {
     let mut command = Command::new("git");
     command
         .args(args)
@@ -57,25 +65,22 @@ pub(crate) async fn run_git(
         (out, err, status)
     };
 
-    let (mut out, mut err, status) = tokio::select! {
+    let (out, mut err, status) = tokio::select! {
         _ = cancel.cancelled() => return Err(ToolError::Cancelled),
         _ = tokio::time::sleep(GIT_TIMEOUT) => return Err(ToolError::Timeout(GIT_TIMEOUT)),
         result = run => result,
     };
 
-    if out.len() > MAX_OUTPUT_BYTES {
-        out.truncate(MAX_OUTPUT_BYTES);
-    }
     if err.len() > MAX_OUTPUT_BYTES {
         err.truncate(MAX_OUTPUT_BYTES);
     }
-    let out_text = String::from_utf8_lossy(&out).into_owned();
     let err_text = String::from_utf8_lossy(&err).into_owned();
     let status = status.map_err(|e| ToolError::Execution(format!("git wait failed: {e}")))?;
 
     if !status.success() {
         // git sends some failure narratives (e.g. "nothing to commit") to
         // stdout; surface both streams.
+        let out_text = String::from_utf8_lossy(&out).into_owned();
         let detail = if err_text.trim().is_empty() {
             out_text.trim()
         } else {
@@ -88,7 +93,14 @@ pub(crate) async fn run_git(
             detail
         )));
     }
-    Ok(out_text)
+    // Truncate stdout through the shared helper so the flag is explicit
+    // and tool callers can surface it in metadata (like shell.rs).
+    use crate::trunc::truncate_bytes;
+    let (stdout, stdout_truncated) = truncate_bytes(&out, MAX_OUTPUT_BYTES);
+    Ok(GitOutput {
+        stdout,
+        stdout_truncated,
+    })
 }
 
 /// Minimal environment for git (identity Windows/config may still read the
@@ -168,11 +180,16 @@ impl Tool for GitStatusTool {
             &ctx.cancellation,
         )
         .await?;
-        Ok(ToolOutput::text(if out.trim().is_empty() {
-            "(clean working tree)".into()
-        } else {
-            out
-        }))
+        Ok(ToolOutput {
+            content: if out.stdout.trim().is_empty() {
+                "(clean working tree)".into()
+            } else {
+                out.stdout
+            },
+            metadata: Some(serde_json::json!({
+                "stdout_truncated": out.stdout_truncated,
+            })),
+        })
     }
 }
 
@@ -231,10 +248,15 @@ impl Tool for GitDiffTool {
             args.push("--cached");
         }
         let out = run_git(&self.root, &args, &ctx.cancellation).await?;
-        if out.trim().is_empty() {
+        if out.stdout.trim().is_empty() {
             return Ok(ToolOutput::text("(no changes)".to_owned()));
         }
-        Ok(ToolOutput::text(out))
+        Ok(ToolOutput {
+            content: out.stdout,
+            metadata: Some(serde_json::json!({
+                "stdout_truncated": out.stdout_truncated,
+            })),
+        })
     }
 }
 
@@ -337,13 +359,14 @@ impl Tool for GitCommitTool {
             "previously staged changes committed".to_owned()
         };
         // Include the first line of commit output (hash + summary) plus our
-        // staging note; full capture is capped upstream.
-        let summary = out.lines().next().unwrap_or_default().to_owned();
+        // staging note; full capture is capped upstream by run_git.
+        let summary = out.stdout.lines().next().unwrap_or_default().to_owned();
         Ok(ToolOutput {
             content: format!("committed: {summary} ({detail})"),
             metadata: Some(serde_json::json!({
                 "hash_summary": summary,
                 "detail": detail,
+                "stdout_truncated": out.stdout_truncated,
             })),
         })
     }
@@ -418,6 +441,9 @@ mod tests {
 
         let out = tool.execute(&serde_json::json!({}), &ctx()).await.unwrap();
         assert!(out.content.contains("M tracked.txt"), "{}", out.content);
+        // Truncation metadata is surfaced like the shell tool does.
+        let metadata = out.metadata.expect("metadata");
+        assert_eq!(metadata["stdout_truncated"], serde_json::json!(false));
     }
 
     #[tokio::test]

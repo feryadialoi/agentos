@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use agentos_core::tool::{Tool, ToolContext, ToolError};
 use agentos_mcp::client::McpServerConfig;
-use agentos_mcp::{Client, McpToolAdapter};
+use agentos_mcp::{Client, McpError, McpToolAdapter};
+use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 async fn connect_prefix(prefix: &str) -> (Arc<Client>, Vec<McpToolAdapter>) {
@@ -113,4 +114,157 @@ async fn adapters_register_with_qualified_names() {
     // Definitions carry the qualified name so the model calls back the
     // same string.
     assert_eq!(registry.definitions()[0].name, "mcp_fake_reg_echo");
+}
+
+fn echo_adapter(client: Arc<Client>, prefix: &str) -> McpToolAdapter {
+    // Synthetic descriptor: connect() only announces `echo`, so tests for
+    // the special hardening tools build their own descriptors.
+    let descriptor = serde_json::json!({
+        "name": prefix,
+        "description": "hardening test tool",
+        "inputSchema": {"type": "object"},
+    });
+    McpToolAdapter::from_descriptor(client, &descriptor).expect("adapter")
+}
+
+/// Concurrent calls on ONE client: responses come back out of order (the
+/// delayed request id is answered after the faster one) and every caller
+/// still receives exactly its own reply — never a neighbour's.
+#[tokio::test]
+async fn concurrent_calls_complete_with_out_of_order_responses() {
+    let (client, _) = connect_prefix("conc").await;
+    let started = std::time::Instant::now();
+    let (a, b) = tokio::join!(
+        client.call_tool("echo", serde_json::json!({"text": "slow", "delay_ms": 400}),),
+        client.call_tool("echo", serde_json::json!({"text": "fast", "delay_ms": 100}),),
+    );
+    let a = a.expect("slow request answered");
+    let b = b.expect("fast request answered");
+    assert_eq!(
+        a.pointer("/content/0/text").and_then(Value::as_str),
+        Some("echo: slow")
+    );
+    assert_eq!(
+        b.pointer("/content/0/text").and_then(Value::as_str),
+        Some("echo: fast")
+    );
+    // Both resolved well under the request deadline (30s default): if ids
+    // were dropped instead of multiplexed, these futures would strand.
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+/// A hostile server flooding a single line past the 4 MiB read cap must
+/// surface a typed protocol error promptly (within the RPC deadline), not
+/// balloon memory or panic.
+#[tokio::test]
+async fn oversized_line_fails_as_protocol_error_within_deadline() {
+    let (client, _) = connect_prefix("flood").await;
+    let started = std::time::Instant::now();
+    let err = client
+        .call_tool("flood", serde_json::json!({"text": "flood"}))
+        .await
+        .expect_err("line cap must reject the flood");
+    assert!(
+        matches!(err, McpError::Protocol(ref m) if m.contains("cap")),
+        "{err:?}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+/// A server that ignores a call: the request times out, the child is killed
+/// (timeout is an explicitly ambiguous outcome — no at-least-once claim),
+/// and the next call fails fast as `Closed` instead of hanging.
+#[tokio::test]
+async fn timeout_kills_child_and_next_call_is_closed() {
+    let (client, _) = connect_prefix("killable").await;
+    let client = client.with_request_timeout(std::time::Duration::from_millis(400));
+    let started = std::time::Instant::now();
+    let err = client
+        .call_tool("hang", serde_json::json!({"text": "x"}))
+        .await
+        .expect_err("hang must time out");
+    assert!(matches!(err, McpError::Timeout), "{err:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+
+    let started = std::time::Instant::now();
+    let err = client
+        .call_tool("echo", serde_json::json!({"text": "again"}))
+        .await
+        .expect_err("killed connection must fail fast");
+    assert!(matches!(err, McpError::Closed), "{err:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "no hang"
+    );
+}
+
+/// A server returning huge content is capped in the adapter: assembled
+/// content stays at the 128 KiB cap with the `mcp_output_truncated` flag,
+/// and the raw_result metadata stays within its own cap.
+#[tokio::test]
+async fn oversized_tool_output_is_capped_with_metadata_flag() {
+    let (client, _) = connect_prefix("capcap").await;
+    let huge = echo_adapter(client, "huge");
+    let out = huge
+        .execute(&serde_json::json!({}), &ctx())
+        .await
+        .expect("huge content still succeeds, capped");
+    assert!(
+        out.content.len() <= 128 * 1024 + 64,
+        "content must be capped: {}",
+        out.content.len()
+    );
+    let metadata = out.metadata.expect("metadata");
+    assert_eq!(
+        metadata
+            .get("mcp_output_truncated")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    let raw = metadata
+        .get("raw_result")
+        .and_then(Value::as_str)
+        .expect("raw_result stays a bounded string when truncated");
+    assert!(
+        raw.len() <= 32 * 1024 + 64,
+        "raw_result must be capped: {}",
+        raw.len()
+    );
+    assert_eq!(
+        metadata
+            .get("raw_result_truncated")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(!out.content.contains('\u{fffd}'), "cut at char boundary");
+}
+
+/// Cancellation of the adapter context returns the cancellation-mapped
+/// error promptly (same pattern as the shell tool).
+#[tokio::test]
+async fn cancellation_maps_to_cancelled_error() {
+    let (client, _) = connect_prefix("cancel").await;
+    let slow = echo_adapter(client, "echo");
+    let ctx = ToolContext {
+        workspace: std::path::PathBuf::default(),
+        cancellation: {
+            let token = CancellationToken::new();
+            let trigger = token.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                trigger.cancel();
+            });
+            token
+        },
+    };
+    let started = std::time::Instant::now();
+    let err = slow
+        .execute(
+            &serde_json::json!({"text": "slow", "delay_ms": 1_500}),
+            &ctx,
+        )
+        .await
+        .expect_err("cancelled call must not complete");
+    assert!(matches!(err, ToolError::Cancelled), "{err:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }

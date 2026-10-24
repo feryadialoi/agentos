@@ -15,7 +15,7 @@ pub use client::{Client, McpServerConfig};
 pub use tool::McpToolAdapter;
 
 /// Protocol errors.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum McpError {
     #[error("spawning server process: {0}")]
     Spawn(String),

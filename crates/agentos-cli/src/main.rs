@@ -94,6 +94,11 @@ enum Command {
         /// defaults to config discovery in the workspace.
         #[arg(long)]
         config: Option<std::path::PathBuf>,
+        /// Log line rendering for `agentos serve`: pretty (default, for
+        /// humans) or json (machine ingestion). AGENTOS_LOG_FORMAT=json
+        /// is the environment fallback.
+        #[arg(long, value_enum)]
+        log_format: Option<LogFormat>,
     },
     /// Check that the environment is ready.
     Doctor,
@@ -150,17 +155,55 @@ enum ProviderCommand {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
+/// Log line rendering for `agentos serve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum LogFormat {
+    /// Human-oriented single lines (default).
+    Pretty,
+    /// Machine JSON lines (log ingestion).
+    Json,
+}
+
+/// The flag wins over AGENTOS_LOG_FORMAT; unknown env values and absence
+/// degrade to pretty output for humans.
+fn resolve_log_format(flag: Option<LogFormat>) -> LogFormat {
+    flag.unwrap_or_else(|| {
+        std::env::var("AGENTOS_LOG_FORMAT")
+            .ok()
+            .map(|value| match value.trim().to_ascii_lowercase().as_str() {
+                "json" => LogFormat::Json,
+                _ => LogFormat::Pretty,
+            })
+            .unwrap_or(LogFormat::Pretty)
+    })
+}
+
+/// Initializes the global tracing subscriber. `--log-format json` (or
+/// AGENTOS_LOG_FORMAT=json) switches `agentos serve` to JSON lines.
+fn init_tracing(serve_flag: Option<LogFormat>) {
+    let builder = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
         )
-        .with_writer(std::io::stderr)
-        .init();
+        .with_writer(std::io::stderr);
+    match resolve_log_format(serve_flag) {
+        LogFormat::Json => builder.json().init(),
+        LogFormat::Pretty => builder.init(),
+    }
+}
 
+#[tokio::main]
+async fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Log rendering must be decided before anything logs: `serve` carries
+    // the --log-format flag; other subcommands stay pretty for humans.
+    let serve_format = match &cli.command {
+        Some(Command::Serve { log_format, .. }) => *log_format,
+        _ => None,
+    };
+    init_tracing(serve_format);
+
     match cli.command {
         Some(Command::Run {
             prompt,
@@ -263,6 +306,7 @@ async fn main() -> Result<()> {
             api_key,
             acknowledge_remote_bind,
             config,
+            ..
         }) => serve(host, port, api_key, acknowledge_remote_bind, config).await,
         Some(Command::Doctor) => doctor().await,
         None => {
@@ -1271,4 +1315,38 @@ async fn provider_test(name: String, model_flag: Option<String>) -> Result<()> {
     }
     println!("ok; responded: {}", truncate_for_display(text.trim()));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_format_flag_wins_env_degrades_to_pretty() {
+        unsafe { std::env::remove_var("AGENTOS_LOG_FORMAT") };
+        assert_eq!(resolve_log_format(None), LogFormat::Pretty);
+        unsafe { std::env::set_var("AGENTOS_LOG_FORMAT", "json") };
+        assert_eq!(resolve_log_format(None), LogFormat::Json);
+        unsafe { std::env::set_var("AGENTOS_LOG_FORMAT", "bogus") };
+        assert_eq!(resolve_log_format(None), LogFormat::Pretty);
+        // The explicit flag outranks whatever the environment says.
+        assert_eq!(
+            resolve_log_format(Some(LogFormat::Pretty)),
+            LogFormat::Pretty
+        );
+        unsafe { std::env::remove_var("AGENTOS_LOG_FORMAT") };
+    }
+
+    #[test]
+    fn serve_declares_log_format_in_help() {
+        // clap help documents the flag (snapshot-free, cheap).
+        let mut command = Cli::command();
+        let serve = command
+            .get_subcommands_mut()
+            .find(|command| command.get_name() == "serve")
+            .expect("serve subcommand");
+        let help = serve.render_help().to_string();
+        assert!(help.contains("--log-format"), "{help}");
+        assert!(help.contains("json"), "{help}");
+    }
 }

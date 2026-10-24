@@ -14,7 +14,15 @@ use serde_json::Value;
 
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 
+use agentos_tools::trunc::truncate_text;
+
 use crate::{SkillSource, discover, load};
+
+/// Cap on skill-body content passed to the model (consistent with other
+/// tools' output caps): global skill text cannot flood the context.
+const MAX_BODY_BYTES: usize = 64 * 1024;
+/// Cap on per-skill descriptions injected into the system prompt.
+const MAX_DESCRIPTION_BYTES: usize = 2 * 1024;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(
@@ -47,11 +55,12 @@ impl LoadSkillTool {
         let mut lines =
             vec!["Available skills (use the load_skill tool for full instructions):".into()];
         for metadata in self.metadata() {
+            let (description, _) = truncate_text(&metadata.description, MAX_DESCRIPTION_BYTES);
             lines.push(format!(
                 "- {} ({}): {}",
                 metadata.name,
                 metadata.source.as_str(),
-                metadata.description
+                description
             ));
         }
         lines.join("\n")
@@ -95,14 +104,95 @@ impl Tool for LoadSkillTool {
             .map(|(source, path)| (*source, path.as_path()))
             .collect();
         match load(&views, &parsed.name) {
-            Some(skill) => Ok(ToolOutput {
-                content: format!("# Skill: {}\n\n{}", skill.metadata.name, skill.body),
-                metadata: Some(serde_json::json!({ "source": skill.metadata.source.as_str() })),
-            }),
+            Some(skill) => {
+                let (body, truncated) = truncate_text(&skill.body, MAX_BODY_BYTES);
+                Ok(ToolOutput {
+                    content: format!("# Skill: {}\n\n{}", skill.metadata.name, body),
+                    metadata: Some(serde_json::json!({
+                        "source": skill.metadata.source.as_str(),
+                        "truncated": truncated,
+                    })),
+                })
+            }
             None => Err(ToolError::Execution(format!(
                 "skill {:?} not found; use the skill list from the system prompt",
                 parsed.name
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentos_core::tool::Tool;
+    use tokio_util::sync::CancellationToken;
+
+    fn ctx(dir: &std::path::Path) -> ToolContext {
+        ToolContext {
+            workspace: dir.to_path_buf(),
+            cancellation: CancellationToken::new(),
+        }
+    }
+
+    /// A workspace root + a giant skill body: the tool output must be
+    /// capped through the shared trunc helper and flagged in metadata.
+    #[tokio::test]
+    async fn oversized_skill_body_is_truncated_with_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill_dir = dir.path().join("skills").join("big");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let body = "x".repeat(80 * 1024);
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            format!("---\nname: big\ndescription: big body\n---\n{body}"),
+        )
+        .unwrap();
+
+        let tool = LoadSkillTool::new(vec![(SkillSource::Workspace, dir.path().join("skills"))]);
+        let out = tool
+            .execute(&serde_json::json!({"name": "big"}), &ctx(dir.path()))
+            .await
+            .unwrap();
+        assert!(
+            out.content.len() < 80 * 1024,
+            "body must be capped toward the model"
+        );
+        let metadata = out.metadata.expect("metadata");
+        assert_eq!(metadata["truncated"], serde_json::json!(true));
+        assert_eq!(metadata["source"], serde_json::json!("workspace"));
+
+        // Short skills are delivered uncut with truncated=false.
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: big\ndescription: small now\n---\nTINY",
+        )
+        .unwrap();
+        let out = tool
+            .execute(&serde_json::json!({"name": "big"}), &ctx(dir.path()))
+            .await
+            .unwrap();
+        assert!(out.content.contains("TINY"));
+        assert_eq!(out.metadata.expect("metadata")["truncated"], false);
+    }
+
+    #[tokio::test]
+    async fn summary_descriptions_are_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill_dir = dir.path().join("skills").join("flood");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let description = "y".repeat(8 * 1024);
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            format!("---\nname: flood\ndescription: {description}\n---\nbody"),
+        )
+        .unwrap();
+
+        let tool = LoadSkillTool::new(vec![(SkillSource::Workspace, dir.path().join("skills"))]);
+        let summary = tool.summary_for_prompt();
+        assert!(
+            summary.len() < 8 * 1024,
+            "description must be capped in the prompt summary"
+        );
     }
 }

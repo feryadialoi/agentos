@@ -60,6 +60,26 @@ pub fn router(state: Arc<ServerState>) -> Router {
             post(permission_decision),
         )
         .route("/api/v1/executions/{id}/events", get(execution_events))
+        .route(
+            "/api/v1/workflows",
+            post(crate::workflows::start_workflow).get(crate::workflows::list_workflows),
+        )
+        .route(
+            "/api/v1/workflows/{id}",
+            get(crate::workflows::workflow_detail),
+        )
+        .route(
+            "/api/v1/workflows/{id}/events",
+            get(crate::workflows::workflow_events),
+        )
+        .route(
+            "/api/v1/workflows/{id}/approvals/{fingerprint}",
+            post(crate::workflows::workflow_approve),
+        )
+        .route(
+            "/api/v1/workflows/{id}/cancel",
+            post(crate::workflows::workflow_cancel),
+        )
         .route("/api/v1/ws", get(websocket_upgrade))
         .route("/api/v1/models", get(models))
         .route("/api/v1/providers", get(providers))

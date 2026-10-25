@@ -68,6 +68,8 @@ pub struct ServerState {
     pub executions: Arc<ExecutionStore>,
     pub supervisor: Arc<Supervisor>,
     pub broker: Arc<PermissionBroker>,
+    /// Workflow API (v0.10): durable store + bus + engine handles.
+    pub workflows: Arc<crate::workflows::WorkflowApi>,
     pub providers: Vec<ProviderMeta>,
     ready: Arc<AtomicBool>,
     /// Gauge for live WebSocket subscriptions.
@@ -114,6 +116,23 @@ impl ServerState {
         )
         .await;
 
+        // Workflows bind a durable store on the same pool when the
+        // sessions store is SQLite (one writer serialization point),
+        // otherwise their own memory surface.
+        let workflows = match config.store.sqlite_pool_handle() {
+            Some(pool) => Arc::new(crate::workflows::WorkflowApi {
+                store: Arc::new(
+                    agentos_team::SqliteWorkflowStore::from_pool(pool)
+                        .await
+                        .map_err(|e| e.to_string())?,
+                ),
+                bus: agentos_team::WorkflowEventBus::new(),
+                active: std::sync::Mutex::new(std::collections::HashMap::new()),
+                finished: std::sync::Mutex::new(std::collections::HashMap::new()),
+            }),
+            None => crate::workflows::WorkflowApi::memory(),
+        };
+
         let state = Arc::new(Self {
             settings: settings.clone(),
             agent: config.agent.clone(),
@@ -121,6 +140,7 @@ impl ServerState {
             executions,
             supervisor: supervisor.clone(),
             broker: supervisor.broker.clone(),
+            workflows,
             providers: config.providers,
             ready: Arc::new(AtomicBool::new(true)),
             ws_connections: Arc::new(AtomicU64::new(0)),

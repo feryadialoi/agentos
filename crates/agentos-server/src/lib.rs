@@ -51,6 +51,7 @@ pub mod sse;
 pub mod state;
 pub mod supervisor;
 pub mod websocket;
+pub mod workflows;
 
 pub use api::{ApiError, RunDto, RunStatus};
 pub use config::{

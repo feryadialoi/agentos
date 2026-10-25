@@ -219,6 +219,7 @@ dependencies = [
  "agentos-core",
  "agentos-runtime",
  "agentos-session",
+ "agentos-team",
  "agentos-tools",
  "async-trait",
  "axum",
@@ -276,6 +277,29 @@ dependencies = [
  "tokio-util",
  "tracing",
  "walkdir",
+]
+
+[[package]]
+name = "agentos-team"
+version = "0.1.0"
+dependencies = [
+ "agentos",
+ "agentos-core",
+ "agentos-multi",
+ "agentos-provider",
+ "async-trait",
+ "futures",
+ "json5",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1348,6 +1372,12 @@ dependencies = [
  "crunchy",
  "zerocopy",
 ]
+
+[[package]]
+name = "hashbrown"
+version = "0.15.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 
 [[package]]
 name = "hashbrown"
@@ -3365,6 +3395,7 @@ dependencies = [
  "futures-core",
  "futures-sink",
  "futures-util",
+ "hashbrown 0.15.5",
  "libc",
  "pin-project-lite",
  "tokio",

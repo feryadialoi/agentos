@@ -11,6 +11,7 @@ members = [
     "crates/agentos-codemode",
     "crates/agentos-knowledge",
     "crates/agentos-multi",
+    "crates/agentos-team",
     "crates/agentos",
     "crates/agentos-server",
     "crates/agentos-cli",
@@ -37,6 +38,7 @@ agentos-mcp = { path = "crates/agentos-mcp" }
 agentos-codemode = { path = "crates/agentos-codemode" }
 agentos-knowledge = { path = "crates/agentos-knowledge" }
 agentos-multi = { path = "crates/agentos-multi" }
+agentos-team = { path = "crates/agentos-team" }
 agentos = { path = "crates/agentos" }
 agentos-server = { path = "crates/agentos-server" }
 agentos-eval = { path = "crates/agentos-eval" }
@@ -67,6 +69,7 @@ sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio",
 toml = "1"
 axum = { version = "0.8", features = ["json", "ws"] }
 rquickjs = { version = "0.14", features = ["full-async"] }
+sha2 = "0.10"
 [profile.release]
 lto = "thin"
 codegen-units = 1

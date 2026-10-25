@@ -1,0 +1,30 @@
+[package]
+name = "agentos-team"
+description = "AgentOS autonomous team runtime: declarative team config, workflow plans, dependency DAG scheduling, durable task state, structured agent communication, worktree integration, quality gates, supervision, and approvals."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+agentos.workspace = true
+agentos-core.workspace = true
+agentos-multi.workspace = true
+agentos-provider.workspace = true
+async-trait.workspace = true
+json5.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util = { workspace = true, features = ["join-map"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+futures.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

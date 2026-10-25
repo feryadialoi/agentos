@@ -70,11 +70,14 @@ async fn main() {
     let started = std::time::Instant::now();
     let result = agent.run(PROMPT).await.expect("solo run");
     println!(
-        "\n=== SOLO BASELINE REPORT ({} ms) ===\n{{\n  \"turns\": {},\n  \"toolCalls\": {}, \
-         \n  \"text\": {:?}\n}}",
+        "\n=== SOLO BASELINE REPORT ({} ms) ===\n{{\n  \"turns\": {},\n  \"toolCalls\": {},\n \
+         \"inputTokens\": {},\n  \"outputTokens\": {},\n \
+         \"text\": {:?}\n}}",
         started.elapsed().as_millis(),
         result.turns,
         result.tool_calls,
+        result.usage.input_tokens,
+        result.usage.output_tokens,
         result.text
     );
 }

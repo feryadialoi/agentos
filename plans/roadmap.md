@@ -297,4 +297,10 @@ architecture doc `docs/architecture/autonomous-team-workflows.md`:
 - In flight: live end-to-end run on a real Rust repository with real
   provider execution, failure injection, and recorded evidence;
   team-vs-single-agent eval campaign; per-role Skills/KB/MCP wiring
-  through the factory hook; CLI surface.
+  through the factory hook; CLI surface. — **CLOSED same day**: live
+  campaign recorded (`docs/eval/autonomous-team-results.md` — solo arm
+  cheaper on one task, team arm verification trail earned), per-role
+  subsystem wiring implemented as `agentos-team/src/enhancers.rs`
+  (knowledge scope-filtered, skills allowlisted, MCP grant-filtered
+  with fail-closed role gate), CLI `agentos team run|status|events|
+  approve` shipped.

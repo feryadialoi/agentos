@@ -1,13 +1,56 @@
 # v0.10 Evaluation: Autonomous Team vs Single-Agent Baseline
 
-Date: 2026-10-25. See `plans/v0.10-autonomous-team.md` and ADR 0034 for
-the campaign framing. All runs executed with real provider calls through
-the OpenCode Go gateway (`opencode/glm-5.3-flash`) — no simulated
-workflows — against fresh clones of this repository at base commit
-`15d1d29`. Task: add `SharedInbox::max_capacity` introspection with a
-unit test (defined ahead of time with explicit acceptance criteria).
-Raw outputs: `<e2e>/run.stdout` and `<e2e>/baseline.stdout`
-(temp dirs; numbers and quotes recorded below).
+Date: 2026-10-25. Campaign framing in `plans/v0.10-autonomous-team.md`
+and ADR 0034. All runs executed with real provider calls through the
+OpenCode Go gateway (`opencode/glm-5.3-flash`) — no simulated workflows —
+against fresh clones of this repository. Task: add
+`SharedInbox::max_capacity` introspection with a unit test (defined
+ahead of time with explicit acceptance criteria).
+
+## Campaign record (single campaign, 2026-10-25, glm-5.3-flash)
+
+Clone base `9a8b88d` for both arms; one simple task; identical prompts.
+
+| metric | team arm | solo arm |
+|---|---|---|
+| delivered | yes — integrated on main (`094e475`), gate + reviewer verified, post-run test PASS | yes — committed on main (`6d6da4d`), post-run test PASS |
+| turns | 19 | 10 |
+| tool calls | 19 | 9 |
+| input tokens | 48,848 | 40,984 |
+| output tokens | 768 | 771 |
+| wall clock | 81.3 s | 53.3 s |
+| task_executions | 1 | 1 |
+| rework/conflicts | 0 / 0 | n/a |
+| audit trail | durable: 13 events / 4 transitions | none |
+| gates | shell (cargo) + reviewer (JSON verdict) | none |
+
+Team workflow `wf-01a172f535a873a480aa2824cf112166` (durable SQLite
+trail); solo arm report includes per-run usage. Raw outputs are kept
+with the campaign workspace (temp). The gate evidence recorded the
+dev agent's own test result (`fresh_inbox_reports_configured_capacity`)
+before the reviewer's pass verdict with justification.
+
+## Honest reading of the campaign
+
+On this deliberately small single task the **solo arm was cheaper and
+faster** (53.3 s vs 81.3 s; ~16% fewer input tokens; half the turns):
+the second agent (reviewer) plus gate execution are real overhead that
+doubles as a verification pass, and on a one-task plan there is no
+parallelism to recover it. This confirms the milestone's explicit
+warning: multi-agent execution is not automatically superior —
+delegation is a mechanism, not a default.
+
+Where the team arm earned its overhead on this run: an *independent*
+reviewer verdict recorded with evidence, gate-backed "tests passed"
+proof (not model-claimed), a durable event/transition trail, worktree
+isolation, and rework/recovery machinery — differentiation that scales
+with plan decomposability, not with task size. The campaign's single
+task cannot measure that scaling; the mechanisms themselves are each
+tested separately (`workflow_e2e`, `workflows_http` suites).
+
+Earlier runs (same day): the first two live attempts use different
+clones and are recorded below as supporting failure-path evidence, not
+campaign data points.
 
 ## Arm A — autonomous team (same task)
 

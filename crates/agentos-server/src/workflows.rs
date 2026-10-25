@@ -6,13 +6,18 @@
 //! `PollingApprovals` (§3G).
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
+use futures::Stream;
+use tokio::sync::{broadcast, mpsc};
+use tokio_stream::wrappers::ReceiverStream;
 
 use agentos_team::events::WorkflowEventBus;
 use agentos_team::store::MemoryWorkflowStore;
@@ -30,6 +35,10 @@ pub struct WorkflowApi {
     pub active: std::sync::Mutex<HashMap<WorkflowId, tokio_util::sync::CancellationToken>>,
     /// Final reports of finished engines (per-workflow JSON).
     pub finished: std::sync::Mutex<HashMap<WorkflowId, serde_json::Value>>,
+    /// Configured provider instances handed to every started engine so
+    /// role-agent model specs (`<instance>/<model>`) resolve against the
+    /// operator's gateways.
+    pub providers: Vec<(String, Arc<dyn agentos_core::provider::Provider>)>,
 }
 
 impl std::fmt::Debug for WorkflowApi {
@@ -46,6 +55,7 @@ impl WorkflowApi {
             bus: WorkflowEventBus::new(),
             active: std::sync::Mutex::new(HashMap::new()),
             finished: std::sync::Mutex::new(HashMap::new()),
+            providers: Vec::new(),
         })
     }
 
@@ -86,6 +96,10 @@ impl WorkflowApi {
             store: self.store.clone(),
             poll: std::time::Duration::from_secs(2),
         });
+        // Role agents resolve model specs (`<instance>/<model>`) against
+        // the same configured provider instances the operator's own
+        // agent uses; without these, only first-party providers exist.
+        config.named_providers = self.providers.clone();
         self.launch(team, plan, config).await
     }
     async fn launch(
@@ -165,6 +179,7 @@ impl WorkflowApi {
                 "id": t.def.id,
                 "title": t.def.title,
                 "role": t.def.role,
+                "deps": t.def.deps,
                 "state": t.state.name(),
                 "assignedTo": t.assigned_to,
                 "attempts": t.attempts,
@@ -382,4 +397,175 @@ pub async fn workflow_cancel(
     } else {
         not_found(&id)
     }
+}
+
+// ------------------------------------------------------------------ SSE
+
+/// SSE delivery for workflow events (v0.11): the same reconnection story
+/// the execution plane has had since brief §11 — durable replay from the
+/// `Last-Event-ID` cursor, then tail the live bus with sequence dedupe.
+/// Frames use the JSON-replay shape (`{"seq", "event"}`) so one client
+/// parser covers both surfaces.
+pub struct WorkflowSseSource {
+    pub api: Arc<WorkflowApi>,
+    pub workflow_id: WorkflowId,
+    pub after_seq: u64,
+}
+
+impl WorkflowSseSource {
+    /// Wires the stream task and returns the Axum SSE response body.
+    pub fn into_sse(
+        self,
+        heartbeat: std::time::Duration,
+    ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+        let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(256);
+        tokio::spawn(async move {
+            let _ = stream_loop(&self, &tx).await;
+        });
+        Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::new().interval(heartbeat).text(""))
+    }
+}
+
+/// Drives replay + live tail for one workflow stream.
+async fn stream_loop(
+    source: &WorkflowSseSource,
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+) -> bool {
+    let mut cursor = source.after_seq;
+
+    // Subscribe before replaying: nothing after this point can be missed.
+    let mut live = source.api.bus.subscribe();
+
+    // Bootstrap: durable rows after the cursor, ordered by sequence.
+    let all = match source.api.store.list_events(&source.workflow_id).await {
+        Ok(all) => all,
+        Err(message) => {
+            tracing::error!(%message, workflow = %source.workflow_id.0, "workflow event replay failed");
+            let body = serde_json::json!({
+                "code": "event_store_error",
+                "message": "replaying the durable event log failed; reconnect to retry",
+                "workflowId": source.workflow_id.0,
+            });
+            return tx
+                .send(Ok(Event::default().event("error").data(body.to_string())))
+                .await
+                .is_ok();
+        }
+    };
+    let mut terminal_seen = false;
+    for (seq, event) in all {
+        if seq <= cursor {
+            continue;
+        }
+        cursor = seq;
+        if matches!(event, WorkflowEvent::WorkflowTerminal { .. }) {
+            terminal_seen = true;
+        }
+        if send_frame(tx, seq, &event).await.is_err() {
+            return false; // client gone
+        }
+    }
+    if terminal_seen {
+        return true;
+    }
+
+    // A workflow that is not running anywhere cannot produce live events;
+    // the replay above is everything there is (restart-survivable, and
+    // clients fall back to snapshot polling).
+    let is_active = source
+        .api
+        .active
+        .lock()
+        .expect("active registry")
+        .contains_key(&source.workflow_id);
+    if !is_active {
+        return true;
+    }
+
+    loop {
+        let (seq, event) = match live.recv().await {
+            Ok(frame) => frame,
+            Err(broadcast::error::RecvError::Lagged(_skipped)) => {
+                // Slow subscriber: re-bootstrap from the durable log so no
+                // required event is lost, then continue tailing.
+                let all = match source.api.store.list_events(&source.workflow_id).await {
+                    Ok(all) => all,
+                    Err(message) => {
+                        tracing::error!(%message, workflow = %source.workflow_id.0, "workflow lag replay failed");
+                        return false;
+                    }
+                };
+                for (seq, event) in all {
+                    if seq <= cursor {
+                        continue;
+                    }
+                    cursor = seq;
+                    if matches!(event, WorkflowEvent::WorkflowTerminal { .. }) {
+                        terminal_seen = true;
+                    }
+                    if send_frame(tx, seq, &event).await.is_err() {
+                        return false;
+                    }
+                }
+                if terminal_seen {
+                    return true;
+                }
+                continue;
+            }
+            Err(_closed) => return true, // bus dropped; nothing further
+        };
+
+        if seq <= cursor {
+            continue; // duplicate from the overlap window
+        }
+        cursor = seq;
+        if send_frame(tx, seq, &event).await.is_err() {
+            return false;
+        }
+        if matches!(event, WorkflowEvent::WorkflowTerminal { .. }) {
+            return true; // terminal event is the last frame of every stream
+        }
+    }
+}
+
+async fn send_frame(
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    seq: u64,
+    event: &WorkflowEvent,
+) -> Result<(), mpsc::error::SendError<Result<Event, Infallible>>> {
+    let payload = serde_json::json!({ "seq": seq, "event": event });
+    tx.send(Ok(Event::default()
+        .event("workflow-event")
+        .id(seq.to_string())
+        .data(
+            serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()),
+        )))
+    .await
+}
+
+/// `GET /api/v1/workflows/{id}/events/stream`
+pub async fn workflow_events_stream(
+    State(state): State<Arc<crate::state::ServerState>>,
+    Path(id_text): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let id = WorkflowId(id_text);
+    match state.workflows.store.get_workflow(&id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return not_found(&id),
+        Err(error) => return internal(&error.to_string()),
+    }
+    let after_seq = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let source = WorkflowSseSource {
+        api: state.workflows.clone(),
+        workflow_id: id,
+        after_seq,
+    };
+    source
+        .into_sse(state.settings.events.heartbeat)
+        .into_response()
 }

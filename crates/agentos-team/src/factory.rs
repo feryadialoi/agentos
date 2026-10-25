@@ -65,7 +65,7 @@ pub struct FactoryResources {
     pub rounds: Arc<RoundRegistry>,
     /// Operator-registered provider instance (gateway credentials);
     /// model specs route as `<name>/<model>` when present.
-    pub named_provider: Option<(String, Arc<dyn agentos_core::provider::Provider>)>,
+    pub named_providers: Vec<(String, Arc<dyn agentos_core::provider::Provider>)>,
 }
 
 /// The engine's per-agent round bookkeeping (script selection).
@@ -155,7 +155,7 @@ impl agentos_multi::AgentFactory for WorkflowAgentFactory {
             builder = builder.with_mock_provider(turns).model("mock/scripted");
         } else {
             builder = builder.model(self.resources.team.model_for(&def));
-            if let Some((name, provider)) = &self.resources.named_provider {
+            for (name, provider) in &self.resources.named_providers {
                 builder = builder.with_named_provider(name, provider.clone());
             }
         }

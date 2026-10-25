@@ -531,6 +531,29 @@ async fn model_selection_hint(resolved: &ResolvedConfig) -> anyhow::Error {
     anyhow::anyhow!(hint)
 }
 
+/// Constructs every configured provider instance (`name -> provider`)
+/// shared by the agent builder, the server's workflow surface, and
+/// `team run` — one construction point keeps model-spec routing
+/// (`<instance>/<model>`) identical everywhere.
+pub(crate) fn construct_provider_instances(
+    resolved: &ResolvedConfig,
+) -> Result<Vec<(String, Arc<dyn agentos_core::provider::Provider>)>> {
+    resolved
+        .providers
+        .iter()
+        .map(|(instance, entry)| {
+            agentos::config::construct_provider(instance, entry)
+                .map(|provider| {
+                    (
+                        instance.clone(),
+                        provider as Arc<dyn agentos_core::provider::Provider>,
+                    )
+                })
+                .with_context(|| format!("provider instance {instance}"))
+        })
+        .collect()
+}
+
 /// Assembles the agent builder from resolved configuration (open-ended so
 /// `serve` can compose on top with a mock fallback).
 async fn build_agent_builder(
@@ -545,9 +568,7 @@ async fn build_agent_builder(
     // (see crates/agentos/src/builder.rs). When no model is configured,
     // `build()` itself fails with an actionable selection error instead
     // of silently picking a default provider.
-    for (instance, entry) in &resolved.providers {
-        let provider = agentos::config::construct_provider(instance, entry)
-            .with_context(|| format!("provider instance {instance}"))?;
+    for (instance, provider) in construct_provider_instances(resolved)? {
         builder = builder.with_named_provider(instance, provider);
     }
     if let Some(model) = resolved.model.clone() {
@@ -939,13 +960,17 @@ async fn serve(
         })
         .collect();
 
-    let state = ServerState::start(ServerConfig::new(
-        agent,
-        store,
-        resolved.session_db.clone(),
-        settings.clone(),
-        providers,
-    ))
+    let state = ServerState::start(
+        ServerConfig::new(
+            agent,
+            store,
+            resolved.session_db.clone(),
+            settings.clone(),
+            providers,
+        )
+        .with_skill_roots(skill_roots_for_server(&resolved))
+        .with_workflow_providers(construct_provider_instances(&resolved)?),
+    )
     .await
     .map_err(|error| anyhow::anyhow!("server state: {error}"))?;
 
@@ -968,6 +993,30 @@ async fn serve(
         .await
         .context("server loop")?;
     Ok(())
+}
+
+/// Skill discovery roots for the read-only `/api/v1/skills` surface,
+/// mirroring the CLI/agent precedence: the workspace-local directory
+/// first, then `[skills].directories` extras, then the user-global home.
+fn skill_roots_for_server(resolved: &ResolvedConfig) -> Vec<(String, std::path::PathBuf)> {
+    let mut roots = vec![(
+        "workspace".to_owned(),
+        resolved.workspace.join(".agents").join("skills"),
+    )];
+    for extra in &resolved.skill_directories {
+        roots.push(("workspace".to_owned(), extra.clone()));
+    }
+    if resolved.use_global_skills {
+        if let Ok(home) = std::env::var("HOME") {
+            roots.push((
+                "global".to_owned(),
+                std::path::PathBuf::from(home)
+                    .join(".agents")
+                    .join("skills"),
+            ));
+        }
+    }
+    roots
 }
 
 async fn shutdown_signal() {

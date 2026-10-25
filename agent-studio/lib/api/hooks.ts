@@ -1,0 +1,280 @@
+/**
+ * TanStack Query hooks: one hook per AgentOS server endpoint.
+ * Workflows that are still active poll; terminal data is fetched once.
+ * Live event deltas arrive through the SSE stream hooks (lib/events),
+ * never through full refetches.
+ */
+"use client";
+
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { api } from "@/lib/api/client";
+import { sequencedEventSchema } from "@/lib/api/types";
+import {
+  approvalDecisionResponseSchema,
+  executionSchema,
+  messageSchema,
+  modelSchema,
+  permissionSchema,
+  providerSchema,
+  sessionSchema,
+  skillDetailSchema,
+  skillsListSchema,
+  startExecutionResponseSchema,
+  startWorkflowResponseSchema,
+  toolSchema,
+  workflowSnapshotSchema,
+  workflowSummarySchema,
+  type Execution,
+  type SequencedEvent,
+  type WorkflowSnapshot,
+  type WorkflowSummary,
+} from "@/lib/api/types";
+import { z } from "zod";
+
+export const queryKeys = {
+  workflows: ["workflows"] as const,
+  workflow: (id: string) => ["workflows", id] as const,
+  workflowEvents: (id: string) => ["workflows", id, "events"] as const,
+  sessions: ["sessions"] as const,
+  session: (id: string) => ["sessions", id] as const,
+  execution: (id: string) => ["executions", id] as const,
+  permissions: (id: string) => ["executions", id, "permissions"] as const,
+  messages: (id: string) => ["sessions", id, "messages"] as const,
+  models: ["models"] as const,
+  providers: ["providers"] as const,
+  tools: ["tools"] as const,
+  skills: ["skills"] as const,
+  skill: (name: string) => ["skills", name] as const,
+};
+
+function isTerminalPhase(phase: WorkflowSummary["phase"]): boolean {
+  return phase === "completed" || phase === "failed" || phase === "cancelled";
+}
+
+// ---------------------------------------------------------------- workflows
+
+export function useWorkflows() {
+  return useQuery<WorkflowSummary[]>({
+    queryKey: queryKeys.workflows,
+    queryFn: async () =>
+      z.array(workflowSummarySchema).parse(await api("/api/v1/workflows")),
+    // The list endpoint has no long-poll; refresh while anything runs.
+    refetchInterval: (query) =>
+      (query.state.data ?? []).some((w) => !isTerminalPhase(w.phase)) ? 3000 : false,
+  });
+}
+
+export function useWorkflow(id: string | null) {
+  return useQuery<WorkflowSnapshot>({
+    queryKey: queryKeys.workflow(id ?? "none"),
+    queryFn: async () => workflowSnapshotSchema.parse(await api(`/api/v1/workflows/${id}`)),
+    enabled: Boolean(id),
+    refetchInterval: (query) => {
+      const data = query.state.data;
+      if (!data) return 3000;
+      // Snapshots are small and authoritative for task state; the SSE
+      // stream carries events, and this reconciles every few seconds.
+      return isTerminalPhase(data.phase) ? false : 3000;
+    },
+  });
+}
+
+export function useWorkflowEvents(id: string | null) {
+  return useQuery<SequencedEvent[]>({
+    queryKey: queryKeys.workflowEvents(id ?? "none"),
+    queryFn: async () => {
+      const raw = (await api<unknown[]>(`/api/v1/workflows/${id}/events`)) ?? [];
+      // Parse per event: one malformed frame must not blind the whole
+      // feed (shape drift shows up as a dropped frame in the console,
+      // not as a dead workflow page).
+      const frames: SequencedEvent[] = [];
+      for (const item of raw) {
+        const parsed = sequencedEventSchema.safeParse(item);
+        if (parsed.success) frames.push(parsed.data);
+        else console.warn("workflow event failed schema; dropped", parsed.error.issues[0]);
+      }
+      return frames;
+    },
+    enabled: Boolean(id),
+    staleTime: 2000,
+    // The SSE transport can be buffered by intermediate proxies (dev
+    // rewrites); the durable replay is the always-available liveness
+    // path and the feed dedupes it against SSE frames by seq.
+    refetchInterval: 3000,
+  });
+}
+
+export function useStartWorkflow() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (body: {
+      team: unknown;
+      plan: unknown;
+      workspace?: string;
+    }) =>
+      startWorkflowResponseSchema.parse(
+        await api("/api/v1/workflows", { method: "POST", body }),
+      ),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.workflows });
+    },
+  });
+}
+
+export function useCancelWorkflow(id: string) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async () =>
+      api(`/api/v1/workflows/${id}/cancel`, { method: "POST", body: {} }),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.workflow(id) });
+      void client.invalidateQueries({ queryKey: queryKeys.workflows });
+    },
+  });
+}
+
+export function useDecideApproval(id: string) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ fingerprint, approved }: { fingerprint: string; approved: boolean }) =>
+      approvalDecisionResponseSchema.parse(
+        await api(`/api/v1/workflows/${id}/approvals/${fingerprint}`, {
+          method: "POST",
+          body: { approved },
+        }),
+      ),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.workflow(id) });
+      void client.invalidateQueries({ queryKey: queryKeys.workflowEvents(id) });
+      void client.invalidateQueries({ queryKey: queryKeys.workflows });
+    },
+  });
+}
+
+// ---------------------------------------------------------------- sessions / executions (single-agent surface)
+
+export function useSessions() {
+  return useQuery({
+    queryKey: queryKeys.sessions,
+    queryFn: async () => z.array(sessionSchema).parse(await api("/api/v1/sessions")),
+  });
+}
+
+export function useSessionMessages(id: string | null) {
+  return useQuery({
+    queryKey: queryKeys.messages(id ?? "none"),
+    queryFn: async () => {
+      const body = await api(`/api/v1/sessions/${id}/messages`);
+      return z.object({ messages: z.array(messageSchema) }).parse(body).messages;
+    },
+    enabled: Boolean(id),
+  });
+}
+
+export function useExecution(id: string | null) {
+  return useQuery<Execution>({
+    queryKey: queryKeys.execution(id ?? "none"),
+    queryFn: async () => executionSchema.parse(await api(`/api/v1/executions/${id}`)),
+    enabled: Boolean(id),
+    refetchInterval: (query) => {
+      const status = query.state.data?.status;
+      return status === "queued" || status === "running" ? 2000 : false;
+    },
+  });
+}
+
+export function usePermissions(executionId: string | null) {
+  return useQuery({
+    queryKey: queryKeys.permissions(executionId ?? "none"),
+    queryFn: async () => {
+      const body = await api(`/api/v1/executions/${executionId}/permissions`);
+      return z
+        .object({ permissions: z.array(permissionSchema) })
+        .parse(body).permissions;
+    },
+    enabled: Boolean(executionId),
+    refetchInterval: (query) => {
+      const pending = (query.state.data ?? []).some((p) => p.state === "asked");
+      return pending ? 2000 : false;
+    },
+  });
+}
+
+export function useStartSession() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (title: string) =>
+      sessionSchema.parse(await api("/api/v1/sessions", { method: "POST", body: { title } })),
+    onSuccess: () => void client.invalidateQueries({ queryKey: queryKeys.sessions }),
+  });
+}
+
+export function useStartExecution(sessionId: string) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ input, idempotencyKey }: { input: string; idempotencyKey: string }) =>
+      startExecutionResponseSchema.parse(
+        await api(`/api/v1/sessions/${sessionId}/executions`, {
+          method: "POST",
+          body: { input: { kind: "text", content: input } },
+          idempotencyKey,
+        }),
+      ),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.sessions });
+      void client.invalidateQueries({ queryKey: queryKeys.session(sessionId) });
+    },
+  });
+}
+
+export function useCancelExecution() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (id: string) =>
+      api(`/api/v1/executions/${id}/cancel`, { method: "POST", body: {} }),
+    onSuccess: (_data, id) => {
+      void client.invalidateQueries({ queryKey: queryKeys.execution(id) });
+    },
+  });
+}
+
+// ---------------------------------------------------------------- platform metadata
+
+export function useModels() {
+  return useQuery({
+    queryKey: queryKeys.models,
+    queryFn: async () => z.array(modelSchema).parse(await api("/api/v1/models")),
+    staleTime: 60_000,
+  });
+}
+
+export function useProviders() {
+  return useQuery({
+    queryKey: queryKeys.providers,
+    queryFn: async () => z.array(providerSchema).parse(await api("/api/v1/providers")),
+    staleTime: 60_000,
+  });
+}
+
+export function useTools() {
+  return useQuery({
+    queryKey: queryKeys.tools,
+    queryFn: async () => z.array(toolSchema).parse(await api("/api/v1/tools")),
+    staleTime: 60_000,
+  });
+}
+
+export function useSkills() {
+  return useQuery({
+    queryKey: queryKeys.skills,
+    queryFn: async () => skillsListSchema.parse(await api("/api/v1/skills")),
+  });
+}
+
+export function useSkill(name: string | null) {
+  return useQuery({
+    queryKey: queryKeys.skill(name ?? "none"),
+    queryFn: async () => skillDetailSchema.parse(await api(`/api/v1/skills/${name}`)),
+    enabled: Boolean(name),
+  });
+}

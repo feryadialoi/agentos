@@ -47,6 +47,7 @@ pub mod events;
 pub mod persist;
 pub mod registry;
 pub mod routes;
+pub mod skills;
 pub mod sse;
 pub mod state;
 pub mod supervisor;

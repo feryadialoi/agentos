@@ -113,7 +113,7 @@ async fn main() {
     let mut config = EngineConfig::new(workspace);
     if let Some((name, provider)) = live_gateway_provider() {
         team.default_model = Some(format!("{name}/glm-5.3-flash"));
-        config.named_provider = Some((name, provider));
+        config.named_providers = vec![(name, provider)];
     }
 
     let plan = WorkflowPlan::parse(PLAN).expect("plan");

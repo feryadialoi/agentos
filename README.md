@@ -27,6 +27,7 @@ Phase 1 complete — see [`plans/progress.md`](plans/progress.md) and the
 | v0.8 — Agent Skills & Code Mode MCP | ✅ done (SKILL.md spec compat, dual-transport MCP, capability discovery, restricted JS runner; ADRs 0027–0028) |
 | v0.9 — hierarchical Knowledge Base | ✅ done (scope-aware ingestion/indexing/retrieval with citations, wiki operations with an approval gate, MCP resources; ADRs 0029–0030) |
 | v0.10 — autonomous team workflows | ✅ core complete (durable planner/scheduler, isolated parallel worktrees with merge/rework, quality gates, deterministic supervision, durable approvals, server surface, live E2E delivery + failure-recovery evidence, 2-arm eval; ADRs 0031–0034 — remaining deferrals itemized in `plans/v0.10-autonomous-team.md`) |
+| v0.11 — Agent Studio | ✅ core complete (Next.js operating UI over the headless server: Mission Control, team library with JSONC config, workflow start/list/detail with a live React Flow dependency graph over SSE, agent workspace, approval inbox, delivery reports with gates + changed files, Skills browser, capability-state pages, typed API client + tests; two small server extensions: workflow SSE stream + read-only skills endpoints — see `agent-studio/README.md` and `plans/v0.11-agent-studio.md`) |
 
 ## Quickstart
 

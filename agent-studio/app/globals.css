@@ -1,0 +1,168 @@
+@import "tailwindcss";
+
+/*
+ * Agent Studio design tokens — dark-first, IDE-inspired.
+ * One semantic scale for status everywhere; surfaces stay near-black
+ * with a cool tint, borders do the structural work, no decorative
+ * gradients.
+ */
+
+:root {
+  --background: oklch(0.985 0.002 260);
+  --foreground: oklch(0.21 0.01 260);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.21 0.01 260);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.21 0.01 260);
+  --primary: oklch(0.55 0.16 262);
+  --primary-foreground: oklch(0.985 0.002 260);
+  --secondary: oklch(0.955 0.004 260);
+  --secondary-foreground: oklch(0.3 0.012 260);
+  --muted: oklch(0.955 0.004 260);
+  --muted-foreground: oklch(0.5 0.012 260);
+  --accent: oklch(0.94 0.008 260);
+  --accent-foreground: oklch(0.3 0.012 260);
+  --destructive: oklch(0.55 0.2 25);
+  --destructive-foreground: oklch(0.985 0.002 260);
+  --border: oklch(0.9 0.004 260);
+  --input: oklch(0.9 0.004 260);
+  --ring: oklch(0.55 0.16 262);
+
+  /* status (semantic, shared light/dark) */
+  --status-running: oklch(0.62 0.17 255);
+  --status-completed: oklch(0.6 0.14 155);
+  --status-failed: oklch(0.58 0.21 25);
+  --status-blocked: oklch(0.72 0.15 75);
+  --status-pending: oklch(0.55 0.01 260);
+  --status-approval: oklch(0.58 0.16 305);
+  --status-cancelled: oklch(0.55 0.01 260);
+
+  --sidebar: oklch(0.972 0.003 260);
+  --sidebar-foreground: oklch(0.25 0.01 260);
+  --topbar: oklch(1 0 0);
+}
+
+.dark {
+  --background: oklch(0.165 0.008 265);
+  --foreground: oklch(0.93 0.005 260);
+  --card: oklch(0.2 0.009 265);
+  --card-foreground: oklch(0.93 0.005 260);
+  --popover: oklch(0.22 0.01 265);
+  --popover-foreground: oklch(0.93 0.005 260);
+  --primary: oklch(0.68 0.15 262);
+  --primary-foreground: oklch(0.16 0.02 262);
+  --secondary: oklch(0.26 0.01 265);
+  --secondary-foreground: oklch(0.88 0.006 260);
+  --muted: oklch(0.26 0.01 265);
+  --muted-foreground: oklch(0.62 0.012 260);
+  --accent: oklch(0.28 0.012 265);
+  --accent-foreground: oklch(0.9 0.006 260);
+  --destructive: oklch(0.62 0.19 25);
+  --destructive-foreground: oklch(0.97 0.005 25);
+  --border: oklch(0.3 0.012 265);
+  --input: oklch(0.32 0.012 265);
+  --ring: oklch(0.6 0.15 262);
+
+  --status-running: oklch(0.7 0.15 255);
+  --status-completed: oklch(0.72 0.13 155);
+  --status-failed: oklch(0.66 0.2 25);
+  --status-blocked: oklch(0.78 0.14 75);
+  --status-pending: oklch(0.6 0.012 260);
+  --status-approval: oklch(0.68 0.15 305);
+  --status-cancelled: oklch(0.6 0.012 260);
+
+  --sidebar: oklch(0.145 0.008 265);
+  --sidebar-foreground: oklch(0.88 0.005 260);
+  --topbar: oklch(0.18 0.009 265);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-topbar: var(--topbar);
+  --color-running: var(--status-running);
+  --color-completed: var(--status-completed);
+  --color-failed: var(--status-failed);
+  --color-blocked: var(--status-blocked);
+  --color-pending: var(--status-pending);
+  --color-approval: var(--status-approval);
+  --color-cancelled: var(--status-cancelled);
+
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, monospace;
+
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --radius: 0.5rem;
+}
+
+@layer base {
+  * {
+    border-color: var(--color-border);
+  }
+  body {
+    background: var(--color-background);
+    color: var(--color-foreground);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+  ::selection {
+    background: oklch(from var(--color-primary) l c h / 0.25);
+  }
+}
+
+@layer utilities {
+  .text-status {
+    color: var(--color-running);
+  }
+}
+
+/* React Flow overrides to match the token system */
+.react-flow__attribution {
+  display: none;
+}
+.react-flow__edge-path {
+  stroke: var(--color-border);
+}
+.react-flow__edge.selected .react-flow__edge-path,
+.react-flow__edge:hover .react-flow__edge-path {
+  stroke: var(--color-primary);
+}
+.react-flow__controls-button {
+  background: var(--color-card) !important;
+  border-color: var(--color-border) !important;
+  color: var(--color-muted-foreground) !important;
+  border-radius: 0 !important;
+}
+.react-flow__controls-button svg {
+  fill: currentColor;
+}
+.react-flow__node {
+  font-family: var(--font-mono);
+}
+
+/* Thin, unobtrusive scrollbars for dense panels */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-border) transparent;
+}

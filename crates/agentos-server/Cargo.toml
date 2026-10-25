@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 agentos.workspace = true
 agentos-core.workspace = true
+agentos-skills.workspace = true
 agentos-team.workspace = true
 agentos-runtime.workspace = true
 agentos-session.workspace = true
@@ -33,6 +34,7 @@ sqlx.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+futures.workspace = true
 tracing-subscriber.workspace = true
 tokio-tungstenite = "0.28"
 http = "1"

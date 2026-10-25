@@ -5,14 +5,26 @@
     "version": "1.0.0",
     "description": "Headless AgentOS server mode. Authentication: `Authorization: Bearer <key>` on every endpoint except /health/*. Identifiers are UUIDv7; timestamps are Unix epoch milliseconds. Events carry per-execution monotonic sequence numbers and schema version (v=1)."
   },
-  "servers": [{ "url": "http://127.0.0.1:4096" }],
-  "security": [{ "bearerAuth": [] }],
+  "servers": [
+    {
+      "url": "http://127.0.0.1:4096"
+    }
+  ],
+  "security": [
+    {
+      "bearerAuth": []
+    }
+  ],
   "paths": {
     "/health/live": {
       "get": {
         "summary": "Liveness (no auth)",
         "security": [],
-        "responses": { "200": { "description": "process alive" } }
+        "responses": {
+          "200": {
+            "description": "process alive"
+          }
+        }
       }
     },
     "/health/ready": {
@@ -20,8 +32,12 @@
         "summary": "Readiness (no auth); false while shutting down. Provider availability does not affect readiness.",
         "security": [],
         "responses": {
-          "200": { "description": "ready" },
-          "503": { "description": "shutting down" }
+          "200": {
+            "description": "ready"
+          },
+          "503": {
+            "description": "shutting down"
+          }
         }
       }
     },
@@ -32,7 +48,9 @@
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/CreateSessionRequest" }
+              "schema": {
+                "$ref": "#/components/schemas/CreateSessionRequest"
+              }
             }
           }
         },
@@ -40,10 +58,23 @@
           "200": {
             "description": "Session created",
             "content": {
-              "application/json": { "schema": { "$ref": "#/components/schemas/Session" } }
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
             }
           },
-          "400": { "description": "unsupported_model | workspace_mismatch | bad_request", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+          "400": {
+            "description": "unsupported_model | workspace_mismatch | bad_request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
         }
       },
       "get": {
@@ -53,7 +84,12 @@
             "description": "Sessions",
             "content": {
               "application/json": {
-                "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Session" } }
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Session"
+                  }
+                }
               }
             }
           }
@@ -63,29 +99,101 @@
     "/api/v1/sessions/{id}": {
       "get": {
         "summary": "Session detail",
-        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
         "responses": {
-          "200": { "description": "Session", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Session" } } } },
-          "404": { "description": "not_found / invalid_id", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+          "200": {
+            "description": "Session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found / invalid_id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
         }
       },
       "delete": {
         "summary": "Delete a session and its history (409 while executions are active)",
-        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
         "responses": {
-          "204": { "description": "deleted" },
-          "409": { "description": "session_busy", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
-          "404": { "description": "not_found", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+          "204": {
+            "description": "deleted"
+          },
+          "409": {
+            "description": "session_busy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
         }
       }
     },
     "/api/v1/sessions/{id}/messages": {
       "get": {
         "summary": "Message history",
-        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
         "responses": {
-          "200": { "description": "Messages" },
-          "404": { "description": "not_found" }
+          "200": {
+            "description": "Messages"
+          },
+          "404": {
+            "description": "not_found"
+          }
         }
       }
     },
@@ -93,45 +201,128 @@
       "post": {
         "summary": "Start an execution (asynchronous; continues after the request completes)",
         "parameters": [
-          { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } },
-          { "name": "Idempotency-Key", "in": "header", "required": false, "schema": { "type": "string" }, "description": "Scopes to the authenticated principal + operation; retries replay the original execution, a different body is a conflict." }
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Scopes to the authenticated principal + operation; retries replay the original execution, a different body is a conflict."
+          }
         ],
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/StartExecutionRequest" }
+              "schema": {
+                "$ref": "#/components/schemas/StartExecutionRequest"
+              }
             }
           }
         },
         "responses": {
           "202": {
             "description": "Accepted (queued); Location header carries the execution URL",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ExecutionAccepted" } } },
-            "headers": { "Location": { "schema": { "type": "string" } } }
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionAccepted"
+                }
+              }
+            },
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
-          "409": { "description": "session_busy (one active execution per session) | idempotency_conflict", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
-          "503": { "description": "execution_queue_full (Retry-After) | shutting_down", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+          "409": {
+            "description": "session_busy (one active execution per session) | idempotency_conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "execution_queue_full (Retry-After) | shutting_down",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
         }
       }
     },
     "/api/v1/executions/{id}": {
       "get": {
         "summary": "Execution status",
-        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
         "responses": {
-          "200": { "description": "Execution", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Execution" } } } },
-          "404": { "description": "not_found" }
+          "200": {
+            "description": "Execution",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Execution"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found"
+          }
         }
       }
     },
     "/api/v1/executions/{id}/cancel": {
       "post": {
         "summary": "Cancel; terminal executions answer 409 already_terminal",
-        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
         "responses": {
-          "200": { "description": "cancelling" },
-          "409": { "description": "already_terminal" }
+          "200": {
+            "description": "cancelling"
+          },
+          "409": {
+            "description": "already_terminal"
+          }
         }
       }
     },
@@ -139,159 +330,716 @@
       "get": {
         "summary": "SSE stream (replay via Last-Event-ID, then live; terminal event last, then `closed`)",
         "parameters": [
-          { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } },
-          { "name": "Last-Event-ID", "in": "header", "required": false, "schema": { "type": "integer" }, "description": "Resume from the sequence after this value." }
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Resume from the sequence after this value."
+          }
         ],
         "responses": {
           "200": {
             "description": "text/event-stream",
             "content": {
               "text/event-stream": {
-                "schema": { "$ref": "#/components/schemas/SseEvent" }
+                "schema": {
+                  "$ref": "#/components/schemas/SseEvent"
+                }
               }
             }
           },
-          "404": { "description": "not_found" }
+          "404": {
+            "description": "not_found"
+          }
         }
       }
     },
     "/api/v1/executions/{id}/permissions": {
       "get": {
         "summary": "Permission requests for an execution (pending first)",
-        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
-        "responses": { "200": { "description": "Permissions" }, "404": { "description": "not_found" } }
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Permissions"
+          },
+          "404": {
+            "description": "not_found"
+          }
+        }
       }
     },
     "/api/v1/executions/{id}/permissions/{permissionId}/decision": {
       "post": {
         "summary": "Decide a permission request (allow_once | allow_session | deny). Atomic and idempotent: same decision replays, a conflicting or expired one answers 409. Unanswered requests deny on timeout.",
         "parameters": [
-          { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } },
-          { "name": "permissionId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "permissionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
         ],
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/DecisionRequest" },
-              "example": { "decision": "allow_once" }
+              "schema": {
+                "$ref": "#/components/schemas/DecisionRequest"
+              },
+              "example": {
+                "decision": "allow_once"
+              }
             }
           }
         },
         "responses": {
-          "200": { "description": "Recorded outcome" },
-          "409": { "description": "permission_expired | decision_conflict" },
-          "404": { "description": "permission_not_found | not_found" }
+          "200": {
+            "description": "Recorded outcome"
+          },
+          "409": {
+            "description": "permission_expired | decision_conflict"
+          },
+          "404": {
+            "description": "permission_not_found | not_found"
+          }
         }
       }
     },
-    "/api/v1/models": { "get": { "summary": "Configured models (no credentials returned)", "responses": { "200": { "description": "Models" } } } },
-    "/api/v1/providers": { "get": { "summary": "Configured provider instances (no credentials returned)", "responses": { "200": { "description": "Providers" } } } },
-    "/api/v1/tools": { "get": { "summary": "Registered tool metadata; execution stays inside runtime permissions", "responses": { "200": { "description": "Tools" } } } },
-    "/api/v1/openapi.json": { "get": { "summary": "This document", "responses": { "200": { "description": "OpenAPI document" } } } },
+    "/api/v1/models": {
+      "get": {
+        "summary": "Configured models (no credentials returned)",
+        "responses": {
+          "200": {
+            "description": "Models"
+          }
+        }
+      }
+    },
+    "/api/v1/providers": {
+      "get": {
+        "summary": "Configured provider instances (no credentials returned)",
+        "responses": {
+          "200": {
+            "description": "Providers"
+          }
+        }
+      }
+    },
+    "/api/v1/tools": {
+      "get": {
+        "summary": "Registered tool metadata; execution stays inside runtime permissions",
+        "responses": {
+          "200": {
+            "description": "Tools"
+          }
+        }
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "summary": "This document",
+        "responses": {
+          "200": {
+            "description": "OpenAPI document"
+          }
+        }
+      }
+    },
     "/api/v1/ws": {
       "get": {
         "summary": "WebSocket (secondary transport). Auth at upgrade. Messages: hello{protocolVersion}, execution.subscribe{executionId,lastSeq}, execution.event{envelope}, execution.ended, permission.decide{executionId,permissionId,decision}, permission.decided, ping/pong. A saturated outbound queue closes the connection; reconnect and replay from your cursor.",
-        "responses": { "101": { "description": "upgrade" } }
+        "responses": {
+          "101": {
+            "description": "upgrade"
+          }
+        }
+      }
+    },
+    "/api/v1/workflows": {
+      "post": {
+        "summary": "Start an autonomous team workflow",
+        "requestBody": {
+          "description": "Team config (object or JSONC string), plan, optional git workspace",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartWorkflowRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Workflow started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartWorkflowAccepted"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid team or plan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "List workflows (most recent first)",
+        "responses": {
+          "200": {
+            "description": "Workflow summaries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/WorkflowSummary"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/workflows/{id}": {
+      "get": {
+        "summary": "Workflow snapshot: record, tasks, final report",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowSnapshot"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/workflows/{id}/events": {
+      "get": {
+        "summary": "Full ordered durable event replay as JSON",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Sequenced events",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SequencedWorkflowEvent"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/workflows/{id}/events/stream": {
+      "get": {
+        "summary": "SSE stream: durable replay from Last-Event-ID cursor, then live bus tail; closes on the terminal event",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "text/event-stream of workflow-event frames ({seq, event})"
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/workflows/{id}/approvals/{fingerprint}": {
+      "post": {
+        "summary": "Record an operator decision for a durable approval request",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "fingerprint",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "Decision",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalDecisionInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Decision recorded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalDecisionOutcome"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/workflows/{id}/cancel": {
+      "post": {
+        "summary": "Request cancellation of a running workflow",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Cancellation requested",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/skills": {
+      "get": {
+        "summary": "Discovered SKILL.md packages (workspace roots first) plus invalid candidates",
+        "responses": {
+          "200": {
+            "description": "Skills",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkillsList"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/skills/{name}": {
+      "get": {
+        "summary": "Full skill metadata and SKILL.md body",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Skill detail",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkillDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
       }
     }
   },
   "components": {
     "securitySchemes": {
-      "bearerAuth": { "type": "http", "scheme": "bearer" }
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer"
+      }
     },
     "schemas": {
       "Session": {
         "type": "object",
-        "required": ["id", "title", "createdAtMs", "updatedAtMs", "messageCount"],
+        "required": [
+          "id",
+          "title",
+          "createdAtMs",
+          "updatedAtMs",
+          "messageCount"
+        ],
         "properties": {
-          "id": { "type": "string", "format": "uuid" },
-          "title": { "type": "string" },
-          "createdAtMs": { "type": "integer" },
-          "updatedAtMs": { "type": "integer" },
-          "messageCount": { "type": "integer" }
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "title": {
+            "type": "string"
+          },
+          "createdAtMs": {
+            "type": "integer"
+          },
+          "updatedAtMs": {
+            "type": "integer"
+          },
+          "messageCount": {
+            "type": "integer"
+          }
         }
       },
       "CreateSessionRequest": {
         "type": "object",
         "properties": {
-          "title": { "type": "string" },
-          "model": { "type": "string", "description": "must equal the deployment-configured model in this release" },
-          "workingDirectory": { "type": "string", "description": "must resolve inside the deployment workspace root" }
+          "title": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string",
+            "description": "must equal the deployment-configured model in this release"
+          },
+          "workingDirectory": {
+            "type": "string",
+            "description": "must resolve inside the deployment workspace root"
+          }
         }
       },
       "ExecutionInput": {
         "type": "object",
-        "required": ["type", "content"],
+        "required": [
+          "type",
+          "content"
+        ],
         "properties": {
-          "type": { "type": "string", "enum": ["text"] },
-          "content": { "type": "string", "minLength": 1 }
+          "type": {
+            "type": "string",
+            "enum": [
+              "text"
+            ]
+          },
+          "content": {
+            "type": "string",
+            "minLength": 1
+          }
         }
       },
       "StartExecutionRequest": {
         "type": "object",
-        "required": ["input"],
-        "properties": { "input": { "$ref": "#/components/schemas/ExecutionInput" } }
+        "required": [
+          "input"
+        ],
+        "properties": {
+          "input": {
+            "$ref": "#/components/schemas/ExecutionInput"
+          }
+        }
       },
       "ExecutionAccepted": {
         "type": "object",
-        "required": ["executionId", "sessionId", "status", "eventsUrl"],
+        "required": [
+          "executionId",
+          "sessionId",
+          "status",
+          "eventsUrl"
+        ],
         "properties": {
-          "executionId": { "type": "string" },
-          "sessionId": { "type": "string" },
-          "status": { "type": "string", "enum": ["queued", "running", "waiting_permission", "cancelling"] },
-          "eventsUrl": { "type": "string" }
+          "executionId": {
+            "type": "string"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "waiting_permission",
+              "cancelling"
+            ]
+          },
+          "eventsUrl": {
+            "type": "string"
+          }
         }
       },
       "Execution": {
         "type": "object",
-        "required": ["executionId", "sessionId", "status", "createdAtMs"],
+        "required": [
+          "executionId",
+          "sessionId",
+          "status",
+          "createdAtMs"
+        ],
         "properties": {
-          "executionId": { "type": "string" },
-          "sessionId": { "type": "string" },
-          "status": { "type": "string", "enum": ["queued", "running", "waiting_permission", "cancelling", "completed", "failed", "cancelled"] },
-          "model": { "type": "string" },
-          "createdAtMs": { "type": "integer" },
-          "startedAtMs": { "type": "integer" },
-          "finishedAtMs": { "type": "integer" },
-          "turns": { "type": "integer" },
-          "toolCalls": { "type": "integer" },
-          "inputTokens": { "type": "integer" },
-          "outputTokens": { "type": "integer" },
-          "finalText": { "type": "string" },
-          "errorClass": { "type": "string", "description": "raw classification; kept for compatibility, prefer error.code" },
-          "error": {
-              "type": "object",
-              "description": "present only on failed executions; same shape as the API-level Error envelope plus a retryable hint",
-              "required": ["code", "message"],
-              "properties": {
-                "code": { "type": "string", "description": "stable machine code, e.g. provider.protocol_error, execution.max_turns_exceeded, service.internal_error" },
-                "message": { "type": "string" },
-                "detail": { "type": "string", "description": "raw diagnostic preserved from the run" },
-                "retryable": { "type": "boolean" }
-              }
+          "executionId": {
+            "type": "string"
           },
-          "cancelReason": { "type": "string" },
-          "eventsUrl": { "type": "string" }
+          "sessionId": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "waiting_permission",
+              "cancelling",
+              "completed",
+              "failed",
+              "cancelled"
+            ]
+          },
+          "model": {
+            "type": "string"
+          },
+          "createdAtMs": {
+            "type": "integer"
+          },
+          "startedAtMs": {
+            "type": "integer"
+          },
+          "finishedAtMs": {
+            "type": "integer"
+          },
+          "turns": {
+            "type": "integer"
+          },
+          "toolCalls": {
+            "type": "integer"
+          },
+          "inputTokens": {
+            "type": "integer"
+          },
+          "outputTokens": {
+            "type": "integer"
+          },
+          "finalText": {
+            "type": "string"
+          },
+          "errorClass": {
+            "type": "string",
+            "description": "raw classification; kept for compatibility, prefer error.code"
+          },
+          "error": {
+            "type": "object",
+            "description": "present only on failed executions; same shape as the API-level Error envelope plus a retryable hint",
+            "required": [
+              "code",
+              "message"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "description": "stable machine code, e.g. provider.protocol_error, execution.max_turns_exceeded, service.internal_error"
+              },
+              "message": {
+                "type": "string"
+              },
+              "detail": {
+                "type": "string",
+                "description": "raw diagnostic preserved from the run"
+              },
+              "retryable": {
+                "type": "boolean"
+              }
+            }
+          },
+          "cancelReason": {
+            "type": "string"
+          },
+          "eventsUrl": {
+            "type": "string"
+          }
         }
       },
       "DecisionRequest": {
         "type": "object",
-        "required": ["decision"],
+        "required": [
+          "decision"
+        ],
         "properties": {
-          "decision": { "type": "string", "enum": ["allow_once", "allow_session", "deny"] }
+          "decision": {
+            "type": "string",
+            "enum": [
+              "allow_once",
+              "allow_session",
+              "deny"
+            ]
+          }
         }
       },
       "Error": {
         "type": "object",
-        "required": ["error"],
+        "required": [
+          "error"
+        ],
         "properties": {
           "error": {
             "type": "object",
-            "required": ["code", "message"],
+            "required": [
+              "code",
+              "message"
+            ],
             "properties": {
-              "code": { "type": "string", "description": "stable machine code, e.g. not_found, session_busy, execution_queue_full, idempotency_conflict, permission_expired" },
-              "message": { "type": "string" }
+              "code": {
+                "type": "string",
+                "description": "stable machine code, e.g. not_found, session_busy, execution_queue_full, idempotency_conflict, permission_expired"
+              },
+              "message": {
+                "type": "string"
+              }
             }
           }
         }
@@ -300,11 +1048,278 @@
         "type": "object",
         "description": "SSE frame: `id: <seq>`, `event: <name>`, `data: <envelope json>`. Envelope fields: v (schema version, always 1), seq, ts_ms, executionId, type (e.g. execution.started | message.delta | tool.started | tool.completed | permission.requested | permission.decided | execution.completed | execution.failed | execution.cancelled), plus payload fields of the event.",
         "properties": {
-          "v": { "type": "integer" },
-          "seq": { "type": "integer" },
-          "ts_ms": { "type": "integer" },
-          "executionId": { "type": "string" },
-          "type": { "type": "string" }
+          "v": {
+            "type": "integer"
+          },
+          "seq": {
+            "type": "integer"
+          },
+          "ts_ms": {
+            "type": "integer"
+          },
+          "executionId": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        }
+      },
+      "StartWorkflowRequest": {
+        "type": "object",
+        "required": [
+          "team",
+          "plan"
+        ],
+        "properties": {
+          "team": {},
+          "plan": {
+            "type": "object"
+          },
+          "workspace": {
+            "type": "string"
+          }
+        }
+      },
+      "StartWorkflowAccepted": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "eventsUrl": {
+            "type": "string"
+          }
+        }
+      },
+      "WorkflowSummary": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "goal": {
+            "type": "string"
+          },
+          "phase": {
+            "type": "string"
+          },
+          "updatedAtMs": {
+            "type": "integer"
+          }
+        }
+      },
+      "WorkflowSnapshot": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "goal": {
+            "type": "string"
+          },
+          "phase": {
+            "type": "string"
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkflowTask"
+            }
+          },
+          "report": {}
+        }
+      },
+      "WorkflowTask": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "deps": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "state": {
+            "type": "string"
+          },
+          "assignedTo": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "attempts": {
+            "type": "integer"
+          },
+          "reworkRounds": {
+            "type": "integer"
+          },
+          "integrated": {
+            "type": "boolean"
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SequencedWorkflowEvent": {
+        "type": "object",
+        "properties": {
+          "seq": {
+            "type": "integer"
+          },
+          "event": {
+            "type": "object",
+            "description": "Internally-tagged WorkflowEvent (snake_case type)"
+          }
+        }
+      },
+      "ApprovalDecisionInput": {
+        "type": "object",
+        "required": [
+          "approved"
+        ],
+        "properties": {
+          "approved": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ApprovalDecisionOutcome": {
+        "type": "object",
+        "properties": {
+          "fingerprint": {
+            "type": "string"
+          },
+          "actionKind": {
+            "type": "string"
+          },
+          "approved": {
+            "type": "boolean"
+          },
+          "authority": {
+            "type": "string"
+          }
+        }
+      },
+      "SkillsList": {
+        "type": "object",
+        "properties": {
+          "skills": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SkillMetadata"
+            }
+          },
+          "invalid": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "SkillMetadata": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "license": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "allowedTools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "skillMdPath": {
+            "type": "string"
+          },
+          "root": {
+            "type": "string"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "shadowedBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shadows": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "SkillDetail": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "allowedTools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "skillMdPath": {
+            "type": "string"
+          },
+          "root": {
+            "type": "string"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "body": {
+            "type": "string"
+          }
         }
       }
     }

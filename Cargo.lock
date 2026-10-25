@@ -220,6 +220,7 @@ dependencies = [
  "agentos-core",
  "agentos-runtime",
  "agentos-session",
+ "agentos-skills",
  "agentos-team",
  "agentos-tools",
  "async-trait",

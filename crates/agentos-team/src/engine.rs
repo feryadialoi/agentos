@@ -53,9 +53,9 @@ pub struct EngineConfig {
     pub mock_scripts: Option<Arc<HashMap<String, Vec<Vec<agentos_provider::MockTurn>>>>>,
     /// Round counter shared with the factory (script selection).
     pub rounds: Arc<crate::factory::RoundRegistry>,
-    /// Named provider instance registered for all role agents (the
-    /// operator's own gateway); specs route as `<name>/<model>`.
-    pub named_provider: Option<(String, Arc<dyn agentos_core::provider::Provider>)>,
+    /// Configured provider instances registered for all role agents
+    /// (the operator's gateways); specs route as `<name>/<model>`.
+    pub named_providers: Vec<(String, Arc<dyn agentos_core::provider::Provider>)>,
 }
 
 impl std::fmt::Debug for EngineConfig {
@@ -88,7 +88,7 @@ impl EngineConfig {
             cancellation: CancellationToken::new(),
             mock_scripts: None,
             rounds: Arc::new(crate::factory::RoundRegistry::default()),
-            named_provider: None,
+            named_providers: Vec::new(),
         }
     }
 }
@@ -277,7 +277,7 @@ impl Engine {
                 enhancer: config.enhancer.clone(),
                 mock_scripts: config.mock_scripts.clone(),
                 rounds: rounds.clone(),
-                named_provider: config.named_provider.clone(),
+                named_providers: config.named_providers.clone(),
             },
         ));
 

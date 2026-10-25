@@ -132,6 +132,19 @@ pub async fn run(command: CommandKind) -> anyhow::Result<()> {
             );
 
             let mut engine_config = agentos_team::EngineConfig::new(workspace.clone());
+            // Role agents resolve model specs (`<instance>/<model>`)
+            // against the same configured provider instances the main
+            // agent paths register; without them only first-party
+            // providers exist.
+            let resolved = crate::config_resolve::ResolvedConfig::resolve(
+                Some(workspace.clone()),
+                None,
+                None,
+                false,
+                false,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+            engine_config.named_providers = crate::construct_provider_instances(&resolved)?;
             engine_config.approvals = match approvals.as_str() {
                 "approve" => Arc::new(agentos_team::StaticApprovalStore::approve_all()),
                 _ => Arc::new(agentos_team::DenyAllApprovals::default()),

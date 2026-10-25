@@ -38,6 +38,12 @@ pub struct ServerConfig {
     /// Provider metadata for discovery endpoints.
     pub providers: Vec<ProviderMeta>,
     pub settings: ServerSettings,
+    /// Skill discovery roots in precedence order (v0.11: read-only
+    /// Skills surface). Empty = the endpoint reports no skills.
+    pub skill_roots: Vec<(String, PathBuf)>,
+    /// Configured provider instances for team workflows (role-agent
+    /// model specs route against these). Empty = first-party only.
+    pub workflow_providers: Vec<(String, Arc<dyn agentos_core::provider::Provider>)>,
 }
 
 impl ServerConfig {
@@ -56,7 +62,26 @@ impl ServerConfig {
             db_path,
             providers,
             settings,
+            skill_roots: Vec::new(),
+            workflow_providers: Vec::new(),
         }
+    }
+
+    /// Sets the skill discovery roots (CLI `serve` wires the same
+    /// precedence the agent builder uses).
+    pub fn with_skill_roots(mut self, roots: Vec<(String, PathBuf)>) -> Self {
+        self.skill_roots = roots;
+        self
+    }
+
+    /// Sets the provider instances team workflows resolve model specs
+    /// against (CLI `serve` wires the same instances the agent uses).
+    pub fn with_workflow_providers(
+        mut self,
+        providers: Vec<(String, Arc<dyn agentos_core::provider::Provider>)>,
+    ) -> Self {
+        self.workflow_providers = providers;
+        self
     }
 }
 
@@ -71,6 +96,8 @@ pub struct ServerState {
     /// Workflow API (v0.10): durable store + bus + engine handles.
     pub workflows: Arc<crate::workflows::WorkflowApi>,
     pub providers: Vec<ProviderMeta>,
+    /// Skill discovery roots in precedence order (`(source, path)`).
+    pub skill_roots: Vec<(String, PathBuf)>,
     ready: Arc<AtomicBool>,
     /// Gauge for live WebSocket subscriptions.
     pub ws_connections: Arc<AtomicU64>,
@@ -118,7 +145,9 @@ impl ServerState {
 
         // Workflows bind a durable store on the same pool when the
         // sessions store is SQLite (one writer serialization point),
-        // otherwise their own memory surface.
+        // otherwise their own memory surface. Both get the configured
+        // provider instances so team model specs resolve.
+        let workflow_providers = config.workflow_providers.clone();
         let workflows = match config.store.sqlite_pool_handle() {
             Some(pool) => Arc::new(crate::workflows::WorkflowApi {
                 store: Arc::new(
@@ -129,6 +158,7 @@ impl ServerState {
                 bus: agentos_team::WorkflowEventBus::new(),
                 active: std::sync::Mutex::new(std::collections::HashMap::new()),
                 finished: std::sync::Mutex::new(std::collections::HashMap::new()),
+                providers: workflow_providers,
             }),
             None => crate::workflows::WorkflowApi::memory(),
         };
@@ -142,6 +172,7 @@ impl ServerState {
             broker: supervisor.broker.clone(),
             workflows,
             providers: config.providers,
+            skill_roots: config.skill_roots,
             ready: Arc::new(AtomicBool::new(true)),
             ws_connections: Arc::new(AtomicU64::new(0)),
             shutdown,

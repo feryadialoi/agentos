@@ -12,6 +12,7 @@ use agentos::session::memory::MemoryStore;
 use agentos_server::{ServerConfig, ServerSettings, ServerState, routes};
 use agentos_team::approvals::PollingApprovals;
 use agentos_team::{EngineConfig, WorkflowPlan};
+use futures::StreamExt;
 
 fn init_tracing() {
     static INIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -257,5 +258,168 @@ async fn workflow_approval_and_events_over_http() {
     assert!(
         event_types.contains(&"workflow_terminal"),
         "terminal event: {event_types:?}"
+    );
+}
+
+/// Collects SSE frames from the workflow event stream until the server
+/// closes it. Returns `(seq, event)` pairs in delivery order.
+async fn drain_sse(url: String, last_event_id: Option<u64>) -> Vec<(u64, serde_json::Value)> {
+    let mut request = reqwest::Client::new().get(&url);
+    if let Some(cursor) = last_event_id {
+        request = request.header("last-event-id", cursor.to_string());
+    }
+    let response = request.send().await.expect("sse connect");
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers().get("content-type").expect("ct"),
+        "text/event-stream",
+        "SSE content type"
+    );
+    let mut stream = response.bytes_stream();
+    let mut buffer = String::new();
+    let mut frames = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(std::time::Duration::from_secs(30), stream.next())
+        .await
+        .ok()
+        .flatten()
+    {
+        buffer.push_str(&String::from_utf8_lossy(&chunk.expect("chunk")));
+        // Frames separate on a blank line; parse complete ones.
+        while let Some(boundary) = buffer.find("\n\n") {
+            let frame_text: String = buffer.drain(..boundary + 2).collect();
+            let mut data_lines = Vec::new();
+            for line in frame_text.lines() {
+                if let Some(data) = line.strip_prefix("data: ") {
+                    data_lines.push(data);
+                }
+            }
+            if data_lines.is_empty() {
+                continue; // heartbeat comment
+            }
+            let payload: serde_json::Value =
+                serde_json::from_str(&data_lines.join("\n")).expect("frame json");
+            frames.push((
+                payload["seq"].as_u64().expect("seq"),
+                payload["event"].clone(),
+            ));
+        }
+    }
+    frames
+}
+
+/// The workflow SSE stream (`/events/stream`): live tail from subscribe
+/// time, sequence-deduped frames, Last-Event-ID reconnection replay, and
+/// clean closure on the terminal event.
+#[tokio::test]
+async fn workflow_event_stream_replays_and_tails() {
+    init_tracing();
+    let dir = tempfile::tempdir().expect("tmp");
+    let repo_root = dir.path().join("repo");
+    std::fs::create_dir_all(&repo_root).expect("repo dir");
+    git(&repo_root, &["init", "-qb", "main"]);
+    std::fs::write(repo_root.join("README.md"), "base\n").expect("readme");
+    git(&repo_root, &["add", "."]);
+    git(&repo_root, &["commit", "-qm", "init"]);
+
+    let (url, state) = spawn(dir.path(), true).await;
+
+    // Engine that parks on the `deliver` approval so the stream has a
+    // live phase to tail.
+    let scripts = std::collections::HashMap::from([
+        ("dev".to_owned(), dev_script()),
+        ("rev".to_owned(), reviewer_script()),
+    ]);
+    let plan: WorkflowPlan = serde_json::from_str(PLAN).expect("plan");
+    let mut config = EngineConfig::new(repo_root.to_path_buf());
+    config.mock_scripts = Some(Arc::new(scripts));
+    config.approvals = Arc::new(PollingApprovals {
+        store: state.workflows.store.clone(),
+        poll: std::time::Duration::from_millis(200),
+    });
+    let api = state.workflows.clone();
+    let id = api
+        .start_with_config(&serde_json::json!(TEAM), plan, config)
+        .await
+        .expect("workflow starts");
+    let id_text = id.to_string();
+    let stream_url = format!("{url}/api/v1/workflows/{id_text}/events/stream");
+
+    // Subscribe while the workflow runs. The stream must deliver at
+    // least the replayed prefix and then the live approval-decision and
+    // terminal frames once the operator approves below.
+    let stream_task = tokio::spawn(drain_sse(stream_url.clone(), None));
+
+    // Wait for the durable approval request, then approve over HTTP.
+    let events_url = format!("{url}/api/v1/workflows/{id_text}/events");
+    let mut fingerprint = None;
+    for _ in 0..300 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let events: serde_json::Value = reqwest::get(&events_url)
+            .await
+            .expect("events")
+            .json()
+            .await
+            .expect("json");
+        for event in events.as_array().expect("array") {
+            if event["event"]["type"] == "approval_requested" {
+                fingerprint = Some(
+                    event["event"]["fingerprint"]
+                        .as_str()
+                        .expect("fp")
+                        .to_owned(),
+                );
+            }
+        }
+        if fingerprint.is_some() {
+            break;
+        }
+    }
+    let fingerprint = fingerprint.expect("delivery approval requested");
+    reqwest::Client::new()
+        .post(format!(
+            "{url}/api/v1/workflows/{id_text}/approvals/{fingerprint}"
+        ))
+        .json(&serde_json::json!({ "approved": true }))
+        .send()
+        .await
+        .expect("approve");
+
+    let frames = tokio::time::timeout(std::time::Duration::from_secs(60), stream_task)
+        .await
+        .expect("stream finishes")
+        .expect("join");
+    assert!(!frames.is_empty(), "stream delivered frames");
+    let types: Vec<&str> = frames
+        .iter()
+        .map(|(_, e)| e["type"].as_str().unwrap_or_default())
+        .collect();
+    assert!(
+        types.contains(&"workflow_started"),
+        "workflow_started replayed: {types:?}"
+    );
+    let last = frames.last().expect("frames");
+    assert_eq!(
+        last.1["type"], "workflow_terminal",
+        "closes on terminal: {frames:?}"
+    );
+    // Strictly increasing sequences: the bus tail never duplicates a
+    // replayed frame (subscribe-before-replay overlap is deduped). Gaps
+    // are legal — the counter is shared with transitions/messages audit
+    // streams.
+    for pair in frames.windows(2) {
+        assert!(pair[1].0 > pair[0].0, "seq monotonic: {frames:?}");
+    }
+    assert!(types.contains(&"approval_decided"), "live tail: {types:?}");
+
+    // Reconnection: Last-Event-ID replays only frames after the cursor,
+    // and a finished workflow's stream closes cleanly after the replay.
+    let resume_cursor = frames[frames.len() / 2].0;
+    let resumed = drain_sse(stream_url, Some(resume_cursor)).await;
+    assert!(!resumed.is_empty(), "resume replays the tail");
+    assert!(resumed[0].0 > resume_cursor, "replay starts after cursor");
+    assert_eq!(
+        resumed.last().expect("frames").1["type"],
+        "workflow_terminal",
+        "terminal replayed on resume"
     );
 }

@@ -73,6 +73,12 @@ pub fn router(state: Arc<ServerState>) -> Router {
             get(crate::workflows::workflow_events),
         )
         .route(
+            "/api/v1/workflows/{id}/events/stream",
+            get(crate::workflows::workflow_events_stream),
+        )
+        .route("/api/v1/skills", get(crate::skills::list_skills))
+        .route("/api/v1/skills/{name}", get(crate::skills::skill_detail))
+        .route(
             "/api/v1/workflows/{id}/approvals/{fingerprint}",
             post(crate::workflows::workflow_approve),
         )
@@ -207,7 +213,11 @@ async fn timeout_middleware(
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
     let path = request.uri().path();
-    if upgrade || path.ends_with("/events") || path == "/api/v1/ws" {
+    if upgrade
+        || path.ends_with("/events")
+        || path.ends_with("/events/stream")
+        || path == "/api/v1/ws"
+    {
         // Long-lived streams carry their own liveness (heartbeats, pings).
         return next.run(request).await;
     }

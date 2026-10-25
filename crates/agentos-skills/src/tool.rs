@@ -37,6 +37,9 @@ struct LoadSkillInput {
 /// Read-only tool exposing skill bodies in the workspace.
 pub struct LoadSkillTool {
     roots: Arc<Vec<(SkillSource, std::path::PathBuf)>>,
+    /// Optional per-role allowlist (v0.10 workflow wiring): when set,
+    /// discovery, prompts, and execution are restricted to these names.
+    allowlist: Option<Arc<Vec<String>>>,
     schema: Value,
 }
 
@@ -45,6 +48,22 @@ impl LoadSkillTool {
     pub fn new(roots: Vec<(SkillSource, std::path::PathBuf)>) -> Self {
         Self {
             roots: Arc::new(roots),
+            allowlist: None,
+            schema: serde_json::to_value(schemars::schema_for!(LoadSkillInput))
+                .unwrap_or_else(|_| Value::Object(Default::default())),
+        }
+    }
+
+    /// Creates the tool restricted to an explicit role allowlist.
+    /// Skills outside the list are invisible in `metadata()` and their
+    /// loads are rejected (honest failure, not silent).
+    pub fn with_allowlist(
+        roots: Vec<(SkillSource, std::path::PathBuf)>,
+        allowlist: Vec<String>,
+    ) -> Self {
+        Self {
+            roots: Arc::new(roots),
+            allowlist: Some(Arc::new(allowlist)),
             schema: serde_json::to_value(schemars::schema_for!(LoadSkillInput))
                 .unwrap_or_else(|_| Value::Object(Default::default())),
         }
@@ -66,14 +85,18 @@ impl LoadSkillTool {
         lines.join("\n")
     }
 
-    /// Current skill metadata in precedence order.
+    /// Current skill metadata in precedence order (allowlist-filtered).
     pub fn metadata(&self) -> Vec<crate::SkillMetadata> {
         let views: Vec<(SkillSource, &Path)> = self
             .roots
             .iter()
             .map(|(source, path)| (*source, path.as_path()))
             .collect();
-        discover(&views)
+        let mut skills = discover(&views);
+        if let Some(allowlist) = &self.allowlist {
+            skills.retain(|skill| allowlist.iter().any(|name| name == &skill.name));
+        }
+        skills
     }
 }
 
@@ -98,6 +121,15 @@ impl Tool for LoadSkillTool {
     async fn execute(&self, input: &Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let parsed: LoadSkillInput = serde_json::from_value(input.clone())
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
+        if let Some(allowlist) = &self.allowlist {
+            if !allowlist.iter().any(|name| name == &parsed.name) {
+                return Err(ToolError::Execution(format!(
+                    "skill {:?} is not granted to this role (allowlist: {})",
+                    parsed.name,
+                    allowlist.join(", ")
+                )));
+            }
+        }
         let views: Vec<(SkillSource, &Path)> = self
             .roots
             .iter()

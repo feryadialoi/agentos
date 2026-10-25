@@ -28,6 +28,7 @@
 pub mod approvals;
 pub mod comm;
 pub mod engine;
+pub mod enhancers;
 pub mod error;
 pub mod events;
 pub mod executor;

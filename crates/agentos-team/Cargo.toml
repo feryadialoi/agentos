@@ -10,8 +10,13 @@ rust-version.workspace = true
 [dependencies]
 agentos.workspace = true
 agentos-core.workspace = true
+agentos-mcp.workspace = true
+agentos-codemode.workspace = true
+agentos-knowledge.workspace = true
 agentos-multi.workspace = true
 agentos-provider.workspace = true
+agentos-skills.workspace = true
+agentos-session.workspace = true
 async-trait.workspace = true
 json5.workspace = true
 serde.workspace = true

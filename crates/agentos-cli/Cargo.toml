@@ -20,6 +20,7 @@ agentos-mcp.workspace = true
 agentos-codemode.workspace = true
 agentos-multi.workspace = true
 agentos-provider.workspace = true
+agentos-team.workspace = true
 agentos-server.workspace = true
 agentos-skills.workspace = true
 agentos-tools.workspace = true

@@ -7,6 +7,7 @@ mod eval;
 mod knowledge_cmd;
 mod mcp_cmd;
 mod skills_cmd;
+mod team_cmd;
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -90,6 +91,11 @@ enum Command {
     Knowledge {
         #[command(subcommand)]
         command: crate::knowledge_cmd::CommandKind,
+    },
+    /// Autonomous team workflows (v0.10): run/status/events/approve.
+    Team {
+        #[command(subcommand)]
+        command: crate::team_cmd::CommandKind,
     },
     /// List registered subagent identities from the [agents] config.
     AgentsList,
@@ -404,6 +410,7 @@ async fn main() -> Result<()> {
                     .map_err(|e| anyhow::anyhow!(e))?;
             crate::knowledge_cmd::run(&resolved, command).await
         }
+        Some(Command::Team { command }) => crate::team_cmd::run(command).await,
         Some(Command::AgentsList) => agents_list().await,
         Some(Command::Serve {
             host,

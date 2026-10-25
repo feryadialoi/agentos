@@ -43,6 +43,7 @@ dependencies = [
  "agentos-provider",
  "agentos-server",
  "agentos-skills",
+ "agentos-team",
  "agentos-tools",
  "anyhow",
  "async-trait",
@@ -284,9 +285,14 @@ name = "agentos-team"
 version = "0.1.0"
 dependencies = [
  "agentos",
+ "agentos-codemode",
  "agentos-core",
+ "agentos-knowledge",
+ "agentos-mcp",
  "agentos-multi",
  "agentos-provider",
+ "agentos-session",
+ "agentos-skills",
  "async-trait",
  "futures",
  "json5",

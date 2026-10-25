@@ -23,7 +23,7 @@ use crate::executor::{
     TaskExecutionArtifacts, TaskOutcome, TaskPrompt, create_task_worktree, ensure_committed,
     remove_worktree,
 };
-use crate::factory::{FactoryResources, NoEnhancer, RoleAgentEnhancer, WorkflowAgentFactory};
+use crate::factory::{FactoryResources, RoleAgentEnhancer, WorkflowAgentFactory};
 use crate::gates::{GateRoundResult, ShellGateRunner};
 use crate::integrate::{IntegrationAction, IntegrationOutcome, Integrator};
 use crate::plan::WorkflowPlan;
@@ -67,13 +67,23 @@ impl std::fmt::Debug for EngineConfig {
 }
 
 impl EngineConfig {
-    /// Offline defaults for a workspace (deny-all approvals).
+    /// Offline defaults for a workspace (deny-all approvals). Subsystem
+    /// enhancement (skills/knowledge/MCP) is wired by default through
+    /// per-role grants only — roles without grants get nothing.
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
+        let workspace: PathBuf = workspace.into();
         Self {
-            workspace: workspace.into(),
+            enhancer: Arc::new(crate::enhancers::SubsystemEnhancer::new(
+                workspace.clone(),
+                crate::enhancers::Subsystems {
+                    knowledge: true,
+                    skills: true,
+                    mcp: true,
+                },
+            )),
+            workspace,
             approvals: Arc::new(crate::approvals::DenyAllApprovals::default()),
             session_store: None,
-            enhancer: Arc::new(NoEnhancer),
             bus: None,
             cancellation: CancellationToken::new(),
             mock_scripts: None,

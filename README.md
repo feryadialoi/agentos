@@ -217,6 +217,15 @@ curl -s localhost:4096/api/v1/workflows/{id}/events                # durable rep
 curl -s -X POST localhost:4096/api/v1/workflows/{id}/approvals/{fingerprint} -d '{"approved":true}'
 ```
 
+CLI surface (same durable store, no server required):
+
+```bash
+agentos team run --team team.jsonc --plan plan.json --workspace <repo> --approvals deny
+agentos team status --workspace <repo> [--workflow <id>]
+agentos team events --workspace <repo> [--workflow <id>]
+agentos team approve --workspace <repo> --workflow <id> --fingerprint <fp> [--approved false]  # decided while the engine runs
+```
+
 ## Architecture
 
 ```text

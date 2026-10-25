@@ -95,6 +95,154 @@ async fn read_file_rejects_invalid_input() {
 }
 
 #[tokio::test]
+async fn read_file_elides_unchanged_re_read() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let body = "pub fn f() -> u8 { 1 } // padding line\n".repeat(40);
+    write(&dir.path().join("src/lib.rs"), &body);
+
+    let tool = ReadFileTool::new(dir.path())
+        .expect("tool")
+        .with_elide_unchanged(true);
+
+    let first = tool
+        .execute(&serde_json::json!({"path": "src/lib.rs"}), &ctx())
+        .await
+        .expect("first read");
+    assert_eq!(first.content, body);
+
+    let second = tool
+        .execute(&serde_json::json!({"path": "src/lib.rs"}), &ctx())
+        .await
+        .expect("second read");
+    assert!(second.content.contains("file unchanged"));
+    assert!(
+        second.content.len() < first.content.len(),
+        "elided note must be smaller than the file",
+    );
+    assert_eq!(
+        second
+            .metadata
+            .and_then(|m| m.get("elided_unchanged").and_then(|e| e.as_bool())),
+        Some(true)
+    );
+
+    // Change on disk: full content must come back.
+    write(&dir.path().join("src/lib.rs"), "pub fn g() -> u8 { 2 }\n");
+    let changed = tool
+        .execute(&serde_json::json!({"path": "src/lib.rs"}), &ctx())
+        .await
+        .expect("reload");
+    assert_eq!(changed.content, "pub fn g() -> u8 { 2 }\n");
+    assert!(!changed.content.contains("file unchanged"));
+}
+
+#[tokio::test]
+async fn read_file_elision_is_off_by_default() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(&dir.path().join("a.txt"), "same bytes");
+
+    let tool = ReadFileTool::new(dir.path()).expect("tool");
+    for _ in 0..2 {
+        let out = tool
+            .execute(&serde_json::json!({"path": "a.txt"}), &ctx())
+            .await
+            .expect("read");
+        assert_eq!(out.content, "same bytes");
+    }
+}
+
+#[tokio::test]
+async fn read_file_elision_supports_two_alternating_paths() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(&dir.path().join("a.txt"), "A");
+    write(&dir.path().join("b.txt"), "B");
+    let tool = ReadFileTool::new(dir.path())
+        .expect("tool")
+        .with_elide_unchanged(true);
+
+    // Ledger is per path: the first read of each returns content, the
+    // second read of the same path elides — even interleaved.
+    let first_a = tool
+        .execute(&serde_json::json!({"path": "a.txt"}), &ctx())
+        .await
+        .expect("read a");
+    let first_b = tool
+        .execute(&serde_json::json!({"path": "b.txt"}), &ctx())
+        .await
+        .expect("read b");
+    assert_eq!(first_a.content, "A");
+    assert_eq!(first_b.content, "B");
+
+    let second_a = tool
+        .execute(&serde_json::json!({"path": "a.txt"}), &ctx())
+        .await
+        .expect("re-read a");
+    let second_b = tool
+        .execute(&serde_json::json!({"path": "b.txt"}), &ctx())
+        .await
+        .expect("re-read b");
+    assert!(second_a.content.contains("file unchanged:"));
+    assert!(second_b.content.contains("file unchanged:"));
+}
+
+#[tokio::test]
+async fn read_file_elision_is_per_path_exact() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(&dir.path().join("x.txt"), "hello");
+    let tool = ReadFileTool::new(dir.path())
+        .expect("tool")
+        .with_elide_unchanged(true);
+
+    let first = tool
+        .execute(&serde_json::json!({"path": "x.txt"}), &ctx())
+        .await
+        .expect("first");
+    let second = tool
+        .execute(&serde_json::json!({"path": "x.txt"}), &ctx())
+        .await
+        .expect("second elided");
+    assert!(second.content.contains("file unchanged"));
+
+    // Same byte-length, different content: elision must NOT fire.
+    write(&dir.path().join("x.txt"), "jello");
+    let differs = tool
+        .execute(&serde_json::json!({"path": "x.txt"}), &ctx())
+        .await
+        .expect("reload");
+    assert_eq!(differs.content, "jello");
+    let _ = first;
+}
+
+#[tokio::test]
+async fn read_file_truncated_reads_never_elide() {
+    // File larger than the cap: truncation means the "in context" head may
+    // not represent the whole file — elision must not fire.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let body = "x".repeat(2_048);
+    write(&dir.path().join("big.txt"), &body);
+
+    let tool = ReadFileTool::with_limit(dir.path(), 1_024)
+        .expect("tool")
+        .with_elide_unchanged(true);
+
+    let first = tool
+        .execute(&serde_json::json!({"path": "big.txt"}), &ctx())
+        .await
+        .expect("first read");
+    assert!(first.content.contains("truncated"));
+
+    let second = tool
+        .execute(&serde_json::json!({"path": "big.txt"}), &ctx())
+        .await
+        .expect("second read");
+    assert!(
+        !second.content.contains("file unchanged"),
+        "truncated reads must never elide; got: {}",
+        &second.content[..60]
+    );
+}
+
+#[tokio::test]
 async fn list_files_walks_workspace() {
     let dir = tempfile::tempdir().expect("tempdir");
     write(&dir.path().join("a.txt"), "a");

@@ -64,6 +64,17 @@ Deterministic rules:
 }
 ```
 
+### `[context]` keys (v0.7)
+
+- `"compaction"`: `none | sliding | summarize` (compactor installed for
+  soft-threshold compaction; the CLI installs a 100k default threshold
+  and a 160k hard guard via `maxContextTokens`).
+- `"read_file_elide_unchanged"` (default `false`): byte-exact
+  unchanged-read elision for `read_file` — a re-read that reads back
+  byte-identical content returns a short note instead of duplicating
+  content already in the conversation. Opt-in (ADR 0026); environment
+  override: `AGENTOS_READ_ELIDE_UNCHANGED=1`.
+
 Keys use camelCase in JSONC. The legacy TOML sections map 1:1
 (`max_turns` → `maxTurns`, `apiKeyEnv` → `api_key_env` etc.);
 `"model"` accepts both a bare string and the object form.

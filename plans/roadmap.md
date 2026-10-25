@@ -217,3 +217,26 @@ removed (2026-10-23) — the CLI is non-interactive (`agentos run …`,
 `agentos serve`, management commands); a TUI is reconsidered post-1.0.
 OTLP export stays out until an operator asks; sandbox profiles are
 experimental defaults — tighten on demand.
+
+## Phase 7 — Efficient Agent Execution — COMPLETED
+
+Evidence-led efficiency work over the existing runtime (plan:
+`plans/v0.7-efficient-execution.md`, doc:
+`docs/architecture/efficient-agent-execution.md`, ADR 0026):
+
+- Trace-based root-cause attribution: coding-run token spend is
+  dominated by per-turn full-history resend (quadratic in turns), not
+  tool output size; system prompt negligible; the worst historical
+  trial (761k in / 121k out) was per-turn verbosity compounding.
+- Runtime token counters (`model_input_tokens_total` /
+  `model_output_tokens_total`) exposed via `/v1/metrics`.
+- Eval traces carry ≤256-byte tool-input echoes for every tool call,
+  enabling concrete duplicate-verification attribution.
+- Registry memoization: no per-turn tool-definition re-clone, no
+  per-execution JSON-Schema recompile.
+- Opt-in `read_file` unchanged-read elision (byte-exact read-back
+  comparison, fail-open, default off), shared env switch for A/B runs.
+
+Scope discipline: no prompt-cache subsystem (Jev P=0.49 → deferred),
+no compaction-default change (not enough paired evidence), no prompt
+rewording (unmeasurable offline).

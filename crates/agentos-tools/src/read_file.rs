@@ -1,7 +1,9 @@
-//! File reading tool with workspace containment and binary detection.
+//! File reading tool with workspace containment, binary detection, and
+//! optional unchanged-read elision (v0.7).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -16,6 +18,9 @@ use crate::trunc::truncate_bytes;
 const DEFAULT_MAX_BYTES: usize = 200 * 1024;
 /// Read slightly past the cap so truncation can be detected in one read.
 const READ_MARGIN: usize = 1;
+/// Upper bound on ledgered files so a long-lived tool cannot grow without
+/// bound. Paths beyond the cap simply never elide.
+const LEDGER_MAX_ENTRIES: usize = 256;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(
@@ -28,10 +33,22 @@ struct ReadFileInput {
 }
 
 /// Reads a workspace file and returns its text content.
+///
+/// With `elide_unchanged` enabled, a re-read whose content is byte-identical
+/// to an earlier, untruncated read of the same path in this run returns a
+/// short note instead of duplicating content the model already holds.
+/// The comparison is exact (full byte read-back), not mtime-based, so a
+/// changed file is always returned in full.
 pub struct ReadFileTool {
     root: Arc<PathBuf>,
     schema: Value,
     max_bytes: usize,
+    /// Returns an "unchanged" note for byte-identical re-reads (v0.7,
+    /// default off). Ledger state is per tool instance, which the builder
+    /// creates once per run.
+    elide_unchanged: bool,
+    /// Workspace-relative path → exact bytes of the last untruncated read.
+    ledger: Mutex<HashMap<PathBuf, Arc<Vec<u8>>>>,
 }
 
 impl ReadFileTool {
@@ -47,7 +64,15 @@ impl ReadFileTool {
             schema: serde_json::to_value(schemars::schema_for!(ReadFileInput))
                 .unwrap_or_else(|_| Value::Object(Default::default())),
             max_bytes,
+            elide_unchanged: false,
+            ledger: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Enables unchanged-read elision (default off).
+    pub fn with_elide_unchanged(mut self, enabled: bool) -> Self {
+        self.elide_unchanged = enabled;
+        self
     }
 }
 
@@ -103,6 +128,22 @@ impl Tool for ReadFileTool {
         }
 
         let (text, truncated) = truncate_bytes(&buf, self.max_bytes);
+        if self.elide_unchanged && !truncated {
+            let raw = Arc::new(buf);
+            let key = PathBuf::from(&parsed.path);
+            let ledger = &mut self.ledger.lock().expect("read-ledger mutex");
+            match ledger.get(&key) {
+                Some(previous) if *previous == raw => {
+                    return Ok(Self::elided_output(&parsed.path, raw.len()));
+                }
+                _ => {
+                    if ledger.len() < LEDGER_MAX_ENTRIES {
+                        ledger.insert(key, raw);
+                    }
+                }
+            }
+        }
+
         let mut metadata = serde_json::Map::new();
         metadata.insert("path".into(), Value::String(parsed.path.clone()));
         if truncated {
@@ -112,5 +153,25 @@ impl Tool for ReadFileTool {
             content: text,
             metadata: Some(Value::Object(metadata)),
         })
+    }
+}
+
+impl ReadFileTool {
+    /// Short replacement for a byte-identical re-read: the earlier read of
+    /// this file (same exact bytes) is already present in the conversation,
+    /// so the full content would be pure duplication.
+    fn elided_output(path: &str, bytes: usize) -> ToolOutput {
+        let mut metadata = serde_json::Map::new();
+        metadata.insert("path".into(), Value::String(path.to_owned()));
+        metadata.insert("elided_unchanged".into(), Value::Bool(true));
+        ToolOutput {
+            content: format!(
+                "[file unchanged: {path} is byte-identical to an earlier read in \
+                 this session ({bytes} bytes); that content is already in this \
+                 conversation — re-read it there rather than reissueing a read \
+                 if only a reload was meant.]"
+            ),
+            metadata: Some(Value::Object(metadata)),
+        }
     }
 }

@@ -61,6 +61,33 @@ fn config_rejects_unknown_permission_names() {
     assert!(config.base_decision().transpose().is_err());
 }
 
+#[test]
+fn config_jsonc_parses_read_elide_unchanged() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // JSONC: comments + the v0.7 `[context]` key.
+    std::fs::write(
+        dir.path().join("agentos.jsonc"),
+        r#"{
+        // unchanged-read elision is opt-in (ADR 0026)
+        "context": { "soft_tokens": 12000, "read_file_elide_unchanged": true },
+    }"#,
+    )
+    .expect("write config");
+
+    let config = Config::load(dir.path()).expect("load");
+    let context = config.context.as_ref().expect("context section");
+    assert_eq!(context.soft_tokens, Some(12_000));
+    assert_eq!(context.read_file_elide_unchanged, Some(true));
+
+    // `deny_unknown_fields` still guards the section.
+    std::fs::write(
+        dir.path().join("agentos.jsonc"),
+        r#"{ "context": { "read_elide": true } }"#,
+    )
+    .expect("write config");
+    assert!(Config::load(dir.path()).is_err());
+}
+
 /// Stub handler counting calls per tool.
 struct CountingHandler {
     calls: std::sync::atomic::AtomicUsize,

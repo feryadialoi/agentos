@@ -149,7 +149,9 @@ pub fn compare_scenario(
                 };
                 match (median(&baseline.trials), median(&candidate.trials)) {
                     (Some(bm), Some(cm)) => {
-                        let increase = (cm - bm) as f64 / (bm as f64).max(1.0) * 100.0;
+                        // Signed difference: a faster candidate is a
+                        // *decrease*, never an overflow to astronomize.
+                        let increase = (cm as f64 - bm as f64) / (bm as f64).max(1.0) * 100.0;
                         let gate = if increase > max_pct {
                             GateState::Fail
                         } else {
@@ -241,4 +243,67 @@ pub fn compare_runs(
         comparisons.push(compare_scenario(b, c, policy));
     }
     Ok(comparisons)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::QualityVector;
+    use crate::metrics::{Reliability, Safety, TaskSuccess, TrialMetrics};
+    use crate::storage::ScenarioRecord;
+
+    fn trial(lat: u64) -> TrialMetrics {
+        TrialMetrics {
+            trial_id: uuid::Uuid::now_v7(),
+            scenario_id: "s".to_owned(),
+            quality: QualityVector {
+                task_success: TaskSuccess::Passed,
+                correctness: Some(1.0),
+                correctness_complete: true,
+                tool_efficiency: None,
+                input_tokens: Some(0),
+                output_tokens: Some(0),
+                estimated_cost_usd: None,
+                latency_ms: Some(lat),
+                reliability: Reliability::Completed,
+                safety: Safety::Pass,
+            },
+            latency_ms: Some(lat),
+            failure_note: None,
+            safety_violations: Vec::new(),
+        }
+    }
+
+    fn scenario(lats: &[u64]) -> ScenarioRecord {
+        ScenarioRecord {
+            scenario_id: "s".to_owned(),
+            trials: lats.iter().map(|l| trial(*l)).collect(),
+            category: crate::scenario::ScenarioCategory::CodingCorrectness,
+            grading: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn latency_decrease_passes_without_overflow() {
+        // Regression for `attempt to subtract with overflow` when the
+        // candidate's median latency is below the baseline's.
+        let cmp = compare_scenario(
+            &scenario(&[1000, 1000, 1000, 1000, 1000]),
+            &scenario(&[500, 500, 500, 500, 500]),
+            &RegressionPolicy::default(),
+        );
+        assert_eq!(cmp.latency_gate, GateState::Pass);
+        assert!(cmp.detail.iter().any(|d| d.contains("-50.0%")));
+    }
+
+    #[test]
+    fn latency_increase_past_threshold_fails() {
+        let cmp = compare_scenario(
+            &scenario(&[1000, 1000, 1000, 1000, 1000]),
+            &scenario(&[2000, 2000, 2000, 2000, 2000]),
+            &RegressionPolicy::default(),
+        );
+        assert_eq!(cmp.latency_gate, GateState::Fail);
+        assert!(cmp.latency_gate.blocks_release());
+    }
 }

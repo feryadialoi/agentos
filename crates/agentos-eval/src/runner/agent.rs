@@ -115,6 +115,14 @@ impl AgentRuntimeAdapter for AgentAdapter {
             .name("agentos-eval")
             .workspace(&ctx.workspace)
             .with_default_tools();
+        // Same opt-in elision the CLI honors (v0.7): env-only override keeps
+        // scenario manifests independent of the flag while enabling A/B runs.
+        if matches!(
+            std::env::var("AGENTOS_READ_ELIDE_UNCHANGED"),
+            Ok(ref v) if v != "0" && v != "false"
+        ) {
+            builder = builder.read_file_elide_unchanged(true);
+        }
         // Unattended evaluation with `allow` auto-approves; workspace
         // containment still bounds every write, and permission
         // resolutions remain traceable. Other stances install the
@@ -265,7 +273,8 @@ pub async fn run_agent(agent: &agentos::Agent, ctx: &RunContext) -> Result<RunOu
                         last_tool = Some(call.tool.clone());
                         push_with(
                             &trace, ctx, crate::TraceKind::ToolRequested,
-                            None, Some(call.id), Some(call.tool), None,
+                            None, Some(call.id), Some(call.tool),
+                            Some(crate::trace::tool_input_echo(&call.input)),
                         );
                     }
                     AgentEvent::ToolExecutionFailed { call_id, error } => {

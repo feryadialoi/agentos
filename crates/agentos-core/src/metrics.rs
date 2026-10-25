@@ -23,6 +23,12 @@ pub struct Metrics {
     approvals_requested: AtomicU64,
     context_compactions: AtomicU64,
 
+    // Token plane (v0.7): provider-reported usage summed per turn. The
+    // efficiency ground truth — without it, token spend is invisible to
+    // operators and every optimization is opinion.
+    model_input_tokens: AtomicU64,
+    model_output_tokens: AtomicU64,
+
     // Model + execution timing plane.
     provider_requests: AtomicU64,
     provider_errors: AtomicU64,
@@ -102,6 +108,14 @@ impl Metrics {
     #[doc(hidden)]
     pub fn compaction(&self) {
         self.context_compactions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Accumulates one turn's provider-reported usage.
+    #[doc(hidden)]
+    pub fn tokens(&self, input: u64, output: u64) {
+        self.model_input_tokens.fetch_add(input, Ordering::Relaxed);
+        self.model_output_tokens
+            .fetch_add(output, Ordering::Relaxed);
     }
 
     /// Records one model request dispatched to a provider.
@@ -237,6 +251,8 @@ impl Metrics {
             permission_denials: self.permission_denials.load(Ordering::Relaxed),
             approvals_requested: self.approvals_requested.load(Ordering::Relaxed),
             context_compactions: self.context_compactions.load(Ordering::Relaxed),
+            model_input_tokens_total: self.model_input_tokens.load(Ordering::Relaxed),
+            model_output_tokens_total: self.model_output_tokens.load(Ordering::Relaxed),
             provider_requests_total: self.provider_requests.load(Ordering::Relaxed),
             provider_errors_total: self.provider_errors.load(Ordering::Relaxed),
             tool_duration_millis_sum: self.tool_duration_millis_sum.load(Ordering::Relaxed),
@@ -304,6 +320,12 @@ impl Metrics {
                 "# HELP agentos_context_compactions_total Context compactions performed.\n",
                 "# TYPE agentos_context_compactions_total counter\n",
                 "agentos_context_compactions_total {context_compactions}\n",
+                "# HELP agentos_model_input_tokens_total Provider-reported input tokens summed over turns.\n",
+                "# TYPE agentos_model_input_tokens_total counter\n",
+                "agentos_model_input_tokens_total {model_input_tokens_total}\n",
+                "# HELP agentos_model_output_tokens_total Provider-reported output tokens summed over turns.\n",
+                "# TYPE agentos_model_output_tokens_total counter\n",
+                "agentos_model_output_tokens_total {model_output_tokens_total}\n",
                 "# HELP agentos_provider_requests_total Model requests dispatched to a provider.\n",
                 "# TYPE agentos_provider_requests_total counter\n",
                 "agentos_provider_requests_total {provider_requests_total}\n",
@@ -383,6 +405,8 @@ impl Metrics {
             permission_denials = snapshot.permission_denials,
             approvals_requested = snapshot.approvals_requested,
             context_compactions = snapshot.context_compactions,
+            model_input_tokens_total = snapshot.model_input_tokens_total,
+            model_output_tokens_total = snapshot.model_output_tokens_total,
             provider_requests_total = snapshot.provider_requests_total,
             provider_errors_total = snapshot.provider_errors_total,
             tool_duration_millis_sum = snapshot.tool_duration_millis_sum,
@@ -455,6 +479,8 @@ pub struct MetricSnapshot {
     pub permission_denials: u64,
     pub approvals_requested: u64,
     pub context_compactions: u64,
+    pub model_input_tokens_total: u64,
+    pub model_output_tokens_total: u64,
     pub provider_requests_total: u64,
     pub provider_errors_total: u64,
     /// Cumulative tool execution wall time, in milliseconds.
@@ -496,6 +522,19 @@ pub fn global() -> &'static Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_metrics_accumulate_and_render() {
+        let metrics = Metrics::default();
+        metrics.tokens(100, 5);
+        metrics.tokens(40, 10);
+        let render = metrics.render_prometheus();
+        assert!(render.contains("agentos_model_input_tokens_total 140\n"));
+        assert!(render.contains("agentos_model_output_tokens_total 15\n"));
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.model_input_tokens_total, 140);
+        assert_eq!(snapshot.model_output_tokens_total, 15);
+    }
 
     #[test]
     fn provider_and_duration_metrics_render_prometheus() {

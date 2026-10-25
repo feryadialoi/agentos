@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Config",
-  "description": "Validated configuration sections (all fields optional; `None` falls\nthrough the precedence chain).\n\n```toml\n[agent]\nname = \"default\"\nmax_turns = 50\n\n[model]\nname = \"anthropic/claude-sonnet-4-5\"\n\n[workspace]\nroot = \".\"\n\n[permissions]\ndefault = \"ask\"              # allow | ask | deny\nremember_approvals = true\n\n[permissions.tools]\nshell = \"allow\"              # per-tool override\n\n[sessions]\nenabled = true\ndb = \".agentos/sessions.sqlite3\"\n\n[server]\nhost = \"127.0.0.1\"\nport = 8089\napi_key = \"secret\"           # prefer the AGENTOS_API_KEY env over files\n\n[context]\ncompaction = \"sliding\"       # none | sliding | summarize\nsoft_tokens = 100000         # compaction trigger threshold\n\n[skills]\nenabled = true\nglobal = true                # also read ~/.agents/skills\n\n[mcp.servers.stdio-echo]\ncommand = \"/path/to/server\"\nargs = [\"--flag\"]\nenv = { \"KEY\" = \"value\" }\n```",
+  "description": "Validated configuration sections (all fields optional; `None` falls\nthrough the precedence chain).\n\n```toml\n[agent]\nname = \"default\"\nmax_turns = 50\n\n[model]\nname = \"anthropic/claude-sonnet-4-5\"\n\n[workspace]\nroot = \".\"\n\n[permissions]\ndefault = \"ask\"              # allow | ask | deny\nremember_approvals = true\n\n[permissions.tools]\nshell = \"allow\"              # per-tool override\n\n[sessions]\nenabled = true\ndb = \".agentos/sessions.sqlite3\"\n\n[server]\nhost = \"127.0.0.1\"\nport = 8089\napi_key = \"secret\"           # prefer the AGENTOS_API_KEY env over files\n\n[context]\ncompaction = \"sliding\"       # none | sliding | summarize\nsoft_tokens = 100000         # compaction trigger threshold\nread_file_elide_unchanged = false  # byte-exact re-read elision (opt-in)\n\n[skills]\nenabled = true\nglobal = true                # also read ~/.agents/skills\n\n[mcp.servers.stdio-echo]\ncommand = \"/path/to/server\"\nargs = [\"--flag\"]\nenv = { \"KEY\" = \"value\" }\n```",
   "type": "object",
   "properties": {
     "$schema": {
@@ -318,6 +318,14 @@
         "compaction": {
           "type": [
             "string",
+            "null"
+          ],
+          "default": null
+        },
+        "read_file_elide_unchanged": {
+          "description": "v0.7: byte-exact unchanged-read elision for `read_file`. Default\n`false` (opt-in; Jev-consulted, see ADR 0026). Also settable via\nthe `AGENTOS_READ_ELIDE_UNCHANGED` environment variable.",
+          "type": [
+            "boolean",
             "null"
           ],
           "default": null

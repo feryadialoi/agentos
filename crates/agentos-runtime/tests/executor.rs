@@ -1534,8 +1534,6 @@ async fn stream_ending_without_terminal_event_is_internal_and_fails_run() {
 /// the run completes — one retry consumed, success not faked.
 #[tokio::test]
 async fn midstream_truncation_retries_same_turn_and_completes() {
-    use agentos_session::SessionStore;
-
     let provider = ScriptedProvider::new(vec![
         vec![Ok(ProviderEvent::TextDelta {
             text: "partial answer".into(),
@@ -1577,8 +1575,6 @@ async fn midstream_truncation_retries_same_turn_and_completes() {
 /// exhaustion is surfaced, not hidden by silent deadline waiting.
 #[tokio::test]
 async fn midstream_retry_attempts_are_bounded() {
-    use agentos_session::SessionStore;
-
     let provider = ScriptedProvider::new(vec![vec![Err(ProviderError::Protocol(
         "bad SSE data: EOF while parsing a value at line 1 column 0".into(),
     ))]]);

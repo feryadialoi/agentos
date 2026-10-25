@@ -59,6 +59,7 @@ use std::sync::Arc;
 /// [context]
 /// compaction = "sliding"       # none | sliding | summarize
 /// soft_tokens = 100000         # compaction trigger threshold
+/// read_file_elide_unchanged = false  # byte-exact re-read elision (opt-in)
 ///
 /// [skills]
 /// enabled = true
@@ -318,6 +319,11 @@ pub struct ServerPermissionsSection {
 pub struct ContextSection {
     pub compaction: Option<String>,
     pub soft_tokens: Option<u64>,
+    /// v0.7: byte-exact unchanged-read elision for `read_file`. Default
+    /// `false` (opt-in; Jev-consulted, see ADR 0026). Also settable via
+    /// the `AGENTOS_READ_ELIDE_UNCHANGED` environment variable.
+    #[serde(default)]
+    pub read_file_elide_unchanged: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]

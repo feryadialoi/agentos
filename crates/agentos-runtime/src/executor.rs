@@ -22,7 +22,6 @@ use agentos_core::tool::{SideEffect, ToolContext, ToolError};
 use agentos_session::SessionStore;
 
 use agentos_tools::ToolRegistry;
-use agentos_tools::registry::validate_arguments;
 
 use crate::compaction::{ContextCompactor, pairing_is_intact};
 use crate::error::AgentError;
@@ -723,6 +722,8 @@ impl Executor {
             };
 
             usage.add(&response.usage);
+            agentos_core::metrics::global()
+                .tokens(response.usage.input_tokens, response.usage.output_tokens);
             let tool_uses = response.tool_uses();
             let assistant_message = Message::assistant(response.content);
             if let Some(handle) = session {
@@ -985,7 +986,7 @@ impl Executor {
 
         let outcome = match self.registry.get(name) {
             None => Err(ToolError::Execution(format!("unknown tool {name:?}"))),
-            Some(tool) => match validate_arguments(tool.input_schema(), input) {
+            Some(tool) => match self.registry.validate(name, input) {
                 Err(e) => Err(e),
                 Ok(()) => {
                     let ctx = ToolContext {

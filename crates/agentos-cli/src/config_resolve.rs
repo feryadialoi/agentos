@@ -27,6 +27,8 @@ pub struct ResolvedConfig {
     pub mcp_servers: std::collections::BTreeMap<String, agentos::config::McpServerEntry>,
     pub compaction: Option<String>,
     pub compaction_soft_tokens: Option<u64>,
+    /// v0.7: byte-exact unchanged-read elision for `read_file`.
+    pub read_file_elide_unchanged: bool,
     /// Subagent runtime; `None` when `[agents]` is empty or disabled.
     pub agents: Option<AgentsRuntime>,
     /// Named provider instances from configuration.
@@ -124,6 +126,11 @@ impl ResolvedConfig {
             mcp_servers: config.mcp.and_then(|m| m.servers).unwrap_or_default(),
             compaction: config.context.as_ref().and_then(|c| c.compaction.clone()),
             compaction_soft_tokens: config.context.as_ref().and_then(|c| c.soft_tokens),
+            read_file_elide_unchanged: config
+                .context
+                .as_ref()
+                .and_then(|c| c.read_file_elide_unchanged)
+                .unwrap_or(false),
             providers: config.providers.unwrap_or_default(),
             agents: config.agents.as_ref().and_then(|a| {
                 let specs = a.list.clone().unwrap_or_default();

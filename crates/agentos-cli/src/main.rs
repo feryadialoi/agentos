@@ -544,6 +544,16 @@ async fn build_agent_builder(
         }
     }
 
+    // Unchanged-read elision (v0.7): config value, env override. Off by
+    // default; see ADR 0026.
+    let elide = resolved.read_file_elide_unchanged
+        || std::env::var("AGENTOS_READ_ELIDE_UNCHANGED")
+            .map(|v| v != "0" && v != "false")
+            .unwrap_or(false);
+    if elide {
+        builder = builder.read_file_elide_unchanged(true);
+    }
+
     // Skills: workspace dir wins over user-global; the summary goes into
     // the system prompt and full bodies load through `load_skill`.
     let mut system_suffix = String::new();

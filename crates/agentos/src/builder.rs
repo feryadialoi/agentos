@@ -151,6 +151,9 @@ pub struct AgentBuilder {
     compaction: Option<CompactionChoice>,
     compaction_threshold: Option<u64>,
     midstream_retry_attempts: u32,
+    /// v0.7: byte-exact unchanged-read elision for the default `read_file`
+    /// tool. Off by default (Jev-consulted); see ADR 0026.
+    read_file_elide_unchanged: bool,
 }
 
 impl Default for AgentBuilder {
@@ -178,6 +181,7 @@ impl Default for AgentBuilder {
             compaction: None,
             compaction_threshold: None,
             midstream_retry_attempts: 2,
+            read_file_elide_unchanged: false,
         }
     }
 }
@@ -239,6 +243,15 @@ impl AgentBuilder {
     /// (on Unix) `shell`.
     pub fn with_default_tools(mut self) -> Self {
         self.default_tools = true;
+        self
+    }
+
+    /// Enables byte-exact unchanged-read elision on the default `read_file`
+    /// tool: re-reading a file whose content is identical to an earlier
+    /// read in the same run returns a short note instead of duplicating
+    /// content already in the conversation (default off, ADR 0026).
+    pub fn read_file_elide_unchanged(mut self, enabled: bool) -> Self {
+        self.read_file_elide_unchanged = enabled;
         self
     }
 
@@ -399,7 +412,13 @@ impl AgentBuilder {
 
         let mut registry = ToolRegistry::new();
         if self.default_tools {
-            register_tool(&mut registry, Arc::new(ReadFileTool::new(&workspace)?))?;
+            register_tool(
+                &mut registry,
+                Arc::new(
+                    ReadFileTool::new(&workspace)?
+                        .with_elide_unchanged(self.read_file_elide_unchanged),
+                ),
+            )?;
             register_tool(&mut registry, Arc::new(ListFilesTool::new(&workspace)?))?;
             register_tool(&mut registry, Arc::new(WriteFileTool::new(&workspace)?))?;
             register_tool(&mut registry, Arc::new(EditFileTool::new(&workspace)?))?;

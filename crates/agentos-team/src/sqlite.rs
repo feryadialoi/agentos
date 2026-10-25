@@ -117,6 +117,13 @@ pub struct SqliteWorkflowStore {
 impl SqliteWorkflowStore {
     /// Opens (creating when absent) a workflow store at `path`.
     pub async fn open(path: &str) -> Result<Self, WorkflowError> {
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    WorkflowError::Store(format!("db dir {}: {e}", parent.display()))
+                })?;
+            }
+        }
         let options = sqlx::sqlite::SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)

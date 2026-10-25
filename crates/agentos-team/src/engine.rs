@@ -53,6 +53,9 @@ pub struct EngineConfig {
     pub mock_scripts: Option<Arc<HashMap<String, Vec<Vec<agentos_provider::MockTurn>>>>>,
     /// Round counter shared with the factory (script selection).
     pub rounds: Arc<crate::factory::RoundRegistry>,
+    /// Named provider instance registered for all role agents (the
+    /// operator's own gateway); specs route as `<name>/<model>`.
+    pub named_provider: Option<(String, Arc<dyn agentos_core::provider::Provider>)>,
 }
 
 impl std::fmt::Debug for EngineConfig {
@@ -75,6 +78,7 @@ impl EngineConfig {
             cancellation: CancellationToken::new(),
             mock_scripts: None,
             rounds: Arc::new(crate::factory::RoundRegistry::default()),
+            named_provider: None,
         }
     }
 }
@@ -263,6 +267,7 @@ impl Engine {
                 enhancer: config.enhancer.clone(),
                 mock_scripts: config.mock_scripts.clone(),
                 rounds: rounds.clone(),
+                named_provider: config.named_provider.clone(),
             },
         ));
 
@@ -1375,16 +1380,20 @@ impl Engine {
         let prompt = format!(
             "Review the integrated changes for workflow {} (integration \
              branch `{}`).\nChanged files:\n{}\n\nDiff summary:\n{}\n\n\
-             Respond ONLY with JSON: {{\"verdict\":\"pass\"|\"fail\", \
-             \"findings\":[\"...\"]}}. Fail for anything violating the \
-             tasks' acceptance criteria, correctness, security, or style.",
+             Respond with EXACTLY ONE JSON object and nothing else: \
+             {{\"verdict\":\"pass\"|\"fail\", \"findings\":[\"...\"]}}. \
+             Fail for anything violating the tasks' acceptance criteria, \
+             correctness, security, or style.",
             self.id,
             self.integrator.integration_branch,
             changed.join("\n"),
             diff_stat
         );
         let workspace = self.config.workspace.clone();
-        let child = self
+        // Bounded resilience: a gateway may license-throttle a request
+        // into an empty completion; retry the review once (policy, not
+        // model judgment) so the gate's FAIL is earned, not accidental.
+        let mut child = self
             .runtime
             .delegate(
                 &agent,
@@ -1394,6 +1403,23 @@ impl Engine {
                 0,
             )
             .await;
+        let empty = matches!(
+            &child,
+            Ok(child) if child.text.trim().is_empty()
+        );
+        if empty {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            child = self
+                .runtime
+                .delegate(
+                    &agent,
+                    &prompt,
+                    &workspace,
+                    self.config.cancellation.child_token(),
+                    0,
+                )
+                .await;
+        }
         let mut evidence = serde_json::json!({
             "agent": agent,
             "changedFiles": changed,

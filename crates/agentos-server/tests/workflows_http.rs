@@ -7,9 +7,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use agentos::session::memory::MemoryStore;
 use agentos::MockTurn;
-use agentos_server::{routes, ServerConfig, ServerSettings, ServerState};
+use agentos::session::memory::MemoryStore;
+use agentos_server::{ServerConfig, ServerSettings, ServerState, routes};
 use agentos_team::approvals::PollingApprovals;
 use agentos_team::{EngineConfig, WorkflowPlan};
 
@@ -47,7 +47,9 @@ async fn spawn(root: &Path, git_repo: bool) -> (String, Arc<ServerState>) {
     .await
     .expect("server state");
     let app = routes::router(state.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
     let addr = listener.local_addr().expect("addr");
     tokio::spawn(async move {
         axum::serve(listener, app).await.expect("serve");
@@ -126,7 +128,7 @@ async fn workflow_approval_and_events_over_http() {
     git(&repo_root, &["add", "."]);
     git(&repo_root, &["commit", "-qm", "init"]);
 
-    let (url, state) = spawn(&dir.path().to_path_buf(), true).await;
+    let (url, state) = spawn(dir.path(), true).await;
 
     // Start: offline scripted engine through the SDK entry (mock
     // scripts never go over HTTP — they are a test/embedding aid). All
@@ -156,12 +158,19 @@ async fn workflow_approval_and_events_over_http() {
     let mut fingerprint = None;
     for _ in 0..300 {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let events: serde_json::Value =
-            reqwest::get(&events_url).await.expect("events").json().await.expect("json");
+        let events: serde_json::Value = reqwest::get(&events_url)
+            .await
+            .expect("events")
+            .json()
+            .await
+            .expect("json");
         for event in events.as_array().expect("array") {
             if event["event"]["type"] == "approval_requested" {
                 fingerprint = Some(
-                    event["event"]["fingerprint"].as_str().expect("fp").to_owned(),
+                    event["event"]["fingerprint"]
+                        .as_str()
+                        .expect("fp")
+                        .to_owned(),
                 );
             }
         }
@@ -187,14 +196,22 @@ async fn workflow_approval_and_events_over_http() {
     // Workflow completes; the working branch advanced.
     for _ in 0..300 {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let snapshot: serde_json::Value =
-            reqwest::get(&detail_url).await.expect("detail").json().await.expect("json");
+        let snapshot: serde_json::Value = reqwest::get(&detail_url)
+            .await
+            .expect("detail")
+            .json()
+            .await
+            .expect("json");
         if snapshot["phase"].as_str() == Some("completed") {
             break;
         }
     }
-    let snapshot: serde_json::Value =
-        reqwest::get(&detail_url).await.expect("detail").json().await.expect("json");
+    let snapshot: serde_json::Value = reqwest::get(&detail_url)
+        .await
+        .expect("detail")
+        .json()
+        .await
+        .expect("json");
     assert_eq!(snapshot["phase"], "completed", "snapshot {snapshot}");
     assert_eq!(
         snapshot["tasks"][0]["state"], "completed",
@@ -206,17 +223,26 @@ async fn workflow_approval_and_events_over_http() {
         .output()
         .expect("head");
     let main_tip = String::from_utf8_lossy(&head.stdout).trim().to_owned();
-    let integrated = snapshot["report"]["integration_tip"].as_str().unwrap_or_default();
+    let integrated = snapshot["report"]["integration_tip"]
+        .as_str()
+        .unwrap_or_default();
     assert!(
         !integrated.is_empty() && main_tip == integrated,
         "delivered over HTTP: main={main_tip} integrated={integrated}"
     );
-    assert!(repo_root.join("artifacts/done.md").exists(), "artifacts delivered");
+    assert!(
+        repo_root.join("artifacts/done.md").exists(),
+        "artifacts delivered"
+    );
 
     // Replay: the durable event log ends with the approval decision
     // and terminal completion.
-    let events: serde_json::Value =
-        reqwest::get(&events_url).await.expect("events").json().await.expect("json");
+    let events: serde_json::Value = reqwest::get(&events_url)
+        .await
+        .expect("events")
+        .json()
+        .await
+        .expect("json");
     let event_types: Vec<&str> = events
         .as_array()
         .expect("array")
@@ -229,7 +255,7 @@ async fn workflow_approval_and_events_over_http() {
     );
     assert!(event_types.contains(&"approval_decided"), "{event_types:?}");
     assert!(
-        event_types.iter().any(|t| *t == "workflow_terminal"),
+        event_types.contains(&"workflow_terminal"),
         "terminal event: {event_types:?}"
     );
 }

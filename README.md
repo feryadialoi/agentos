@@ -26,6 +26,7 @@ Phase 1 complete — see [`plans/progress.md`](plans/progress.md) and the
 | v0.7 — efficient execution | ✅ done (trace attribution, token counters, registry memoization, opt-in read elision) |
 | v0.8 — Agent Skills & Code Mode MCP | ✅ done (SKILL.md spec compat, dual-transport MCP, capability discovery, restricted JS runner; ADRs 0027–0028) |
 | v0.9 — hierarchical Knowledge Base | ✅ done (scope-aware ingestion/indexing/retrieval with citations, wiki operations with an approval gate, MCP resources; ADRs 0029–0030) |
+| v0.10 — autonomous team workflows | 🔶 core complete (durable workflow planner/scheduler, isolated parallel worktrees with merge/back-rework, quality gates, deterministic supervision, durable approvals, server surface; live E2E + full eval campaign in progress — see `plans/v0.10-autonomous-team.md`, `docs/architecture/autonomous-team-workflows.md`) |
 
 ## Quickstart
 
@@ -195,6 +196,26 @@ curl -s localhost:8089/v1/metrics | grep agentos_runs_completed_total
 Delegation, message tools and MCP tools all flow through the same
 permission engine; an unattended agent never delegates or spawns unless
 the operator allows it.
+
+### Autonomous team workflows (v0.10)
+
+`crates/agentos-team` layers full workflows on those primitives:
+a declarative team (JSONC; per-agent model/isolation/permission
+grants), a validated plan (DAG, acceptance criteria), per-task git
+worktrees merged into an integration branch (conflict → bounded
+rework), evidence-backed gates (shell + reviewer), a deterministic
+supervisor (stall/deadline/rework budgets), durable approvals, and a
+recoverable SQLite state store. See
+[`docs/architecture/autonomous-team-workflows.md`](docs/architecture/autonomous-team-workflows.md)
+and ADRs 0031–0034.
+
+```bash
+cargo run -p agentos-team --example team_e2e -- <clean-git-repo>   # live run
+agentos serve &
+curl -s localhost:4096/api/v1/workflows -d '{"team":{...},"plan":{...},"workspace":"/repo"}'
+curl -s localhost:4096/api/v1/workflows/{id}/events                # durable replay
+curl -s -X POST localhost:4096/api/v1/workflows/{id}/approvals/{fingerprint} -d '{"approved":true}'
+```
 
 ## Architecture
 

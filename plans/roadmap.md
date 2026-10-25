@@ -269,3 +269,32 @@ guide `docs/guides/knowledge.md`:
   read → cite → stale → approve), real-client MCP interop test, and a
   live recorded run where the agent answered an architecture question
   using knowledge tools with document id + section anchor citations.
+
+---
+
+## Phase 9 — Autonomous Team Workflows (v0.10) — IN PROGRESS
+
+Design and decisions in `plans/v0.10-autonomous-team.md`, ADRs 0031–0034,
+architecture doc `docs/architecture/autonomous-team-workflows.md`:
+
+- `crates/agentos-team`: declarative team config (JSONC, no hardcoded
+  roles), workflow plans with deterministic validation before execution,
+  task state machine + workflow phases, durable WorkflowStore (memory +
+  SQLite, persist-before-ack, ADR 0033), structured communication
+  envelopes over bounded mailbox transport, per-round task worktrees
+  branching off the integration tip (ADR 0032), deterministic integrator
+  (no-ff merges, conflict→paths evidence, single-owner bounded rework,
+  ancestor-checked delivery), evidence-backed quality gates, bounded
+  rework, deterministic supervision (ADR 0034), durable fingerprinted
+  approvals with deny-all default.
+- Server: `/api/v1/workflows` (start/list/snapshot/events replay/approve/
+  cancel), approvals over HTTP.
+- Offline acceptance suite: parallel worktree integrate+deliver, approved
+  and denied deliveries, conflict→bounded rework, injected provider
+  failure recovery, mid-run interruption resume, reviewer-fail escalation,
+  SQLite reopen durability, workflow-over-HTTP with approval and audit
+  replay (tests in `agentos-team` + `agentos-server`).
+- In flight: live end-to-end run on a real Rust repository with real
+  provider execution, failure injection, and recorded evidence;
+  team-vs-single-agent eval campaign; per-role Skills/KB/MCP wiring
+  through the factory hook; CLI surface.

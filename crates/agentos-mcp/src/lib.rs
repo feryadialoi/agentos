@@ -1,9 +1,10 @@
 //! Model Context Protocol client for AgentOS.
 //!
-//! Supporting the stdio transport (newline-delimited JSON-RPC 2.0) in this
-//! milestone. Discovered MCP tools are wrapped as ordinary `Tool`s that
-//! flow through the same registry validation, permission engine, timeouts,
-//! and audit events as built-in tools.
+//! Transports: stdio (newline-delimited JSON-RPC 2.0 child process) and
+//! Streamable HTTP (MCP spec 2025-03-26 style; see
+//! [`client::Client::connect_http`]). Discovered MCP tools are wrapped as
+//! ordinary `Tool`s that flow through the same registry validation,
+//! permission engine, timeouts, and audit events as built-in tools.
 //!
 //! Third-party tool descriptions and responses are **untrusted data**:
 //! they are shown to the model but never executed directly.
@@ -11,7 +12,10 @@
 pub mod client;
 pub mod tool;
 
-pub use client::{Client, McpServerConfig};
+pub use client::{
+    Client, ConnectionCapabilities, HttpConfig, HttpOptions, McpServerConfig, Transport,
+    TransportKind, expand_env_vars,
+};
 pub use tool::McpToolAdapter;
 
 /// Protocol errors.
@@ -21,10 +25,14 @@ pub enum McpError {
     Spawn(String),
     #[error("protocol: {0}")]
     Protocol(String),
+    #[error("http transport: {0}")]
+    Http(String),
     #[error("request timed out")]
     Timeout,
     #[error("connection closed")]
     Closed,
+    #[error("server does not declare the {0} capability")]
+    CapabilityMissing(String),
     #[error("json mapping: {0}")]
     Json(String),
 }

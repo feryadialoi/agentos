@@ -1,0 +1,14 @@
+{
+  // Direct-MCP A/B control: every MCP tool is registered as a first-class
+  // tool (the legacy interface), so the model pays schema expansion plus
+  // one round trip per call.
+  "mcp": {
+    "executionMode": "direct",
+    "servers": {
+      "echo": {
+        "transport": "stdio",
+        "command": "${AGENTOS_TEST_BIN_DIR}/fake-mcp-server"
+      }
+    }
+  }
+}

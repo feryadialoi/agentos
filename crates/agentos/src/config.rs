@@ -90,6 +90,9 @@ pub struct Config {
     pub context: Option<ContextSection>,
     pub skills: Option<SkillsSection>,
     pub mcp: Option<McpSection>,
+    /// Sandbox budget for Code Mode MCP execution (ADR 0027).
+    #[serde(alias = "codeMode")]
+    pub code_mode: Option<CodeModeSection>,
     pub agents: Option<AgentsSection>,
     /// Named provider instances, keyed by the prefix used in
     /// `<instance>/<model-id>` model specs.
@@ -331,21 +334,52 @@ pub struct ContextSection {
 pub struct SkillsSection {
     pub enabled: Option<bool>,
     pub global: Option<bool>,
+    /// Additional search roots for skill packages (alternating with the
+    /// built-ins `.agents/skills` and `~/.agents/skills`). Relative paths
+    /// resolve against the config source root.
+    pub directories: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct McpSection {
     pub servers: Option<std::collections::BTreeMap<String, McpServerEntry>>,
+    /// How agents reach MCP capabilities: `"code"` (default, ADR 0027) or
+    /// `"direct"` (legacy adapter path for compatibility).
+    #[serde(alias = "executionMode")]
+    pub execution_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
 pub struct McpServerEntry {
-    pub command: String,
+    /// `"stdio"` (default) or `"http"`.
+    #[serde(default)]
+    pub transport: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    /// Streamable HTTP endpoint (when set, `command` is ignored).
+    pub url: Option<String>,
+    /// Extra HTTP headers for the Streamable HTTP transport.
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
     pub env: std::collections::HashMap<String, String>,
+}
+
+/// The `[code_mode]` section: sandbox runtime budget (ADR 0027).
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct CodeModeSection {
+    #[serde(alias = "timeoutSeconds")]
+    pub timeout_seconds: Option<u64>,
+    #[serde(alias = "memoryBytes")]
+    pub memory_bytes: Option<usize>,
+    #[serde(alias = "stackBytes")]
+    pub stack_bytes: Option<usize>,
+    #[serde(alias = "maxOutputBytes")]
+    pub max_output_bytes: Option<usize>,
 }
 
 /// The `[agents]` section: subagent identities available for delegation.
@@ -461,6 +495,10 @@ fn merge_layered(
         context: project.context.clone().or_else(|| global.context.clone()),
         skills: project.skills.clone().or_else(|| global.skills.clone()),
         mcp: project.mcp.clone().or_else(|| global.mcp.clone()),
+        code_mode: project
+            .code_mode
+            .clone()
+            .or_else(|| global.code_mode.clone()),
         agents: project.agents.clone().or_else(|| global.agents.clone()),
         providers: project
             .providers

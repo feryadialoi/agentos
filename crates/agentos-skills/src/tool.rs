@@ -104,18 +104,25 @@ impl Tool for LoadSkillTool {
             .map(|(source, path)| (*source, path.as_path()))
             .collect();
         match load(&views, &parsed.name) {
-            Some(skill) => {
+            Ok(Some(skill)) => {
                 let (body, truncated) = truncate_text(&skill.body, MAX_BODY_BYTES);
                 Ok(ToolOutput {
                     content: format!("# Skill: {}\n\n{}", skill.metadata.name, body),
                     metadata: Some(serde_json::json!({
                         "source": skill.metadata.source.as_str(),
+                        "root": skill.root.display().to_string(),
                         "truncated": truncated,
                     })),
                 })
             }
-            None => Err(ToolError::Execution(format!(
+            Ok(None) => Err(ToolError::Execution(format!(
                 "skill {:?} not found; use the skill list from the system prompt",
+                parsed.name
+            ))),
+            // A package that exists but does not validate is a real,
+            // actionable error for the model — not a silent fallback.
+            Err(e) => Err(ToolError::Execution(format!(
+                "skill {:?} is invalid: {e}",
                 parsed.name
             ))),
         }

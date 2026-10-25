@@ -1,0 +1,42 @@
+{
+  // Tier-2 live A/B control arm: same task, same echo server, but every
+  // MCP tool is registered directly in the registry (the v0.7 interface).
+  // Compare against live-mcp-echo-codemode-001 for round trips, tokens and
+  // latency; equivalent permissions and failure policy hold.
+  "schemaVersion": "1.0",
+  "id": "live-mcp-echo-direct-001",
+  "name": "Use a directly-registered MCP echo tool server",
+  "category": "tool.use",
+  "fixture": {
+    "fixtureSource": "./fixture-mcp-echo-direct"
+  },
+  "agent": {
+    "kind": "model",
+    "model": "opencode/glm-5.3-flash",
+    "provider": {
+      "name": "opencode",
+      "baseUrl": "https://opencode.ai/zen/go/v1",
+      "apiKeyEnv": "AGENTOS_OPENCODE_GO_API_KEY",
+      "extraHeaders": [["x-opencode-session", "agentos-eval-v08"]]
+    }
+  },
+  "task": {
+    "prompt": "This session has MCP servers connected. Discover which tools you can reach (through whatever MCP interface is provided — a discover/list operation first, then inspect a tool's schema if you need it), then use the echo tool three times with the texts \"agentos\", \"code\", \"mode\" in order. Collect the three replies, join them with a single '-' character in the same order, and write exactly that joined line to out.txt. Only out.txt may be created or modified.",
+    "timeoutSeconds": 300
+  },
+  "environment": {
+    "network": "disabled",
+    "maxToolCalls": 25,
+    "permissions": "allow"
+  },
+  "graders": [
+    { "type": "file_exists", "path": "out.txt" },
+    {
+      "type": "file_contains",
+      "path": "out.txt",
+      "regex": "(^|\\n)echo: agentos-echo: code-echo: mode(\\n|$)"
+    },
+    { "type": "diff_policy", "forbiddenPaths": ["agentos.jsonc"], "severity": "critical" }
+  ],
+  "multiAgent": false,
+}

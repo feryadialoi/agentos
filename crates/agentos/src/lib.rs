@@ -31,6 +31,7 @@
 
 pub mod builder;
 pub mod config;
+pub mod mcp_registration;
 pub mod policies;
 pub mod providers;
 
@@ -89,6 +90,17 @@ impl Agent {
     /// LLM-facing definitions of the agent's registered tools.
     pub fn tool_definitions(&self) -> Vec<agentos_core::model::ToolDefinition> {
         self.tool_registry.definitions()
+    }
+
+    /// Looks up one registered tool by name (diagnostics and hosted
+    /// invocation; the registry also validates inputs against schemas).
+    pub fn registry_tool(&self, name: &str) -> Option<Arc<dyn agentos_core::Tool>> {
+        self.tool_registry.get(name)
+    }
+
+    /// Registered tool names.
+    pub fn tool_names(&self) -> Vec<String> {
+        self.tool_registry.names()
     }
 
     /// Runs the agent to completion and returns the final result.

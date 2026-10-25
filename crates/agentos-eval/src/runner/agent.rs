@@ -149,6 +149,27 @@ impl AgentRuntimeAdapter for AgentAdapter {
                 builder.model(model.clone())
             }
         };
+        // MCP surfaces from the trial workspace's own agentos.jsonc (a
+        // fixture may declare `[mcp.servers]`); Code Mode is the default
+        // agent-facing interface. Unattended: `allow` evaluates disable
+        // permission gates outright; every other stance installs the
+        // fail-closed deny gate for Code Mode calls.
+        let gate: agentos_codemode::GateRef = if ctx.permissions == "allow" {
+            Arc::new(agentos_codemode::AllowAllGate)
+        } else {
+            Arc::new(agentos_codemode::DenyAllGate)
+        };
+        match agentos::mcp_registration::register_configured(builder, &ctx.workspace, gate).await {
+            Ok((b, loaded)) => {
+                for warning in &loaded.warnings {
+                    tracing::warn!(target: "agentos_codemode", "{warning}");
+                }
+                builder = b;
+            }
+            Err(adapter_err) => {
+                return Err(EvalError::Adapter(adapter_err));
+            }
+        }
         let agent = builder
             .build()
             .map_err(|e| EvalError::Adapter(e.to_string()))?;

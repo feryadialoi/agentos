@@ -1,0 +1,14 @@
+{
+  // Code Mode MCP A/B fixture: local echo MCP server, no network.
+  // `${AGENTOS_TEST_BIN_DIR}` interpolates at spawn time; the operator sets
+  // it to the repo `target/debug` after `cargo build -p agentos-mcp`.
+  "mcp": {
+    "executionMode": "code",
+    "servers": {
+      "echo": {
+        "transport": "stdio",
+        "command": "${AGENTOS_TEST_BIN_DIR}/fake-mcp-server"
+      }
+    }
+  }
+}

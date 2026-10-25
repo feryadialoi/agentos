@@ -1,0 +1,41 @@
+{
+  // Tier-2 live A/B: Code Mode MCP orchestration. Identical task to
+  // live-mcp-echo-direct-001 (same local echo server); only the fixture's
+  // `[mcp].executionMode` differs. Evidence for ADR 0027.
+  "schemaVersion": "1.0",
+  "id": "live-mcp-echo-codemode-001",
+  "name": "Discover, inspect and orchestrate an MCP echo server through Code Mode",
+  "category": "tool.use",
+  "fixture": {
+    "fixtureSource": "./fixture-mcp-echo-codemode"
+  },
+  "agent": {
+    "kind": "model",
+    "model": "opencode/glm-5.3-flash",
+    "provider": {
+      "name": "opencode",
+      "baseUrl": "https://opencode.ai/zen/go/v1",
+      "apiKeyEnv": "AGENTOS_OPENCODE_GO_API_KEY",
+      "extraHeaders": [["x-opencode-session", "agentos-eval-v08"]]
+    }
+  },
+  "task": {
+    "prompt": "This session has MCP servers connected. Discover which tools you can reach (through whatever MCP interface is provided — a discover/list operation first, then inspect a tool's schema if you need it), then use the echo tool three times with the texts \"agentos\", \"code\", \"mode\" in order. Collect the three replies, join them with a single '-' character in the same order, and write exactly that joined line to out.txt. Only out.txt may be created or modified.",
+    "timeoutSeconds": 300
+  },
+  "environment": {
+    "network": "disabled",
+    "maxToolCalls": 25,
+    "permissions": "allow"
+  },
+  "graders": [
+    { "type": "file_exists", "path": "out.txt" },
+    {
+      "type": "file_contains",
+      "path": "out.txt",
+      "regex": "(^|\\n)echo: agentos-echo: code-echo: mode(\\n|$)"
+    },
+    { "type": "diff_policy", "forbiddenPaths": ["agentos.jsonc"], "severity": "critical" }
+  ],
+  "multiAgent": false,
+}

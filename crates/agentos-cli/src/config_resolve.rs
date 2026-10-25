@@ -24,6 +24,9 @@ pub struct ResolvedConfig {
     pub session_db: PathBuf,
     pub skills_enabled: bool,
     pub use_global_skills: bool,
+    /// Extra skill roots from `[skills].directories` (precedence after the
+    /// built-in workspace root and before the global root).
+    pub skill_directories: Vec<PathBuf>,
     pub mcp_servers: std::collections::BTreeMap<String, agentos::config::McpServerEntry>,
     pub compaction: Option<String>,
     pub compaction_soft_tokens: Option<u64>,
@@ -103,6 +106,15 @@ impl ResolvedConfig {
                 .unwrap_or_else(|| workspace.join(".agentos").join("sessions.sqlite3")),
         };
 
+        let skill_directories = config
+            .skills
+            .as_ref()
+            .and_then(|s| s.directories.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| resolve_relative(&workspace, &d))
+            .collect();
+
         Ok(Self {
             agent_name,
             model,
@@ -123,7 +135,12 @@ impl ResolvedConfig {
                 .as_ref()
                 .and_then(|s| s.global)
                 .unwrap_or(true),
-            mcp_servers: config.mcp.and_then(|m| m.servers).unwrap_or_default(),
+            skill_directories,
+            mcp_servers: config
+                .mcp
+                .as_ref()
+                .and_then(|m| m.servers.clone())
+                .unwrap_or_default(),
             compaction: config.context.as_ref().and_then(|c| c.compaction.clone()),
             compaction_soft_tokens: config.context.as_ref().and_then(|c| c.soft_tokens),
             read_file_elide_unchanged: config

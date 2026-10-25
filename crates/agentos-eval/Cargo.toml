@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 agentos = { path = "../agentos" }
+agentos-codemode = { path = "../agentos-codemode" }
 agentos-core = { path = "../agentos-core" }
 agentos-runtime = { path = "../agentos-runtime" }
 agentos-provider = { path = "../agentos-provider" }

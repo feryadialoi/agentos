@@ -11,6 +11,7 @@ rust-version.workspace = true
 agentos-core.workspace = true
 agentos-tools.workspace = true
 async-trait.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -21,6 +22,7 @@ tracing.workspace = true
 [dev-dependencies]
 agentos.workspace = true
 agentos-runtime.workspace = true
+agentos-codemode = { path = "../agentos-codemode" }
 agentos-tools.workspace = true
 tempfile.workspace = true
 tokio-util.workspace = true

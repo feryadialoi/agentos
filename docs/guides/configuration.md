@@ -79,6 +79,67 @@ Keys use camelCase in JSONC. The legacy TOML sections map 1:1
 (`max_turns` → `maxTurns`, `apiKeyEnv` → `api_key_env` etc.);
 `"model"` accepts both a bare string and the object form.
 
+## Code Mode and MCP servers (v0.8)
+
+Agents reach MCP through Code Mode by default (ADR 0027): the model never
+receives per-tool schemas; it calls `mcp_discover` for the catalog and a
+sandboxed `mcp_execute` script for discovery, inspection and multi-step
+orchestration in one execution.
+
+```jsonc
+{
+  "mcp": {
+    // "code" (default) or "direct" (one registered tool per MCP tool,
+    // the legacy path; kept for compatibility).
+    "executionMode": "code",
+    "servers": {
+      "github": {
+        "transport": "stdio",       // "stdio" (default) or "http"
+        "command": "github-mcp-server",
+        "args": ["stdio"],
+        "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}" }
+      },
+      "remote": {
+        "transport": "http",
+        "url": "https://mcp.example.com/mcp",
+        "headers": { "Authorization": "Bearer ${MCP_TOKEN}" }
+      }
+    }
+  },
+  "codeMode": {
+    "timeoutSeconds": 30,      // wall clock; larger results are truncated+flagged
+    "memoryBytes": 67108864,   // engine heap cap
+    "stackBytes": 786432,      // engine stack cap
+    "maxOutputBytes": 65536    // serialized final result cap
+  }
+}
+```
+
+`${VAR}` interpolation happens at spawn/request time: raw credentials never
+appear in resolved configuration snapshots or execution traces. Missing
+variables fail the server entry with an explicit error.
+
+Per-tool permission overrides apply to Code Mode ids as `server.name`
+(`"github.search": "deny"`). `Decision::Ask` denies inside a code execution
+(fail-closed); allow explicitly in policy when auto-approval is intended.
+
+### Skills directories (v0.8)
+
+```jsonc
+{
+  "skills": {
+    "enabled": true,
+    "global": true,             // read ~/.agents/skills as a lower-precedence root
+    "directories": [".agentos/skills"]  // extra roots between workspace and global
+  }
+}
+```
+
+Precedence is deterministic: built-in workspace root (`.agents/skills`)
+first, then `directories` roots in declaration order, then the global root;
+earlier roots win name conflicts (shadow notes are reported by
+`agentos skill list/inspect`).
+
 ## CLI
 
 ```bash

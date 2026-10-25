@@ -4,6 +4,8 @@
 mod approval;
 mod config_resolve;
 mod eval;
+mod mcp_cmd;
+mod skills_cmd;
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -73,8 +75,16 @@ enum Command {
         #[command(subcommand)]
         command: SessionCommand,
     },
-    /// Connect to configured MCP servers and list their tools.
-    Mcp,
+    /// Inspect and diagnose MCP servers: list/status/tools/inspect/test.
+    Mcp {
+        #[command(subcommand)]
+        command: crate::mcp_cmd::Mode,
+    },
+    /// Manage Agent Skills: list/inspect/validate/add/remove.
+    Skill {
+        #[command(subcommand)]
+        command: crate::skills_cmd::CommandKind,
+    },
     /// List registered subagent identities from the [agents] config.
     AgentsList,
     /// Serve the HTTP control API.
@@ -370,7 +380,18 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(Command::Session { command }) => session_command(command).await,
-        Some(Command::Mcp) => mcp_list().await,
+        Some(Command::Mcp { command }) => {
+            let resolved =
+                crate::config_resolve::ResolvedConfig::resolve(None, None, None, false, false)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+            crate::mcp_cmd::run(&resolved, command).await
+        }
+        Some(Command::Skill { command }) => {
+            let resolved =
+                crate::config_resolve::ResolvedConfig::resolve(None, None, None, false, false)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+            crate::skills_cmd::run(&resolved, command).await
+        }
         Some(Command::AgentsList) => agents_list().await,
         Some(Command::Serve {
             host,
@@ -499,7 +520,6 @@ async fn build_agent_builder(
     approvals: Option<Arc<dyn ApprovalHandler>>,
 ) -> Result<AgentBuilder> {
     let mut builder = Agent::builder().name(&resolved.agent_name);
-    let mut mcp_clients: Vec<Arc<agentos_mcp::client::Client>> = Vec::new();
 
     // Provider instances from configuration: registered under their
     // config names; resolution and family fallbacks are provider-neutral
@@ -517,7 +537,8 @@ async fn build_agent_builder(
     builder = builder.workspace(&resolved.workspace);
     builder = builder.with_default_tools().max_turns(resolved.max_turns);
 
-    // Policy assembly: default-class base + per-tool overrides.
+    // Policy assembly: default-class base + per-tool overrides. The same
+    // policy engine guards every Code Mode MCP call (ADR 0027).
     let mut overrides: HashMap<String, Decision> = resolved.tool_permissions.clone();
     let base: Arc<dyn PermissionPolicy> = match resolved.permission_default {
         Decision::Allow => Arc::new(agentos::policies::AllowAll),
@@ -530,7 +551,8 @@ async fn build_agent_builder(
             .entry(tool.to_owned())
             .or_insert(resolved.permission_default);
     }
-    builder = builder.with_policy(Arc::new(MapPolicy::new(overrides, base)));
+    let session_policy: Arc<dyn PermissionPolicy> = Arc::new(MapPolicy::new(overrides, base));
+    builder = builder.with_policy(session_policy.clone());
 
     // Compaction from config.
     if let Some(name) = resolved.compaction.as_deref() {
@@ -554,14 +576,18 @@ async fn build_agent_builder(
         builder = builder.read_file_elide_unchanged(true);
     }
 
-    // Skills: workspace dir wins over user-global; the summary goes into
-    // the system prompt and full bodies load through `load_skill`.
+    // Skills: workspace dir wins over user-global; extra `[skills].directories`
+    // roots sit between them. The summary goes into the system prompt and
+    // full bodies load through `load_skill`.
     let mut system_suffix = String::new();
     if resolved.skills_enabled {
         let mut roots = vec![(
             agentos_skills::SkillSource::Workspace,
             resolved.workspace.join(".agents").join("skills"),
         )];
+        for extra in &resolved.skill_directories {
+            roots.push((agentos_skills::SkillSource::Workspace, extra.clone()));
+        }
         if resolved.use_global_skills {
             if let Ok(home) = std::env::var("HOME") {
                 roots.push((
@@ -574,37 +600,20 @@ async fn build_agent_builder(
         system_suffix.push_str(&skill_tool.summary_for_prompt());
         builder = builder.with_tool(skill_tool);
     }
-    // MCP servers: connect eagerly; failures degrade to a warning so one
-    // broken server never blocks the agent.
-    for (name, entry) in &resolved.mcp_servers {
-        let config = agentos_mcp::client::McpServerConfig {
-            name: name.clone(),
-            command: entry.command.clone(),
-            args: entry.args.clone(),
-            env: entry.env.clone(),
-        };
-        match agentos_mcp::Client::connect(&config).await {
-            Ok((client, descriptors)) => {
-                let mut count = 0;
-                for descriptor in &descriptors {
-                    match agentos_mcp::tool::McpToolAdapter::from_descriptor(
-                        client.clone(),
-                        descriptor,
-                    ) {
-                        Ok(adapter) => {
-                            builder = builder.with_tool(Arc::new(adapter));
-                            count += 1;
-                        }
-                        Err(e) => tracing::warn!("mcp server {name}: bad descriptor: {e}"),
-                    }
-                }
-                tracing::info!("mcp server {name}: {} tool(s) registered", count);
-                mcp_clients.push(client);
-            }
-            Err(e) => {
-                tracing::warn!("mcp server {name}: connect failed: {e}");
-            }
-        }
+    // MCP servers: shared registration (ADR 0027). Code Mode is the
+    // default agent-facing interface; `executionMode = "direct"` restores
+    // per-tool adapters. Failures degrade to warnings so one broken server
+    // never blocks the agent; every underlying code-mode call is
+    // authorized against the session policy (Ask ⇒ deny, fail-closed).
+    let (mut builder, loaded) = agentos::mcp_registration::register_configured(
+        builder,
+        &resolved.workspace,
+        Arc::new(agentos_codemode::PolicyGate::new(session_policy.clone())),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    for warning in &loaded.warnings {
+        tracing::warn!("{warning}");
     }
 
     // Extended system prompt: base + skills catalog + subagent identity
@@ -972,46 +981,7 @@ async fn agents_list() -> Result<()> {
     Ok(())
 }
 
-async fn mcp_list() -> Result<()> {
-    let resolved =
-        ResolvedConfig::resolve(None, None, None, false, false).map_err(|e| anyhow::anyhow!(e))?;
-    if resolved.mcp_servers.is_empty() {
-        println!("no MCP servers configured ([mcp.servers] in agentos.toml)");
-        return Ok(());
-    }
-    for (name, entry) in &resolved.mcp_servers {
-        println!("{name} — {}", entry.command);
-        let config = agentos_mcp::client::McpServerConfig {
-            name: name.clone(),
-            command: entry.command.clone(),
-            args: entry.args.clone(),
-            env: entry.env.clone(),
-        };
-        match agentos_mcp::Client::connect(&config).await {
-            Ok((client, descriptors)) => {
-                for descriptor in &descriptors {
-                    match agentos_mcp::tool::McpToolAdapter::from_descriptor(
-                        client.clone(),
-                        descriptor,
-                    ) {
-                        Ok(adapter) => {
-                            println!(
-                                "  {:<28} {}",
-                                adapter.qualified_name(),
-                                adapter.description()
-                            );
-                        }
-                        Err(e) => println!("  (bad descriptor: {e})"),
-                    }
-                }
-                client.shutdown().await;
-            }
-            Err(e) => println!("  (connect failed: {e})"),
-        }
-    }
-    Ok(())
-}
-
+/// Transport construction shared by agent assembly and the `mcp` CLI.
 async fn session_command(command: SessionCommand) -> Result<()> {
     let resolved =
         ResolvedConfig::resolve(None, None, None, false, false).map_err(|e| anyhow::anyhow!(e))?;

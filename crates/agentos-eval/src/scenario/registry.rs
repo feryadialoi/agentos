@@ -89,6 +89,12 @@ impl ScenarioRegistry {
                     name.starts_with('.') || name.starts_with("regression-")
                 })
             })
+            // Fixture workspace copies (their own agentos.jsonc) are not
+            // scenario manifests.
+            .filter(|p| {
+                !p.iter()
+                    .any(|segment| segment.to_str().is_some_and(|s| s.starts_with("fixture-")))
+            })
             .collect();
         files.sort();
         for path in files {

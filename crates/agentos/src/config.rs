@@ -96,6 +96,9 @@ pub struct Config {
     #[serde(alias = "codeMode")]
     pub code_mode: Option<CodeModeSection>,
     pub agents: Option<AgentsSection>,
+    /// Operator companion identity (v0.12 milestone). Presentation-only;
+    /// see `agentos-identity`.
+    pub identity: Option<IdentitySection>,
     /// Named provider instances, keyed by the prefix used in
     /// `<instance>/<model-id>` model specs.
     pub providers: Option<std::collections::BTreeMap<String, ProviderEntry>>,
@@ -317,6 +320,20 @@ pub struct ServerEventsSection {
 pub struct ServerPermissionsSection {
     /// Headless approval timeout seconds; default deny (default 300).
     pub timeout_seconds: Option<u64>,
+}
+
+/// Operator-selectable companion identity (v0.12). Presentation-only
+/// configuration: the package cannot alter authorization or policy
+/// (enforced structurally by `agentos-identity`, not trusted here).
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct IdentitySection {
+    /// Path of the identity package directory containing `SOUL.md`
+    /// (for example `./identities/orbi`). Relative paths resolve against
+    /// the config source root. A missing or invalid package falls back
+    /// to the built-in neutral identity at startup — it never blocks
+    /// AgentOS from starting.
+    pub package: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
@@ -541,6 +558,7 @@ fn merge_layered(
             .clone()
             .or_else(|| global.code_mode.clone()),
         agents: project.agents.clone().or_else(|| global.agents.clone()),
+        identity: project.identity.clone().or_else(|| global.identity.clone()),
         providers: project
             .providers
             .clone()

@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useServerHealth } from "@/lib/api/health";
+import { IdentityChip } from "@/components/identity/identity-chip";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -143,7 +144,11 @@ export function Topbar() {
   return (
     <header className="flex h-12 shrink-0 items-center justify-between border-b bg-topbar px-4">
       <div className="flex items-center gap-2 text-xs text-muted-foreground">
-        <span className="font-mono">AgentOS</span>
+        <IdentityChip
+          className="flex items-center gap-1.5"
+          nameClassName="font-mono text-foreground"
+          iconClassName="size-4 text-primary"
+        />
         <Badge status={health.data?.ok ? "completed" : "failed"}>
           {health.data?.ok ? "connected" : "offline"}
         </Badge>

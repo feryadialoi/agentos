@@ -12,6 +12,7 @@ members = [
     "crates/agentos-knowledge",
     "crates/agentos-multi",
     "crates/agentos-team",
+    "crates/agentos-identity",
     "crates/agentos",
     "crates/agentos-server",
     "crates/agentos-cli",
@@ -39,6 +40,7 @@ agentos-codemode = { path = "crates/agentos-codemode" }
 agentos-knowledge = { path = "crates/agentos-knowledge" }
 agentos-multi = { path = "crates/agentos-multi" }
 agentos-team = { path = "crates/agentos-team" }
+agentos-identity = { path = "crates/agentos-identity" }
 agentos = { path = "crates/agentos" }
 agentos-server = { path = "crates/agentos-server" }
 agentos-eval = { path = "crates/agentos-eval" }
@@ -51,6 +53,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 async-trait = "0.1"
 thiserror = "2"
+serde_yaml = "0.9"
 anyhow = "1"
 uuid = { version = "1", features = ["v7", "serde"] }
 schemars = "1"

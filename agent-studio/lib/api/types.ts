@@ -107,6 +107,43 @@ export const providerSchema = z.object({
 });
 export const toolSchema = z.object({ name: z.string(), description: z.string() });
 
+// ---------------------------------------------------------------- identity
+
+/**
+ * Active companion identity (v0.12; read-only). Presentation-only data:
+ * the server's schema version, content hash, avatar location, and the
+ * per-channel presentation profile the deployment configured. A
+ * `fallback` status means the built-in neutral identity is active and
+ * `diagnostics` explains why the configured package was refused.
+ */
+export const identitySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  displayName: z.string(),
+  role: z.string(),
+  pronouns: z.string().nullable().optional(),
+  schemaVersion: z.number().int(),
+  version: z.string(),
+  status: z.enum(["active", "fallback"]),
+  diagnostics: z
+    .array(
+      z.object({
+        code: z.string(),
+        message: z.string(),
+        field: z.string().optional(),
+      }),
+    )
+    .optional(),
+  appearance: z.object({
+    avatarUrl: z.string(),
+    altText: z.string(),
+    primaryColor: z.string(),
+    accentColor: z.string(),
+  }),
+  channels: z.record(z.string(), z.unknown()).optional(),
+});
+export type Identity = z.infer<typeof identitySchema>;
+
 // ---------------------------------------------------------------- workflows
 
 export const workflowSummarySchema = z.object({

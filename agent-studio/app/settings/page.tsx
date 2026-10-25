@@ -18,11 +18,13 @@ import { Separator, Skeleton } from "@/components/ui/misc";
 import { toast } from "@/components/layout/toast";
 import { useStudioStore } from "@/lib/store/studio";
 import { useServerHealth } from "@/lib/api/health";
-import { useModels, useProviders, useTools } from "@/lib/api/hooks";
+import { useIdentity, useModels, useProviders, useTools } from "@/lib/api/hooks";
+import { resolveUrl } from "@/lib/api/client";
 
 export default function SettingsPage() {
   const connection = useStudioStore();
   const health = useServerHealth();
+  const identity = useIdentity();
   const models = useModels();
   const providers = useProviders();
   const tools = useTools();
@@ -91,6 +93,77 @@ export default function SettingsPage() {
               </Button>
               <span className="text-[11px] text-muted-foreground">Applies to new requests immediately.</span>
             </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>Companion identity</CardTitle>
+            <CardDescription>
+              The active AgentOS operator companion (read-only). The identity
+              shapes presentation only — never permissions or approvals — and
+              falls back to the neutral assistant when its package fails
+              validation.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3">
+            <div className="flex items-center gap-3">
+              {identity.data ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  src={resolveUrl(identity.data.appearance.avatarUrl)}
+                  alt={identity.data.appearance.altText}
+                  className="size-10 rounded-md object-cover"
+                />
+              ) : (
+                <Skeleton className="size-10 rounded-md" />
+              )}
+              <div className="min-w-0 text-xs">
+                {identity.isLoading ? (
+                  <Skeleton className="h-5 w-40" />
+                ) : identity.data ? (
+                  <>
+                    <p className="text-sm font-medium">
+                      {identity.data.displayName}{" "}
+                      <span className="font-mono text-[10px] text-muted-foreground">
+                        ({identity.data.id})
+                      </span>
+                    </p>
+                    <p className="text-muted-foreground">{identity.data.role}</p>
+                  </>
+                ) : (
+                  <p className="text-muted-foreground">
+                    server offline — the active identity appears here when connected
+                  </p>
+                )}
+              </div>
+            </div>
+            {identity.data && (
+              <div className="grid gap-1.5 text-xs">
+                <KeyValue label="schema" value={`v${identity.data.schemaVersion}`} />
+                <KeyValue label="version" value={identity.data.version} mono />
+                <KeyValue
+                  label="status"
+                  value={
+                    <span className="flex items-center gap-2">
+                      <Badge status={identity.data.status === "active" ? "completed" : "failed"}>
+                        {identity.data.status}
+                      </Badge>
+                    </span>
+                  }
+                />
+                {identity.data.diagnostics?.length ? (
+                  <div className="grid gap-1 rounded-md border bg-secondary/30 p-2">
+                    {identity.data.diagnostics.map((diagnostic, i) => (
+                      <p key={i} className="text-[11px]">
+                        <span className="font-mono">{diagnostic.code}</span>
+                        {diagnostic.field ? ` (${diagnostic.field})` : ""}: {diagnostic.message}
+                      </p>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            )}
           </CardContent>
         </Card>
 
@@ -180,8 +253,25 @@ export default function SettingsPage() {
   );
 }
 
-/** Compact monospace metadata table with explicit loading / error / empty states. */
-function MetaBlock<T>({
+/** One `label — value` row (mono for opaque server identifiers). */
+function KeyValue({
+  label,
+  value,
+  mono,
+}: {
+  label: string;
+  value: React.ReactNode;
+  mono?: boolean;
+}) {
+  return (
+    <div className="flex items-center gap-2">
+      <span className="w-14 shrink-0 text-muted-foreground">{label}</span>
+      <span className={mono ? "font-mono text-muted-foreground" : undefined}>{value}</span>
+    </div>
+  );
+}
+
+/** Compact monospace metadata table with explicit loading / error / empty states. */function MetaBlock<T>({
   label,
   head,
   isLoading,

@@ -231,6 +231,8 @@ fn openapi_document_is_well_formed() {
         "/api/v1/executions/{id}/cancel",
         "/api/v1/executions/{id}/events",
         "/api/v1/executions/{id}/permissions/{permissionId}/decision",
+        "/api/v1/identity",
+        "/api/v1/identity/avatar",
         "/api/v1/ws",
     ] {
         assert!(

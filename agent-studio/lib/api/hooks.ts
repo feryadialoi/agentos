@@ -12,6 +12,7 @@ import { sequencedEventSchema } from "@/lib/api/types";
 import {
   approvalDecisionResponseSchema,
   executionSchema,
+  identitySchema,
   messageSchema,
   modelSchema,
   permissionSchema,
@@ -45,6 +46,7 @@ export const queryKeys = {
   tools: ["tools"] as const,
   skills: ["skills"] as const,
   skill: (name: string) => ["skills", name] as const,
+  identity: ["identity"] as const,
 };
 
 function isTerminalPhase(phase: WorkflowSummary["phase"]): boolean {
@@ -276,5 +278,21 @@ export function useSkill(name: string | null) {
     queryKey: queryKeys.skill(name ?? "none"),
     queryFn: async () => skillDetailSchema.parse(await api(`/api/v1/skills/${name}`)),
     enabled: Boolean(name),
+  });
+}
+
+// ---------------------------------------------------------------- identity
+
+/**
+ * Active companion identity. Fetched once per session (a change requires
+ * a server restart); failure keeps the query in error state and UIs
+ * render their neutral placeholder.
+ */
+export function useIdentity() {
+  return useQuery({
+    queryKey: queryKeys.identity,
+    queryFn: async () => identitySchema.parse(await api("/api/v1/identity")),
+    staleTime: Infinity,
+    retry: 1,
   });
 }

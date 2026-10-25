@@ -1,0 +1,20 @@
+[package]
+name = "agentos-identity"
+description = "Provider-neutral identity subsystem for AgentOS: validated SOUL.md packages, typed profiles, and presentation policy."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

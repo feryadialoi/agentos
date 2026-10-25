@@ -801,6 +801,107 @@
           }
         }
       }
+    },
+    "/api/v1/identity": {
+      "get": {
+        "summary": "Active identity metadata (read-only)",
+        "description": "The deployment's active companion identity. Presentation-only: cannot alter authorization or policy.",
+        "responses": {
+          "200": {
+            "description": "Identity metadata",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "Active companion identity metadata (read-only; presentation only). Never contains authorization, permissions, or filesystem paths.",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "description": "Stable identity id (e.g. `orbi`)."
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "displayName": {
+                      "type": "string"
+                    },
+                    "role": {
+                      "type": "string"
+                    },
+                    "pronouns": {
+                      "type": "string"
+                    },
+                    "schemaVersion": {
+                      "type": "integer"
+                    },
+                    "version": {
+                      "type": "string",
+                      "description": "`sha256:<hex>` content hash of the compiled profile."
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "active",
+                        "fallback"
+                      ],
+                      "description": "`fallback` = the built-in neutral identity is active."
+                    },
+                    "diagnostics": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      },
+                      "description": "Present when fallback; stable `code`, human `message`, optional `field`."
+                    },
+                    "appearance": {
+                      "type": "object",
+                      "properties": {
+                        "avatarUrl": {
+                          "type": "string",
+                          "description": "Same-server URL of the avatar bytes."
+                        },
+                        "altText": {
+                          "type": "string"
+                        },
+                        "primaryColor": {
+                          "type": "string"
+                        },
+                        "accentColor": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "channels": {
+                      "type": "object",
+                      "description": "Channel presentation profiles (discord/studio/cli), present when configured."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/identity/avatar": {
+      "get": {
+        "summary": "Active identity avatar (read-only)",
+        "description": "Image bytes of the active identity's avatar (png/jpeg/webp). 404 when the active identity has no avatar asset (neutral fallback). Honors If-None-Match.",
+        "responses": {
+          "200": {
+            "description": "Avatar bytes",
+            "content": {
+              "image/png": {}
+            }
+          },
+          "304": {
+            "description": "Not modified (ETag revalidation)"
+          },
+          "404": {
+            "description": "Active identity has no avatar"
+          }
+        }
+      }
     }
   },
   "components": {

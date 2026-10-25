@@ -14,7 +14,6 @@ use crate::ServerSettings;
 use crate::broker::PermissionBroker;
 use crate::persist::ExecutionStore;
 use crate::supervisor::Supervisor;
-
 /// Named provider metadata for `/api/v1/providers` (never credentials).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ProviderMeta {
@@ -44,6 +43,9 @@ pub struct ServerConfig {
     /// Configured provider instances for team workflows (role-agent
     /// model specs route against these). Empty = first-party only.
     pub workflow_providers: Vec<(String, Arc<dyn agentos_core::provider::Provider>)>,
+    /// Identity package directory (contains `SOUL.md` + avatar). `None`
+    /// = the built-in neutral identity is used (spec §8).
+    pub identity_package: Option<PathBuf>,
 }
 
 impl ServerConfig {
@@ -64,6 +66,7 @@ impl ServerConfig {
             settings,
             skill_roots: Vec::new(),
             workflow_providers: Vec::new(),
+            identity_package: None,
         }
     }
 
@@ -83,6 +86,15 @@ impl ServerConfig {
         self.workflow_providers = providers;
         self
     }
+
+    /// Sets the identity package directory (`identities/orbi`, …). The
+    /// package loads (and validates) during [`ServerState::start`]; a
+    /// failure falls back to the neutral identity instead of failing the
+    /// deployment (spec §5/§10).
+    pub fn with_identity_package(mut self, identity_package: PathBuf) -> Self {
+        self.identity_package = Some(identity_package);
+        self
+    }
 }
 
 /// Assembled server state.
@@ -98,6 +110,9 @@ pub struct ServerState {
     pub providers: Vec<ProviderMeta>,
     /// Skill discovery roots in precedence order (`(source, path)`).
     pub skill_roots: Vec<(String, PathBuf)>,
+    /// Active companion identity (v0.12): parsed profile + content hash
+    /// + avatar asset, ready for the read-only API and Agent Studio.
+    pub identity: Arc<dyn agentos_identity::IdentityService>,
     ready: Arc<AtomicBool>,
     /// Gauge for live WebSocket subscriptions.
     pub ws_connections: Arc<AtomicU64>,
@@ -163,6 +178,21 @@ impl ServerState {
             None => crate::workflows::WorkflowApi::memory(),
         };
 
+        // Identity loads at startup and never fails the deployment: a
+        // missing or refused package degrades to the neutral built-in
+        // (spec §5). Startup logs pin the active id + content hash.
+        let identity: Arc<dyn agentos_identity::IdentityService> = match &config.identity_package {
+            Some(package_dir) => Arc::new(agentos_identity::FileIdentityService::load(package_dir)),
+            None => Arc::new(agentos_identity::FileIdentityService::unconfigured()),
+        };
+        let identity_profile = identity.active_identity();
+        tracing::info!(
+            identity_id = %identity_profile.id,
+            identity_version = %identity.active_version().content_hash,
+            identity_status = identity.load_status().as_str(),
+            "active identity loaded"
+        );
+
         let state = Arc::new(Self {
             settings: settings.clone(),
             agent: config.agent.clone(),
@@ -173,6 +203,7 @@ impl ServerState {
             workflows,
             providers: config.providers,
             skill_roots: config.skill_roots,
+            identity,
             ready: Arc::new(AtomicBool::new(true)),
             ws_connections: Arc::new(AtomicU64::new(0)),
             shutdown,

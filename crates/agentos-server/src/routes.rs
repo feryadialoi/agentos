@@ -90,6 +90,8 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/v1/models", get(models))
         .route("/api/v1/providers", get(providers))
         .route("/api/v1/tools", get(tools))
+        .route("/api/v1/identity", get(crate::identity::get_identity))
+        .route("/api/v1/identity/avatar", get(crate::identity::get_avatar))
         .route("/api/v1/openapi.json", get(openapi))
         .layer(auth.clone());
 
@@ -106,6 +108,11 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/v1/runs/{id}/events", get(legacy_execution_events))
         .route("/v1/models", get(models))
         .route("/v1/tools", get(tools))
+        .route("/v1/identity", get(crate::identity::get_identity_legacy))
+        .route(
+            "/v1/identity/avatar",
+            get(crate::identity::get_avatar_legacy),
+        )
         .route("/v1/health", get(health))
         .layer(auth.clone());
 

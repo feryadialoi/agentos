@@ -969,7 +969,12 @@ async fn serve(
             providers,
         )
         .with_skill_roots(skill_roots_for_server(&resolved))
-        .with_workflow_providers(construct_provider_instances(&resolved)?),
+        .with_workflow_providers(construct_provider_instances(&resolved)?)
+        .with_identity_package(
+            resolved
+                .identity_package
+                .unwrap_or_else(|| resolved.workspace.join("identities").join("orbi")),
+        ),
     )
     .await
     .map_err(|error| anyhow::anyhow!("server state: {error}"))?;

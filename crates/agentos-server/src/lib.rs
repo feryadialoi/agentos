@@ -24,6 +24,8 @@
 //! POST   /api/v1/executions/{id}/permissions/{pid}/decision
 //! GET    /api/v1/models | /api/v1/providers        — metadata (no secrets)
 //! GET    /api/v1/tools                             — tool metadata
+//! GET    /api/v1/identity                          — active identity (read-only)
+//! GET    /api/v1/identity/avatar                   — active avatar (read-only)
 //! GET    /api/v1/openapi.json                      — API contract
 //! GET    /api/v1/ws                                — WebSocket (secondary)
 //! ```
@@ -44,6 +46,7 @@ pub mod api;
 pub mod broker;
 pub mod config;
 pub mod events;
+pub mod identity;
 pub mod persist;
 pub mod registry;
 pub mod routes;

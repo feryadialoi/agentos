@@ -36,6 +36,9 @@ pub struct ResolvedConfig {
     pub agents: Option<AgentsRuntime>,
     /// Named provider instances from configuration.
     pub providers: std::collections::BTreeMap<String, agentos::config::ProviderEntry>,
+    /// Operator companion identity package (`[identity].package`),
+    /// resolved against the config source root.
+    pub identity_package: Option<PathBuf>,
 }
 
 /// Runtime-level agent registry knobs pulled out of `[agents]`.
@@ -115,6 +118,12 @@ impl ResolvedConfig {
             .map(|d| resolve_relative(&workspace, &d))
             .collect();
 
+        let identity_package = config
+            .identity
+            .as_ref()
+            .and_then(|section| section.package.clone())
+            .map(|package| resolve_relative(&workspace, &package));
+
         Ok(Self {
             agent_name,
             model,
@@ -149,6 +158,7 @@ impl ResolvedConfig {
                 .and_then(|c| c.read_file_elide_unchanged)
                 .unwrap_or(false),
             providers: config.providers.unwrap_or_default(),
+            identity_package,
             agents: config.agents.as_ref().and_then(|a| {
                 let specs = a.list.clone().unwrap_or_default();
                 // Present-but-empty or explicitly disabled -> no runtime.

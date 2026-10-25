@@ -89,6 +89,8 @@ pub struct Config {
     pub server: Option<ServerSection>,
     pub context: Option<ContextSection>,
     pub skills: Option<SkillsSection>,
+    /// Hierarchical Knowledge Base (v0.9, ADR 0029).
+    pub knowledge: Option<KnowledgeSection>,
     pub mcp: Option<McpSection>,
     /// Sandbox budget for Code Mode MCP execution (ADR 0027).
     #[serde(alias = "codeMode")]
@@ -340,6 +342,41 @@ pub struct SkillsSection {
     pub directories: Option<Vec<String>>,
 }
 
+/// The `[knowledge]` section: hierarchical Knowledge Base (ADR 0029).
+///
+/// ```toml
+/// [knowledge]
+/// enabled = true
+///
+/// [knowledge.project]
+/// name = "platform"
+/// repositories = ["../api", "../web"]   # relative to this repository
+/// ```
+///
+/// The project declaration defines cross-repository membership for
+/// resolution: when the agent runs inside a declared repository, the
+/// project scope binds at the project root.
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct KnowledgeSection {
+    /// Knowledge Base availability (default: enabled).
+    pub enabled: Option<bool>,
+    /// Explicit project relationship shared across related repositories.
+    pub project: Option<KnowledgeProjectSection>,
+}
+
+/// `[knowledge.project]`: declares the project a repository belongs to.
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct KnowledgeProjectSection {
+    /// Human-facing project name.
+    pub name: Option<String>,
+    /// Project root directory; defaults to the parent of the repository.
+    pub root: Option<String>,
+    /// Member repository paths relative to the project root.
+    pub repositories: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct McpSection {
@@ -494,6 +531,10 @@ fn merge_layered(
         server: project.server.clone().or_else(|| global.server.clone()),
         context: project.context.clone().or_else(|| global.context.clone()),
         skills: project.skills.clone().or_else(|| global.skills.clone()),
+        knowledge: project
+            .knowledge
+            .clone()
+            .or_else(|| global.knowledge.clone()),
         mcp: project.mcp.clone().or_else(|| global.mcp.clone()),
         code_mode: project
             .code_mode

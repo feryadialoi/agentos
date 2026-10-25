@@ -4,6 +4,7 @@
 mod approval;
 mod config_resolve;
 mod eval;
+mod knowledge_cmd;
 mod mcp_cmd;
 mod skills_cmd;
 
@@ -84,6 +85,11 @@ enum Command {
     Skill {
         #[command(subcommand)]
         command: crate::skills_cmd::CommandKind,
+    },
+    /// Manage the Hierarchical Knowledge Base (v0.9).
+    Knowledge {
+        #[command(subcommand)]
+        command: crate::knowledge_cmd::CommandKind,
     },
     /// List registered subagent identities from the [agents] config.
     AgentsList,
@@ -392,6 +398,12 @@ async fn main() -> Result<()> {
                     .map_err(|e| anyhow::anyhow!(e))?;
             crate::skills_cmd::run(&resolved, command).await
         }
+        Some(Command::Knowledge { command }) => {
+            let resolved =
+                crate::config_resolve::ResolvedConfig::resolve(None, None, None, false, false)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+            crate::knowledge_cmd::run(&resolved, command).await
+        }
         Some(Command::AgentsList) => agents_list().await,
         Some(Command::Serve {
             host,
@@ -599,6 +611,33 @@ async fn build_agent_builder(
         let skill_tool = Arc::new(agentos_skills::LoadSkillTool::new(roots));
         system_suffix.push_str(&skill_tool.summary_for_prompt());
         builder = builder.with_tool(skill_tool);
+    }
+    // Knowledge Base: scope-aware registration (v0.9, ADR 0029). Tool
+    // availability note (never document bodies) joins the system suffix.
+    let home_dir = std::env::var("HOME").ok().map(PathBuf::from);
+    if let Some(home) = &home_dir {
+        let knowledge_cfg = agentos::config::Config::load(&resolved.workspace)
+            .ok()
+            .and_then(|config| config.knowledge);
+        if knowledge_cfg
+            .as_ref()
+            .is_some_and(|section| section.enabled != Some(false))
+            || knowledge_cfg.is_none()
+        {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| resolved.workspace.clone());
+            let (builder_after, registration) = agentos::knowledge_registration::register(
+                builder,
+                &cwd,
+                &resolved.workspace,
+                home,
+                knowledge_cfg.as_ref(),
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            builder = builder_after;
+            if let Some(note) = registration.system_note {
+                system_suffix.push_str(&note);
+            }
+        }
     }
     // MCP servers: shared registration (ADR 0027). Code Mode is the
     // default agent-facing interface; `executionMode = "direct"` restores

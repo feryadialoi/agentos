@@ -240,3 +240,32 @@ Evidence-led efficiency work over the existing runtime (plan:
 Scope discipline: no prompt-cache subsystem (Jev P=0.49 → deferred),
 no compaction-default change (not enough paired evidence), no prompt
 rewording (unmeasurable offline).
+
+---
+
+## Phase 8 — Hierarchical Knowledge Base (v0.9) — COMPLETED
+
+Evidence and decisions in `plans/v0.9-knowledge-base.md`, ADRs 0029–0030,
+guide `docs/guides/knowledge.md`:
+
+- `crates/agentos-knowledge`: four scopes bound structurally from the
+  execution context (config-declared project membership; structural
+  cross-project isolation), OKF-compatible Markdown with optional
+  frontmatter (plain Markdown stays valid; structured references ingest
+  byte-identically with provenance sidecars), incremental full-text
+  indexing with deterministic rebuild, scope-aware ranked retrieval with
+  citations and bounded snippets.
+- Wiki operations: ingest / generate (proposals under the existing agent
+  runtime, `generated: true, verified: false, status: draft`) / maintain
+  (staleness detection). Nothing publishes without explicit approval.
+- Agent runtime: three read-only knowledge tools + availability note;
+  document bodies always enter framed as untrusted data (ADR 0011
+  boundary carried forward).
+- MCP: `agentos-knowledge-mcp` stdio resource server; authorization
+  resolved once at startup, no client parameter widens it.
+- CLI: `agentos knowledge init|list|inspect|ingest|search|generate|status|
+  reindex|approve`.
+- Acceptance validated: offline e2e test suite (ingest → index → search →
+  read → cite → stale → approve), real-client MCP interop test, and a
+  live recorded run where the agent answered an architecture question
+  using knowledge tools with document id + section anchor citations.

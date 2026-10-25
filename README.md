@@ -23,6 +23,9 @@ Phase 1 complete — see [`plans/progress.md`](plans/progress.md) and the
 | Phase 6 — production hardening | ✅ done (interactive TUI removed; non-interactive CLI + HTTP API) |
 | v0.6 — evaluation & benchmarking | ✅ done (eval engine, graders, quality vector, regression gates, CI tier-1; ADR 0018–0025) |
 | v0.6.2 — repository intelligence campaign | ✅ done (2 repo-level live scenarios, offline twin in tier-1, 20-trial live campaign, failure taxonomy; see `docs/eval/repo-intel-results.md`) |
+| v0.7 — efficient execution | ✅ done (trace attribution, token counters, registry memoization, opt-in read elision) |
+| v0.8 — Agent Skills & Code Mode MCP | ✅ done (SKILL.md spec compat, dual-transport MCP, capability discovery, restricted JS runner; ADRs 0027–0028) |
+| v0.9 — hierarchical Knowledge Base | ✅ done (scope-aware ingestion/indexing/retrieval with citations, wiki operations with an approval gate, MCP resources; ADRs 0029–0030) |
 
 ## Quickstart
 
@@ -203,6 +206,8 @@ crates/
                      mock provider
   agentos-session    durable session persistence (memory + SQLite backends)
   agentos-skills     SKILL.md discovery + progressive loading (untrusted)
+  agentos-knowledge  hierarchical knowledge base: scopes, ingest, index,
+                     search with citations, wiki flows, MCP resources
   agentos-mcp        Model Context Protocol client (stdio) under permissions
   agentos-multi      multi-agent runtime: registry, delegate, mailboxes,
                      worktree isolation

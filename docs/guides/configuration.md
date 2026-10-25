@@ -140,6 +140,29 @@ first, then `directories` roots in declaration order, then the global root;
 earlier roots win name conflicts (shadow notes are reported by
 `agentos skill list/inspect`).
 
+### Knowledge Base (v0.9)
+
+```jsonc
+{
+  "knowledge": {
+    "enabled": true,
+    "project": {
+      "name": "platform",
+      "root": "..",                    // optional; default is the repo's parent
+      "repositories": ["../api", "../web"]
+    }
+  }
+}
+```
+
+Scopes resolve from the execution context (repository `.agentos/knowledge`,
+workspace, declared project root, `~/.agentos/knowledge/global`). Agents
+gain read-only `knowledge_search` / `knowledge_read` / `knowledge_list`
+tools plus an availability note in the system prompt — document bodies are
+never auto-injected. The CLI surfaces the `agentos knowledge …` commands
+(init/list/inspect/ingest/search/generate/status/reindex/approve); details
+in `docs/guides/knowledge.md` and ADR 0029.
+
 ## CLI
 
 ```bash

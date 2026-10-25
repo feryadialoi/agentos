@@ -15,6 +15,7 @@ agentos-session.workspace = true
 agentos-tools.workspace = true
 agentos-mcp.workspace = true
 agentos-codemode.workspace = true
+agentos-knowledge.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 json5.workspace = true

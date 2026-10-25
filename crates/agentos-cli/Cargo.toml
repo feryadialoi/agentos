@@ -15,6 +15,7 @@ path = "src/main.rs"
 agentos.workspace = true
 agentos-core.workspace = true
 agentos-eval.workspace = true
+agentos-knowledge.workspace = true
 agentos-mcp.workspace = true
 agentos-codemode.workspace = true
 agentos-multi.workspace = true

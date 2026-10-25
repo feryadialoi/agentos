@@ -31,6 +31,7 @@
 
 pub mod builder;
 pub mod config;
+pub mod knowledge_registration;
 pub mod mcp_registration;
 pub mod policies;
 pub mod providers;

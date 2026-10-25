@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "agentos-codemode",
  "agentos-core",
+ "agentos-knowledge",
  "agentos-mcp",
  "agentos-provider",
  "agentos-runtime",
@@ -36,6 +37,7 @@ dependencies = [
  "agentos-codemode",
  "agentos-core",
  "agentos-eval",
+ "agentos-knowledge",
  "agentos-mcp",
  "agentos-multi",
  "agentos-provider",
@@ -108,6 +110,25 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+ "walkdir",
+]
+
+[[package]]
+name = "agentos-knowledge"
+version = "0.1.0"
+dependencies = [
+ "agentos-core",
+ "agentos-mcp",
+ "async-trait",
+ "clap",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
  "walkdir",
 ]
 

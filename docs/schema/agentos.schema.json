@@ -32,10 +32,32 @@
         }
       ]
     },
+    "code_mode": {
+      "description": "Sandbox budget for Code Mode MCP execution (ADR 0027).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CodeModeSection"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "context": {
       "anyOf": [
         {
           "$ref": "#/$defs/ContextSection"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "knowledge": {
+      "description": "Hierarchical Knowledge Base (v0.9, ADR 0029).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/KnowledgeSection"
         },
         {
           "type": "null"
@@ -312,6 +334,49 @@
       },
       "additionalProperties": false
     },
+    "CodeModeSection": {
+      "description": "The `[code_mode]` section: sandbox runtime budget (ADR 0027).",
+      "type": "object",
+      "properties": {
+        "max_output_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "default": null,
+          "minimum": 0
+        },
+        "memory_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "default": null,
+          "minimum": 0
+        },
+        "stack_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "default": null,
+          "minimum": 0
+        },
+        "timeout_seconds": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
     "ContextSection": {
       "type": "object",
       "properties": {
@@ -342,9 +407,74 @@
       },
       "additionalProperties": false
     },
+    "KnowledgeProjectSection": {
+      "description": "`[knowledge.project]`: declares the project a repository belongs to.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Human-facing project name.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "repositories": {
+          "description": "Member repository paths relative to the project root.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "root": {
+          "description": "Project root directory; defaults to the parent of the repository.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "KnowledgeSection": {
+      "description": "The `[knowledge]` section: hierarchical Knowledge Base (ADR 0029).\n\n```toml\n[knowledge]\nenabled = true\n\n[knowledge.project]\nname = \"platform\"\nrepositories = [\"../api\", \"../web\"]   # relative to this repository\n```\n\nThe project declaration defines cross-repository membership for\nresolution: when the agent runs inside a declared repository, the\nproject scope binds at the project root.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Knowledge Base availability (default: enabled).",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "project": {
+          "description": "Explicit project relationship shared across related repositories.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KnowledgeProjectSection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "McpSection": {
       "type": "object",
       "properties": {
+        "execution_mode": {
+          "description": "How agents reach MCP capabilities: `\"code\"` (default, ADR 0027) or\n`\"direct\"` (legacy adapter path for compatibility).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "servers": {
           "type": [
             "object",
@@ -368,7 +498,11 @@
           }
         },
         "command": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         },
         "env": {
           "type": "object",
@@ -376,11 +510,31 @@
             "type": "string"
           },
           "default": {}
+        },
+        "headers": {
+          "description": "Extra HTTP headers for the Streamable HTTP transport.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "transport": {
+          "description": "`\"stdio\"` (default) or `\"http\"`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "url": {
+          "description": "Streamable HTTP endpoint (when set, `command` is ignored).",
+          "type": [
+            "string",
+            "null"
+          ]
         }
-      },
-      "required": [
-        "command"
-      ]
+      }
     },
     "ModelSection": {
       "type": "object",
@@ -729,6 +883,17 @@
     "SkillsSection": {
       "type": "object",
       "properties": {
+        "directories": {
+          "description": "Additional search roots for skill packages (alternating with the\nbuilt-ins `.agents/skills` and `~/.agents/skills`). Relative paths\nresolve against the config source root.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        },
         "enabled": {
           "type": [
             "boolean",

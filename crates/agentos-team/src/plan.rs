@@ -6,7 +6,20 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::WorkflowError;
-use crate::spec::TeamConfig;
+use crate::spec::{ExtraFields, TeamConfig};
+
+/// One structured plan issue with a JSON path, for form UIs that map
+/// server validation onto visible fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanIssue {
+    /// JSON path into the plan (e.g. `tasks[1].deps[0]`).
+    pub path: String,
+    /// Stable machine code (`goal_required`, `unknown_role`, ...).
+    pub code: String,
+    /// Human-readable corrective message.
+    pub message: String,
+}
 
 /// One planned task. `role` binds it to a registered agent; execution and
 /// isolation are resolved by name at schedule time.
@@ -28,6 +41,9 @@ pub struct TaskDef {
     pub deps: Vec<String>,
     /// Role of the executing agent (registered in the team config).
     pub role: String,
+    /// Unknown/advanced fields, preserved verbatim (v0.12).
+    #[serde(flatten, default, skip_serializing_if = "ExtraFields::is_empty")]
+    pub extra: ExtraFields,
 }
 
 /// The plan: a goal plus a dependency DAG of tasks.
@@ -52,58 +68,99 @@ impl WorkflowPlan {
     /// deps, acyclicity, registered roles, non-empty goal. Returns the
     /// topological order on success (scheduler's execution order basis).
     pub fn validate(&self, team: &TeamConfig) -> Result<Vec<String>, WorkflowError> {
+        let mut issues = self.validate_issues(team);
+        let order = match self.topological_order() {
+            Ok(order) => order,
+            Err(cycle) => {
+                issues.push(PlanIssue {
+                    path: "tasks".into(),
+                    code: "dependency_cycle".into(),
+                    message: cycle,
+                });
+                Vec::new()
+            }
+        };
+        if let Some(issue) = issues.first() {
+            return Err(WorkflowError::Plan(issue.message.clone()));
+        }
+        Ok(order)
+    }
+
+    /// Collects **every** structural issue with its JSON path (form UIs
+    /// map these onto visible fields). Cycles are reported by
+    /// [`Self::validate`] (they need the whole graph, this walks fields).
+    pub fn validate_issues(&self, team: &TeamConfig) -> Vec<PlanIssue> {
+        let mut issues = Vec::new();
         if self.goal.trim().is_empty() {
-            return Err(WorkflowError::Plan("goal must be non-empty".into()));
+            issues.push(PlanIssue {
+                path: "goal".into(),
+                code: "goal_required".into(),
+                message: "Describe what this workflow should accomplish.".into(),
+            });
         }
         if self.tasks.is_empty() {
-            return Err(WorkflowError::Plan("plan must contain tasks".into()));
+            issues.push(PlanIssue {
+                path: "tasks".into(),
+                code: "tasks_required".into(),
+                message: "Add at least one task to the plan.".into(),
+            });
         }
 
         let mut seen = std::collections::HashSet::new();
-        for task in &self.tasks {
+        for (index, task) in self.tasks.iter().enumerate() {
+            let base = format!("tasks[{index}]");
             if task.id.trim().is_empty() {
-                return Err(WorkflowError::Plan("task id must be non-empty".into()));
-            }
-            if !seen.insert(task.id.clone()) {
-                return Err(WorkflowError::Plan(format!(
-                    "duplicate task id {:?}",
-                    task.id
-                )));
+                issues.push(PlanIssue {
+                    path: format!("{base}.id"),
+                    code: "task_id_required".into(),
+                    message: "Every task needs an identifier.".into(),
+                });
+            } else if !seen.insert(task.id.clone()) {
+                issues.push(PlanIssue {
+                    path: format!("{base}.id"),
+                    code: "duplicate_task_id".into(),
+                    message: format!("Another task is already ided {:?}.", task.id),
+                });
             }
             if team.agent_for_role(&task.role).is_none() {
-                return Err(WorkflowError::Plan(format!(
-                    "task {:?} names unregistered role {:?}",
-                    task.id, task.role
-                )));
+                issues.push(PlanIssue {
+                    path: format!("{base}.role"),
+                    code: "unknown_role".into(),
+                    message: format!(
+                        "No team member works as {:?}; assign a registered role.",
+                        task.role
+                    ),
+                });
             }
             if task.acceptance_criteria.is_empty() {
-                return Err(WorkflowError::Plan(format!(
-                    "task {:?} has no acceptance criteria",
-                    task.id
-                )));
+                issues.push(PlanIssue {
+                    path: format!("{base}.acceptanceCriteria"),
+                    code: "acceptance_required".into(),
+                    message: format!("State how task {:?} is verified.", task.id),
+                });
             }
         }
 
         let ids: std::collections::HashSet<&str> =
             self.tasks.iter().map(|t| t.id.as_str()).collect();
-        for task in &self.tasks {
-            for dep in &task.deps {
+        for (index, task) in self.tasks.iter().enumerate() {
+            for (dep_index, dep) in task.deps.iter().enumerate() {
                 if !ids.contains(dep.as_str()) {
-                    return Err(WorkflowError::Plan(format!(
-                        "task {:?} depends on unknown task {:?}",
-                        task.id, dep
-                    )));
-                }
-                if dep == &task.id {
-                    return Err(WorkflowError::Plan(format!(
-                        "task {:?} depends on itself",
-                        task.id
-                    )));
+                    issues.push(PlanIssue {
+                        path: format!("tasks[{index}].deps[{dep_index}]"),
+                        code: "unknown_dep".into(),
+                        message: format!("Task {:?} depends on unknown task {:?}.", task.id, dep),
+                    });
+                } else if dep == &task.id {
+                    issues.push(PlanIssue {
+                        path: format!("tasks[{index}].deps[{dep_index}]"),
+                        code: "self_dep".into(),
+                        message: format!("Task {:?} cannot depend on itself.", task.id),
+                    });
                 }
             }
         }
-
-        self.topological_order().map_err(WorkflowError::Plan)
+        issues
     }
 
     /// Kahn's algorithm; cyclic dependency surfaces as a plan error.

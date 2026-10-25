@@ -13,15 +13,20 @@ use agentos::session::SessionStore;
 use crate::ServerSettings;
 use crate::broker::PermissionBroker;
 use crate::persist::ExecutionStore;
+use crate::providers::ProviderCatalog;
 use crate::supervisor::Supervisor;
 
 /// Named provider metadata for `/api/v1/providers` (never credentials).
+/// `credential` is a masked *source* description (`env:NAME`, `stored`,
+/// or None) — never a secret value.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ProviderMeta {
     pub name: String,
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
 }
 
 /// Server construction surface.
@@ -96,6 +101,14 @@ pub struct ServerState {
     /// Workflow API (v0.10): durable store + bus + engine handles.
     pub workflows: Arc<crate::workflows::WorkflowApi>,
     pub providers: Vec<ProviderMeta>,
+    /// Live provider instances (config + registry) shared with the
+    /// workflow API so runtime-added providers reach new workflows.
+    pub providers_catalog: Arc<ProviderCatalog>,
+    /// Durable provider + model registry (v0.12).
+    pub provider_registry: Arc<crate::providers::ProviderRegistry>,
+    /// The workflow SQLite pool when one exists (registry + audit
+    /// persistence); `None` in memory-store deployments.
+    pub workflow_pool: Option<sqlx::SqlitePool>,
     /// Skill discovery roots in precedence order (`(source, path)`).
     pub skill_roots: Vec<(String, PathBuf)>,
     ready: Arc<AtomicBool>,
@@ -147,21 +160,41 @@ impl ServerState {
         // sessions store is SQLite (one writer serialization point),
         // otherwise their own memory surface. Both get the configured
         // provider instances so team model specs resolve.
+        let workflow_pool = config.store.sqlite_pool_handle();
         let workflow_providers = config.workflow_providers.clone();
-        let workflows = match config.store.sqlite_pool_handle() {
-            Some(pool) => Arc::new(crate::workflows::WorkflowApi {
-                store: Arc::new(
-                    agentos_team::SqliteWorkflowStore::from_pool(pool)
+        let providers_catalog = Arc::new(ProviderCatalog::default());
+        for (name, provider) in &workflow_providers {
+            providers_catalog.upsert(name, provider.clone());
+        }
+        let provider_registry = crate::providers::ProviderRegistry::open(workflow_pool.clone())
+            .await
+            .map_err(|e| format!("provider registry: {e}"))?;
+        for meta in &config.providers {
+            provider_registry.seed_config_provider(
+                &meta.name,
+                &meta.kind,
+                meta.base_url.clone(),
+                meta.credential.clone(),
+            );
+        }
+        // UI-added providers survive restarts: construct + load them.
+        provider_registry
+            .load_into_catalog(&providers_catalog)
+            .await;
+        let workflows = Arc::new(crate::workflows::WorkflowApi {
+            store: match &workflow_pool {
+                Some(pool) => Arc::new(
+                    agentos_team::SqliteWorkflowStore::from_pool(pool.clone())
                         .await
                         .map_err(|e| e.to_string())?,
                 ),
-                bus: agentos_team::WorkflowEventBus::new(),
-                active: std::sync::Mutex::new(std::collections::HashMap::new()),
-                finished: std::sync::Mutex::new(std::collections::HashMap::new()),
-                providers: workflow_providers,
-            }),
-            None => crate::workflows::WorkflowApi::memory(),
-        };
+                None => Arc::new(agentos_team::store::MemoryWorkflowStore::new()),
+            },
+            bus: agentos_team::WorkflowEventBus::new(),
+            active: std::sync::Mutex::new(std::collections::HashMap::new()),
+            finished: std::sync::Mutex::new(std::collections::HashMap::new()),
+            providers: providers_catalog.clone(),
+        });
 
         let state = Arc::new(Self {
             settings: settings.clone(),
@@ -172,6 +205,9 @@ impl ServerState {
             broker: supervisor.broker.clone(),
             workflows,
             providers: config.providers,
+            providers_catalog,
+            provider_registry: Arc::new(provider_registry),
+            workflow_pool,
             skill_roots: config.skill_roots,
             ready: Arc::new(AtomicBool::new(true)),
             ws_connections: Arc::new(AtomicU64::new(0)),

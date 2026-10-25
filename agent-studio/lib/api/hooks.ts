@@ -8,22 +8,30 @@
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api/client";
-import { sequencedEventSchema } from "@/lib/api/types";
 import {
   approvalDecisionResponseSchema,
   executionSchema,
   messageSchema,
+  modelRegistrySchema,
+  modelEntrySchema,
   modelSchema,
+  missionProposalSchema,
+  pendingApprovalSchema,
   permissionSchema,
-  providerSchema,
+  proposedPlanSchema,
+  providerInfoSchema,
+  sequencedEventSchema,
   sessionSchema,
   skillDetailSchema,
   skillsListSchema,
   startExecutionResponseSchema,
   startWorkflowResponseSchema,
   toolSchema,
+  verifyResultSchema,
+  workflowValidationSchema,
   workflowSnapshotSchema,
   workflowSummarySchema,
+  workspaceInfoSchema,
   type Execution,
   type SequencedEvent,
   type WorkflowSnapshot,
@@ -251,8 +259,177 @@ export function useModels() {
 export function useProviders() {
   return useQuery({
     queryKey: queryKeys.providers,
-    queryFn: async () => z.array(providerSchema).parse(await api("/api/v1/providers")),
-    staleTime: 60_000,
+    queryFn: async () => z.array(providerInfoSchema).parse(await api("/api/v1/providers")),
+    staleTime: 15_000,
+  });
+}
+
+// ---------------------------------------------------------------- provider + model registry (v0.12)
+
+export function useModelRegistry() {
+  return useQuery({
+    queryKey: ["models", "registry"],
+    queryFn: async () => modelRegistrySchema.parse(await api("/api/v1/models/registry")),
+    staleTime: 10_000,
+  });
+}
+
+export function useUpsertModel() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (entry: {
+      provider: string;
+      model: string;
+      enabled: boolean;
+      alias?: string | null;
+      purposes?: string[];
+      contextWindow?: number | null;
+    }) =>
+      modelEntrySchema.parse(
+        await api("/api/v1/models/registry", {
+          method: "PUT",
+          body: {
+            provider: entry.provider,
+            model: entry.model,
+            enabled: entry.enabled,
+            alias: entry.alias ?? null,
+            purposes: entry.purposes ?? [],
+            contextWindow: entry.contextWindow ?? null,
+          },
+        }),
+      ),
+    onSuccess: () => void client.invalidateQueries({ queryKey: ["models", "registry"] }),
+  });
+}
+
+export function useRemoveModel() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ provider, model }: { provider: string; model: string }) =>
+      api<{ removed: boolean }>(
+        `/api/v1/models/registry/${encodeURIComponent(provider)}/${encodeURIComponent(model)}`,
+        { method: "DELETE" },
+      ),
+    onSuccess: () => void client.invalidateQueries({ queryKey: ["models", "registry"] }),
+  });
+}
+
+export function useVerifyProvider() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ name, model }: { name: string; model?: string | null }) =>
+      verifyResultSchema.parse(
+        await api(`/api/v1/providers/${encodeURIComponent(name)}/verify`, {
+          method: "POST",
+          body: { model: model ?? null },
+        }),
+      ),
+    onSuccess: () => void client.invalidateQueries({ queryKey: queryKeys.providers }),
+  });
+}
+
+export function useVerifyModel() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ provider, model }: { provider: string; model: string }) =>
+      api<{ provider: string; model: string; verifyStatus: string; verifiedAtMs: number; detail?: string | null }>(
+        `/api/v1/models/registry/${encodeURIComponent(provider)}/${encodeURIComponent(model)}/verify`,
+        { method: "POST", body: {} },
+      ),
+    onSuccess: () => void client.invalidateQueries({ queryKey: ["models", "registry"] }),
+  });
+}
+
+export function useUpsertProvider() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (body: {
+      name: string;
+      kind: string;
+      baseUrl?: string | null;
+      credential?: { apiKeyEnv?: string; apiKey?: string } | null;
+      headers?: Record<string, string>;
+      capabilities?: Record<string, unknown>;
+      enabled?: boolean;
+    }) => api("/api/v1/providers", { method: "POST", body }),
+    onSuccess: () => void client.invalidateQueries({ queryKey: queryKeys.providers }),
+  });
+}
+
+export function useRemoveProvider() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (name: string) =>
+      api<{ removed: boolean }>(`/api/v1/providers/${encodeURIComponent(name)}`, {
+        method: "DELETE",
+        body: {},
+      }),
+    onSuccess: () => void client.invalidateQueries({ queryKey: queryKeys.providers }),
+  });
+}
+
+// ---------------------------------------------------------------- canonical approvals (v0.12)
+
+/**
+ * The one pending-approval source: the server's cross-workflow
+ * aggregation endpoint. Mission Control, the Approval Inbox, and
+ * workflow detail all read this, so counts cannot disagree.
+ */
+export function usePendingApprovals() {
+  return useQuery({
+    queryKey: ["approvals", "pending"],
+    queryFn: async () =>
+      z.array(pendingApprovalSchema).parse(await api("/api/v1/approvals")),
+    refetchInterval: 3000,
+  });
+}
+
+// ---------------------------------------------------------------- validation (v0.12)
+
+export function useValidateWorkflow() {
+  return useMutation({
+    mutationFn: async (body: { team: unknown; plan: unknown; workspace?: string }) =>
+      workflowValidationSchema.parse(await api("/api/v1/workflows/validate", { method: "POST", body })),
+  });
+}
+
+export function useValidateWorkspace() {
+  return useMutation({
+    mutationFn: async (path: string) =>
+      workspaceInfoSchema.parse(
+        await api("/api/v1/workspaces/validate", { method: "POST", body: { path } }),
+      ),
+  });
+}
+
+export function useProposePlan() {
+  return useMutation({
+    mutationFn: async (body: {
+      team: unknown;
+      goal: string;
+      constraints?: string;
+      definitionOfDone?: string;
+      files?: string;
+      maxTasks?: number;
+      model?: string;
+    }) => proposedPlanSchema.parse(await api("/api/v1/workflows/propose", { method: "POST", body })),
+  });
+}
+
+/**
+ * The DEFAULT authoring flow: one server call drafts the team AND the
+ * plan from the mission text; the review screen is the human approval.
+ */
+export function useProposeMission() {
+  return useMutation({
+    mutationFn: async (body: {
+      goal: string;
+      constraints?: string;
+      definitionOfDone?: string;
+      files?: string;
+      maxTasks?: number;
+      model?: string;
+    }) => missionProposalSchema.parse(await api("/api/v1/mission/propose", { method: "POST", body })),
   });
 }
 

@@ -42,6 +42,7 @@ pub mod sqlite;
 pub mod state;
 pub mod store;
 pub mod supervisor;
+pub mod workspace;
 
 pub use approvals::{
     ApprovalDecision, ApprovalHandler, ApprovalRequest, DenyAllApprovals, PollingApprovals,

@@ -176,6 +176,7 @@ mod tests {
                 acceptance_criteria: vec!["works".into()],
                 deps: vec![],
                 role: "developer".into(),
+                extra: Default::default(),
             },
             crate::now_ms(),
         )

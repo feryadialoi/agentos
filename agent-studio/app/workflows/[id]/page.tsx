@@ -15,7 +15,7 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
-import { useWorkflow, useCancelWorkflow, useDecideApproval, queryKeys } from "@/lib/api/hooks";
+import { useWorkflow, useCancelWorkflow, useDecideApproval, usePendingApprovals, queryKeys } from "@/lib/api/hooks";
 import { ApiError } from "@/lib/api/client";
 import { useWorkflowFeed } from "@/lib/events/use-workflow-feed";
 import { deriveWorkflowState } from "@/lib/events/derive";
@@ -40,6 +40,27 @@ export default function WorkflowDetailPage() {
 
   const snapshot = snapshotQuery.data;
   const derived = useMemo(() => deriveWorkflowState(events), [events]);
+
+  // Pending approvals: the server's canonical aggregation (v0.12) filtered
+  // to this workflow, with the event-log derivation as the instant local
+  // view while the endpoint poll is in flight. Badge + panel read the
+  // same list, so this page cannot disagree with the Approval Inbox.
+  const canonicalApprovals = usePendingApprovals();
+  const pendingApprovals = useMemo(() => {
+    const fromServer = canonicalApprovals.data?.filter((a) => a.workflowId === id);
+    if (fromServer && canonicalApprovals.isSuccess) {
+      return fromServer.map((a) => ({
+        fingerprint: a.fingerprint,
+        action:
+          typeof a.action === "string"
+            ? a.action
+            : JSON.stringify(a.action),
+        requestedSeq: a.requestedAtMs,
+        actionKind: a.actionKind,
+      }));
+    }
+    return derived.pendingApprovals;
+  }, [canonicalApprovals.data, canonicalApprovals.isSuccess, derived.pendingApprovals, id]);
 
   // Live task rows: snapshot is authoritative for stable fields; event
   // transitions override state/assignment between snapshot refreshes.
@@ -142,8 +163,8 @@ export default function WorkflowDetailPage() {
               </TabsTrigger>
               <TabsTrigger value="approvals">
                 <ShieldCheck className="size-3.5" /> Approvals
-                {derived.pendingApprovals.length > 0 && (
-                  <Badge status="approval">{derived.pendingApprovals.length}</Badge>
+                {pendingApprovals.length > 0 && (
+                  <Badge status="approval">{pendingApprovals.length}</Badge>
                 )}
               </TabsTrigger>
               <TabsTrigger value="report">
@@ -181,7 +202,7 @@ export default function WorkflowDetailPage() {
           </TabsContent>
 
           <TabsContent value="approvals" className="overflow-y-auto px-6 pb-6">
-            <ApprovalPanel workflowId={id} derived={derived} />
+            <ApprovalPanel workflowId={id} derived={derived} pendingApprovals={pendingApprovals} />
           </TabsContent>
 
           <TabsContent value="report" className="overflow-y-auto px-6 pb-6">
@@ -369,7 +390,15 @@ function MessageLog({ messages }: { messages: { id: string; from: string; to: st
 
 // ---------------------------------------------------------------- approvals
 
-function ApprovalPanel({ workflowId, derived }: { workflowId: string; derived: ReturnType<typeof deriveWorkflowState> }) {
+function ApprovalPanel({
+  workflowId,
+  derived,
+  pendingApprovals,
+}: {
+  workflowId: string;
+  derived: ReturnType<typeof deriveWorkflowState>;
+  pendingApprovals: { fingerprint: string; action: string; requestedSeq: number }[];
+}) {
   const decide = useDecideApproval(workflowId);
   const client = useQueryClient();
   const [confirming, setConfirming] = useState<{ fingerprint: string; action: string; approved: boolean } | null>(null);
@@ -395,11 +424,11 @@ function ApprovalPanel({ workflowId, derived }: { workflowId: string; derived: R
     <div className="flex flex-col gap-6">
       <section>
         <h2 className="mb-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">Pending</h2>
-        {derived.pendingApprovals.length === 0 ? (
+        {pendingApprovals.length === 0 ? (
           <EmptyState icon={ShieldCheck} title="No pending approvals" description="High-impact actions (delivery to the parent branch, external side effects) appear here when the workflow requests them." />
         ) : (
           <ul className="flex flex-col gap-2">
-            {derived.pendingApprovals.map((a) => (
+            {pendingApprovals.map((a) => (
               <li key={a.fingerprint} className="flex flex-col gap-2 rounded-lg border border-approval/40 bg-approval/5 p-3">
                 <div className="flex items-center justify-between gap-3">
                   <p className="text-[13px] font-medium">{a.action}</p>

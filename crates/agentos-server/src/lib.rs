@@ -45,6 +45,7 @@ pub mod broker;
 pub mod config;
 pub mod events;
 pub mod persist;
+pub mod providers;
 pub mod registry;
 pub mod routes;
 pub mod skills;

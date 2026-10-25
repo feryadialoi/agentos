@@ -15,11 +15,11 @@ use agentos::SessionSummary;
 
 use crate::api::{
     ApiError, CreateSessionRequest, DecisionRequest, HealthDto, MessageDto, ModelDto,
-    PermissionDto, ProviderDto, RunDto, RunStatus, StartExecutionRequest, StartRunRequest, ToolDto,
+    PermissionDto, RunDto, RunStatus, StartExecutionRequest, StartRunRequest, ToolDto,
 };
 use crate::persist::{ExecutionRow, PermissionRow};
 use crate::registry::{ExecutionEntry, TerminalSnapshot};
-use crate::state::{ProviderMeta, ServerState};
+use crate::state::ServerState;
 
 /// An authenticated (or explicitly local) principal.
 ///
@@ -88,7 +88,58 @@ pub fn router(state: Arc<ServerState>) -> Router {
         )
         .route("/api/v1/ws", get(websocket_upgrade))
         .route("/api/v1/models", get(models))
-        .route("/api/v1/providers", get(providers))
+        .route(
+            "/api/v1/providers",
+            get(providers).post(crate::providers::upsert_provider),
+        )
+        .route(
+            "/api/v1/providers/{name}",
+            axum::routing::delete(crate::providers::remove_provider),
+        )
+        .route(
+            "/api/v1/providers/{name}/verify",
+            post(crate::providers::verify_provider_handler),
+        )
+        .route(
+            "/api/v1/providers/{name}/models",
+            get(crate::providers::provider_models),
+        )
+        .route(
+            "/api/v1/models/registry",
+            get(crate::providers::list_model_registry).put(crate::providers::upsert_model_entry),
+        )
+        .route(
+            "/api/v1/models/defaults",
+            get(crate::providers::get_model_defaults).put(crate::providers::put_model_defaults),
+        )
+        .route(
+            "/api/v1/models/registry/{provider}/{model}",
+            axum::routing::delete(crate::providers::remove_model_entry),
+        )
+        .route(
+            "/api/v1/models/registry/{provider}/{model}/verify",
+            post(crate::providers::verify_model_entry),
+        )
+        .route(
+            "/api/v1/approvals",
+            get(crate::workflows::list_pending_approvals),
+        )
+        .route(
+            "/api/v1/workflows/validate",
+            post(crate::workflows::validate_workflow),
+        )
+        .route(
+            "/api/v1/workflows/propose",
+            post(crate::workflows::propose_plan),
+        )
+        .route(
+            "/api/v1/mission/propose",
+            post(crate::workflows::propose_mission),
+        )
+        .route(
+            "/api/v1/workspaces/validate",
+            post(crate::workflows::validate_workspace),
+        )
         .route("/api/v1/tools", get(tools))
         .route("/api/v1/openapi.json", get(openapi))
         .layer(auth.clone());
@@ -977,18 +1028,9 @@ async fn models(State(state): State<Arc<ServerState>>) -> Response {
 }
 
 async fn providers(State(state): State<Arc<ServerState>>) -> Response {
-    let metas: Vec<ProviderMeta> = state.providers.clone();
-    Json(
-        metas
-            .iter()
-            .map(|meta| ProviderDto {
-                name: meta.name.clone(),
-                kind: meta.kind.clone(),
-                base_url: meta.base_url.clone(),
-            })
-            .collect::<Vec<_>>(),
-    )
-    .into_response()
+    // v0.12: the registry is the provider surface — config-file instances
+    // seeded at startup plus web-managed ones, masked credentials only.
+    Json(state.provider_registry.provider_infos()).into_response()
 }
 
 /// Metadata only; invocation stays inside the agent runtime's own

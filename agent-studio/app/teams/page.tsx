@@ -8,10 +8,12 @@
  */
 
 import { useMemo, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import {
   Bot,
   Copy,
   Download,
+  FileJson,
   FileText,
   Info,
   Pencil,
@@ -45,6 +47,7 @@ import { relativeTime } from "@/lib/utils";
 
 export default function TeamsPage() {
   const library = useTeamLibrary();
+  const router = useRouter();
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [editorOpen, setEditorOpen] = useState(false);
@@ -147,14 +150,17 @@ export default function TeamsPage() {
     <div className="flex h-full flex-col">
       <PageHeader
         title="Teams"
-        description="Reusable autonomous-team configurations (TeamConfig JSONC). Stored in this browser; export to share."
+        description="Reusable autonomous-team configurations. Stored in this browser; export to share."
         actions={
           <>
             <Button variant="outline" size="sm" onClick={() => fileInputRef.current?.click()}>
               <Upload /> Import
             </Button>
+            <Button variant="outline" size="sm" onClick={() => router.push("/teams/new")}>
+              <Plus /> New team (guided)
+            </Button>
             <Button size="sm" onClick={openNew}>
-              <Plus /> New team
+              <FileJson /> New team (JSON)
             </Button>
           </>
         }

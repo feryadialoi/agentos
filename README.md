@@ -26,7 +26,7 @@ Phase 1 complete — see [`plans/progress.md`](plans/progress.md) and the
 | v0.7 — efficient execution | ✅ done (trace attribution, token counters, registry memoization, opt-in read elision) |
 | v0.8 — Agent Skills & Code Mode MCP | ✅ done (SKILL.md spec compat, dual-transport MCP, capability discovery, restricted JS runner; ADRs 0027–0028) |
 | v0.9 — hierarchical Knowledge Base | ✅ done (scope-aware ingestion/indexing/retrieval with citations, wiki operations with an approval gate, MCP resources; ADRs 0029–0030) |
-| v0.10 — autonomous team workflows | 🔶 core complete (durable workflow planner/scheduler, isolated parallel worktrees with merge/back-rework, quality gates, deterministic supervision, durable approvals, server surface; live E2E + full eval campaign in progress — see `plans/v0.10-autonomous-team.md`, `docs/architecture/autonomous-team-workflows.md`) |
+| v0.10 — autonomous team workflows | ✅ core complete (durable planner/scheduler, isolated parallel worktrees with merge/rework, quality gates, deterministic supervision, durable approvals, server surface, live E2E delivery + failure-recovery evidence, 2-arm eval; ADRs 0031–0034 — remaining deferrals itemized in `plans/v0.10-autonomous-team.md`) |
 
 ## Quickstart
 

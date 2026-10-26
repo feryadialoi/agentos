@@ -104,6 +104,19 @@ pub trait DiscordApi: Send + Sync {
         ))
     }
 
+    /// `DELETE /channels/{id}/messages/{id}` — removes a bot message
+    /// (the status card is retired once the real answer lands).
+    async fn delete_message(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+    ) -> Result<(), GatewayError> {
+        let _ = (channel_id, message_id);
+        Err(GatewayError::Delivery(
+            "message deletion unsupported by this DiscordApi".into(),
+        ))
+    }
+
     /// `PUT /channels/{c}/messages/{m}/reactions/{emoji}/@me` — the
     /// bot's own reaction (unicode emoji, e.g. "👀").
     async fn add_reaction(
@@ -371,6 +384,23 @@ impl DiscordApi for HttpDiscordApi {
         self.call(
             reqwest::Method::POST,
             format!("{self_base}/channels/{channel_id}/typing", self_base = self.base_url),
+            Value::Null,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn delete_message(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+    ) -> Result<(), GatewayError> {
+        self.call(
+            reqwest::Method::DELETE,
+            format!(
+                "{self_base}/channels/{channel_id}/messages/{message_id}",
+                self_base = self.base_url
+            ),
             Value::Null,
         )
         .await?;

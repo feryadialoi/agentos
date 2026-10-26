@@ -92,8 +92,33 @@ async fn fake_rest(deliveries: DeliveryLog, aux: AuxLog) -> String {
         },
     );
 
+    let patch_route = {
+        let aux = aux.clone();
+        axum::routing::patch(
+            async move |axum::extract::Path((channel_id, message_id)): axum::extract::Path<(
+                String,
+                String,
+            )>,
+                        axum::Json(_payload): axum::Json<Value>| {
+                aux.lock()
+                    .expect("aux")
+                    .push(format!("edit:{channel_id}:{message_id}"));
+                axum::Json(json!({ "id": message_id }))
+            },
+        )
+    };
+    let delete_route = axum::routing::delete(
+        async move |axum::extract::Path((_, message_id)): axum::extract::Path<(String, String)>| {
+            axum::Json(json!({ "id": message_id }))
+        },
+    );
+
     let router = axum::Router::new()
         .route("/channels/{channel_id}/messages", messages_route)
+        .route(
+            "/channels/{channel_id}/messages/{message_id}",
+            patch_route.delete(delete_route),
+        )
         .route("/channels/{channel_id}/typing", typing_route)
         .route("/channels/{channel_id}", info_route)
         .with_state((deliveries.clone(), counter));

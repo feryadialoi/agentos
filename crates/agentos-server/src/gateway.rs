@@ -1435,6 +1435,106 @@ async fn resolve_surface(app: &GatewayApp, raw_channel: &str) -> (String, Option
 
 // ------------------------------------------------------- chat runtime
 
+/// Live turn status (§10): one editable status message that follows the
+/// run's own event stream — current tool, tools-done count, elapsed —
+/// throttled to a 4 s refresh (Discord rate limits). Best-effort UX:
+/// failures never touch the turn itself.
+const STATUS_REFRESH: std::time::Duration = std::time::Duration::from_secs(4);
+
+#[derive(Default, Clone)]
+struct TurnPulse {
+    current: Option<String>,
+    tools: u32,
+}
+
+fn status_card_content(pulse: &TurnPulse, elapsed: std::time::Duration) -> String {
+    let current = pulse
+        .current
+        .as_deref()
+        .unwrap_or("thinking");
+    format!(
+        "⚙️ working — current: {current}\n{} tools done · elapsed {}",
+        pulse.tools,
+        fmt_elapsed(elapsed),
+    )
+}
+
+fn fmt_elapsed(elapsed: std::time::Duration) -> String {
+    let seconds = elapsed.as_secs();
+    let minutes = seconds / 60;
+    if minutes == 0 {
+        format!("{seconds}s")
+    } else {
+        format!("{minutes}m {:02}s", seconds % 60)
+    }
+}
+
+/// Posts the initial status card; `None` on failure (card is optional).
+async fn post_status_card(app: &GatewayApp, surface: &str) -> Option<(String, String)> {
+    let created = app
+        .api
+        .create_message(surface, &json!({ "content": "⚙️ working…" }))
+        .await
+        .ok()?;
+    let id = created.get("id").and_then(Value::as_str)?.to_owned();
+    Some((surface.to_owned(), id))
+}
+
+/// Follows the run's event stream and keeps the card current until the
+/// task is aborted (delivery done) or the subscription dies.
+fn spawn_status_drizzle(
+    app: Arc<GatewayApp>,
+    entry: Arc<crate::registry::ExecutionEntry>,
+    surface: String,
+    card_id: String,
+) -> tokio::task::JoinHandle<()> {
+    let started = std::time::Instant::now();
+    let pulse = std::sync::Mutex::new(TurnPulse::default());
+    let pulse = Arc::new(pulse);
+    let mut events = entry.subscribe();
+    let mut ticker = tokio::time::interval(STATUS_REFRESH);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tokio::spawn(async move {
+        let mut last_body = "⚙️ working…".to_owned();
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let elapsed = started.elapsed();
+                    let content = {
+                        pulse.lock().map(|guard| status_card_content(&guard, elapsed))
+                            .unwrap_or_else(|poisoned| status_card_content(&poisoned.into_inner(), elapsed))
+                    };
+                    if content == last_body {
+                        continue;
+                    }
+                    let _ = app
+                        .api
+                        .edit_message(&surface, &card_id, &json!({ "content": content }))
+                        .await;
+                    last_body = content;
+                }
+                event = events.recv() => {
+                    let Ok(envelope) = event else {
+                        return; // run registry dropped: nothing left to report
+                    };
+                    let Ok(mut guard) = pulse.lock() else { return };
+                    match &envelope.data.event {
+                        crate::events::ExecutionEvent::ToolStarted { tool, .. } => {
+                            guard.current = Some(tool.clone());
+                        }
+                        crate::events::ExecutionEvent::ToolCompleted { .. }
+                        | crate::events::ExecutionEvent::ToolFailed { .. } => {
+                            guard.tools += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    })
+}
+
+
 /// One best-effort reaction add/remove on a chat trigger message.
 async fn react(
     app: &GatewayApp,
@@ -1628,6 +1728,14 @@ async fn run_discord_chat(
             // ⚙️ hands off to ✅ at delivery.
             react(&app, &surface, &message_id, false, ACK).await;
             react(&app, &surface, &message_id, true, WORKING).await;
+            // Live status card (§10): one editable message refreshed
+            // from the run's own event stream; retired at delivery.
+            let card = post_status_card(&app, &surface).await;
+            let mut drizzle = card
+                .as_ref()
+                .map(|(channel, card_id)| {
+                    spawn_status_drizzle(app.clone(), entry.clone(), channel.clone(), card_id.clone())
+                });
             match chat_terminal(&app, &state, &surface, &entry).await {
                 Ok(final_text) => {
                     react(&app, &surface, &message_id, false, WORKING).await;
@@ -1639,6 +1747,12 @@ async fn run_discord_chat(
                     react(&app, &surface, &message_id, false, WORKING).await;
                     send_chat_reply(&app, &surface, error).await;
                 }
+            }
+            if let Some(notice) = &card {
+                if let Some(task) = drizzle.take() {
+                    task.abort();
+                }
+                let _ = app.api.delete_message(&notice.0, &notice.1).await;
             }
         },
         Err(error) if error.code == "session_busy" => {

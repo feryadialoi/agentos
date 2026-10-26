@@ -46,7 +46,7 @@ the spec's target shapes.
 | §7 dynamic messages | partial | buttons render on approval notices (Approve/Reject, expiring single-use tokens, update-in-place resolution); menus/modals open |
 | §8 workflow conversations | missing | plan generation/confirmation flow absent |
 | §9 active turn | partial | queue-after-turn works; steering needs supervisor mid-run injection API |
-| §10 streaming progress | partial | typing + reaction choreography; no editable status card |
+| §10 streaming progress | ✅ partial | live editable status card per chat turn (current tool + tools-done + elapsed, 4 s refresh, event-driven, retired at delivery) + reaction choreography + typing; workflow progress cards open |
 | §11 approvals | ✅ partial | approval cards with Approve/Reject buttons: click-time binding check, expiring single-use tokens, update-in-place + durable audit-trail decisions; rejection-reason modal + expiration display open |
 | §12 retry/cancel | partial | cancel endpoint exists; retry endpoint absent |
 | §13 attachments | missing | no attachment handling |

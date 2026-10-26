@@ -41,7 +41,7 @@ the spec's target shapes.
 | §2 Orbi identity | done | — |
 | §3 conversation routing | partial | DM rules, reply-to-Orbi, mention-free channels missing (`chat_channels` config) |
 | §4 sessions | partial | keys not per-user in shared channels; durable re-bind on restart missing |
-| §5 native commands + autocomplete | partial | no `/agentos` group, no autocomplete, no central registry diff-sync |
+| §5 native commands + autocomplete | ✅ partial | single `/agentos` group registered via canonical diff-sync (skip-when-unchanged, bounded retries); subcommand-aware parsing + JSON autocomplete on workflow ids; progress still open for phase-2 additions |
 | §6 free-text intents | missing | no typed proposal pipeline; only portal chat + read commands |
 | §7 dynamic messages | missing | no buttons/menus/modals (placeholder reply) |
 | §8 workflow conversations | missing | plan generation/confirmation flow absent |
@@ -71,6 +71,11 @@ the spec's target shapes.
 3. **Session durability**: re-bind cached surface session to the durable
    store latest session with the same title on restart; then create.
 4. Tests for 1–3 in `gateway_ws.rs`/new routing tests.
+5. `/agentos` command group (§5 start): central typed registry
+   (`agentos-gateway/src/commands_spec.rs`), subcommand-group flattening
+   + autocomplete interaction parsing in the adapter, callback type-8
+   choices sourced from the workflow store, guild registration diff-sync
+   with bounded retries.
 
 ## Later phases (in spec order)
 

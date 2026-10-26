@@ -82,6 +82,19 @@ pub trait DiscordApi: Send + Sync {
         ))
     }
 
+    /// `GET /applications/{app}/guilds/{guild}/commands` — the current
+    /// registered command set (registration diff-sync).
+    async fn list_guild_commands(
+        &self,
+        application_id: &str,
+        guild_id: &str,
+    ) -> Result<Vec<Value>, GatewayError> {
+        let _ = (application_id, guild_id);
+        Err(GatewayError::Delivery(
+            "command registration unsupported by this DiscordApi".into(),
+        ))
+    }
+
     /// `POST /channels/{id}/typing` — the chat "typing…" indicator;
     /// the bubble lasts ~10 s, refreshed by repeated calls.
     async fn trigger_typing(&self, channel_id: &str) -> Result<(), GatewayError> {
@@ -362,6 +375,24 @@ impl DiscordApi for HttpDiscordApi {
         )
         .await?;
         Ok(())
+    }
+
+    async fn list_guild_commands(
+        &self,
+        application_id: &str,
+        guild_id: &str,
+    ) -> Result<Vec<Value>, GatewayError> {
+        let value = self
+            .call(
+                reqwest::Method::GET,
+                format!(
+                    "{self_base}/applications/{application_id}/guilds/{guild_id}/commands",
+                    self_base = self.base_url
+                ),
+                Value::Null,
+            )
+            .await?;
+        Ok(value.as_array().cloned().unwrap_or_default())
     }
 
     async fn add_reaction(

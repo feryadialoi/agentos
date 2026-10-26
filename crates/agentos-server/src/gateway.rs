@@ -487,6 +487,11 @@ pub async fn discord_interactions(
             },
         }))
         .into_response(),
+        discord::ParsedRequest::Autocomplete { .. } => {
+            // Autocomplete is conversational; the HTTP interactions
+            // surface keeps it WS-side in this phase.
+            axum::Json(json!({ "type": 8, "data": { "choices": [] } })).into_response()
+        }
     }
 }
 
@@ -509,15 +514,65 @@ fn parse_command(command: &str, options: &[(String, String)]) -> Result<GatewayC
             workflow_id: find("workflow"),
         }),
         "help" => Err(help_text()),
+        // A bare `/agentos` group (nothing typed yet) answers with help.
+        "agentos" => Err(help_text()),
         other => Err(format!(
             "unknown command `{other}` — state-changing commands land in later phases"
         )),
     }
 }
 
+/// Autocomplete (handoff §5): the focused option's candidates. Only
+/// resources present in the workflow store are proposed; filtering to
+/// resources by user is the binding-table's scope (shared deployments
+/// expose the same workflow set to all bound principals in phase 1).
+async fn autocomplete_choices(
+    app: &GatewayApp,
+    state: &Arc<ServerState>,
+    command: &str,
+    option: &str,
+    value: &str,
+    interaction: &discord::DiscordInteraction,
+) -> Vec<Value> {
+    let _ = (app, interaction); // user-scoped filtering widens with permission phases
+    let needle = value.to_lowercase();
+    let is_workflow_option = matches!(
+        (command, option),
+        ("workflow", "id") | ("workflow" | "approvals", "workflow")
+    );
+    if !is_workflow_option {
+        return Vec::new();
+    }
+    let workflows = match state.workflows.store.list_workflows().await {
+        Ok(workflows) => workflows,
+        Err(_) => return Vec::new(), // empty choices beat an interaction error
+    };
+    let mut choices: Vec<(String, String)> = workflows
+        .into_iter()
+        .filter_map(|workflow| {
+            let id = workflow.id.to_string();
+            let title = workflow.goal.clone();
+            if !needle.is_empty()
+                && !title.to_lowercase().contains(&needle)
+                && !id.to_lowercase().contains(&needle)
+            {
+                return None; // typed prefix matches neither id nor goal
+            }
+            Some((id.clone(), format!("{id} — {title}")))
+        })
+        .collect();
+    // Discord shows at most 25 choices.
+    choices.truncate(25);
+    choices
+        .into_iter()
+        .map(|(id, label)| json!({ "name": label, "value": id }))
+        .collect()
+}
+
 fn help_text() -> String {
-    "AgentOS gateway commands (phase 1, read-only): status, workflows, workflow <id>, \
-     approvals [workflow]. Starting, approving, retrying and cancelling land with the \
+    "AgentOS gateway commands (phase 1, read-only): /agentos status, /agentos \
+     workflows, /agentos workflow <id>, /agentos approvals [workflow], /agentos \
+     help. Starting, approving, retrying and cancelling land with the \
      intervention phase."
         .into()
 }
@@ -641,18 +696,61 @@ pub fn spawn_discord_socket(
     tokio::spawn(discord::run_gateway_socket(config, handler, shutdown));
 }
 
+/// Guild registration diff-sync: whether the currently registered
+/// commands diverge from the registry's canonical shape. Extra Discord
+/// platform fields (ids, permissions, contexts) never participate.
+fn needs_registration(registered: &[serde_json::Value], desired: &serde_json::Value) -> bool {
+    let canonical_command = |command: &serde_json::Value| {
+        let subcommands = command
+            .get("options")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+            .iter()
+            .filter(|option| option.get("type").and_then(Value::as_u64) == Some(1))
+            .map(|sub| {
+                json!({
+                    "name": sub.get("name").and_then(Value::as_str).unwrap_or_default(),
+                    "description": sub.get("description").and_then(Value::as_str).unwrap_or_default(),
+                    "options": sub.get("options").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
+                        .iter()
+                        .map(|option| {
+                            json!({
+                                "name": option.get("name").and_then(Value::as_str).unwrap_or_default(),
+                                "autocomplete": option.get("autocomplete").and_then(Value::as_bool).unwrap_or(false),
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                })
+            });
+        Some(json!({
+            "name": command.get("name").and_then(Value::as_str)?,
+            "description": command.get("description").and_then(Value::as_str)?,
+            "subcommands": subcommands.collect::<Vec<_>>(),
+        }))
+    };
+    let mut registered_canonical: Vec<Value> =
+        registered.iter().filter_map(canonical_command).collect();
+    // Exact name match, order-insensitive (Discord preserves our order;
+    // sorting only removes false diffs from reordering noise).
+    let desired_name = desired["name"].as_str().unwrap_or_default();
+    registered_canonical.retain(|command| command["name"] == desired_name);
+    match registered_canonical.first() {
+        Some(found) => found != desired,
+        None => true, // the agentos group is absent: register it
+    }
+}
+
 /// Registers the read-only command set for each allowlisted guild,
 /// best-effort (Discord may deliver commands for old registrations;
-/// failures never block the socket).
+/// failures never block the socket). Diff-sync: current registrations
+/// are fetched first and the desired set is only PUT when changed, so
+/// repeated boot storms don't churn Discord's caches.
 fn spawn_slash_registration(app: Arc<GatewayApp>) {
     let Some(application_id) = app.settings.application_id.clone() else {
         return;
     };
-    let commands = vec![
-        json!({ "name": "status", "description": "Gateway readiness summary" }),
-        json!({ "name": "tasks", "description": "Recent workflows being executed by the team" }),
-        json!({ "name": "help", "description": "List gateway commands" }),
-    ];
+    let commands = [gw::commands_spec::agentos_group().to_discord_json()];
     // Global registration first: the Discord client's mention-command
     // search indexes global commands (guild-scoped references lag or
     // fail to surface "/"-queries in mention completion).
@@ -661,16 +759,28 @@ fn spawn_slash_registration(app: Arc<GatewayApp>) {
         let application_id = application_id.clone();
         let commands = commands.clone();
         tokio::spawn(async move {
-            // Global registration: the Discord client's mention-command
-            // search indexes global commands reliably ("/" query shows
-            // the full set, the Hermes panel).
-            match app
-                .api
-                .register_global_commands(&application_id, &commands)
-                .await
-            {
-                Ok(_) => tracing::debug!("discord global commands registered"),
-                Err(error) => tracing::warn!(%error, "discord global command registration failed"),
+            // Registration retries through Discord/network blips: the
+            // boot-time attempt alone left commands unregistered when
+            // the traffic died mid-outage. Idempotent full-set PUTs.
+            for attempt in 0..10u32 {
+                match app
+                    .api
+                    .register_global_commands(&application_id, &commands)
+                    .await
+                {
+                    Ok(_) => {
+                        tracing::debug!("discord global commands registered");
+                        return;
+                    }
+                    Err(error) => {
+                        if attempt == 9 {
+                            tracing::warn!(%error, "discord global command registration failed");
+                            return;
+                        }
+                        tracing::debug!(attempt, %error, "global registration retrying");
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    }
+                }
             }
         });
     }
@@ -678,21 +788,52 @@ fn spawn_slash_registration(app: Arc<GatewayApp>) {
         let app = app.clone();
         let application_id = application_id.clone();
         let commands = commands.clone();
+        let desired = gw::commands_spec::agentos_group().canonical();
         tokio::spawn(async move {
-            match app
-                .api
-                .register_guild_commands(&guild, &application_id, &commands)
-                .await
-            {
-                Ok(_) => tracing::debug!(%guild, "discord guild commands registered"),
-                Err(error) => {
-                    tracing::warn!(%error, %guild, "discord guild command registration failed")
+            // Diff-synced registration with bounded retries: the diff
+            // gates the PUT; failure retries until Discord accepts.
+            for attempt in 0..10u32 {
+                let current = match app
+                    .api
+                    .list_guild_commands(&application_id, &guild)
+                    .await
+                {
+                    Ok(current) => current,
+                    Err(error) if attempt < 9 => {
+                        tracing::debug!(attempt, %error, "guild registration listing retrying");
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                if !needs_registration(&current, &desired) {
+                    tracing::debug!(%guild, "discord guild commands already current");
+                    return;
+                }
+                match app
+                    .api
+                    .register_guild_commands(&guild, &application_id, &commands)
+                    .await
+                {
+                    Ok(_) => {
+                        tracing::debug!(%guild, "discord guild commands registered");
+                        return;
+                    }
+                    Err(error) => {
+                        if attempt == 9 {
+                            tracing::warn!(
+                                %error, %guild, "discord guild command registration failed"
+                            );
+                        } else {
+                            tracing::debug!(attempt, %error, "guild registration retrying");
+                            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        }
+                    }
                 }
             }
         });
     }
 }
-
 /// WS-side event -> command mapping. Same pipeline, same authorization
 /// and dedup; only the transport differs from the HTTP endpoint.
 async fn handle_socket_event(
@@ -715,20 +856,47 @@ async fn handle_socket_interaction(app: Arc<GatewayApp>, state: Arc<ServerState>
             return;
         }
     };
-    let (command, options) = match &interaction.request {
-        discord::ParsedRequest::SlashCommand { command, options } => {
-            (command.clone(), options.clone())
+    match &interaction.request {
+        // Autocomplete answers as callback type 8: the focused option's
+        // candidates only, from store resources the caller may already
+        // reach (allowlists governed entry).
+        discord::ParsedRequest::Autocomplete { command, option, value } => {
+            let choices = autocomplete_choices(
+                &app,
+                &state,
+                command,
+                option,
+                value,
+                &interaction,
+            )
+            .await;
+            let reply = json!({ "type": 8, "data": { "choices": choices } });
+            if let Err(error) = app
+                .api
+                .interaction_callback(&interaction.interaction_id, &interaction.token, &reply)
+                .await
+            {
+                tracing::warn!(%error, "discord autocomplete reply failed");
+            }
         }
-        _ => return, // pings are HTTP-only; components land in a later phase
-    };
-    let degraded = !state.ready();
-    let reply = slash_reply(&app, &interaction, &command, options, degraded).await;
-    if let Err(error) = app
-        .api
-        .interaction_callback(&interaction.interaction_id, &interaction.token, &reply)
-        .await
-    {
-        tracing::warn!(%error, "discord socket interaction reply failed");
+        discord::ParsedRequest::SlashCommand { .. } => {
+            let (command, options) = match &interaction.request {
+                discord::ParsedRequest::SlashCommand { command, options } => {
+                    (command.clone(), options.clone())
+                }
+                _ => unreachable!("matched above"),
+            };
+            let degraded = !state.ready();
+            let reply = slash_reply(&app, &interaction, &command, options, degraded).await;
+            if let Err(error) = app
+                .api
+                .interaction_callback(&interaction.interaction_id, &interaction.token, &reply)
+                .await
+            {
+                tracing::warn!(%error, "discord socket interaction reply failed");
+            }
+        }
+        _ => { /* pings are HTTP-only; components land in a later phase */ }
     }
 }
 
@@ -1360,4 +1528,49 @@ fn attention_message(
         replaces: None,
         reply_to: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentos_gateway::commands_spec::agentos_group;
+
+    fn registered_group() -> Value {
+        agentos_group().to_discord_json()
+    }
+
+    #[test]
+    fn registration_is_stable_when_the_group_matches() {
+        // Extra platform fields (ids, default permissions) never
+        // participate in the diff.
+        let mut current = registered_group();
+        if let Some(object) = current.as_object_mut() {
+            object.insert("id".into(), json!("12345"));
+            object.insert("default_member_permissions".into(), Value::Null);
+        }
+        let desired = agentos_group().canonical();
+        assert!(!needs_registration(&[current], &desired));
+    }
+
+    #[test]
+    fn absent_or_legacy_or_drifted_commands_retrigger_registration() {
+        let desired = agentos_group().canonical();
+        // No registration at all.
+        assert!(needs_registration(&[], &desired));
+        // Legacy flat names: no agentos group present.
+        let legacy = json!({ "name": "status", "description": "Gateway readiness summary" });
+        assert!(needs_registration(&[legacy], &desired));
+        // Same group name, but the subcommand set drifted.
+        let drifted = {
+            let mut drifted = registered_group();
+            if let Some(object) = drifted.as_object_mut() {
+                object.insert(
+                    "options".into(),
+                    json!([{ "name": "status", "type": 1, "options": [] }]),
+                );
+            }
+            drifted
+        };
+        assert!(needs_registration(&[drifted], &desired));
+    }
 }

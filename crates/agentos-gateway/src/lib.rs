@@ -24,6 +24,7 @@ pub mod actions;
 pub mod adapter;
 pub mod audit;
 pub mod authorize;
+pub mod commands_spec;
 pub mod confirmation;
 pub mod domain;
 pub mod error;

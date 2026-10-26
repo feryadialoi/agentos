@@ -8,6 +8,7 @@ use serde_json::Value;
 pub const TYPE_PING: u8 = 1;
 pub const TYPE_APPLICATION_COMMAND: u8 = 2;
 pub const TYPE_MESSAGE_COMPONENT: u8 = 3;
+pub const TYPE_AUTOCOMPLETE: u8 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InteractionError {
@@ -30,6 +31,105 @@ impl std::fmt::Display for InteractionError {
 }
 
 impl std::error::Error for InteractionError {}
+
+/// Flatten a possibly-grouped command payload: `/agentos workflow` arrives as
+/// top-level name `agentos` plus one SUB_COMMAND option. Returns the effective
+/// (sub)command name and its resolved option values.
+fn resolve_command(data: &Value, depth: usize) -> (String, Vec<(String, String)>) {
+    let command = data
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let options = data
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|list| option_values(list))
+        .unwrap_or_default();
+    if let Some(sub) = data
+        .get("options")
+        .and_then(Value::as_array)
+        .and_then(|list| {
+            list.iter()
+                .find(|option| option.get("type").and_then(Value::as_u64) == Some(1))
+        })
+    {
+        let (sub_name, sub_options) = resolve_command(sub, depth + 1);
+        // A bare group (no subcommand typed yet) keeps its own name so
+        // the caller can answer with help text instead of failing.
+        if depth == 0 && (sub_name.is_empty() || sub_options.is_empty()) {
+            return (command.clone(), options);
+        }
+        return (sub_name, sub_options);
+    }
+    (command, options)
+}
+
+fn option_values(options: &[Value]) -> Vec<(String, String)> {
+    options
+        .iter()
+        .filter_map(|option| {
+            Some((
+                option.get("name")?.as_str()?.to_owned(),
+                option
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            ))
+        })
+        .collect()
+}
+
+/// The focused (autocomplete-in-progress) option: `(name, current text)`.
+fn focused_option(data: &Value, depth: usize) -> Option<(String, String)> {
+    if depth > 4 {
+        return None; // malformed nesting; give up rather than loop
+    }
+    let options = data.get("options")?.as_array()?;
+    for option in options {
+        if option.get("focused").and_then(Value::as_bool) == Some(true) {
+            return Some((
+                option.get("name")?.as_str()?.to_owned(),
+                option
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            ));
+        }
+    }
+    // A group passes the focus down to its SUB_COMMAND payload.
+    options
+        .iter()
+        .find(|option| option.get("type").and_then(Value::as_u64) == Some(1))
+        .and_then(|sub| focused_option(sub, depth + 1))
+}
+
+fn resolve_command_focused(data: &Value) -> (String, Vec<(String, String)>, Option<(String, String)>) {
+    let command = data
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let subcommands = data
+        .get("options")
+        .and_then(Value::as_array)
+        .and_then(|list| {
+            list.iter()
+                .find(|option| option.get("type").and_then(Value::as_u64) == Some(1))
+        });
+    let options = data
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|list| option_values(list))
+        .unwrap_or_default();
+    if let Some(sub) = subcommands {
+        let (sub_name, sub_options) = resolve_command(sub, 0);
+        return (sub_name, sub_options, focused_option(sub, 0));
+    }
+    (command, options, focused_option(data, 0))
+}
 
 /// Parsed interaction context. Every field stays an opaque string.
 #[derive(Debug, Clone, PartialEq)]
@@ -58,6 +158,13 @@ pub enum ParsedRequest {
     /// Button/select custom id (gateway action token format decided in
     /// later phases).
     ComponentClick { custom_id: String },
+    /// An autocomplete request: `command` names the invoking subcommand,
+    /// `option` the focused option, `value` the partial text so far.
+    Autocomplete {
+        command: String,
+        option: String,
+        value: String,
+    },
 }
 
 impl DiscordInteraction {
@@ -120,31 +227,22 @@ impl DiscordInteraction {
                 let data = object
                     .get("data")
                     .ok_or(InteractionError::MissingFields("data"))?;
-                let command = data
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .ok_or(InteractionError::MissingFields("command name"))?
-                    .to_owned();
-                let options = data
-                    .get("options")
-                    .and_then(Value::as_array)
-                    .map(|options| {
-                        options
-                            .iter()
-                            .filter_map(|option| {
-                                Some((
-                                    option.get("name")?.as_str()?.to_owned(),
-                                    option
-                                        .get("value")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default()
-                                        .to_owned(),
-                                ))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let (command, options) = resolve_command(data, 0);
                 ParsedRequest::SlashCommand { command, options }
+            }
+            TYPE_AUTOCOMPLETE => {
+                let data = object
+                    .get("data")
+                    .ok_or(InteractionError::MissingFields("data"))?;
+                let (command, options, focus) = resolve_command_focused(data);
+                let (option, value) =
+                    focus.ok_or(InteractionError::MissingFields("focused option"))?;
+                let _ = options;
+                ParsedRequest::Autocomplete {
+                    command,
+                    option,
+                    value,
+                }
             }
             TYPE_MESSAGE_COMPONENT => {
                 let custom_id = object
@@ -307,5 +405,56 @@ mod tests {
             DiscordInteraction::parse(&webhook).unwrap_err(),
             InteractionError::UnsupportedType
         );
+    }
+
+    #[test]
+    fn subgroup_flattens_to_the_subcommand() {
+        let payload = serde_json::json!({
+            "id": "4", "type": 2, "token": "t",
+            "channel_id": "c", "channel": { "type": 0, "id": "c" },
+            "data": {
+                "id": "c1", "name": "agentos",
+                "options": [
+                    {
+                        "name": "workflow", "type": 1,
+                        "options": [{ "name": "id", "type": 3, "value": "wf-42" }],
+                    }
+                ],
+            },
+        });
+        match DiscordInteraction::parse(&payload).expect("parsed").request {
+            ParsedRequest::SlashCommand { command, options } => {
+                assert_eq!(command, "workflow");
+                assert_eq!(options, vec![("id".to_owned(), "wf-42".to_owned())]);
+            }
+            other => panic!("wrong kind {other:?}"),
+        }
+    }
+
+    #[test]
+    fn autocomplete_resolves_the_focused_option() {
+        let payload = serde_json::json!({
+            "id": "5", "type": 4, "token": "t",
+            "channel_id": "c", "channel": { "type": 0, "id": "c" },
+            "data": {
+                "id": "c2", "name": "agentos",
+                "options": [
+                    {
+                        "name": "approvals", "type": 1,
+                        "options": [
+                            { "name": "workflow", "type": 3, "value": "pass", "focused": true },
+                        ],
+                    }
+                ],
+            },
+        });
+        match DiscordInteraction::parse(&payload).expect("parsed").request {
+            ParsedRequest::Autocomplete { command, option, value } => {
+                assert_eq!(command, "approvals");
+                assert_eq!(option, "workflow");
+                assert_eq!(value, "pass");
+            }
+            other => panic!("wrong kind {other:?}"),
+        }
     }
 }

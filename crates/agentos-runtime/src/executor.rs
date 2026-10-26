@@ -240,6 +240,11 @@ fn estimate_conversation(messages: &[Message], system: Option<&str>) -> u64 {
                 ContentBlock::ToolResult { content, .. } => {
                     total = total.saturating_add(estimate_tokens_text(content));
                 }
+                // Images are billed-outside-context in this estimate;
+                // they ride media paths to the provider directly.
+                ContentBlock::Image { .. } => {
+                    total = total.saturating_add(800); // conservative image estimate
+                }
             }
         }
     }
@@ -324,6 +329,21 @@ impl Executor {
         events: EventSink,
         approval: Option<Arc<dyn ApprovalHandler>>,
     ) -> Result<RunResult, AgentError> {
+        self.run_with_images(input, Vec::new(), cancel, events, approval)
+            .await
+    }
+
+    /// Like [`Executor::run_with_approval`], with image content blocks
+    /// attached to the user turn (multimodal input; every image rides
+    /// the turn, nothing is persisted beyond the durable session log).
+    pub async fn run_with_images(
+        &self,
+        input: &str,
+        images: Vec<agentos_core::message::ContentBlock>,
+        cancel: CancellationToken,
+        events: EventSink,
+        approval: Option<Arc<dyn ApprovalHandler>>,
+    ) -> Result<RunResult, AgentError> {
         let session = match &self.store {
             None => None,
             Some(store) => {
@@ -340,7 +360,7 @@ impl Executor {
                 })
             }
         };
-        self.drive(session, Vec::new(), input, cancel, events, approval)
+        self.drive(session, Vec::new(), input, images, cancel, events, approval)
             .await
     }
 
@@ -362,6 +382,21 @@ impl Executor {
         &self,
         session_id: SessionId,
         input: &str,
+        cancel: CancellationToken,
+        events: EventSink,
+        approval: Option<Arc<dyn ApprovalHandler>>,
+    ) -> Result<RunResult, AgentError> {
+        self.run_in_session_with_images(session_id, input, Vec::new(), cancel, events, approval)
+            .await
+    }
+
+    /// Like [`Executor::run_in_session_with_approval`], with image
+    /// content blocks attached to the user turn.
+    pub async fn run_in_session_with_images(
+        &self,
+        session_id: SessionId,
+        input: &str,
+        images: Vec<agentos_core::message::ContentBlock>,
         cancel: CancellationToken,
         events: EventSink,
         approval: Option<Arc<dyn ApprovalHandler>>,
@@ -396,6 +431,7 @@ impl Executor {
             }),
             history,
             input,
+            images,
             cancel,
             events,
             approval,
@@ -408,6 +444,7 @@ impl Executor {
         session: Option<SessionHandle>,
         history: Vec<Message>,
         input: &str,
+        images: Vec<agentos_core::message::ContentBlock>,
         cancel: CancellationToken,
         events: EventSink,
         approval_override: Option<Arc<dyn ApprovalHandler>>,
@@ -438,7 +475,11 @@ impl Executor {
         let mut final_text = String::new();
 
         let mut messages = history;
-        let user_message = Message::user_text(input);
+        let user_message = if images.is_empty() {
+            Message::user_text(input)
+        } else {
+            Message::user_multimodal(input.to_owned(), images)
+        };
         if let Some(handle) = &session {
             handle.persist(&user_message).await;
         }

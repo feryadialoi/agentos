@@ -128,6 +128,7 @@ async fn live_gateway_streams_and_parses_tool_call_input() {
                     "tool input must parse into a JSON object, got: {input}"
                 );
             }
+            ContentBlock::Image { .. } => {} // not produced in this fixture
             ContentBlock::Text { text } => {
                 assert!(text.len() <= 8_000, "unexpected oversized text");
             }

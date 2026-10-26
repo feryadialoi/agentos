@@ -30,6 +30,9 @@ impl Role {
 pub enum ContentBlock {
     /// Plain text emitted by a participant.
     Text { text: String },
+    /// An image supplied by a participant (user turns). `data` is raw
+    /// bytes; serialization is base64 so durable stores stay text-safe.
+    Image { media_type: String, #[serde(with = "image_bytes")] data: Vec<u8> },
     /// A tool invocation requested by the model.
     ToolUse {
         id: ToolCallId,
@@ -42,6 +45,25 @@ pub enum ContentBlock {
         content: String,
         is_error: bool,
     },
+}
+
+/// Base64 serde for image blocks: durable message stores serialize
+/// content blocks as JSON text, so bytes go out as strings.
+mod image_bytes {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        use base64::Engine as _;
+        serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        use base64::Engine as _;
+        let text = String::deserialize(deserializer)?;
+        base64::engine::general_purpose::STANDARD
+            .decode(text.as_bytes())
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 impl ContentBlock {
@@ -69,6 +91,23 @@ impl Message {
             id: MessageId::new(),
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.into() }],
+        }
+    }
+
+    /// Builds a user turn with one text part and optional image parts
+    /// (multimodal input; providers without vision degrade to their own
+    /// handling of the image block).
+    pub fn user_multimodal(text: String, images: Vec<ContentBlock>) -> Self {
+        let mut content = Vec::with_capacity(images.len() + 1);
+        content.push(ContentBlock::Text { text: text.clone() });
+        content.extend(images);
+        if content.len() == 1 {
+            return Self::user_text(text);
+        }
+        Self {
+            id: MessageId::new(),
+            role: Role::User,
+            content,
         }
     }
 

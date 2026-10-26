@@ -15,6 +15,7 @@ use crate::sse;
 
 use agentos_core::ids::ToolCallId;
 use agentos_core::message::{ContentBlock, Message, Role};
+use base64::Engine as _;
 use agentos_core::model::{ModelRequest, ModelResponse, ProviderEvent, StopReason, Usage};
 use agentos_core::provider::{Capabilities, ModelStream, Provider, ProviderError};
 
@@ -694,6 +695,17 @@ fn message_to_api(message: &Message) -> Vec<Value> {
                     ContentBlock::Text { text } => {
                         out.push(json!({"role": "user", "content": text}));
                     }
+                    ContentBlock::Image { media_type, data } => {
+                        let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+                        out.push(json!({
+                            "role": "user",
+                            "content": [
+                                {"type": "image_url", "image_url": {
+                                    "url": format!("data:{media_type};base64,{encoded}"),
+                                }},
+                            ],
+                        }));
+                    }
                     ContentBlock::ToolResult {
                         tool_use_id,
                         content,
@@ -733,6 +745,7 @@ fn message_to_api(message: &Message) -> Vec<Value> {
                         "type": "function",
                         "function": { "name": name, "arguments": input.to_string() },
                     })),
+                    ContentBlock::Image { .. } => {} // assistant arms carry no images
                     ContentBlock::ToolResult { .. } => {}
                 }
             }

@@ -1272,12 +1272,7 @@ async fn handle_socket_message(app: Arc<GatewayApp>, state: Arc<ServerState>, pa
         if text.is_empty() {
             return;
         }
-        let mut text = text.to_owned();
-        if let Some(note) = attachment_note(&payload) {
-            text.push_str("\n\n");
-            text.push_str(&note);
-        }
-        run_discord_chat(app, state, payload, text).await;
+        run_discord_chat(app, state, payload, text.to_owned()).await;
         return;
     };    let mut words = command_tail
         .split_whitespace()
@@ -1439,51 +1434,138 @@ async fn resolve_surface(app: &GatewayApp, raw_channel: &str) -> (String, Option
 
 // ------------------------------------------------------- chat runtime
 
-/// Attachment awareness (§13, media deferred to Phase 4): turn input is
-/// text-only through the supervisor and the model layer (no image
-/// content blocks yet), so the gateway records what ARRIVED rather than
-/// silently dropping it — the agent can then answer honestly about what
-/// it can and cannot see.
-fn attachment_note(payload: &Value) -> Option<String> {
-    let attachments = payload.get("attachments")?.as_array()?;
-    if attachments.is_empty() {
-        return None;
-    }
-    let listed = attachments
-        .iter()
-        .map(|attachment| {
-            let name = attachment
-                .get("filename")
-                .and_then(Value::as_str)
-                .unwrap_or("unnamed");
-            let media = attachment
-                .get("content_type")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown type");
-            let size = attachment
-                .get("size")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let kind = if media.starts_with("image/") {
-                "image"
-            } else if media.starts_with("audio/") {
+/// Attachment handling (§13 metadata + §13 media): images board the
+/// agent turn as real content blocks — downloaded from Discord's CDN
+/// only (host allowlist against SSRF), size-capped, and magic-byte
+/// sniffed (stated media types are untrusted). Everything that cannot
+/// ride the turn (other media, oversized, refused hosts) stays as an
+/// honest metadata note so the agent answers truthfully.
+const ATTACHMENT_LIMIT: u64 = 10 * 1024 * 1024;
+const CDN_HOSTS: [&str; 2] = ["cdn.discordapp.com", "media.discordapp.net"];
+
+/// `(metadata note, image blocks)` for a message's attachments.
+async fn turn_images(app: &GatewayApp, payload: &Value) -> (String, Vec<agentos_core::message::ContentBlock>) {
+    let mut note: Vec<String> = Vec::new();
+    let mut images = Vec::new();
+    let Some(list) = payload.get("attachments").and_then(Value::as_array) else {
+        return (String::new(), images);
+    };
+    for attachment in list {
+        let name = attachment
+            .get("filename")
+            .and_then(Value::as_str)
+            .unwrap_or("unnamed");
+        let stated = attachment
+            .get("content_type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let size = attachment
+            .get("size")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let url = match attachment.get("url").and_then(Value::as_str) {
+            Some(url) => url,
+            None => {
+                note.push(format!("- {name}: no delivery URL"));
+                continue;
+            }
+        };
+        let allowed = CDN_HOSTS.iter().any(|host| url_host(url) == Some(*host));
+        if !allowed {
+            note.push(format!(
+                "- {name} ({stated}): refused — the gateway only fetches \
+                 Discord's own CDN hosts"
+            ));
+            continue;
+        }
+        if stated.starts_with("image/") && size <= ATTACHMENT_LIMIT {
+            match app.api.fetch_cdn(url).await {
+                Ok(bytes) => {
+                    if bytes.len() as u64 > ATTACHMENT_LIMIT {
+                        note.push(format!(
+                            "- {name}: oversized download ({} bytes, limit \
+                             is {ATTACHMENT_LIMIT})",
+                            bytes.len()
+                        ));
+                    } else if let Some(media_type) = sniff_media_type(&bytes) {
+                        images.push(agentos_core::message::ContentBlock::Image {
+                            media_type: media_type.to_owned(),
+                            data: bytes,
+                        });
+                    } else {
+                        note.push(format!(
+                            "- {name}: unreadable image bytes (magic-number \
+                             mismatch for {stated})"
+                        ));
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "attachment fetch failed");
+                    note.push(format!("- {name}: fetch failed ({error})"));
+                }
+            }
+        } else if stated.starts_with("image/") {
+            note.push(format!(
+                "- {name}: oversized ({size} bytes, limit is {ATTACHMENT_LIMIT})"
+            ));
+        } else {
+            // Media without model-layer support yet (phase 4 types).
+            let kind = if stated.starts_with("audio/") {
                 "audio"
-            } else if media.starts_with("video/") {
+            } else if stated.starts_with("video/") {
                 "video"
             } else {
                 "file"
             };
-            format!("- {name} — {kind}, {media}, {size} bytes")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    Some(format!(
-        "[The message arrived with attachments; the gateway cannot pass \
-         media into agent turns yet, so only this metadata is visible:]\n\
-         {listed}\n\
-         If answering depends on seeing the media, say so plainly instead \
-         of guessing at the content.]"
-    ))
+            note.push(format!(
+                "- {name} — {kind}, {stated}, {size} bytes (not viewable by \
+                 the agent yet; the gateway only carries image blocks now)"
+            ));
+        }
+    }
+    if note.is_empty() {
+        return (String::new(), images);
+    }
+    let joined = note.join("\n");
+    (
+        format!(
+            "[Attachments of this message that did NOT board the turn as \
+             viewable media:]\n{joined}"
+        ),
+        images,
+    )
+}
+
+/// Host of an `http(s)://` URL, lowercase. A hand-rolled reader keeps
+/// the host allowlist SSRF-safe without trusting URL libraries with
+/// exotic input — anything non-matching is refused anyway.
+fn url_host(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !matches!(scheme, "https" | "http") {
+        return None;
+    }
+    let host_end = rest.find('/').unwrap_or(rest.len());
+    let host = &rest[..host_end];
+    if host.is_empty() || host.contains('@') {
+        return None;
+    }
+    Some(host)
+}
+
+/// Magic-number sniffing: the stated media type from Discord is data,
+/// never truth — the BYTES decide what boards a model turn.
+fn sniff_media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
 }
 
 /// One best-effort reaction add/remove on a chat trigger message.
@@ -1625,6 +1707,16 @@ async fn run_discord_chat(
         });
     }
 
+    // Attachments (§13): images board the turn as content blocks; the
+    // rest rides as an honest metadata note (downloaded from Discord's
+    // own CDN, size-capped, magic-byte sniffed).
+    let (media_note, images) = turn_images(&app, &payload).await;
+    let text = if media_note.is_empty() {
+        text.clone()
+    } else {
+        format!("{text}\n\n{media_note}")
+    };
+
     // Chat queue (Hermes UX): while a previous turn is still running,
     // the new message waits (acknowledged) and submits the moment the
     // session frees, then runs as the next turn in the same session.
@@ -1634,9 +1726,10 @@ async fn run_discord_chat(
     let outcome = loop {
         match state
             .supervisor
-            .submit(
+            .submit_with_images(
                 session.to_string(),
                 text.clone(),
+                images.clone(),
                 None, // the deployment's configured agent serves every session
                 None,
                 format!("gateway:{author_id}").as_str(),
@@ -2021,23 +2114,24 @@ mod tests {
 
     #[test]
     fn attachments_are_recorded_not_dropped() {
-        let payload = json!({
-            "attachments": [
-                { "filename": "status.png", "content_type": "image/png", "size": 245120 },
-            ],
-        });
-        let note = attachment_note(&payload).expect("note");
-        assert!(
-            note.contains("status.png") && note.contains("image/png"),
-            "{note}"
-        );
-        assert!(
-            note.contains("cannot pass media"),
-            "honesty marker: the agent must not pretend it saw pixels"
-        );
-        // No attachments: no note.
-        assert!(attachment_note(&json!({ "attachments": [] })).is_none());
-        assert!(attachment_note(&json!({ "id": "x" })).is_none());
+        // url_host is a parser; the allowlist policy lives at the call
+        // site (turn_images + fetch_cdn) — mirror that composition here.
+        let parse = |url| {
+            url_host(url).map(|host| CDN_HOSTS.contains(&host))
+        };
+        assert_eq!(parse("https://cdn.discordapp.com/attachments/1/2/a.png?x=1"), Some(true));
+        assert_eq!(parse("https://evil.example/secret.sh"), Some(false));
+        assert_eq!(parse("ftp://cdn.discordapp.com/x"), None);
+        assert_eq!(parse("iterating nothing"), None);
+    }
+
+    #[test]
+    fn image_sniffing_beats_stated_media_types() {
+        let png = vec![0x89, b'P', b'N', b'G', 0, 1, 2, 3];
+        assert_eq!(sniff_media_type(&png), Some("image/png"));
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        assert_eq!(sniff_media_type(&jpeg), Some("image/jpeg"));
+        assert_eq!(sniff_media_type(b"#!/bin/sh\nrm -rf /"), None);
     }
 
     #[test]

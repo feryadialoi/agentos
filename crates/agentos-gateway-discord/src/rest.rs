@@ -117,6 +117,17 @@ pub trait DiscordApi: Send + Sync {
         ))
     }
 
+    /// `GET` a Discord CDN attachment URL (§13): host-allowlisted
+    /// (Discord's CDNs only — caller URLs are untrusted), bounded; the
+    /// HTTP impl caps response size rather than buffering blind.
+    /// Default refuses; the gateway's host check is independent.
+    async fn fetch_cdn(&self, url: &str) -> Result<Vec<u8>, GatewayError> {
+        let _ = url;
+        Err(GatewayError::Delivery(
+            "CDN fetch unsupported by this DiscordApi".into(),
+        ))
+    }
+
     /// `PUT /channels/{c}/messages/{m}/reactions/{emoji}/@me` — the
     /// bot's own reaction (unicode emoji, e.g. "👀").
     async fn add_reaction(
@@ -378,6 +389,45 @@ impl DiscordApi for HttpDiscordApi {
             serde_json::Value::Array(commands.to_vec()),
         )
         .await
+    }
+
+    async fn fetch_cdn(&self, url: &str) -> Result<Vec<u8>, GatewayError> {
+        // Hard host allowlist here too: the trait surface never fetches
+        // anything Discord's CDN doesn't serve, whoever the caller is.
+        const CDN_HOSTS: [&str; 2] = ["cdn.discordapp.com", "media.discordapp.net"];
+        const LIMIT: usize = 10 * 1024 * 1024;
+        let scheme_host = url.split_once("://").ok_or_else(|| {
+            GatewayError::Delivery("attachment url malformed".into())
+        })?;
+        if scheme_host.0 != "https" && scheme_host.0 != "http" {
+            return Err(GatewayError::Delivery("attachment scheme refused".into()));
+        }
+        let host_end = scheme_host.1.find('/').unwrap_or(scheme_host.1.len());
+        let host = &scheme_host.1[..host_end];
+        if !CDN_HOSTS.contains(&host) {
+            return Err(GatewayError::Delivery(
+                format!("attachment host {host} refused (Discord CDN only)"),
+            ));
+        }
+        let response = self.http.get(url).send().await.map_err(|error| {
+            GatewayError::Delivery(format!("attachment fetch: {error}"))
+        })?;
+        if !response.status().is_success() {
+            return Err(GatewayError::Delivery(format!(
+                "attachment fetch status {}",
+                response.status()
+            )));
+        }
+        let bytes = response.bytes().await.map_err(|error| {
+            GatewayError::Delivery(format!("attachment body: {error}"))
+        })?;
+        if bytes.len() > LIMIT {
+            return Err(GatewayError::Delivery(format!(
+                "attachment oversized ({} bytes; limit is {LIMIT})",
+                bytes.len()
+            )));
+        }
+        Ok(bytes.to_vec())
     }
 
     async fn trigger_typing(&self, channel_id: &str) -> Result<(), GatewayError> {

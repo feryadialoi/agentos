@@ -31,6 +31,9 @@ use agentos::AgentError;
 /// A job waiting for a concurrency slot (still `queued`).
 struct Job {
     entry: Arc<ExecutionEntry>,
+    /// Image content blocks for this run's user turn (multimodal
+    /// input; in-memory only, like the entry itself).
+    images: Vec<agentos_core::message::ContentBlock>,
 }
 
 /// Runs the bounded queue and the concurrency semaphore.
@@ -115,6 +118,34 @@ impl Supervisor {
         idempotency_key: Option<String>,
         request_hash: &str,
     ) -> Result<Submission, ApiError> {
+        self.submit_with_images(
+            session_id,
+            input_text,
+            Vec::new(),
+            model,
+            working_directory,
+            principal,
+            idempotency_key,
+            request_hash,
+        )
+        .await
+    }
+
+    /// Like [`Supervisor::submit`], with image content blocks attached
+    /// to the user turn (multimodal input). Idempotency bodies fold
+    /// images into the caller-supplied `request_hash`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_with_images(
+        &self,
+        session_id: String,
+        input_text: String,
+        images: Vec<agentos_core::message::ContentBlock>,
+        model: Option<String>,
+        working_directory: Option<String>,
+        principal: &str,
+        idempotency_key: Option<String>,
+        request_hash: &str,
+    ) -> Result<Submission, ApiError> {
         if !self.accepting.load(Ordering::SeqCst) {
             return Err(ApiError::shutting_down());
         }
@@ -185,6 +216,7 @@ impl Supervisor {
             .queue_tx
             .try_send(Arc::new(Job {
                 entry: entry.clone(),
+                images,
             }))
             .is_err()
         {
@@ -489,7 +521,9 @@ async fn dispatcher(supervisor: Arc<Supervisor>, mut queue_rx: mpsc::Receiver<Ar
         };
 
         let entry = job.entry.clone();
-        let handle = tokio::spawn(run_pump(supervisor.clone(), entry.clone(), permit));
+        let images = job.images.clone();
+        let handle =
+            tokio::spawn(run_pump(supervisor.clone(), entry.clone(), images, permit));
         // Panic witness: a panicked pump never stamps terminal itself, so
         // the entry would sit non-terminal forever (registry eviction only
         // reaps terminal entries) and the session would stay busy. The
@@ -575,6 +609,7 @@ async fn shutdown_cancel(supervisor: &Arc<Supervisor>, entry: &Arc<ExecutionEntr
 async fn run_pump(
     supervisor: Arc<Supervisor>,
     entry: Arc<ExecutionEntry>,
+    images: Vec<agentos_core::message::ContentBlock>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     // Transition to running (a raced cancellation skips it).
@@ -622,6 +657,7 @@ async fn run_pump(
         entry.cancel.clone(),
         RunOptions {
             approval: Some(scoped_approval),
+            images,
         },
     );
 

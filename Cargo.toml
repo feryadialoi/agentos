@@ -78,6 +78,7 @@ axum = { version = "0.8", features = ["json", "ws"] }
 rquickjs = { version = "0.14", features = ["full-async"] }
 sha2 = "0.10"
 hex = "0.4"
+base64 = "0.22"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 rand = "0.8"
 

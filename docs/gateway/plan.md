@@ -49,7 +49,7 @@ the spec's target shapes.
 | §10 streaming progress | ⚠️ partial | typing bubble + 👀/⚙️/✅ reaction choreography (an editable card was tried and rejected: Discord's "(edited)" marker noise); no stream of true partial progress yet |
 | §11 approvals | ✅ partial | approval cards with Approve/Reject buttons: click-time binding check, expiring single-use tokens, update-in-place + durable audit-trail decisions; rejection-reason modal + expiration display open |
 | §12 retry/cancel | partial | cancel endpoint exists; retry endpoint absent |
-| §13 attachments | missing | no attachment handling |
+| §13 attachments | ✅ phase-1 | images board agent turns as real content blocks: Discord-CDN-only fetch (SSRF host allowlist at both gateway + adapter), 10 MB cap, magic-byte sniffing (stated types untrusted); non-image media ride as honest metadata notes; voice/PDF transcode open |
 | §14 reactions | missing | |
 | §15 notifications | partial | attention pump only; no subscriptions/quiet hours/digest |
 | §16 channel config | missing | only global allowlists |

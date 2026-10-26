@@ -13,6 +13,7 @@ use crate::sse;
 
 use agentos_core::ids::ToolCallId;
 use agentos_core::message::{ContentBlock, Message, Role};
+use base64::Engine as _;
 use agentos_core::model::{ModelRequest, ModelResponse, ProviderEvent, StopReason, Usage};
 use agentos_core::provider::{Capabilities, ModelStream, Provider, ProviderError};
 
@@ -663,6 +664,17 @@ fn to_api_messages(messages: &[Message]) -> Vec<Value> {
 fn block_to_api(block: &ContentBlock) -> Value {
     match block {
         ContentBlock::Text { text } => json!({ "type": "text", "text": text }),
+        ContentBlock::Image { media_type, data } => {
+            // Anthropic style: base64 image source block.
+            json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": media_type,
+                    "data": base64::engine::general_purpose::STANDARD.encode(data),
+                },
+            })
+        }
         ContentBlock::ToolUse { id, name, input } => json!({
             "type": "tool_use",
             "id": id,

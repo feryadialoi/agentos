@@ -130,10 +130,19 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/health/live", get(health_live))
         .route("/health/ready", get(health_ready));
 
+    // The gateway endpoint bypasses bearer auth because Discord posts
+    // to it directly; verification is signature-based, applied inside
+    // the handler only when an adapter is configured.
+    let gateway_router = Router::new().route(
+        "/api/v1/gateway/discord/interactions",
+        post(crate::gateway::discord_interactions),
+    );
+
     Router::new()
         .merge(api_v1)
         .merge(legacy)
         .merge(metrics_router)
+        .merge(gateway_router)
         .merge(health_router)
         // JSON timeouts; SSE/WS opt out inside the middleware.
         .layer(timeout)

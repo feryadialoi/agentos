@@ -1,0 +1,429 @@
+//! Discord REST delivery. Bot-token bearer goes in this module only;
+//! secrets stay here, never in gateways, embeds, or logs.
+
+use std::sync::Arc;
+
+use agentos_gateway::domain::{ConversationAddress, MessageProvider};
+use agentos_gateway::error::GatewayError;
+use async_trait::async_trait;
+use serde_json::{Value, json};
+
+/// Platform delivery surface (injected; tests supply a fake).
+#[async_trait]
+pub trait DiscordApi: Send + Sync {
+    /// `POST /channels/{channel_id}/messages` (message create; threads
+    /// use the thread's channel id).
+    async fn create_message(
+        &self,
+        channel_id: &str,
+        payload: &Value,
+    ) -> Result<Value, GatewayError>;
+
+    /// `PATCH /channels/{channel_id}/messages/{message_id}`.
+    async fn edit_message(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        payload: &Value,
+    ) -> Result<Value, GatewayError>;
+
+    /// Registered gateway messages: id + conversation location, so
+    /// follow-up updates can edit in place.
+    fn conversation_of(&self, payload: &Value) -> Option<ConversationAddress> {
+        let _ = payload;
+        None
+    }
+    /// API base URL override (test + self-hosted compatibility).
+    fn base_url(&self) -> String {
+        "https://discord.com/api/v10".into()
+    }
+
+    /// Discord gateway WebSocket transport (v0.13 phase 2): responder
+    /// for interactions that arrive over the gateway socket instead of
+    /// the public HTTP endpoint. Default refuses (fake APIs and tests
+    /// that never exercise the WS path keep compiling unchanged).
+    async fn interaction_callback(
+        &self,
+        interaction_id: &str,
+        token: &str,
+        payload: &Value,
+    ) -> Result<Value, GatewayError> {
+        let _ = (interaction_id, token, payload);
+        Err(GatewayError::Delivery(
+            "interaction callback unsupported by this DiscordApi".into(),
+        ))
+    }
+
+    /// Best-effort guild-scoped slash-command registration so
+    /// commands exist without serving a public interactions URL.
+    /// Default refuses (same reasoning as `interaction_callback`).
+    async fn register_guild_commands(
+        &self,
+        guild_id: &str,
+        application_id: &str,
+        commands: &[Value],
+    ) -> Result<Value, GatewayError> {
+        let _ = (guild_id, application_id, commands);
+        Err(GatewayError::Delivery(
+            "command registration unsupported by this DiscordApi".into(),
+        ))
+    }
+
+    /// `PUT /applications/{app}/commands` — application-global bulk
+    /// upsert (same replace semantics as the guild-scoped variant).
+    async fn register_global_commands(
+        &self,
+        application_id: &str,
+        commands: &[Value],
+    ) -> Result<Value, GatewayError> {
+        let _ = (application_id, commands);
+        Err(GatewayError::Delivery(
+            "command registration unsupported by this DiscordApi".into(),
+        ))
+    }
+
+    /// `POST /channels/{id}/typing` — the chat "typing…" indicator;
+    /// the bubble lasts ~10 s, refreshed by repeated calls.
+    async fn trigger_typing(&self, channel_id: &str) -> Result<(), GatewayError> {
+        let _ = channel_id;
+        Err(GatewayError::Delivery(
+            "typing indicator unsupported by this DiscordApi".into(),
+        ))
+    }
+
+    /// `PUT /channels/{c}/messages/{m}/reactions/{emoji}/@me` — the
+    /// bot's own reaction (unicode emoji, e.g. "👀").
+    async fn add_reaction(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<(), GatewayError> {
+        let _ = (channel_id, message_id, emoji);
+        Err(GatewayError::Delivery(
+            "reactions unsupported by this DiscordApi".into(),
+        ))
+    }
+
+    /// `DELETE /channels/{c}/messages/{m}/reactions/{emoji}/@me` —
+    /// removes the bot's own reaction (lifecycle choreography).
+    async fn remove_own_reaction(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<(), GatewayError> {
+        let _ = (channel_id, message_id, emoji);
+        Err(GatewayError::Delivery(
+            "reactions unsupported by this DiscordApi".into(),
+        ))
+    }
+
+    /// `GET /channels/{id}` — thread resolution: type 11/12 channels
+    /// carry the `parent_id` this transport needs for allowlists.
+    async fn channel_info(&self, channel_id: &str) -> Result<Value, GatewayError> {
+        let _ = channel_id;
+        Err(GatewayError::Delivery(
+            "channel info unsupported by this DiscordApi".into(),
+        ))
+    }
+}
+
+/// Percent-encodes a path segment past the ASCII unreserved set, so
+/// unicode emoji survive in reaction URLs.
+pub fn percent_encode(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.extend(format!("%{byte:02X}").chars()),
+        }
+    }
+    out
+}
+
+/// HTTP implementation of [`DiscordApi`]. Never logs payloads or
+/// tokens; only method, route, and status.
+#[derive(Debug, Clone)]
+pub struct HttpDiscordApi {
+    http: reqwest::Client,
+    base_url: String,
+    bot_token: Option<String>,
+}
+
+impl HttpDiscordApi {
+    pub fn new(bot_token: Option<String>) -> Self {
+        let http = reqwest::Client::builder()
+            .user_agent(format!(
+                "agentos-gateway (discord) v{}",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .build()
+            .expect("static client configuration");
+        Self {
+            http,
+            base_url: "https://discord.com/api/v10".into(),
+            bot_token,
+        }
+    }
+
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into();
+        self
+    }
+
+    async fn call(
+        &self,
+        method: reqwest::Method,
+        url: String,
+        json: Value,
+    ) -> Result<Value, GatewayError> {
+        self.send_bounded(method.clone(), url.clone(), json, 0)
+            .await
+    }
+
+    /// Sends one request; 5xx responses retry (bounded).
+    async fn send_bounded(
+        &self,
+        method: reqwest::Method,
+        url: String,
+        json: Value,
+        _attempt: u8,
+    ) -> Result<Value, GatewayError> {
+        // Bounded 5xx retry loop: Discord blips 502s occasionally; a
+        // single retry keeps that from surfacing as a user-visible
+        // failure. GETs and `null` bodies go body-less (Discord
+        // rejects JSON bodies on GETs).
+        let mut warned = false;
+        for attempt in 0..3u8 {
+            let mut request = self.http.request(method.clone(), &url);
+            if let Some(token) = &self.bot_token {
+                // Bot tokens authenticate with the `Bot` scheme;
+                // Discord's REST API rejects `Bearer` bot tokens (401).
+                request = request.header(reqwest::header::AUTHORIZATION, format!("Bot {token}"));
+            }
+            if !json.is_null() {
+                request = request
+                    .header("Content-Type", "application/json")
+                    .json(&json);
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|error| GatewayError::Delivery(format!("discord transport: {error}")))?;
+            let status = response.status();
+            if status.is_server_error() && attempt < 2 {
+                if !warned {
+                    tracing::warn!(
+                        %status,
+                        url = %redact_url(&url),
+                        "discord rest 5xx; retrying"
+                    );
+                    warned = true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                continue;
+            }
+            // Rate limitation: surface for adapter-level retry budgeting
+            // (seconds); the durable retry loop lives in the platform phase.
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                let retry_after = response
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|body| body.get("retry_after").and_then(Value::as_f64))
+                    .unwrap_or(1.0);
+                return Err(GatewayError::Delivery(format!(
+                    "discord rate limited; retry after {retry_after}s"
+                )));
+            }
+            if !status.is_success() {
+                // Only method+route+status is ever logged.
+                tracing::warn!(%status, url = %redact_url(&url), "discord rest failed");
+                return Err(GatewayError::Delivery(format!(
+                    "discord rest status {status}"
+                )));
+            }
+            // Success bodies decode as JSON, but no-body responses
+            // (204 typing, no-content replies) decode to `Value::Null`.
+            let text = response.text().await.map_err(|error| {
+                GatewayError::Delivery(format!("discord transport: {error}"))
+            })?;
+            if text.is_empty() {
+                return Ok(Value::Null);
+            }
+            return serde_json::from_str(&text).map_err(|error| {
+                GatewayError::Delivery(format!("discord response shape: {error}"))
+            });
+        }
+        Err(GatewayError::Delivery(
+            "discord rest exhausted retries (5xx)".into(),
+        ))
+    }
+}
+
+fn redact_url(url: &str) -> String {
+    // Strip query strings: Discord embeds nothing sensitive there, but
+    // the gateway never gambles.
+    url.split('?').next().unwrap_or(url).to_owned()
+}
+
+#[async_trait]
+impl DiscordApi for HttpDiscordApi {
+    async fn create_message(
+        &self,
+        channel_id: &str,
+        payload: &Value,
+    ) -> Result<Value, GatewayError> {
+        self.call(
+            reqwest::Method::POST,
+            format!("{}/channels/{channel_id}/messages", self.base_url),
+            payload.clone(),
+        )
+        .await
+    }
+
+    async fn edit_message(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        payload: &Value,
+    ) -> Result<Value, GatewayError> {
+        self.call(
+            reqwest::Method::PATCH,
+            format!(
+                "{}/channels/{channel_id}/messages/{message_id}",
+                self.base_url
+            ),
+            payload.clone(),
+        )
+        .await
+    }
+
+    /// `POST /interactions/{id}/{token}/callback` — the WebSocket-side
+    /// reply path: type-4 (content) responses within the interaction
+    /// window, no public HTTP endpoint involved.
+    async fn interaction_callback(
+        &self,
+        interaction_id: &str,
+        token: &str,
+        payload: &Value,
+    ) -> Result<Value, GatewayError> {
+        self.call(
+            reqwest::Method::POST,
+            format!(
+                "{}/interactions/{interaction_id}/{token}/callback",
+                self.base_url
+            ),
+            payload.clone(),
+        )
+        .await
+    }
+
+    /// `PUT /applications/{app}/guilds/{guild}/commands` — guild-scoped
+    /// upsert; bulk replaces the command set for that guild.
+    async fn register_guild_commands(
+        &self,
+        guild_id: &str,
+        application_id: &str,
+        commands: &[Value],
+    ) -> Result<Value, GatewayError> {
+        self.call(
+            reqwest::Method::PUT,
+            format!(
+                "{}/applications/{application_id}/guilds/{guild_id}/commands",
+                self.base_url
+            ),
+            serde_json::Value::Array(commands.to_vec()),
+        )
+        .await
+    }
+
+    async fn register_global_commands(
+        &self,
+        application_id: &str,
+        commands: &[Value],
+    ) -> Result<Value, GatewayError> {
+        self.call(
+            reqwest::Method::PUT,
+            format!("{}/applications/{application_id}/commands", self.base_url),
+            serde_json::Value::Array(commands.to_vec()),
+        )
+        .await
+    }
+
+    async fn trigger_typing(&self, channel_id: &str) -> Result<(), GatewayError> {
+        self.call(
+            reqwest::Method::POST,
+            format!("{self_base}/channels/{channel_id}/typing", self_base = self.base_url),
+            Value::Null,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn add_reaction(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<(), GatewayError> {
+        self.call(
+            reqwest::Method::PUT,
+            format!(
+                "{}/channels/{channel_id}/messages/{message_id}/reactions/{}/@me",
+                self.base_url,
+                percent_encode(emoji)
+            ),
+            Value::Null,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn remove_own_reaction(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<(), GatewayError> {
+        self.call(
+            reqwest::Method::DELETE,
+            format!(
+                "{}/channels/{channel_id}/messages/{message_id}/reactions/{}/@me",
+                self.base_url,
+                percent_encode(emoji)
+            ),
+            Value::Null,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn channel_info(&self, channel_id: &str) -> Result<Value, GatewayError> {
+        self.call(
+            reqwest::Method::GET,
+            format!("{}/channels/{channel_id}", self.base_url),
+            Value::Null,
+        )
+        .await
+    }
+}
+
+pub fn shared(api: impl DiscordApi + 'static) -> Arc<dyn DiscordApi> {
+    Arc::new(api)
+}
+
+/// New agentos-gateway `MessageProvider` value for Discord.
+pub const PROVIDER: MessageProvider = MessageProvider::Discord;
+
+/// Builds the initial Discord create-message envelope used by the
+/// gateway channel (kept here so REST shape stays adapter-private).
+pub fn envelope(conversation: &ConversationAddress, content: Value) -> Value {
+    json!({
+        "channel_id": conversation.channel_id,
+        "payload": content,
+    })
+}

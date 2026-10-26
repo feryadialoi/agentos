@@ -98,8 +98,8 @@ async fn spawn_with_identity(identity_package: Option<std::path::PathBuf>) -> St
     let db_path = dir.join("executions.sqlite3");
     let mut config =
         ServerConfig::new(agent, store, db_path, ServerSettings::default(), Vec::new());
-    if identity_package.is_some() {
-        config = config.with_identity_package(identity_package.expect("checked"));
+    if let Some(package) = identity_package {
+        config = config.with_identity_package(package);
     }
     let state = ServerState::start(config).await.expect("server state");
     let app = routes::router(state);
@@ -129,10 +129,7 @@ async fn identity_metadata_reports_active_identity() {
     assert_eq!(identity["displayName"], "Tester");
     assert_eq!(identity["schemaVersion"], 1);
     assert_eq!(identity["status"], "active");
-    assert_eq!(
-        identity["version"].as_str().unwrap().starts_with("sha256:"),
-        true
-    );
+    assert!(identity["version"].as_str().unwrap().starts_with("sha256:"));
     assert_eq!(
         identity["appearance"]["avatarUrl"],
         "/api/v1/identity/avatar"

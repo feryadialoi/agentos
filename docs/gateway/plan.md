@@ -1,0 +1,92 @@
+# Message Gateway Plan (Discord, provider-neutral core)
+
+Status ledger for the Message Gateway handoff (spec: gateway handoff doc).
+Interfaces below reflect the **audited** repository state (2026-10-26), not
+the spec's target shapes.
+
+## What exists today (verified)
+
+- **Transport `ws`**: Discord gateway socket outbound (`gateway_ws.rs`):
+  HELLO/IDENTIFY/RESUME, heartbeat, reconnect; `INTERACTION_CREATE` and
+  `MESSAGE_CREATE` handled; slash commands registered globally + per guild
+  (`status`, `tasks`, `help`).
+- **Transport `interactions`**: `POST /api/v1/gateway/discord/interactions`
+  with Ed25519 signature verification, replay detection, ping handling.
+  Component clicks answer a type-4 placeholder.
+- **Identity**: `ServerIdentitySource` (`agentos-server/src/gateway.rs:166`)
+  consumes `agentos-identity` (`active_identity`, `avatar`, `load_status`,
+  `channels.discord` presentation) → `IdentitySnapshot` for rendering.
+  No SOUL.md reading in the gateway. ✅ spec §2
+- **Pipeline** (`agentos-gateway`): dedup → authorize (`BindingTable`,
+  guild/channel allowlists, user→principal bindings) → actions → render →
+  delivery, with gateway audit rows (category `"gateway"`).
+- **Commands**: read-only `Status`, `ListWorkflows`, `GetWorkflow`,
+  `ListApprovals` (typed `GatewayCommand` enum).
+- **Conversation**: mention-triggered chat per surface; per-surface sessions;
+  10-minute mention-free follow-up window; typing heartbeat.
+- **Notifications**: `run_notifier` pumps attention-class workflow events
+  (approval requested, terminal failure/success, gate fail) to `notify_channel`.
+- **Confirmation** (`agentos-gateway/src/confirmation.rs`): mint/consume
+  expiring single-use tokens, in-memory only, not yet wired to interactions.
+- **Server platform**: supervisor with idempotent submit + 409 busy/503
+  queue-full replay; PermissionBroker (scoped approvals, durable); workflow
+  store (SQLite durable; approve/cancel endpoints; SSE event streams with
+  durable replay); session store (SQLite durable).
+
+## Gap map (spec → today)
+
+| Spec area | Status | Gap |
+|---|---|---|
+| §1 architecture | partial | adapter/gateway split exists; components/mockups missing |
+| §2 Orbi identity | done | — |
+| §3 conversation routing | partial | DM rules, reply-to-Orbi, mention-free channels missing (`chat_channels` config) |
+| §4 sessions | partial | keys not per-user in shared channels; durable re-bind on restart missing |
+| §5 native commands + autocomplete | partial | no `/agentos` group, no autocomplete, no central registry diff-sync |
+| §6 free-text intents | missing | no typed proposal pipeline; only portal chat + read commands |
+| §7 dynamic messages | missing | no buttons/menus/modals (placeholder reply) |
+| §8 workflow conversations | missing | plan generation/confirmation flow absent |
+| §9 active turn | missing | no steering/queue/aside (supervisor has no mid-run injection API) |
+| §10 streaming progress | partial | typing only; no editable status card |
+| §11 approvals | partial | approval events notified; decision UI/tokens missing |
+| §12 retry/cancel | partial | cancel endpoint exists; retry endpoint absent |
+| §13 attachments | missing | no attachment handling |
+| §14 reactions | missing | |
+| §15 notifications | partial | attention pump only; no subscriptions/quiet hours/digest |
+| §16 channel config | missing | only global allowlists |
+| §17 multi-user | partial | binding table exists; shared-channel session leakage today |
+| §18 response recovery | missing | |
+| §19 delivery quality | partial | length limits/reply handling exist; splitting unverified |
+| §20 security | partial | signature/replay/allowlists/token TTL done; no per-user rate limit |
+| §21 reliability | partial | dedup + durable replay done; no outbound DLQ/cursor persistence |
+| §22 Agent Studio | missing | |
+| §24 tests | partial | `gateway_http.rs`, `gateway_ws.rs` cover parsing/routing basics |
+
+## Phase 1 backlog (current work)
+
+1. **Routing rules** (this session): DM without mention; reply-to-Orbi;
+   `chat_channels` mention-free config; follow-up window restricted to
+   DM / chat channels / threads (spec: normal channels keep requiring mention).
+2. **Session scopes**: DM per user; shared channel per user+channel;
+   thread per thread.
+3. **Session durability**: re-bind cached surface session to the durable
+   store latest session with the same title on restart; then create.
+4. Tests for 1–3 in `gateway_ws.rs`/new routing tests.
+
+## Later phases (in spec order)
+
+- Phase 2: `/agentos` command group + central registry with diff-sync and
+  autocomplete (§5), typed intent proposals (§6), buttons/menus/modals +
+  confirmation wiring (§7/§8), editable progress cards (§10).
+- Phase 3: approvals UI with single-use tokens; active-turn queue/steer
+  (needs supervisor mid-run injection API first — flagged as platform work);
+  subscription model (§15), channel policies (§16).
+- Phase 4: attachments/media, reactions, digests, DLQ, Studio settings UI.
+
+## Confirmed platform facts (from audit)
+
+- No retry workflow HTTP endpoint; engine-internal retries only.
+- No artifact store API beyond workflow message-log commit payloads.
+- No durable scheduler; no steering/mid-turn injection in supervisor.
+- No HTTP audit endpoint (audit is a durably-written table).
+- `ProviderMeta`/models HTTP surfaces list the configured agent model, not
+  dynamic per-provider discovery.

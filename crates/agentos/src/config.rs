@@ -291,6 +291,8 @@ pub struct ServerSection {
     pub events: Option<ServerEventsSection>,
     /// Headless permission broker behavior.
     pub permissions: Option<ServerPermissionsSection>,
+    /// Message Gateway (v0.13).
+    pub gateway: Option<ServerGatewaySection>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
@@ -320,6 +322,67 @@ pub struct ServerEventsSection {
 pub struct ServerPermissionsSection {
     /// Headless approval timeout seconds; default deny (default 300).
     pub timeout_seconds: Option<u64>,
+}
+
+/// Message Gateway settings (v0.13 §3). The Discord adapter is the
+/// first provider; adapters are provider-neutral channels of the same
+/// gateway, not workflows.
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct ServerGatewaySection {
+    /// Discord adapter configuration (presence enables the adapter).
+    pub discord: Option<gateway_discord::GatewayDiscordSection>,
+}
+
+/// Namespace the Discord section under its own path so provider keys
+/// never muddy the server config namespace.
+pub mod gateway_discord {
+    /// Discord adapter settings for the message gateway.
+    #[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+    #[serde(deny_unknown_fields, default)]
+    pub struct GatewayDiscordSection {
+        /// Discord application id (informational; the public key is
+        /// what the interaction endpoint verifies).
+        pub application_id: Option<String>,
+        /// Hex-encoded Ed25519 public key of the Discord application.
+        pub public_key: Option<String>,
+        /// Bot token for REST delivery. Prefer injecting via the secret
+        /// system; never store it in Agent Studio browser storage.
+        pub bot_token: Option<String>,
+        /// Allowed guild ids. Empty = no guild restriction (loopback
+        /// deployments); a non-loopback bind MUST list its guilds.
+        pub guild_allowlist: Option<Vec<String>>,
+        /// Allowed channel ids. Empty = no channel restriction.
+        pub channel_allowlist: Option<Vec<String>>,
+        /// Explicit Discord user -> AgentOS principal bindings.
+        pub user_bindings: Option<Vec<BindingUser>>,
+        /// Agent Studio base URL for deep links in messages.
+        pub studio_base_url: Option<String>,
+        /// Channel that receives attention notifications (approvals
+        /// requested, workflow failures). Absent = no notifications.
+        pub notify_channel: Option<String>,
+        /// Orbi channels: conversation in these channels does not
+        /// require an explicit mention. Normal channels still require
+        /// one. Channel ids (threads follow their parent automatically).
+        pub chat_channels: Option<Vec<String>>,
+        /// Gateway transport: `"interactions"` (default; Discord posts
+        /// to the public endpoint URL) or `"ws"` (bot connects outbound
+        /// to Discord's gateway socket — no public URL needed).
+        pub transport: Option<String>,
+    }
+
+    /// One binding row. Channel membership is never authorization.
+    #[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+    #[serde(deny_unknown_fields, default)]
+    pub struct BindingUser {
+        /// Discord installation id (may be empty; then empty matches).
+        pub installation_id: Option<String>,
+        /// Discord user id.
+        pub user_id: String,
+        /// AgentOS principal label (v0.13: the single shared-token
+        /// deployment principal is `"operator"`).
+        pub principal: String,
+    }
 }
 
 /// Operator-selectable companion identity (v0.12). Presentation-only

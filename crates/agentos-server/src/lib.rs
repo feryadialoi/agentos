@@ -46,6 +46,7 @@ pub mod api;
 pub mod broker;
 pub mod config;
 pub mod events;
+pub mod gateway;
 pub mod identity;
 pub mod persist;
 pub mod registry;
@@ -59,7 +60,8 @@ pub mod workflows;
 
 pub use api::{ApiError, RunDto, RunStatus};
 pub use config::{
-    EventSettings, ExecutionLimits, PermissionSettings, ServerSettings, SettingsError,
+    DiscordGatewaySettings, EventSettings, ExecutionLimits, GatewaySettings, PermissionSettings,
+    ServerSettings, SettingsError,
 };
 pub use persist::ExecutionStore;
 pub use state::{ProviderMeta, ServerConfig, ServerState};

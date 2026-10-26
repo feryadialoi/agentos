@@ -1,0 +1,424 @@
+//! Message-gateway WebSocket transport (v0.13 phase 2 chat UX): a fake
+//! Discord gateway socket + fake Discord REST stand in for the real
+//! platform; a real `ServerState` runs the pipeline. Proven here:
+//!
+//! - socket handshake feeds plain-message commands through the same
+//!   authorization + dedup + delivery pipeline as the HTTP endpoint;
+//! - threads re-home under their parent channel for the allowlist and
+//!   the thread id stays the delivery destination;
+//! - replies quote the operator's message (`message_reference`);
+//! - the "typing…" indicator fires while handling.
+
+use std::sync::Arc;
+
+use futures::{SinkExt, StreamExt};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+use agentos::MockTurn;
+use agentos::session::memory::MemoryStore;
+use agentos::SessionStore;
+use agentos_server::{GatewaySettings, ServerConfig, ServerSettings, ServerState};
+use serde_json::{Value, json};
+
+fn init_tracing() {
+    static INIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    INIT.get_or_init(|| {
+        let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "warn".into());
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+            .try_init();
+        true
+    });
+}
+
+type DeliveryLog = Arc<std::sync::Mutex<Vec<Value>>>;
+type AuxLog = Arc<std::sync::Mutex<Vec<String>>>;
+
+/// Serializes the tests: transport injection uses process-global env
+/// vars, so concurrent setups would cross-wire each other.
+fn transport_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().expect("lock")
+}
+
+/// Captured delivery artifact: channel plus rendered payload.
+type Capture = (DeliveryLog, Arc<std::sync::atomic::AtomicU64>);
+
+/// Fake Discord REST: message create, typing indicator, channel info
+/// (threads `thr-*` report `parent_id = chan-1`).
+async fn fake_rest(deliveries: DeliveryLog, aux: AuxLog) -> String {
+    let counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+    let typing_route = {
+        let aux = aux.clone();
+        axum::routing::post(
+            async move |axum::extract::Path(channel_id): axum::extract::Path<String>| {
+                aux.lock()
+                    .expect("aux")
+                    .push(format!("typing:{channel_id}"));
+                axum::Json(json!({}))
+            },
+        )
+    };
+    let info_route = {
+        let aux = aux.clone();
+        axum::routing::get(
+            async move |axum::extract::Path(channel_id): axum::extract::Path<String>| {
+                aux.lock().expect("aux").push(format!("info:{channel_id}"));
+                let is_thread = channel_id.starts_with("thr-");
+                axum::Json(json!({
+                    "id": channel_id,
+                    "type": if is_thread { 11 } else { 0 },
+                    "parent_id": if is_thread { "chan-1" } else { "" },
+                }))
+            },
+        )
+    };
+    let messages_route = axum::routing::post(
+        async move |axum::extract::State(capture): axum::extract::State<Capture>,
+                    axum::extract::Path(channel_id): axum::extract::Path<String>,
+                    axum::Json(payload): axum::Json<Value>| {
+            let (deliveries, counter) = capture;
+            let id = format!(
+                "m-{}",
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            );
+            deliveries
+                .lock()
+                .expect("deliveries")
+                .push(json!({ "channel_id": channel_id, "payload": payload }));
+            axum::Json(json!({ "id": id }))
+        },
+    );
+
+    let router = axum::Router::new()
+        .route("/channels/{channel_id}/messages", messages_route)
+        .route("/channels/{channel_id}/typing", typing_route)
+        .route("/channels/{channel_id}", info_route)
+        .with_state((deliveries.clone(), counter));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.expect("serve");
+    });
+    format!("http://{addr}")
+}
+
+/// Fake Discord gateway socket: HELLO → IDENTIFY consumption → READY
+/// → dispatched events, held open until the runtime ends.
+async fn fake_gateway_socket(port: u16, events: Vec<(String, Value)>) {
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.expect("bind");
+    let (stream, _) = listener.accept().await.expect("accept");
+    let mut ws = tokio_tungstenite::accept_async(stream).await.expect("ws");
+    ws.send(WsMessage::from(
+        json!({ "op": 10, "d": { "heartbeat_interval": 5000 } }).to_string(),
+    ))
+    .await
+    .expect("hello");
+    let _identified = ws.next().await.expect("identify");
+    ws.send(WsMessage::from(
+        json!({ "op": 0, "t": "READY", "s": 1, "d": { "session_id": "s", "resume_gateway_url": "" } })
+            .to_string(),
+    ))
+    .await
+    .expect("ready");
+    for (sequence, (kind, payload)) in (2..).zip(events) {
+        ws.send(WsMessage::from(
+            json!({ "op": 0, "s": sequence, "t": kind, "d": payload }).to_string(),
+        ))
+        .await
+        .expect("dispatch");
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+}
+
+fn message_event(content: &str, author: &str, id: &str, channel: &str) -> (String, Value) {
+    (
+        "MESSAGE_CREATE".to_owned(),
+        json!({
+            "id": id, "channel_id": channel, "guild_id": "gu-1",
+            "author": { "id": author, "username": "u" },
+            "content": content,
+        }),
+    )
+}
+
+fn dm_event(content: &str, author: &str, id: &str) -> (String, Value) {
+    (
+        "MESSAGE_CREATE".to_owned(),
+        json!({
+            "id": id, "channel_id": "dm-1",
+            "author": { "id": author, "username": "u" },
+            "content": content,
+        }),
+    )
+}
+
+/// A reply to Orbi: the `mentions` array carries the bot even when the
+/// raw content has no `<@id>` text.
+fn reply_event(author: &str, id: &str, channel: &str) -> (String, Value) {
+    (
+        "MESSAGE_CREATE".to_owned(),
+        json!({
+            "id": id, "channel_id": channel, "guild_id": "gu-1",
+            "author": { "id": author, "username": "u" },
+            "content": "what is blocking?",
+            "message_reference": { "message_id": "orbi-m-0" },
+            "mentions": [ { "id": "app-1", "username": "Orbi" } ],
+        }),
+    )
+}
+
+#[tokio::test]
+async fn socket_chat_ux_thread_typing_and_replies() {
+    init_tracing();
+    let _guard = transport_lock();
+    let deliveries: DeliveryLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let aux: AuxLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rest_base = fake_rest(deliveries.clone(), aux.clone()).await;
+    let gateway_port = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind")
+        .local_addr()
+        .expect("addr")
+        .port();
+
+    // Test-only transport injection (documented in gateway.rs).
+    unsafe { std::env::set_var("AGENTOS_DISCORD_API_URL", &rest_base) };
+    unsafe {
+        std::env::set_var(
+            "AGENTOS_DISCORD_GATEWAY_URL",
+            format!("ws://127.0.0.1:{gateway_port}"),
+        )
+    };
+
+    let settings = ServerSettings {
+        gateway: GatewaySettings {
+            discord: Some(agentos_server::DiscordGatewaySettings {
+                application_id: Some("app-1".into()),
+                public_key: None,
+                bot_token: Some("bot-token".into()),
+                // The THREAD's parent (chan-1) is allowlisted; the thread
+                // itself is not enumerated anywhere.
+                guild_allowlist: Vec::new(),
+                channel_allowlist: vec!["chan-1".to_owned()],
+                user_bindings: vec![("".to_owned(), "4242".to_owned(), "operator-A".to_owned())],
+                studio_base_url: None,
+                notify_channel: None,
+                transport: Some("ws".into()),
+                chat_channels: Vec::new(),
+            }),
+        },
+        ..Default::default()
+    };
+
+    let root = tempfile::tempdir().expect("workspace");
+    let agent = agentos::Agent::builder()
+        .name("server")
+        .workspace(root.path())
+        .model("mock/text")
+        .with_mock_provider(vec![MockTurn::Text("unused".into())])
+        .build()
+        .expect("agent");
+    let store = Arc::new(MemoryStore::new());
+    let db_path = root.path().join(".agentos").join("executions.sqlite3");
+    let _server_state = ServerState::start(ServerConfig::new(
+        agent,
+        store,
+        db_path,
+        settings,
+        Vec::new(),
+    ))
+    .await
+    .expect("state");
+
+    tokio::spawn(fake_gateway_socket(
+        gateway_port,
+        vec![
+            // A thread message: must inherit the parent's allowlist…
+            message_event("/status", "4242", "thr-msg-1", "thr-9"),
+            // …a main-channel command…
+            message_event("/tasks", "4242", "chan-msg-1", "chan-1"),
+            // …an off-list channel: refused before anything executes.
+            message_event("/status", "4242", "bad-msg-1", "chan-9"),
+        ],
+    ));
+
+    tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
+
+    let answered = deliveries.lock().expect("deliveries");
+    // Off-list channel still gets its rendered refusal; all commands
+    // answered exactly once.
+    assert_eq!(answered.len(), 3, "answers: {answered:?}");
+    let by_reply_ref = |id: &str| -> Value {
+        answered
+            .iter()
+            .find(|d| d["payload"]["message_reference"]["message_id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("reply reference missing for {id}: {answered:?}"))
+    };
+    let thread_reply = by_reply_ref("thr-msg-1");
+    assert_eq!(thread_reply["channel_id"], "thr-9", "thread destination");
+    assert_eq!(
+        thread_reply["payload"]["message_reference"]["message_id"],
+        "thr-msg-1"
+    );
+    let channel_reply = by_reply_ref("chan-msg-1");
+    assert_eq!(channel_reply["channel_id"], "chan-1");
+    let refused = by_reply_ref("bad-msg-1");
+    assert_eq!(refused["channel_id"], "chan-9", "refusals answer in place");
+    assert!(
+        refused["payload"]["embeds"][0]["title"]
+            .as_str()
+            .is_some_and(|t| t.to_lowercase().contains("not authorized")),
+        "off-list refusal must say why: {refused:?}"
+    );
+
+    let aux_seen = aux.lock().expect("aux");
+    assert!(
+        aux_seen.iter().any(|c| c == "info:thr-9"),
+        "thread resolution queried channel info: {aux_seen:?}"
+    );
+    assert!(
+        aux_seen.iter().any(|c| c.starts_with("typing:")),
+        "typing indicator fired: {aux_seen:?}"
+    );
+}
+
+/// Conversation routing rules (handoff §3/§4): DMs answer without a
+/// mention, configured chat channels answer without a mention, normal
+/// channels ignore bystander chatter, replies to Orbi count as
+/// addressed, and shared-channel sessions stay isolated per user.
+#[tokio::test]
+async fn socket_chat_routing_dm_chat_channel_reply_and_bystander() {
+    init_tracing();
+    let _guard = transport_lock();
+    let deliveries: DeliveryLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let aux: AuxLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rest_base = fake_rest(deliveries.clone(), aux.clone()).await;
+    let gateway_port = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind")
+        .local_addr()
+        .expect("addr")
+        .port();
+    unsafe { std::env::set_var("AGENTOS_DISCORD_API_URL", &rest_base) };
+    unsafe {
+        std::env::set_var(
+            "AGENTOS_DISCORD_GATEWAY_URL",
+            format!("ws://127.0.0.1:{gateway_port}"),
+        )
+    };
+
+    let settings = ServerSettings {
+        gateway: GatewaySettings {
+            discord: Some(agentos_server::DiscordGatewaySettings {
+                application_id: Some("app-1".into()),
+                public_key: None,
+                bot_token: Some("bot-token".into()),
+                guild_allowlist: Vec::new(),
+                channel_allowlist: vec!["chan-1".to_owned()],
+                user_bindings: vec![("".to_owned(), "4242".to_owned(), "operator-A".to_owned())],
+                studio_base_url: None,
+                notify_channel: None,
+                transport: Some("ws".into()),
+                chat_channels: vec!["chan-2".to_owned()],
+            }),
+        },
+        ..Default::default()
+    };
+
+    let root = tempfile::tempdir().expect("workspace");
+    let store: Arc<MemoryStore> = Arc::new(MemoryStore::new());
+    let agent = agentos::Agent::builder()
+        .name("server")
+        .workspace(root.path())
+        .model("mock/text")
+        .with_mock_provider(vec![
+            MockTurn::Text("dm answer".into()),
+            MockTurn::Text("chat channel answer".into()),
+            MockTurn::Text("reply answer".into()),
+        ])
+        .with_session_store(store.clone())
+        .build()
+        .expect("agent");
+    let db_path = root.path().join(".agentos").join("executions.sqlite3");
+    let server_state = ServerState::start(ServerConfig::new(
+        agent,
+        store.clone(),
+        db_path,
+        settings,
+        Vec::new(),
+    ))
+    .await
+    .expect("state");
+
+    tokio::spawn(fake_gateway_socket(
+        gateway_port,
+        vec![
+            // Normal channel, no mention: bystander chatter, ignored.
+            message_event("hello there", "4242", "byst-1", "chan-1"),
+            // DM: answered without any mention.
+            dm_event("hello orbi", "4242", "dm-msg-1"),
+            // Chat channel: no mention required.
+            message_event("hello orbi", "4242", "chat-msg-1", "chan-2"),
+            // Reply to Orbi in the normal channel: addressed.
+            reply_event("4242", "reply-msg-1", "chan-1"),
+        ],
+    ));
+
+    // The mock agent answers each accepted chat turn.
+    tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+
+    let answered = deliveries.lock().expect("deliveries");
+    // Every answered chat turn quoted its own trigger message.
+    let answered_ids: Vec<String> = answered
+        .iter()
+        .filter_map(|d| {
+            d["payload"]["message_reference"]["message_id"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    assert!(
+        !answered_ids.iter().any(|id| id == "byst-1"),
+        "bystander chatter must be ignored: {answered_ids:?}"
+    );
+    for (id, surface) in [
+        ("dm-msg-1", "dm-1"),
+        ("chat-msg-1", "chan-2"),
+        ("reply-msg-1", "chan-1"),
+    ] {
+        assert!(
+            answered_ids.iter().any(|seen| seen == id),
+            "expected {id} to be answered: {answered_ids:?}"
+        );
+        let deliveries = answered
+            .iter()
+            .find(|d| d["payload"]["message_reference"]["message_id"] == id)
+            .expect("delivery row");
+        assert_eq!(deliveries["channel_id"], surface, "reply destination for {id}");
+    }
+    drop(answered);
+
+    // Session isolation: one session per (user, surface) scope, visible
+    // as the deterministic durable session titles.
+    let titles = store
+        .list_sessions()
+        .await
+        .expect("sessions")
+        .into_iter()
+        .map(|s| s.title)
+        .collect::<Vec<_>>();
+    for expected in ["discord:dm:4242", "discord:channel:chan-2:4242", "discord:channel:chan-1:4242"]
+    {
+        assert!(
+            titles.iter().any(|t| t == expected),
+            "expected session title {expected} in {titles:?}"
+        );
+    }
+    drop(server_state);
+}

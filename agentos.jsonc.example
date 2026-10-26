@@ -1,0 +1,32 @@
+{
+	"server": {
+		"gateway": {
+			"discord": {
+				// from the Discord Developer portal:
+				// https://discord.com/developers/applications -> your app -> General Information
+				"application_id": "<application id>",
+				"public_key": "<public key>",
+				"bot_token": "<bot token>",
+				"guild_allowlist": [
+					"<guild id>"
+				],
+				"channel_allowlist": [
+					"<channel id>"
+				],
+				"user_bindings": [
+					{
+						"user_id": "<discord user id>",
+						"principal": "operator"
+					}
+				],
+				"notify_channel": "<channel id>",
+				// channels where Orbi chats without an explicit mention
+				"chat_channels": [
+					"<channel id>"
+				],
+				// "interactions" (default, needs a public interactions URL) or "ws" (outbound, no tunnel needed)
+				"transport": "ws"
+			}
+		}
+	}
+}

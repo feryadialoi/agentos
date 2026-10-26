@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 agentos.workspace = true
 agentos-core.workspace = true
+agentos-identity.workspace = true
 agentos-eval.workspace = true
 agentos-knowledge.workspace = true
 agentos-mcp.workspace = true

@@ -49,6 +49,7 @@ pub mod avatar;
 pub mod error;
 pub mod loader;
 pub mod model;
+pub mod persona;
 pub mod presentation;
 pub mod raw;
 pub mod service;
@@ -64,6 +65,7 @@ pub use model::{
     SuccessStyle, Warmth,
 };
 pub use presentation::{ApprovalAction, ApprovalRequested, PresentationPolicy, neutral_policy};
+pub use persona::{persona_prompt, persona_prompt_guarded};
 pub use service::{FileIdentityService, IdentityService};
 
 #[cfg(test)]

@@ -1,0 +1,1363 @@
+//! Message Gateway server integration (v0.13): the Discord interaction
+//! endpoint, gateway assembly over the workflow store, audit writing
+//! into the server audit log, and the attention-notification pump.
+//!
+//! Everything Discord lives in `agentos-gateway-discord`; this module
+//! is glue: settings -> gateway core ports, interaction verification,
+//! typed commands, and delivery. The gateway never owns workflow state.
+
+use std::sync::Arc;
+
+use agentos_gateway as gw;
+use agentos_gateway_discord as discord;
+use agentos_team::{WorkflowEvent, WorkflowId, events::GateVerdict};
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde_json::{Value, json};
+
+use crate::state::ServerState;
+
+use agentos_gateway::adapter::MessageAdapter;
+use agentos_gateway::audit::{GatewayAudit, GatewayAuditRecord};
+use agentos_gateway::authorize::AuthorizationService;
+use agentos_gateway::domain::{
+    ConversationAddress, ExternalPrincipal, GatewayCommand, InboundCommand, MessageProvider,
+    Severity,
+};
+use agentos_gateway::identity::{DiscordPresentation, IdentitySnapshot, IdentitySource};
+use agentos_gateway::pipeline::GatewayOutcome;
+use agentos_gateway::render;
+use agentos_gateway::{
+    ApprovalSummary, LinkKind, ProviderReadiness, StatusReport, TaskSummary, WorkflowActions,
+    WorkflowDetail, WorkflowSummary,
+};
+
+/// Assembled gateway runtime held in `ServerState`.
+pub struct GatewayApp {
+    pub core: gw::GatewayCore,
+    /// Interaction signature verifier; interactions are refused
+    /// (`404`, logged) until a public key is configured.
+    pub verifier: Option<discord::SignatureVerifier>,
+    /// Outbound deliverer (attention notifications, later phases).
+    pub delivery: Arc<dyn MessageAdapter>,
+    /// Raw Discord REST surface (WS-transport callbacks + command
+    /// registration); the delivery adapter shares this client.
+    pub api: Arc<dyn discord::DiscordApi>,
+    /// Active identity port (snapshot source, shared with the core).
+    pub identity: Arc<ServerIdentitySource>,
+    pub settings: crate::config::DiscordGatewaySettings,
+}
+
+impl GatewayApp {
+    /// Builds the gateway runtime from settings + server state, or
+    /// `None` when the Discord adapter is disabled. A broken public
+    /// key only disables interaction handling (startup logs loudly).
+    pub fn from_state(state: &Arc<ServerState>) -> Option<Self> {
+        let config = state.settings.gateway.discord.clone()?;
+        tracing::info!(
+            bindings = config.user_bindings.len(),
+            "binding gateway config"
+        );
+        let mut table = gw::authorize::BindingTable::new();
+        for (installation_id, user_id, principal) in &config.user_bindings {
+            // A row without an installation id binds the user across
+            // the provider's installations for this deployment; a row
+            // with one binds that installation only.
+            let exact = format!(
+                "Discord/{}:{}",
+                if installation_id.is_empty() {
+                    "-"
+                } else {
+                    installation_id
+                },
+                user_id
+            );
+            table.bind_user(exact.clone(), principal.clone());
+            if !installation_id.is_empty() {
+                table.bind_user(format!("Discord/-:{user_id}"), principal.clone());
+            }
+        }
+        for guild in &config.guild_allowlist {
+            table.allow_scope(guild.clone());
+        }
+        for channel in &config.channel_allowlist {
+            table.allow_channel(channel.clone());
+        }
+        let authorizer: Arc<dyn AuthorizationService> = Arc::new(table);
+
+        let actions: Arc<dyn WorkflowActions> = Arc::new(ServerWorkflowActions {
+            state: state.clone(),
+        });
+        let audit: Arc<dyn GatewayAudit> = Arc::new(ServerAudit {
+            state: state.clone(),
+        });
+        let identity: Arc<ServerIdentitySource> = Arc::new(ServerIdentitySource {
+            identity: state.identity.clone(),
+        });
+
+        let core = match gw::GatewayCore::builder()
+            .authorizer(authorizer)
+            .identity(identity.clone() as Arc<dyn IdentitySource>)
+            .actions(actions)
+            .audit(audit)
+            .build()
+        {
+            Ok(core) => core,
+            Err(error) => {
+                tracing::error!("gateway core build failed: {error}");
+                return None;
+            }
+        };
+
+        let verifier = config.public_key.as_deref().and_then(|key| {
+            match discord::SignatureVerifier::from_public_key_hex(key) {
+                Ok(verifier) => Some(verifier),
+                Err(reason) => {
+                    tracing::error!("gateway discord public key invalid: {reason}");
+                    None
+                }
+            }
+        });
+
+        // Base-URL override: dev/test-only (a local Discord REST stand-in
+        // under AGENTOS_DISCORD_API_URL); production uses discord.com.
+        let api: Arc<dyn discord::DiscordApi> =
+            discord::shared(match std::env::var("AGENTOS_DISCORD_API_URL") {
+                Ok(base_url) => {
+                    discord::HttpDiscordApi::new(config.bot_token.clone()).with_base_url(base_url)
+                }
+                Err(_) => discord::HttpDiscordApi::new(config.bot_token.clone()),
+            });
+        let delivery: Arc<dyn MessageAdapter> =
+            Arc::new(discord::DiscordAdapter::new(api.clone(), identity.clone()));
+
+        Some(Self {
+            core,
+            verifier,
+            delivery,
+            api,
+            identity,
+            settings: config,
+        })
+    }
+
+    fn conversation(&self, interaction: &discord::DiscordInteraction) -> ConversationAddress {
+        ConversationAddress {
+            provider: MessageProvider::Discord,
+            installation_id: self
+                .settings
+                .application_id
+                .clone()
+                .unwrap_or_else(|| "-".into()),
+            scope_id: interaction.guild_id.clone(),
+            channel_id: interaction.channel_id.clone(),
+            thread_id: interaction.thread_id.clone(),
+        }
+    }
+}
+
+// -------------------------------------------------------------- identity
+
+/// Identity bridge. No identity fields are invented here; snapshot
+/// data comes straight from the identity subsystem, and the neutral
+/// fallback keeps commands usable without weakening anything.
+#[derive(Clone)]
+pub struct ServerIdentitySource {
+    identity: Arc<dyn agentos_identity::IdentityService>,
+}
+
+impl ServerIdentitySource {
+    /// Snapshot with an absolute avatar URL (operator base URL).
+    pub fn snapshot_with(&self, base_url: &str) -> IdentitySnapshot {
+        let mut snapshot = self.snapshot();
+        snapshot.avatar_url = Some(format!("{base_url}/api/v1/identity/avatar"));
+        snapshot
+    }
+}
+
+impl IdentitySource for ServerIdentitySource {
+    fn snapshot(&self) -> IdentitySnapshot {
+        let profile = self.identity.active_identity();
+        let discord = profile.channels.discord.as_ref();
+        IdentitySnapshot {
+            display_name: profile.display_name.clone(),
+            role: profile.role.clone(),
+            accent_color: Some(profile.appearance.accent_color.clone()),
+            avatar_url: None, // absolute URLs only; see `snapshot_with`
+            version: self.identity.active_version().content_hash.clone(),
+            degraded: !matches!(
+                self.identity.load_status(),
+                agentos_identity::LoadStatus::Active
+            ),
+            discord: DiscordPresentation {
+                display_name: discord.map(|d| d.display_name.clone()),
+                username: discord.map(|d| d.username.clone()),
+                status: discord.map(|d| d.status.clone()),
+                use_embeds: discord.map(|d| d.use_embeds).unwrap_or(true),
+                use_buttons: discord.map(|d| d.use_buttons).unwrap_or(true),
+                use_threads: discord.map(|d| d.use_threads).unwrap_or(true),
+                maximum_detail: discord.map(|d| format!("{:?}", d.maximum_detail)),
+            },
+        }
+    }
+}
+
+// --------------------------------------------------------------- actions
+
+/// Provider-neutral commands execute against the team workflow store.
+struct ServerWorkflowActions {
+    state: Arc<ServerState>,
+}
+
+fn upstream(error: impl std::fmt::Display) -> gw::GatewayError {
+    gw::GatewayError::Upstream(error.to_string())
+}
+
+/// Builds an operator summary; never invents ids or truncates reasons.
+fn summarize(
+    record: &agentos_team::WorkflowRecord,
+    tasks: &[agentos_team::TaskRecord],
+) -> WorkflowSummary {
+    use agentos_team::TaskState;
+    let completed = tasks
+        .iter()
+        .filter(|task| task.state == TaskState::Completed)
+        .count();
+    let failed = tasks
+        .iter()
+        .filter(|task| task.state == TaskState::Failed)
+        .count();
+    let blocked = tasks
+        .iter()
+        .filter(|task| task.state == TaskState::Blocked)
+        .map(|task| format!("{}: {}", task.def.id, task.detail))
+        .next();
+    WorkflowSummary {
+        id: record.id.to_string(),
+        goal: record.goal.clone(),
+        phase: record.phase.name().to_owned(),
+        tasks_completed: completed,
+        tasks_total: tasks.len(),
+        tasks_failed: failed,
+        blocked_reason: blocked,
+        started_ms: record.created_at_ms,
+    }
+}
+
+async fn summarize_limited(
+    state: &ServerState,
+    limit: usize,
+) -> Result<Vec<WorkflowSummary>, gw::GatewayError> {
+    let store = state.workflows.store.clone();
+    let records = store.list_workflows().await.map_err(upstream)?;
+    let mut summaries = Vec::new();
+    for record in records.iter().take(limit.max(1)) {
+        let tasks = store.get_tasks(&record.id).await.map_err(upstream)?;
+        summaries.push(summarize(record, &tasks));
+    }
+    Ok(summaries)
+}
+
+#[async_trait::async_trait]
+impl WorkflowActions for ServerWorkflowActions {
+    async fn status(&self) -> Result<StatusReport, gw::GatewayError> {
+        let store = self.state.workflows.store.clone();
+        let records = store.list_workflows().await.map_err(upstream)?;
+        let mut active = 0;
+        let mut failed = 0;
+        let mut blocked = 0;
+        let mut pending_approvals = 0;
+        for record in &records {
+            match record.phase {
+                agentos_team::WorkflowPhase::Completed | agentos_team::WorkflowPhase::Cancelled => {
+                }
+                agentos_team::WorkflowPhase::Failed => failed += 1,
+                _ => active += 1,
+            }
+            let tasks = store.get_tasks(&record.id).await.map_err(upstream)?;
+            if tasks
+                .iter()
+                .any(|task| task.state == agentos_team::TaskState::Blocked)
+            {
+                blocked += 1;
+            }
+            pending_approvals += store
+                .pending_approvals(&record.id)
+                .await
+                .map_err(upstream)?
+                .len();
+        }
+        Ok(StatusReport {
+            workflows_total: records.len(),
+            active_count: active,
+            failed_count: failed,
+            blocked_count: blocked,
+            pending_approvals,
+            providers: Some(
+                // Instance presence only — deeper readiness is the
+                // provider registry's job (`/api/v1/providers`).
+                self.state
+                    .providers
+                    .iter()
+                    .map(|meta| ProviderReadiness {
+                        name: meta.name.clone(),
+                        ready: true,
+                    })
+                    .collect(),
+            ),
+        })
+    }
+
+    async fn list_workflows(&self, limit: usize) -> Result<Vec<WorkflowSummary>, gw::GatewayError> {
+        summarize_limited(&self.state, limit).await
+    }
+
+    async fn get_workflow(&self, workflow_id: &str) -> Result<WorkflowDetail, gw::GatewayError> {
+        let store = self.state.workflows.store.clone();
+        let id = WorkflowId(workflow_id.to_owned());
+        let record = store
+            .get_workflow(&id)
+            .await
+            .map_err(upstream)?
+            .ok_or_else(|| {
+                gw::GatewayError::Invalid(format!("workflow {workflow_id} not found"))
+            })?;
+        let tasks = store.get_tasks(&id).await.map_err(upstream)?;
+        Ok(WorkflowDetail {
+            summary: summarize(&record, &tasks),
+            tasks: tasks
+                .iter()
+                .map(|task| TaskSummary {
+                    id: task.def.id.clone(),
+                    title: task.def.title.clone(),
+                    state: task.state.name().to_owned(),
+                    assigned_to: task.assigned_to.clone(),
+                    attempts: task.attempts,
+                    detail: (!task.detail.is_empty()).then(|| task.detail.clone()),
+                })
+                .collect(),
+        })
+    }
+
+    async fn list_approvals(
+        &self,
+        workflow_id: Option<&str>,
+    ) -> Result<Vec<ApprovalSummary>, gw::GatewayError> {
+        let store = self.state.workflows.store.clone();
+        let records = match workflow_id {
+            Some(workflow_id) => vec![
+                store
+                    .get_workflow(&WorkflowId(workflow_id.to_owned()))
+                    .await
+                    .map_err(upstream)?
+                    .ok_or_else(|| {
+                        gw::GatewayError::Invalid(format!("workflow {workflow_id} not found"))
+                    })?,
+            ],
+            None => store.list_workflows().await.map_err(upstream)?,
+        };
+        let mut approvals = Vec::new();
+        for record in &records {
+            for pending in store
+                .pending_approvals(&record.id)
+                .await
+                .map_err(upstream)?
+            {
+                approvals.push(ApprovalSummary {
+                    workflow_id: record.id.to_string(),
+                    fingerprint: pending.id.clone(),
+                    action_kind: pending.action_kind.clone(),
+                    action_display: serde_json::to_string_pretty(&pending.action)
+                        .unwrap_or_default(),
+                    requested_at_ms: pending.requested_at_ms,
+                    decision: pending.decision.as_ref().map(|decision| decision.approved),
+                });
+            }
+        }
+        Ok(approvals)
+    }
+
+    async fn studio_link(&self, kind: LinkKind, target: &str) -> Option<String> {
+        let config = self.state.settings.gateway.discord.as_ref()?;
+        let base = config.studio_base_url.clone()?;
+        Some(match kind {
+            LinkKind::Workflow => format!("{base}/workflows?workflow={target}"),
+            LinkKind::Approval => format!("{base}/approvals?workflow={target}"),
+            LinkKind::Studio => base,
+        })
+    }
+}
+
+// ----------------------------------------------------------------- audit
+
+/// Audit sink into the server audit log (category `gateway`).
+#[derive(Clone)]
+struct ServerAudit {
+    state: Arc<ServerState>,
+}
+
+impl ServerAudit {
+    async fn write(&self, actor: &str, action: &str, detail: Value) {
+        // Best effort: audit loss is logged, never fatal to user flow.
+        if let Err(error) = self
+            .state
+            .executions
+            .audit("gateway", actor, None, None, action, Some(&detail))
+            .await
+        {
+            tracing::warn!(%error, "gateway audit write failed");
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl GatewayAudit for ServerAudit {
+    async fn record(&self, record: &GatewayAuditRecord) {
+        self.write(
+            record.principal.as_deref().unwrap_or("unverified"),
+            record.command.as_str(),
+            json!({
+                "channel": record.channel_id,
+                "scope": record.scope_id,
+                "external_user": record.external_user_id,
+                "authorized": record.authorized,
+                "result": record.result,
+                "idempotency": record.idempotency_key,
+                "correlation": record.correlation_id,
+                "identity_version": record.identity_version,
+            }),
+        )
+        .await;
+    }
+}
+
+// ---------------------------------------------------------- interactions
+
+/// `POST /api/v1/gateway/discord/interactions` — the one public gateway
+/// endpoint. Interaction signature verification replaces the bearer
+/// token; every other route stays authenticated as before.
+pub async fn discord_interactions(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(app) = state.gateway.get().cloned() else {
+        return (StatusCode::NOT_FOUND, "gateway not configured").into_response();
+    };
+    let Some(verifier) = app.verifier.as_ref() else {
+        tracing::error!("discord interaction refused: no public key configured");
+        return (StatusCode::NOT_FOUND, "gateway not configured").into_response();
+    };
+
+    let signature = headers
+        .get(discord::SIGNATURE_HEADER)
+        .and_then(|value| value.to_str().ok());
+    let timestamp = headers
+        .get(discord::TIMESTAMP_HEADER)
+        .and_then(|value| value.to_str().ok());
+    if let Err(error) = verifier.verify(&body, signature, timestamp, std::time::SystemTime::now()) {
+        tracing::info!(%error, "discord interaction rejected");
+        return (StatusCode::UNAUTHORIZED, "invalid signature").into_response();
+    }
+
+    let payload: Value = match serde_json::from_slice(&body) {
+        Ok(payload) => payload,
+        Err(_) => return (StatusCode::BAD_REQUEST, "malformed payload").into_response(),
+    };
+
+    let interaction = match discord::DiscordInteraction::parse(&payload) {
+        Ok(interaction) => interaction,
+        Err(error) => {
+            tracing::info!(%error, "discord interaction unparsable");
+            return (StatusCode::BAD_REQUEST, error.to_string()).into_response();
+        }
+    };
+
+    match &interaction.request {
+        // Health handshake answers immediately; commands do the work.
+        discord::ParsedRequest::Ping => axum::Json(json!({ "type": 1 })).into_response(),
+        discord::ParsedRequest::SlashCommand { command, options } => {
+            slash_command(&app, &interaction, command, options.clone(), !state.ready()).await
+        }
+        discord::ParsedRequest::ComponentClick { .. } => axum::Json(json!({
+            "type": 4,
+            "data": {
+                "content": "Interactive components arrive in the intervention phase; use slash commands for now.",
+            },
+        }))
+        .into_response(),
+    }
+}
+
+/// Reads the interaction options into a typed read-only command.
+fn parse_command(command: &str, options: &[(String, String)]) -> Result<GatewayCommand, String> {
+    let find = |name: &str| {
+        options
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    };
+    match command {
+        "status" | "health" => Ok(GatewayCommand::Status),
+        "workflows" | "missions" => Ok(GatewayCommand::ListWorkflows { limit: 10 }),
+        "workflow" | "inspect" => {
+            let workflow_id = find("workflow").ok_or("pass `workflow: <workflow id>`")?;
+            Ok(GatewayCommand::GetWorkflow { workflow_id })
+        }
+        "approvals" => Ok(GatewayCommand::ListApprovals {
+            workflow_id: find("workflow"),
+        }),
+        "help" => Err(help_text()),
+        other => Err(format!(
+            "unknown command `{other}` — state-changing commands land in later phases"
+        )),
+    }
+}
+
+fn help_text() -> String {
+    "AgentOS gateway commands (phase 1, read-only): status, workflows, workflow <id>, \
+     approvals [workflow]. Starting, approving, retrying and cancelling land with the \
+     intervention phase."
+        .into()
+}
+
+async fn slash_command(
+    app: &GatewayApp,
+    interaction: &discord::DiscordInteraction,
+    command: &str,
+    options: Vec<(String, String)>,
+    degraded: bool,
+) -> Response {
+    let payload = slash_reply(app, interaction, command, options, degraded).await;
+    axum::Json(payload).into_response()
+}
+
+/// Builds the interaction-response envelope (`{"type":4,"data":…}`).
+/// Shared with the gateway-WebSocket transport: the WS feed answers
+/// the same commands through the REST callback instead of the HTTP
+/// response body (same payload shape, different route).
+pub(crate) async fn slash_reply(
+    app: &GatewayApp,
+    interaction: &discord::DiscordInteraction,
+    command: &str,
+    options: Vec<(String, String)>,
+    degraded: bool,
+) -> Value {
+    let renderer = discord::DiscordRenderer::from_snapshot(app.identity.snapshot());
+
+    let message = match parse_command(command, &options) {
+        Err(text) => {
+            return json!({
+                "type": 4,
+                "data": { "content": text },
+            });
+        }
+        Ok(command) => {
+            let inbound = inbound_command(app, interaction, command);
+            match app.core.handle(inbound, degraded).await {
+                Ok(GatewayOutcome::Reply(message)) => *message,
+                Ok(GatewayOutcome::Duplicate) => {
+                    gw::pipeline::duplicate_notice(&app.conversation(interaction))
+                }
+                Ok(GatewayOutcome::Rejected(reason)) => render::render_error(
+                    &app.conversation(interaction),
+                    &app.identity.snapshot(),
+                    "Not authorized",
+                    &reason,
+                ),
+                Err(error) => render::render_error(
+                    &app.conversation(interaction),
+                    &app.identity.snapshot(),
+                    "Command failed",
+                    &error.to_string(),
+                ),
+            }
+        }
+    };
+    renderer.interaction_reply(&message)
+}
+
+fn inbound_command(
+    app: &GatewayApp,
+    interaction: &discord::DiscordInteraction,
+    command: GatewayCommand,
+) -> InboundCommand {
+    InboundCommand {
+        principal: ExternalPrincipal {
+            provider: MessageProvider::Discord,
+            installation_id: app
+                .settings
+                .application_id
+                .clone()
+                .unwrap_or_else(|| "-".into()),
+            external_user_id: interaction.user_id.clone(),
+        },
+        conversation: app.conversation(interaction),
+        command,
+        // Discord's interaction id is idempotent per delivery retry.
+        idempotency_key: format!("discord:{}", interaction.interaction_id),
+        correlation_id: interaction.interaction_id.clone(),
+    }
+}
+
+// ------------------------------------------------------- websocket feed
+
+/// Message-gateway WebSocket transport (v0.13 phase 2): the bot
+/// connects outbound to Discords gateway socket, so no public
+/// interactions URL is required. Plain-text messages starting with `/`
+/// and application-command interactions reuse the same command parser,
+/// authorization, dedup, and delivery as the HTTP endpoint.
+pub fn spawn_discord_socket(
+    app: Arc<GatewayApp>,
+    state: Arc<ServerState>,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let Some(token) = app.settings.bot_token.clone() else {
+        tracing::info!("discord gateway transport disabled: no bot token");
+        return;
+    };
+    if app.settings.transport.as_deref() != Some("ws") {
+        return; // default remains the public interactions endpoint
+    }
+    let gateway_url = std::env::var("AGENTOS_DISCORD_GATEWAY_URL").ok();
+    let config = discord::GatewaySocketConfig {
+        bot_token: token,
+        gateway_url,
+    };
+
+    spawn_slash_registration(app.clone());
+
+    let app_for_handler = app.clone();
+    let state_for_handler = state.clone();
+    let handler: discord::GatewayEventHandler = Arc::new(move |event| {
+        // Infallible sync handler: park async work on the runtime.
+        let app = app_for_handler.clone();
+        let state = state_for_handler.clone();
+        tokio::spawn(async move {
+            handle_socket_event(app, state, event).await;
+        });
+    });
+    tokio::spawn(discord::run_gateway_socket(config, handler, shutdown));
+}
+
+/// Registers the read-only command set for each allowlisted guild,
+/// best-effort (Discord may deliver commands for old registrations;
+/// failures never block the socket).
+fn spawn_slash_registration(app: Arc<GatewayApp>) {
+    let Some(application_id) = app.settings.application_id.clone() else {
+        return;
+    };
+    let commands = vec![
+        json!({ "name": "status", "description": "Gateway readiness summary" }),
+        json!({ "name": "tasks", "description": "Recent workflows being executed by the team" }),
+        json!({ "name": "help", "description": "List gateway commands" }),
+    ];
+    // Global registration first: the Discord client's mention-command
+    // search indexes global commands (guild-scoped references lag or
+    // fail to surface "/"-queries in mention completion).
+    {
+        let app = app.clone();
+        let application_id = application_id.clone();
+        let commands = commands.clone();
+        tokio::spawn(async move {
+            // Global registration: the Discord client's mention-command
+            // search indexes global commands reliably ("/" query shows
+            // the full set, the Hermes panel).
+            match app
+                .api
+                .register_global_commands(&application_id, &commands)
+                .await
+            {
+                Ok(_) => tracing::debug!("discord global commands registered"),
+                Err(error) => tracing::warn!(%error, "discord global command registration failed"),
+            }
+        });
+    }
+    for guild in app.settings.guild_allowlist.clone() {
+        let app = app.clone();
+        let application_id = application_id.clone();
+        let commands = commands.clone();
+        tokio::spawn(async move {
+            match app
+                .api
+                .register_guild_commands(&guild, &application_id, &commands)
+                .await
+            {
+                Ok(_) => tracing::debug!(%guild, "discord guild commands registered"),
+                Err(error) => {
+                    tracing::warn!(%error, %guild, "discord guild command registration failed")
+                }
+            }
+        });
+    }
+}
+
+/// WS-side event -> command mapping. Same pipeline, same authorization
+/// and dedup; only the transport differs from the HTTP endpoint.
+async fn handle_socket_event(
+    app: Arc<GatewayApp>,
+    state: Arc<ServerState>,
+    event: discord::GatewayEvent,
+) {
+    match event.kind.as_str() {
+        "INTERACTION_CREATE" => handle_socket_interaction(app, state, event.payload).await,
+        "MESSAGE_CREATE" => handle_socket_message(app, state, event.payload).await,
+        _ => {}
+    }
+}
+
+async fn handle_socket_interaction(app: Arc<GatewayApp>, state: Arc<ServerState>, payload: Value) {
+    let interaction = match discord::DiscordInteraction::parse(&payload) {
+        Ok(interaction) => interaction,
+        Err(error) => {
+            tracing::debug!("discord socket interaction unparsable: {error}");
+            return;
+        }
+    };
+    let (command, options) = match &interaction.request {
+        discord::ParsedRequest::SlashCommand { command, options } => {
+            (command.clone(), options.clone())
+        }
+        _ => return, // pings are HTTP-only; components land in a later phase
+    };
+    let degraded = !state.ready();
+    let reply = slash_reply(&app, &interaction, &command, options, degraded).await;
+    if let Err(error) = app
+        .api
+        .interaction_callback(&interaction.interaction_id, &interaction.token, &reply)
+        .await
+    {
+        tracing::warn!(%error, "discord socket interaction reply failed");
+    }
+}
+
+async fn handle_socket_message(app: Arc<GatewayApp>, state: Arc<ServerState>, payload: Value) {
+    // Never react to the bot itself.
+    if payload
+        .pointer("/author/bot")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let bot_id = app.settings.application_id.clone().unwrap_or_default();
+    if let Some(id) = payload.pointer("/author/id").and_then(Value::as_str) {
+        if Some(id) == Some(bot_id.as_str()) {
+            return;
+        }
+    }
+    let Some(content) = payload
+        .get("content")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    // Addressing rules (spec §3). Detection happens on the RAW content
+    // and payload before any stripping; everything unprompted else is
+    // bystander traffic.
+    let mentioned =
+        content.contains(&format!("<@{bot_id}>")) || content.contains(&format!("<@!{bot_id}>"));
+    // The `mentions` array also covers replies to Orbi and inline pings
+    // delivered without matching raw `<@id>` text.
+    let bots_mentioned = mentioned
+        || payload
+            .pointer("/mentions")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter().any(|u| {
+                    u.get("id").and_then(Value::as_str) == Some(bot_id.as_str())
+                })
+            })
+            .unwrap_or(false);
+    let is_dm = payload.get("guild_id").is_none();
+    // A leading user mention precedes the command when the message was
+    // typed with the bot pinged; Discord delivers it as raw `<@id>`
+    // text. Skip it, then require the command slash.
+    let mut code = content.trim_start();
+    if code.starts_with('<') {
+        if let Some(end) = code.find('>') {
+            code = &code[end + 1..];
+        }
+    }
+    let command_tail = code.trim_start().strip_prefix('/').map(str::trim_start);
+    let Some(command_tail) = command_tail else {
+        // Not a command: chat when addressed, or in a surface where
+        // free conversation is permitted (DMs, configured Orbi
+        // channels, and thread continuations). Normal channels keep
+        // requiring a mention; bystander chatter is never answered.
+        let raw_channel = payload
+            .get("channel_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let is_thread = resolve_surface(&app, &raw_channel).await.1.is_some();
+        let chat_channel = app
+            .settings
+            .chat_channels
+            .iter()
+            .any(|id| *id == raw_channel);
+        if !bots_mentioned && !is_dm && !chat_channel && !is_thread {
+            return;
+        }
+        let text = code.trim_start();
+        if text.is_empty() {
+            return;
+        }
+        run_discord_chat(app, state, payload, text.to_owned()).await;
+        return;
+    };
+    let mut words = command_tail
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let Some(command_name) = (!words.is_empty()).then(|| words.remove(0)) else {
+        return;
+    };
+    // Message commands stay positional-less: exactly the no-arg set.
+    let (command, _options): (Result<GatewayCommand, String>, Vec<(String, String)>) =
+        match command_name.as_str() {
+            "status" | "health" => (Ok(GatewayCommand::Status), Vec::new()),
+            "tasks" | "workflows" | "missions" => {
+                (Ok(GatewayCommand::ListWorkflows { limit: 10 }), Vec::new())
+            }
+            "help" => (Err(help_text()), Vec::new()),
+            _ => (
+                Err(format!(
+                    "unknown command `{command_name}` — /status, /tasks and /help are the message commands"
+                )),
+                Vec::new(),
+            ),
+        };
+    let message_id = payload
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let author_id = payload
+        .pointer("/author/id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+
+    // Threads must reach the allowlist through their parent channel.
+    let raw_channel = payload
+        .get("channel_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let (parent_channel, thread_id) = resolve_surface(&app, &raw_channel).await;
+    let conversation = ConversationAddress {
+        provider: MessageProvider::Discord,
+        installation_id: app
+            .settings
+            .application_id
+            .clone()
+            .unwrap_or_else(|| "-".into()),
+        scope_id: payload
+            .get("guild_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        channel_id: parent_channel,
+        thread_id,
+    };
+
+    // Chat "typing…" bubble while the command is handled.
+    let typing_surface = conversation
+        .thread_id
+        .clone()
+        .unwrap_or_else(|| conversation.channel_id.clone());
+    if let Err(error) = app.api.trigger_typing(&typing_surface).await {
+        tracing::debug!(%error, "typing indicator unavailable");
+    }
+
+    if let Err(text) = &command {
+        // Local parse failures (/help, unknown command) answer inline
+        // without touching the pipeline: no authorization question is
+        // being asked, the command is not actionable.
+        let rendered =
+            render::render_error(&conversation, &app.identity.snapshot(), text, &help_text());
+        if let Err(error) = app.delivery.send(rendered).await {
+            tracing::warn!(%error, "discord socket command reply failed");
+        }
+        return;
+    }
+    let Ok(command) = command else {
+        return; // handled above
+    };
+    let inbound = InboundCommand {
+        principal: ExternalPrincipal {
+            provider: MessageProvider::Discord,
+            installation_id: conversation.installation_id.clone(),
+            external_user_id: author_id,
+        },
+        conversation: conversation.clone(),
+        command,
+        idempotency_key: format!("discord:msg:{message_id}"),
+        correlation_id: message_id.clone(),
+    };
+
+    let rendered = match app.core.handle(inbound, !state.ready()).await {
+        Ok(GatewayOutcome::Reply(message)) => *message,
+        Ok(GatewayOutcome::Duplicate) => {
+            tracing::debug!("discord socket message dedup");
+            gw::pipeline::duplicate_notice(&conversation)
+        }
+        Ok(GatewayOutcome::Rejected(reason)) => render::render_error(
+            &conversation,
+            &app.identity.snapshot(),
+            "Not authorized",
+            &reason,
+        ),
+        Err(error) => render::render_error(
+            &conversation,
+            &app.identity.snapshot(),
+            "Command failed",
+            &error.to_string(),
+        ),
+    };
+    // Chat-style reply: every message-command answer quotes the
+    // operator's command message.
+    let mut rendered = rendered;
+    rendered.reply_to = Some(gw::domain::InteractionIdRef(message_id.clone()));
+    if let Err(error) = app.delivery.send(rendered).await {
+        tracing::warn!(%error, "discord socket command reply failed");
+    }
+}
+
+/// Thread-surface cache: raw Discord channel → (parent-or-self, thread).
+type SurfaceCache = std::sync::Mutex<std::collections::HashMap<String, (String, Option<String>)>>;
+
+/// Resolves a raw Discord channel id into its conversation surface:
+/// threads (channel types 11/12) re-home under the parent channel so
+/// allowlists govern per channel, while the thread stays the reply
+/// destination. Results are cached (channel membership is stable for
+/// the life of the process).
+async fn resolve_surface(app: &GatewayApp, raw_channel: &str) -> (String, Option<String>) {
+    fn cache() -> &'static SurfaceCache {
+        static CACHE: std::sync::OnceLock<SurfaceCache> = std::sync::OnceLock::new();
+        CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+    if let Some(hit) = cache().lock().expect("surface cache").get(raw_channel) {
+        return hit.clone();
+    }
+    let resolved = match app.api.channel_info(raw_channel).await {
+        Ok(info) => {
+            let is_thread = matches!(info.get("type").and_then(Value::as_u64), Some(11 | 12));
+            if is_thread {
+                (
+                    info.get("parent_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(raw_channel)
+                        .to_owned(),
+                    Some(raw_channel.to_owned()),
+                )
+            } else {
+                (raw_channel.to_owned(), None)
+            }
+        }
+        Err(_) => (raw_channel.to_owned(), None),
+    };
+    cache()
+        .lock()
+        .expect("surface cache")
+        .insert(raw_channel.to_owned(), resolved.clone());
+    resolved
+}
+
+// ------------------------------------------------------- chat runtime
+
+/// One best-effort reaction add/remove on a chat trigger message.
+async fn react(
+    app: &GatewayApp,
+    channel: &str,
+    message: &str,
+    add: bool,
+    emoji: &str,
+) {
+    let result = if add {
+        app.api.add_reaction(channel, message, emoji).await
+    } else {
+        app.api.remove_own_reaction(channel, message, emoji).await
+    };
+    if let Err(error) = result {
+        tracing::debug!(%error, emoji, "chat reaction unavailable");
+    }
+}
+
+/// Discord-surface → live session id (chat continuity per channel or
+/// thread; process-lifetime cache — restart starts a fresh session;
+/// the durable mapping is a later-phase store).
+fn chat_sessions()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, agentos::SessionId>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, agentos::SessionId>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Mention-triggered agent conversation ("chat like Hermes"): the
+/// message text runs through the deployment's configured agent in a
+/// session bound to the Discord surface; typing stays alive while the
+/// run executes; the answer is delivered as chat text in Discord-sized
+/// chunks, the first chunk quoting the source message.
+async fn run_discord_chat(
+    app: Arc<GatewayApp>,
+    state: Arc<ServerState>,
+    payload: Value,
+    text: String,
+) {
+    let message_id = payload
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let author_id = payload
+        .pointer("/author/id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+
+    let raw_channel = payload
+        .get("channel_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let (parent_channel, thread_id) = resolve_surface(&app, &raw_channel).await;
+    let surface = thread_id.clone().unwrap_or_else(|| parent_channel.clone());
+
+    // Reaction choreography (best-effort, never blocks the turn):
+    // 👀 received → ⚙️ turn in flight, removed at terminal state →
+    // ✅ answer delivered.
+    const ACK: &str = "👀";
+    const WORKING: &str = "⚙️";
+    const DONE: &str = "✅";
+    react(&app, &surface, &message_id, true, ACK).await;
+
+    let session_key = if thread_id.as_ref().is_some() {
+        // A thread is one conversation surface: per spec, one session
+        // per thread regardless of who contributes.
+        format!("discord:thread:{surface}")
+    } else if payload.get("guild_id").is_none() {
+        // DM: one private session per user.
+        format!("discord:dm:{author_id}")
+    } else {
+        // Shared channel: one session per user and channel, so private
+        // context never leaks between participants.
+        format!("discord:channel:{surface}:{author_id}")
+    };
+    // Scoped lock: the guard must never span an await (send-bound).
+    let existing = chat_sessions()
+        .lock()
+        .expect("chat sessions")
+        .get(&session_key)
+        .copied();
+    let session = if let Some(existing) = existing {
+        existing
+    } else {
+        // Restart reconciliation: the durable store outlives the cache,
+        // so re-bind to the newest recorded session with the same
+        // deterministic key before creating a fresh one.
+        let mut recovered = None;
+        if let Ok(list) = state.store.list_sessions().await {
+            if let Some(found) = list
+                .into_iter()
+                .filter(|s| s.title == session_key)
+                .max_by_key(|s| s.updated_at_ms)
+            {
+                recovered = Some(found.id);
+            }
+        }
+        let session = match recovered {
+            Some(session) => session,
+            None => {
+                let created = state.store.create_session(&session_key).await;
+                match created {
+                    Ok(session) => session,
+                    Err(error) => {
+                        tracing::warn!(%error, "discord chat session creation failed");
+                        send_chat_reply(&app, &surface, format!("internal error: {error}")).await;
+                        return;
+                    }
+                }
+            }
+        };
+        chat_sessions()
+            .lock()
+            .expect("chat sessions")
+            .insert(session_key.clone(), session);
+        session
+    };
+
+    // Typing heartbeat while the run is in flight (bubble expires ~10 s);
+    // stopped once the answer arrives.
+    let typing_alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    {
+        let app_typing = app.clone();
+        let surface_typing = surface.clone();
+        let typing_alive = typing_alive.clone();
+        tokio::spawn(async move {
+            while typing_alive.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Err(error) = app_typing.api.trigger_typing(&surface_typing).await {
+                    tracing::debug!(%error, "typing indicator unavailable");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+            }
+        });
+    }
+
+    // Chat queue (Hermes UX): while a previous turn is still running,
+    // the new message waits (acknowledged) and submits the moment the
+    // session frees, then runs as the next turn in the same session.
+    const CHAT_QUEUE_WINDOW: std::time::Duration = std::time::Duration::from_secs(90);
+    let queue_deadline = std::time::Instant::now() + CHAT_QUEUE_WINDOW;
+    let mut queued_notice = false;
+    let outcome = loop {
+        match state
+            .supervisor
+            .submit(
+                session.to_string(),
+                text.clone(),
+                None, // the deployment's configured agent serves every session
+                None,
+                format!("gateway:{author_id}").as_str(),
+                Some(format!("discord:chat:{message_id}")),
+                &message_id,
+            )
+            .await
+        {
+            Err(error) if error.code == "session_busy" => {
+                if std::time::Instant::now() >= queue_deadline {
+                    // The queue window closed: hand the turn back
+                    // instead of holding Discord's expectation open.
+                    break Err(error);
+                }
+                if !queued_notice {
+                    queued_notice = true;
+                    send_chat_reply(
+                        &app,
+                        &surface,
+                        "noted — I'm still on my previous message; yours is \
+                         queued and I'll answer it right after"
+                            .to_owned(),
+                    )
+                    .await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            other => break other,
+        }
+    };
+    typing_alive.store(false, std::sync::atomic::Ordering::Relaxed);
+
+    match outcome {
+        Ok(crate::supervisor::Submission::Replayed(_))
+        | Ok(crate::supervisor::Submission::ReplayedRecorded(_)) => {
+            // Discord redelivered an already-answered message: silence.
+        }
+        Ok(crate::supervisor::Submission::Created(entry)) => {
+            react(&app, &surface, &message_id, true, WORKING).await;
+            match chat_terminal(&entry).await {
+                Ok(final_text) => {
+                    react(&app, &surface, &message_id, false, WORKING).await;
+                    react(&app, &surface, &message_id, true, DONE).await;
+                    deliver_chat_chunks(&app, &surface, &message_id, &final_text).await;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "discord chat run ended abnormally");
+                    react(&app, &surface, &message_id, false, WORKING).await;
+                    send_chat_reply(&app, &surface, error).await;
+                }
+            }
+        },
+        Err(error) if error.code == "session_busy" => {
+            send_chat_reply(
+                &app,
+                &surface,
+                "my previous message is taking longer than the queue \
+                 window — nudge me again in a moment"
+                    .to_owned(),
+            )
+            .await;
+        }
+        Err(error) => {
+            send_chat_reply(&app, &surface, format!("command failed: {error}")).await;
+        }
+    }
+}
+
+/// Waits (bounded) for the execution entry to reach terminal state and
+/// returns its final text; errors surface what actually happened.
+const CHAT_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(570);
+
+async fn chat_terminal(entry: &Arc<crate::registry::ExecutionEntry>) -> Result<String, String> {
+    let deadline = std::time::Instant::now() + CHAT_WAIT_LIMIT;
+    loop {
+        let live = entry.status_async().await;
+        let running = !live.status.is_terminal();
+        if !running {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(
+                if matches!(live.status, crate::api::RunStatus::WaitingPermission) {
+                    "waiting for your tool approval — decide in Agent Studio (Approvals inbox), then ask again".into()
+                } else {
+                    "still running — nudge with any message and I'll report".into()
+                },
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    }
+    let snapshot = entry.terminal_snapshot.lock().await.clone();
+    match snapshot {
+        Some(terminal) if !terminal.final_text.is_empty() => Ok(terminal.final_text),
+        Some(terminal) => match terminal.status {
+            crate::api::RunStatus::Failed => Err(match &terminal.error_message {
+                Some(detail) if !detail.is_empty() => format!("run failed: {detail}"),
+                _ => "run failed without detail".to_owned(),
+            }),
+            _ => Err("run ended without output".to_owned()),
+        },
+        None => Ok(String::new()),
+    }
+}
+
+/// Chat delivery in Discord-sized chunks (>1900 chars split at line
+/// boundaries): the first chunk quotes the source message.
+async fn deliver_chat_chunks(app: &GatewayApp, surface: &str, source: &str, text: &str) {
+    for (index, chunk) in chat_chunks(text).iter().enumerate() {
+        let mut payload = json!({ "content": chunk });
+        if index == 0 {
+            payload["message_reference"] = json!({ "type": 0, "message_id": source });
+        }
+        if let Err(error) = app.api.create_message(surface, &payload).await {
+            tracing::warn!(%error, "discord chat delivery failed");
+            return;
+        }
+    }
+}
+
+/// Discord message limit is 2000 chars; chunk with line-boundary cuts
+/// and a small headroom.
+fn chat_chunks(text: &str) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut remainder = text;
+    while !remainder.is_empty() {
+        let limit = remainder.char_indices().count().min(1900);
+        let cut = match remainder[..limit].rfind('\n') {
+            Some(position) if position > 400 => position + 1,
+            _ => limit,
+        };
+        chunks.push(remainder[..cut].to_owned());
+        remainder = &remainder[cut..];
+    }
+    chunks
+}
+
+async fn send_chat_reply(app: &GatewayApp, surface: &str, text: String) {
+    let payload = json!({ "content": text });
+    if let Err(error) = app.api.create_message(surface, &payload).await {
+        tracing::warn!(%error, "discord chat error delivery failed");
+    }
+}
+
+// -------------------------------------------------------------- notifier
+
+/// The attention-notification pump: subscribes to the workflow event
+/// bus and posts attention-class events to the configured notify
+/// channel. Failure/blocking/completion only — not every task event.
+pub async fn run_notifier(app: Arc<GatewayApp>, state: Arc<ServerState>) {
+    let Some(channel) = app.settings.notify_channel.clone() else {
+        return; // no channel configured: quiet pump (explicitly allowed)
+    };
+    let mut events = state.workflows.bus.subscribe();
+    loop {
+        match events.recv().await {
+            Ok((_seq, event)) => {
+                if let Some(message) = attention_message(&app, &event, &channel) {
+                    if let Err(error) = app.delivery.send(message).await {
+                        tracing::warn!(%error, "gateway notification delivery failed");
+                    }
+                }
+            }
+            // Broadcast lag tolerated: the durable SSE log is the
+            // reconciliation source; this pump is best-effort UX.
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                tracing::warn!(missed, "gateway notifier lagged; events skipped");
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+/// Maps bus events onto attention-class messages. Verification of
+/// delivery belongs to the adapter; the pump only filters.
+fn attention_message(
+    app: &GatewayApp,
+    event: &WorkflowEvent,
+    channel_id: &str,
+) -> Option<agentos_gateway::domain::OutboundMessage> {
+    let (kind, severity, title, body) = match event {
+        WorkflowEvent::ApprovalRequested {
+            workflow_id,
+            action,
+            ..
+        } => (
+            agentos_gateway::domain::MessageKind::ApprovalNotice,
+            Severity::Attention,
+            format!("Approval requested — {}", workflow_id.0),
+            action.clone(),
+        ),
+        WorkflowEvent::WorkflowTerminal {
+            workflow_id,
+            phase,
+            detail,
+        } => match phase {
+            agentos_team::WorkflowPhase::Failed => (
+                agentos_gateway::domain::MessageKind::Notice,
+                Severity::Failure,
+                format!("Workflow failed — {}", workflow_id.0),
+                detail.clone(),
+            ),
+            agentos_team::WorkflowPhase::Completed => (
+                agentos_gateway::domain::MessageKind::Notice,
+                Severity::Information,
+                format!("Workflow completed — {}", workflow_id.0),
+                detail.clone(),
+            ),
+            _ => return None,
+        },
+        WorkflowEvent::GateEvaluated {
+            workflow_id,
+            gate,
+            verdict: GateVerdict::Fail,
+            ..
+        } => (
+            agentos_gateway::domain::MessageKind::Notice,
+            Severity::Attention,
+            format!("Gate failed — {} ({gate})", workflow_id.0),
+            "A quality gate failed; the workflow may block or rework.".into(),
+        ),
+        _ => return None,
+    };
+    Some(agentos_gateway::domain::OutboundMessage {
+        conversation: ConversationAddress {
+            provider: MessageProvider::Discord,
+            installation_id: app.settings.application_id.clone().unwrap_or_default(),
+            scope_id: None,
+            channel_id: channel_id.to_owned(),
+            thread_id: None,
+        },
+        kind,
+        severity,
+        title: Some(title),
+        body,
+        fields: Vec::new(),
+        actions: Vec::new(),
+        link: None,
+        replaces: None,
+        reply_to: None,
+    })
+}

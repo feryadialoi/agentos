@@ -50,7 +50,7 @@ pub use approvals::{
 pub use comm::{AgentMessage, MessageKind, MessagePayload, ReviewVerdict};
 pub use engine::{Engine, EngineConfig, TaskSummary, WorkflowMetrics, WorkflowReport};
 pub use error::WorkflowError;
-pub use events::{WorkflowEvent, WorkflowEventBus};
+pub use events::{GateVerdict, WorkflowEvent, WorkflowEventBus};
 pub use executor::{TaskExecutionArtifacts, TaskOutcome, TaskPrompt};
 pub use factory::{
     FactoryResources, NoEnhancer, RoleAgentEnhancer, RoundRegistry, WorkflowAgentFactory,

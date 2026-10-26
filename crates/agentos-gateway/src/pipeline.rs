@@ -1,0 +1,580 @@
+//! Gateway processing pipeline. Every inbound command flows through:
+//!
+//! 1. idempotency check (provider retries must not duplicate commands)
+//! 2. principal resolution + command-specific authorization
+//! 3. execution through [`WorkflowActions`] (the only AgentOS surface)
+//! 4. channel-agnostic rendering as the active identity
+//! 5. audit metadata
+//!
+//! Identity degradation changes presentation only: authorization is
+//! always evaluated, and AgentOS always executes the command.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::actions::WorkflowActions;
+use crate::audit::{GatewayAudit, GatewayAuditRecord, now_ms};
+use crate::authorize::{AuthorizationDecision, AuthorizationService};
+use crate::domain::{InboundCommand, MessageKind, OutboundMessage, Severity};
+use crate::error::GatewayError;
+use crate::identity::IdentitySource;
+use crate::render;
+
+/// What processing an inbound command produced.
+#[derive(Debug, Clone)]
+pub enum GatewayOutcome {
+    /// A rendered reply for the interaction.
+    Reply(Box<OutboundMessage>),
+    /// Matches a recent in-flight command; nothing re-executed.
+    Duplicate,
+    /// Command refused before execution (safe reason to render).
+    Rejected(String),
+}
+
+/// Bounded recent-key cache for duplicate detection. Phase 1 is
+/// in-memory (restarting the gateway clears it); the durable form
+/// lands in the platform phase without changing the API.
+#[derive(Debug)]
+pub struct InboundDedup {
+    keys: Mutex<(HashMap<String, Instant>, VecDeque<String>)>,
+    window: Duration,
+    capacity: usize,
+}
+
+impl InboundDedup {
+    pub fn new(window: Duration, capacity: usize) -> Self {
+        Self {
+            keys: Mutex::new((HashMap::new(), VecDeque::new())),
+            window,
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// Registers a fresh execution window for a key if it is new.
+    /// `true` → first sighting, run the command; `false` → duplicate.
+    pub fn register(&self, key: &str) -> bool {
+        let mut keys = self.keys.lock().expect("dedup");
+        let now = Instant::now();
+        let (map, order) = &mut *keys;
+        if map
+            .get(key)
+            .is_some_and(|seen| now.duration_since(*seen) < self.window)
+        {
+            return false;
+        }
+        map.insert(key.to_owned(), now);
+        order.push_back(key.to_owned());
+        while order.len() > self.capacity {
+            if let Some(evicted) = order.pop_front() {
+                map.remove(&evicted);
+            }
+        }
+        true
+    }
+}
+
+impl Default for InboundDedup {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(30), 4096)
+    }
+}
+
+/// Shortcut for [`GatewayCoreBuilder::new`].
+impl GatewayCore {
+    pub fn builder() -> GatewayCoreBuilder {
+        GatewayCoreBuilder::new()
+    }
+}
+
+pub struct GatewayCore {
+    pub authorizer: Arc<dyn AuthorizationService>,
+    pub identity: Arc<dyn IdentitySource>,
+    pub actions: Arc<dyn WorkflowActions>,
+    pub audit: Arc<dyn GatewayAudit>,
+    pub dedup: InboundDedup,
+}
+
+impl Default for GatewayCore {
+    fn default() -> Self {
+        Self {
+            authorizer: Arc::new(crate::authorize::DenyAll),
+            identity: Arc::new(crate::identity::NeutralIdentitySource),
+            actions: Arc::new(actions_stub::DenyAllActions),
+            audit: Arc::new(crate::audit::NullAudit),
+            dedup: InboundDedup::default(),
+        }
+    }
+}
+
+/// Grouped constructor so a missing port fails at build time, not at
+/// the first interaction.
+#[derive(Default)]
+pub struct GatewayCoreBuilder {
+    authorizer: Option<Arc<dyn AuthorizationService>>,
+    identity: Option<Arc<dyn IdentitySource>>,
+    actions: Option<Arc<dyn WorkflowActions>>,
+    audit: Option<Arc<dyn GatewayAudit>>,
+    dedup: Option<InboundDedup>,
+}
+
+impl GatewayCoreBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn authorizer(mut self, value: Arc<dyn AuthorizationService>) -> Self {
+        self.authorizer = Some(value);
+        self
+    }
+    pub fn identity(mut self, value: Arc<dyn IdentitySource>) -> Self {
+        self.identity = Some(value);
+        self
+    }
+    pub fn actions(mut self, value: Arc<dyn WorkflowActions>) -> Self {
+        self.actions = Some(value);
+        self
+    }
+    pub fn audit(mut self, value: Arc<dyn GatewayAudit>) -> Self {
+        self.audit = Some(value);
+        self
+    }
+    pub fn dedup(mut self, value: InboundDedup) -> Self {
+        self.dedup = Some(value);
+        self
+    }
+
+    pub fn build(self) -> Result<GatewayCore, GatewayError> {
+        Ok(GatewayCore {
+            authorizer: self
+                .authorizer
+                .ok_or_else(|| GatewayError::Invalid("authorizer port missing".into()))?,
+            identity: self
+                .identity
+                .ok_or_else(|| GatewayError::Invalid("identity port missing".into()))?,
+            actions: self
+                .actions
+                .ok_or_else(|| GatewayError::Invalid("workflow actions port missing".into()))?,
+            audit: self
+                .audit
+                .ok_or_else(|| GatewayError::Invalid("audit port missing".into()))?,
+            dedup: self.dedup.unwrap_or_default(),
+        })
+    }
+}
+
+impl GatewayCore {
+    /// Processes one inbound command end to end.
+    pub async fn handle(
+        &self,
+        inbound: InboundCommand,
+        degraded_upstream: bool,
+    ) -> Result<GatewayOutcome, GatewayError> {
+        if !self.dedup.register(&inbound.idempotency_key) {
+            return Ok(GatewayOutcome::Duplicate);
+        }
+
+        // Preserve only identity- and policy-safe audit fields.
+        let mut record = GatewayAuditRecord {
+            provider: format!("{:?}", inbound.principal.provider).to_lowercase(),
+            installation_id: inbound.principal.installation_id.clone(),
+            scope_id: inbound.conversation.scope_id.clone(),
+            channel_id: inbound.conversation.channel_id.clone(),
+            thread_id: inbound.conversation.thread_id.clone(),
+            external_user_id: inbound.principal.external_user_id.clone(),
+            principal: None,
+            command: inbound.command.name().into(),
+            target: inbound.command.target().map(str::to_string),
+            authorized: false,
+            result: String::new(),
+            identity_version: None,
+            idempotency_key: inbound.idempotency_key.clone(),
+            correlation_id: inbound.correlation_id.clone(),
+            ts_ms: now_ms(),
+        };
+
+        // 1. Bind the external identity onto an AgentOS principal.
+        let principal = match self.authorizer.resolve_principal(&inbound.principal).await {
+            Ok(AuthorizationDecision::Allowed(principal)) => principal,
+            Ok(AuthorizationDecision::Denied(reason)) => {
+                record.result = format!("denied: {reason}");
+                self.audit.record(&record).await;
+                return Ok(GatewayOutcome::Rejected(reason));
+            }
+            Err(error) => {
+                record.result = format!("binding error: {error}");
+                self.audit.record(&record).await;
+                return Err(error);
+            }
+        };
+        record.principal = Some(principal.clone());
+        record.identity_version = Some(self.identity.snapshot().version.clone());
+
+        // 2. Command-specific authorization for this conversation.
+        if let Err(error) = self
+            .authorizer
+            .authorize(&principal, &inbound.conversation, &inbound.command)
+            .await
+        {
+            record.result = format!("unauthorized: {error}");
+            self.audit.record(&record).await;
+            return Ok(GatewayOutcome::Rejected(error.to_string()));
+        }
+        record.authorized = true;
+
+        // 3. Execute; failures render as exact, safe error replies.
+        let outcome = self.execute(&inbound, degraded_upstream).await;
+        let (reply, result) = match &outcome {
+            Ok(message) => (message.clone(), format!("ok: {}", message.kind.name())),
+            Err(error) => (
+                render::render_error(
+                    &inbound.conversation,
+                    &self.identity.snapshot(),
+                    "Command failed",
+                    &error.to_string(),
+                ),
+                format!("error: {error}"),
+            ),
+        };
+        record.result = result;
+        self.audit.record(&record).await;
+        Ok(GatewayOutcome::Reply(Box::new(reply)))
+    }
+
+    async fn execute(
+        &self,
+        inbound: &InboundCommand,
+        degraded_upstream: bool,
+    ) -> Result<OutboundMessage, GatewayError> {
+        let conversation = inbound.conversation.clone();
+        match &inbound.command {
+            crate::domain::GatewayCommand::Status => {
+                let report = self.actions.status().await?;
+                Ok(render::render_status(
+                    &conversation,
+                    &self.identity.snapshot(),
+                    &report,
+                    degraded_upstream,
+                ))
+            }
+            crate::domain::GatewayCommand::ListWorkflows { limit } => {
+                let workflows = self.actions.list_workflows((*limit).clamp(1, 25)).await?;
+                Ok(render::render_workflows(
+                    &conversation,
+                    &self.identity.snapshot(),
+                    &workflows,
+                ))
+            }
+            crate::domain::GatewayCommand::GetWorkflow { workflow_id } => {
+                let detail = self.actions.get_workflow(workflow_id).await?;
+                Ok(render::render_workflow(
+                    &conversation,
+                    &self.identity.snapshot(),
+                    &detail,
+                ))
+            }
+            crate::domain::GatewayCommand::ListApprovals { workflow_id } => {
+                let approvals = self.actions.list_approvals(workflow_id.as_deref()).await?;
+                Ok(render::render_approvals(
+                    &conversation,
+                    &self.identity.snapshot(),
+                    &approvals,
+                ))
+            }
+        }
+    }
+}
+
+/// Renders a duplicate notice for providers that re-delivered a
+/// command inside the dedup window (already answered as Duplicate).
+pub fn duplicate_notice(
+    conversation: &crate::domain::ConversationAddress,
+) -> crate::domain::OutboundMessage {
+    use crate::domain::OutboundMessage;
+    OutboundMessage {
+        conversation: conversation.clone(),
+        kind: MessageKind::Notice,
+        severity: Severity::Information,
+        title: Some("Duplicate request ignored".into()),
+        body: "This command matches a recent request; nothing was executed twice.".into(),
+        fields: Vec::new(),
+        actions: Vec::new(),
+        link: None,
+        replaces: None,
+        reply_to: None,
+    }
+}
+
+mod actions_stub {
+    use async_trait::async_trait;
+
+    use crate::actions::{
+        ApprovalSummary, LinkKind, StatusReport, WorkflowActions, WorkflowDetail, WorkflowSummary,
+    };
+    use crate::error::GatewayError;
+
+    /// Actions for the deny-all default core; never actually called.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct DenyAllActions;
+
+    #[async_trait]
+    impl WorkflowActions for DenyAllActions {
+        async fn status(&self) -> Result<StatusReport, GatewayError> {
+            Err(GatewayError::Unauthorized(
+                "no workflow port configured".into(),
+            ))
+        }
+        async fn list_workflows(
+            &self,
+            _limit: usize,
+        ) -> Result<Vec<WorkflowSummary>, GatewayError> {
+            Err(GatewayError::Unauthorized(
+                "no workflow port configured".into(),
+            ))
+        }
+        async fn get_workflow(&self, _workflow_id: &str) -> Result<WorkflowDetail, GatewayError> {
+            Err(GatewayError::Unauthorized(
+                "no workflow port configured".into(),
+            ))
+        }
+        async fn list_approvals(
+            &self,
+            _workflow_id: Option<&str>,
+        ) -> Result<Vec<ApprovalSummary>, GatewayError> {
+            Err(GatewayError::Unauthorized(
+                "no workflow port configured".into(),
+            ))
+        }
+        async fn studio_link(&self, _kind: LinkKind, _target: &str) -> Option<String> {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actions::*;
+    use crate::audit::NullAudit;
+    use crate::authorize::{BindingTable, DenyAll};
+    use crate::domain::{ConversationAddress, ExternalPrincipal, GatewayCommand, MessageProvider};
+    use crate::identity::IdentitySnapshot;
+
+    use async_trait::async_trait;
+
+    fn conversation() -> ConversationAddress {
+        ConversationAddress {
+            provider: MessageProvider::Discord,
+            installation_id: "inst".into(),
+            scope_id: Some("guild".into()),
+            channel_id: "chan".into(),
+            thread_id: None,
+        }
+    }
+
+    /// Read-only actions fixture over a small fixed dataset.
+    struct StaticActions;
+
+    #[async_trait]
+    impl WorkflowActions for StaticActions {
+        async fn status(&self) -> Result<StatusReport, GatewayError> {
+            Ok(StatusReport {
+                workflows_total: 1,
+                active_count: 1,
+                failed_count: 0,
+                blocked_count: 0,
+                pending_approvals: 0,
+                providers: None,
+            })
+        }
+        async fn list_workflows(
+            &self,
+            _limit: usize,
+        ) -> Result<Vec<WorkflowSummary>, GatewayError> {
+            Ok(vec![WorkflowSummary {
+                id: "wf-abc".into(),
+                goal: "mission".into(),
+                phase: "Execution".into(),
+                tasks_completed: 1,
+                tasks_total: 2,
+                tasks_failed: 0,
+                blocked_reason: None,
+                started_ms: 0,
+            }])
+        }
+        async fn get_workflow(&self, _workflow_id: &str) -> Result<WorkflowDetail, GatewayError> {
+            Ok(WorkflowDetail {
+                summary: WorkflowSummary {
+                    id: "wf-abc".into(),
+                    goal: "mission".into(),
+                    phase: "Execution".into(),
+                    tasks_completed: 1,
+                    tasks_total: 2,
+                    tasks_failed: 0,
+                    blocked_reason: None,
+                    started_ms: 0,
+                },
+                tasks: vec![TaskSummary {
+                    id: "t1".into(),
+                    title: "step".into(),
+                    state: "completed".into(),
+                    assigned_to: None,
+                    attempts: 1,
+                    detail: None,
+                }],
+            })
+        }
+        async fn list_approvals(
+            &self,
+            _workflow_id: Option<&str>,
+        ) -> Result<Vec<ApprovalSummary>, GatewayError> {
+            Ok(Vec::new())
+        }
+        async fn studio_link(&self, _kind: LinkKind, _target: &str) -> Option<String> {
+            None
+        }
+    }
+
+    fn core() -> GatewayCore {
+        let mut table = BindingTable::new();
+        table.bind_user("Discord/inst:4242", "principal-a");
+        GatewayCore {
+            authorizer: Arc::new(table),
+            identity: Arc::new(crate::identity::NeutralIdentitySource),
+            actions: Arc::new(StaticActions),
+            audit: Arc::new(NullAudit),
+            dedup: InboundDedup::default(),
+        }
+    }
+
+    fn inbound(key: &str, command: GatewayCommand) -> InboundCommand {
+        InboundCommand {
+            principal: ExternalPrincipal {
+                provider: MessageProvider::Discord,
+                installation_id: "inst".into(),
+                external_user_id: "4242".into(),
+            },
+            conversation: conversation(),
+            command,
+            idempotency_key: key.into(),
+            correlation_id: format!("corr-{key}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn status_flows_end_to_end() {
+        let core = core();
+        let outcome = core
+            .handle(inbound("k1", GatewayCommand::Status), false)
+            .await
+            .expect("handled");
+        let GatewayOutcome::Reply(message) = outcome else {
+            panic!("expected reply");
+        };
+        assert_eq!(message.title.as_deref(), Some("Gateway — AgentOS status"));
+        let values: Vec<String> = message.fields.iter().map(|f| f.value.clone()).collect();
+        assert!(values.iter().any(|value| value.contains("1 total")));
+    }
+
+    #[tokio::test]
+    async fn retries_within_window_are_duplicates() {
+        let core = core();
+        let first = core
+            .handle(inbound("k2", GatewayCommand::Status), false)
+            .await
+            .expect("first");
+        assert!(matches!(first, GatewayOutcome::Reply(_)));
+        let second = core
+            .handle(inbound("k2", GatewayCommand::Status), false)
+            .await
+            .expect("second");
+        assert!(matches!(second, GatewayOutcome::Duplicate));
+        // A different key still executes.
+        let third = core
+            .handle(
+                inbound("k3", GatewayCommand::ListWorkflows { limit: 5 }),
+                false,
+            )
+            .await
+            .expect("third");
+        assert!(matches!(third, GatewayOutcome::Reply(_)));
+    }
+
+    #[tokio::test]
+    async fn unknown_users_are_rejected_not_executed() {
+        let core = core();
+        let mut bad = inbound("k4", GatewayCommand::Status);
+        bad.principal.external_user_id = "stranger".into();
+        let outcome = core.handle(bad, false).await.expect("handled");
+        match outcome {
+            GatewayOutcome::Rejected(reason) => {
+                assert!(reason.contains("not bound"), "safe reason: {reason}");
+            }
+            other => panic!("expected rejection, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn degraded_identity_still_authorizes_and_executes() {
+        // The neutral snapshot (degraded=true) must not weaken or
+        // block the pipeline: same authorization, same execution.
+        struct DegradedSource;
+        impl IdentitySource for DegradedSource {
+            fn snapshot(&self) -> IdentitySnapshot {
+                crate::identity::neutral_snapshot()
+            }
+        }
+        let mut table = BindingTable::new();
+        table.bind_user("Discord/inst:4242", "principal-a");
+        let core = GatewayCore {
+            authorizer: Arc::new(table),
+            identity: Arc::new(DegradedSource),
+            actions: Arc::new(StaticActions),
+            audit: Arc::new(NullAudit),
+            dedup: InboundDedup::default(),
+        };
+        let outcome = core
+            .handle(
+                inbound(
+                    "k5",
+                    GatewayCommand::GetWorkflow {
+                        workflow_id: "wf-abc".into(),
+                    },
+                ),
+                false,
+            )
+            .await
+            .expect("handled");
+        let GatewayOutcome::Reply(message) = outcome else {
+            panic!("expected reply");
+        };
+        assert!(format!("{:?}", (message.title, message.fields)).contains("wf-abc"));
+    }
+
+    #[tokio::test]
+    async fn deny_all_core_never_executes() {
+        let gateway = GatewayCoreBuilder::new()
+            .authorizer(Arc::new(DenyAll))
+            .identity(Arc::new(crate::identity::NeutralIdentitySource))
+            .actions(Arc::new(actions_stub::DenyAllActions))
+            .audit(Arc::new(NullAudit))
+            .build()
+            .expect("built");
+        let outcome = gateway
+            .handle(inbound("k6", GatewayCommand::Status), false)
+            .await
+            .expect("handled");
+        assert!(matches!(outcome, GatewayOutcome::Rejected(_)));
+    }
+
+    #[tokio::test]
+    async fn dedup_capacity_is_bounded() {
+        let dedup = InboundDedup::new(Duration::from_secs(60), 3);
+        for index in 0..5 {
+            assert!(dedup.register(&format!("key-{index}")));
+        }
+        // The oldest entry was evicted, so it is new again.
+        assert!(dedup.register("key-0"));
+        assert!(!dedup.register("key-3"));
+    }
+}

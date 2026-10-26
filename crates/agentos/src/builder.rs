@@ -140,6 +140,7 @@ pub struct AgentBuilder {
     approval: Option<Arc<dyn ApprovalHandler>>,
     permission_overrides: HashMap<String, crate::policies::Decision>,
     system: Option<String>,
+    persona: Option<String>,
     max_turns: u32,
     max_output_tokens: u32,
     temperature: Option<f32>,
@@ -170,6 +171,7 @@ impl Default for AgentBuilder {
             approval: None,
             permission_overrides: HashMap::new(),
             system: None,
+            persona: None,
             max_turns: 32,
             max_output_tokens: 8192,
             temperature: None,
@@ -295,6 +297,15 @@ impl AgentBuilder {
     /// Overrides the system prompt.
     pub fn system_prompt(mut self, system: impl Into<String>) -> Self {
         self.system = Some(system.into());
+        self
+    }
+
+    /// Appends an identity persona block after the working system
+    /// prompt (or, with no other prompt, after the default). The block
+    /// is produced by the identity subsystem; it only shapes how the
+    /// agent presents itself, never what it may execute.
+    pub fn persona_block(mut self, block: impl Into<String>) -> Self {
+        self.persona = Some(block.into());
         self
     }
 
@@ -453,6 +464,10 @@ impl AgentBuilder {
         let system = self
             .system
             .unwrap_or_else(|| default_system_prompt(&self.name, &workspace));
+        let system = match self.persona {
+            Some(block) => format!("{system}\n\n{block}"),
+            None => system,
+        };
 
         let registry = Arc::new(registry);
         let provider_for_executor: Arc<dyn Provider> = provider;

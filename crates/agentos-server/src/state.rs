@@ -113,6 +113,10 @@ pub struct ServerState {
     /// Active companion identity (v0.12): parsed profile + content hash
     /// + avatar asset, ready for the read-only API and Agent Studio.
     pub identity: Arc<dyn agentos_identity::IdentityService>,
+    /// Message Gateway runtime (v0.13): set once during `start` when
+    /// a provider adapter (Discord) is configured. `OnceLock` because
+    /// other handles may already hold the state Arc by then.
+    pub gateway: Arc<std::sync::OnceLock<Arc<crate::gateway::GatewayApp>>>,
     ready: Arc<AtomicBool>,
     /// Gauge for live WebSocket subscriptions.
     pub ws_connections: Arc<AtomicU64>,
@@ -204,10 +208,25 @@ impl ServerState {
             providers: config.providers,
             skill_roots: config.skill_roots,
             identity,
+            gateway: Arc::new(std::sync::OnceLock::new()),
             ready: Arc::new(AtomicBool::new(true)),
             ws_connections: Arc::new(AtomicU64::new(0)),
             shutdown,
         });
+
+        // Message Gateway (v0.13): the runtime binds right after the
+        // state exists (it reads settings + stores, nothing else). With
+        // an attention channel configured, the notifier pump starts on
+        // the final state.
+        let gateway_app = crate::gateway::GatewayApp::from_state(&state);
+        if let Some(app) = gateway_app {
+            let app: Arc<crate::gateway::GatewayApp> = Arc::new(app);
+            let _ = state.gateway.set(app.clone());
+            if app.settings.notify_channel.is_some() {
+                tokio::spawn(crate::gateway::run_notifier(app.clone(), state.clone()));
+            }
+            crate::gateway::spawn_discord_socket(app, state.clone(), state.shutdown.clone());
+        }
 
         // Retention sweep: at startup and hourly.
         state.run_retention_sweep().await;

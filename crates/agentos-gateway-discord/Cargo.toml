@@ -1,0 +1,30 @@
+[package]
+name = "agentos-gateway-discord"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Discord adapter for the AgentOS message gateway: interaction verification, slash commands, Orbi identity rendering, and attention notifications."
+
+[dependencies]
+agentos-gateway.workspace = true
+agentos-identity.workspace = true
+async-trait.workspace = true
+axum = { workspace = true, features = ["json"] }
+ed25519-dalek.workspace = true
+futures-util = "0.3"
+hex.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

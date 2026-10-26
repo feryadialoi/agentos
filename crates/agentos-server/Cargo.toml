@@ -15,6 +15,8 @@ agentos-identity.workspace = true
 agentos-skills.workspace = true
 agentos-team.workspace = true
 agentos-runtime.workspace = true
+agentos-gateway.workspace = true
+agentos-gateway-discord.workspace = true
 agentos-session.workspace = true
 agentos-tools.workspace = true
 
@@ -35,6 +37,8 @@ sqlx.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
 futures.workspace = true
 tracing-subscriber.workspace = true
 tokio-tungstenite = "0.28"

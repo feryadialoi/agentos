@@ -53,6 +53,17 @@
         }
       ]
     },
+    "identity": {
+      "description": "Operator companion identity (v0.12 milestone). Presentation-only;\nsee `agentos-identity`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/IdentitySection"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "knowledge": {
       "description": "Hierarchical Knowledge Base (v0.9, ADR 0029).",
       "anyOf": [
@@ -261,6 +272,31 @@
       },
       "additionalProperties": false
     },
+    "BindingUser": {
+      "description": "One binding row. Channel membership is never authorization.",
+      "type": "object",
+      "properties": {
+        "installation_id": {
+          "description": "Discord installation id (may be empty; then empty matches).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "principal": {
+          "description": "AgentOS principal label (v0.13: the single shared-token\ndeployment principal is `\"operator\"`).",
+          "type": "string",
+          "default": ""
+        },
+        "user_id": {
+          "description": "Discord user id.",
+          "type": "string",
+          "default": ""
+        }
+      },
+      "additionalProperties": false
+    },
     "CapabilitiesOverride": {
       "description": "Operator-declared capability refinements for a provider instance.\nExplicit declarations override the set derived from the protocol\nfamily; `true` declares the operator trusts the endpoint to support\nthe feature, `false` marks it as unreachable (fail fast).",
       "type": "object",
@@ -403,6 +439,119 @@
           "format": "uint64",
           "default": null,
           "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "GatewayDiscordSection": {
+      "description": "Discord adapter settings for the message gateway.",
+      "type": "object",
+      "properties": {
+        "application_id": {
+          "description": "Discord application id (informational; the public key is\nwhat the interaction endpoint verifies).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "bot_token": {
+          "description": "Bot token for REST delivery. Prefer injecting via the secret\nsystem; never store it in Agent Studio browser storage.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "channel_allowlist": {
+          "description": "Allowed channel ids. Empty = no channel restriction.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        },
+        "chat_channels": {
+          "description": "Orbi channels: conversation in these channels does not\nrequire an explicit mention. Normal channels still require\none. Channel ids (threads follow their parent automatically).",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        },
+        "guild_allowlist": {
+          "description": "Allowed guild ids. Empty = no guild restriction (loopback\ndeployments); a non-loopback bind MUST list its guilds.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        },
+        "notify_channel": {
+          "description": "Channel that receives attention notifications (approvals\nrequested, workflow failures). Absent = no notifications.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "public_key": {
+          "description": "Hex-encoded Ed25519 public key of the Discord application.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "studio_base_url": {
+          "description": "Agent Studio base URL for deep links in messages.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "transport": {
+          "description": "Gateway transport: `\"interactions\"` (default; Discord posts\nto the public endpoint URL) or `\"ws\"` (bot connects outbound\nto Discord's gateway socket — no public URL needed).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "user_bindings": {
+          "description": "Explicit Discord user -> AgentOS principal bindings.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/BindingUser"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "IdentitySection": {
+      "description": "Operator-selectable companion identity (v0.12). Presentation-only\nconfiguration: the package cannot alter authorization or policy\n(enforced structurally by `agentos-identity`, not trusted here).",
+      "type": "object",
+      "properties": {
+        "package": {
+          "description": "Path of the identity package directory containing `SOUL.md`\n(for example `./identities/orbi`). Relative paths resolve against\nthe config source root. A missing or invalid package falls back\nto the built-in neutral identity at startup — it never blocks\nAgentOS from starting.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         }
       },
       "additionalProperties": false
@@ -734,6 +883,24 @@
       },
       "additionalProperties": false
     },
+    "ServerGatewaySection": {
+      "description": "Message Gateway settings (v0.13 §3). The Discord adapter is the\nfirst provider; adapters are provider-neutral channels of the same\ngateway, not workflows.",
+      "type": "object",
+      "properties": {
+        "discord": {
+          "description": "Discord adapter configuration (presence enables the adapter).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GatewayDiscordSection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "ServerPermissionsSection": {
       "type": "object",
       "properties": {
@@ -797,6 +964,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/ServerExecutionSection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gateway": {
+          "description": "Message Gateway (v0.13).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServerGatewaySection"
             },
             {
               "type": "null"

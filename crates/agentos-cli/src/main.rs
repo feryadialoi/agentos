@@ -563,6 +563,23 @@ async fn build_agent_builder(
 ) -> Result<AgentBuilder> {
     let mut builder = Agent::builder().name(&resolved.agent_name);
 
+    // Companion persona (v0.12 identity subsystem): the active identity
+    // package shapes how the agent presents itself across every
+    // interface. A missing or degraded package keeps the neutral block
+    // and never blocks startup. This is presentation-only — the identity
+    // cannot alter permissions, commands, or operational policy.
+    let identity_dir = resolved
+        .identity_package
+        .clone()
+        .unwrap_or_else(|| resolved.workspace.join("identities").join("orbi"));
+    if identity_dir.join("SOUL.md").is_file() {
+        let service = agentos_identity::FileIdentityService::load(&identity_dir);
+        builder = builder.persona_block(agentos_identity::persona_prompt_guarded(
+            agentos_identity::IdentityService::active_identity(&service),
+            &agentos_identity::IdentityService::load_status(&service),
+        ));
+    }
+
     // Provider instances from configuration: registered under their
     // config names; resolution and family fallbacks are provider-neutral
     // (see crates/agentos/src/builder.rs). When no model is configured,

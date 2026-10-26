@@ -90,6 +90,8 @@ pub struct ServerSettings {
     pub execution: ExecutionLimits,
     pub events: EventSettings,
     pub permissions: PermissionSettings,
+    /// Message Gateway (v0.13): Discord adapter when configured.
+    pub gateway: GatewaySettings,
 }
 
 impl Default for ServerSettings {
@@ -106,8 +108,32 @@ impl Default for ServerSettings {
             execution: ExecutionLimits::default(),
             events: EventSettings::default(),
             permissions: PermissionSettings::default(),
+            gateway: GatewaySettings::default(),
         }
     }
+}
+
+/// Message Gateway settings (v0.13).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GatewaySettings {
+    pub discord: Option<DiscordGatewaySettings>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiscordGatewaySettings {
+    pub application_id: Option<String>,
+    pub public_key: Option<String>,
+    pub bot_token: Option<String>,
+    pub guild_allowlist: Vec<String>,
+    pub channel_allowlist: Vec<String>,
+    /// `installation_id, user_id -> principal` binding rows.
+    pub user_bindings: Vec<(String, String, String)>,
+    pub studio_base_url: Option<String>,
+    pub notify_channel: Option<String>,
+    /// Channels where conversation does not require an explicit mention.
+    pub chat_channels: Vec<String>,
+    /// Gateway transport: `interactions` (default) or `ws`.
+    pub transport: Option<String>,
 }
 
 impl ServerSettings {
@@ -170,6 +196,47 @@ impl ServerSettings {
         if let Some(permissions) = &section.permissions {
             if let Some(timeout) = permissions.timeout_seconds {
                 settings.permissions.timeout = std::time::Duration::from_secs(timeout.max(1));
+            }
+        }
+        if let Some(gateway) = &section.gateway {
+            if let Some(discord) = &gateway.discord {
+                settings.gateway.discord = Some(DiscordGatewaySettings {
+                    application_id: discord.application_id.clone(),
+                    public_key: discord.public_key.clone(),
+                    bot_token: discord.bot_token.clone(),
+                    guild_allowlist: discord.guild_allowlist.clone().unwrap_or_default(),
+                    channel_allowlist: discord.channel_allowlist.clone().unwrap_or_default(),
+                    user_bindings: discord
+                        .user_bindings
+                        .clone()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|binding| {
+                            (
+                                binding.installation_id.unwrap_or_default(),
+                                binding.user_id,
+                                binding.principal,
+                            )
+                        })
+                        .collect(),
+                    studio_base_url: discord.studio_base_url.clone(),
+                    notify_channel: discord.notify_channel.clone(),
+                    chat_channels: discord.chat_channels.clone().unwrap_or_default(),
+                    transport: {
+                        // Unknown values fall back to the default
+                        // transport with a loud log, never a boot failure.
+                        let value = discord.transport.clone().unwrap_or_default();
+                        match value.as_str() {
+                            "" | "interactions" | "ws" => Some(value).filter(|v| !v.is_empty()),
+                            other => {
+                                tracing::warn!(
+                                    "unknown gateway transport {other:?}; falling back to interactions"
+                                );
+                                None
+                            }
+                        }
+                    },
+                });
             }
         }
         settings

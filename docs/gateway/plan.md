@@ -43,11 +43,11 @@ the spec's target shapes.
 | §4 sessions | partial | keys not per-user in shared channels; durable re-bind on restart missing |
 | §5 native commands + autocomplete | ✅ partial | single `/agentos` group registered via canonical diff-sync (skip-when-unchanged, bounded retries); subcommand-aware parsing + JSON autocomplete on workflow ids; progress still open for phase-2 additions |
 | §6 free-text intents | missing | no typed proposal pipeline; only portal chat + read commands |
-| §7 dynamic messages | missing | no buttons/menus/modals (placeholder reply) |
+| §7 dynamic messages | partial | buttons render on approval notices (Approve/Reject, expiring single-use tokens, update-in-place resolution); menus/modals open |
 | §8 workflow conversations | missing | plan generation/confirmation flow absent |
-| §9 active turn | missing | no steering/queue/aside (supervisor has no mid-run injection API) |
-| §10 streaming progress | partial | typing only; no editable status card |
-| §11 approvals | partial | approval events notified; decision UI/tokens missing |
+| §9 active turn | partial | queue-after-turn works; steering needs supervisor mid-run injection API |
+| §10 streaming progress | partial | typing + reaction choreography; no editable status card |
+| §11 approvals | ✅ partial | approval cards with Approve/Reject buttons: click-time binding check, expiring single-use tokens, update-in-place + durable audit-trail decisions; rejection-reason modal + expiration display open |
 | §12 retry/cancel | partial | cancel endpoint exists; retry endpoint absent |
 | §13 attachments | missing | no attachment handling |
 | §14 reactions | missing | |

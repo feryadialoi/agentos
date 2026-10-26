@@ -32,6 +32,11 @@ fn signing() -> SigningKey {
 }
 
 async fn spawn(settings: ServerSettings) -> String {
+    let (server, _state) = spawn_with_state(settings).await;
+    server
+}
+
+async fn spawn_with_state(settings: ServerSettings) -> (String, Arc<ServerState>) {
     init_tracing();
     let root = tempfile::tempdir().expect("workspace dir");
     let agent = agentos::Agent::builder()
@@ -63,7 +68,7 @@ async fn spawn(settings: ServerSettings) -> String {
     tokio::spawn(async move {
         axum::serve(listener, app).await.expect("serve");
     });
-    base
+    (base, state)
 }
 
 fn gateway_settings(hex_key: &str) -> ServerSettings {
@@ -220,4 +225,134 @@ async fn duplicate_interactions_are_deduplicated() {
         format!("{second:?}").contains("Duplicate"),
         "duplicate notice rendered; got {second:?}"
     );
+}
+
+/// Component clicks (§7/§11): unknown schemes are refused cleanly,
+/// unbound users are refused before the token is touched, and unknown
+/// tokens answer uniformly (no existence oracles).
+#[tokio::test]
+async fn component_clicks_refuse_unknown_scheme_user_and_token() {
+    let signer = signing();
+    let server = spawn(gateway_settings(&hex::encode(
+        signer.verifying_key().as_bytes(),
+    )))
+    .await;
+    // Unknown custom-id scheme.
+    let (_, payload) = signed_post(
+        &server,
+        Some(&signer),
+        &interaction(3, "4242", json!({ "custom_id": "weird:tok" })),
+    )
+    .await;
+    assert_eq!(payload["type"], 4);
+    assert!(
+        format!("{payload}").contains("not part of the gateway command set"),
+        "{payload}"
+    );
+
+    // Unbound user: refused before the token lookup (§11: authorization
+    // rechecked at click time).
+    let (_, payload) = signed_post(
+        &server,
+        Some(&signer),
+        &interaction(3, "9999", json!({ "custom_id": "gw:apr:abc" })),
+    )
+    .await;
+    assert!(format!("{payload}").contains("Not authorized"), "{payload}");
+
+    // Unknown/expired token with a bound user: uniform refusal.
+    let (_, payload) = signed_post(
+        &server,
+        Some(&signer),
+        &interaction(3, "4242", json!({ "custom_id": "gw:apr:c0ffee" })),
+    )
+    .await;
+    assert!(
+        format!("{payload}").contains("expired or was already used"),
+        "{payload}"
+    );
+}
+
+/// The happy path mints the same token shape the notifier mints, seeds
+/// a pending approval in the store, clicks Approve, and proves the
+/// decision is durably recorded exactly once (update-in-place reply,
+/// then a sticky single-use refusal on the second click).
+#[tokio::test]
+async fn approval_button_records_the_decision_once() {
+    let signer = signing();
+    let (server, state) = spawn_with_state(gateway_settings(&hex::encode(
+        signer.verifying_key().as_bytes(),
+    )))
+    .await;
+
+    // Seed a workflow with one pending approval (durable store rules).
+    let id = agentos_team::WorkflowId::new();
+    let plan = agentos_team::WorkflowPlan::parse(
+        r#"{"goal":"ship it","tasks":[{"id":"x1","title":"a","description":"d","role":"developer","acceptanceCriteria":["done"]}]}"#,
+    )
+    .expect("plan");
+    let team = agentos_team::TeamConfig::parse(
+        r#"{"name":"t","defaultModel":"mock/x","agents":[{"name":"dev","role":"developer","isolation":"shared","permissions":["read_file"]}]}"#,
+    )
+    .expect("team");
+    let record = agentos_team::store::WorkflowRecord::new(
+        id.clone(),
+        plan,
+        team,
+        agentos_team::now_ms(),
+    );
+    state
+        .workflows
+        .store
+        .create_workflow(&record)
+        .await
+        .expect("workflow");
+    let request = agentos_team::ApprovalRequest::new(id.clone(), "deliver", json!({"branch":"main"}));
+    state
+        .workflows
+        .store
+        .upsert_approval(&request)
+        .await
+        .expect("approval");
+
+    // Mint exactly as the notifier does.
+    let app = state.gateway.get().expect("gateway");
+    let payload = json!({"workflow": id.0, "fingerprint": request.id}).to_string();
+    let token = app.confirmations.mint(payload, "gw:approvals").token;
+
+    let (status, reply) = signed_post(
+        &server,
+        Some(&signer),
+        &interaction(3, "4242", json!({ "custom_id": format!("gw:apr:{token}") })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(reply["type"], 7, "decision updates the notice in place");
+    assert!(
+        format!("{reply}").contains("Approved"),
+        "verdict headline: {reply}"
+    );
+
+    // The durable decision is recorded with the decision payload.
+    let approval = state
+        .workflows
+        .store
+        .get_approval(&id, &request.id)
+        .await
+        .expect("approval")
+        .expect("present");
+    assert_eq!(
+        approval.decision.as_ref().expect("decided").approved,
+        true
+    );
+
+    // Second click on the same token: single-use enforced.
+    let (_, second) = signed_post(
+        &server,
+        Some(&signer),
+        &interaction(3, "4242", json!({ "custom_id": format!("gw:apr:{token}") })),
+    )
+    .await;
+    assert_eq!(second["type"], 4, "one decision per token");
+    assert!(format!("{second}").contains("expired or was already used"));
 }

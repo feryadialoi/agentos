@@ -44,6 +44,10 @@ pub struct GatewayApp {
     /// Raw Discord REST surface (WS-transport callbacks + command
     /// registration); the delivery adapter shares this client.
     pub api: Arc<dyn discord::DiscordApi>,
+    /// Expiring single-use confirmation tokens (approvals and, later,
+    /// workflow starts). Provider-neutral: only the custom-id scheme is
+    /// Discord-side.
+    pub confirmations: Arc<gw::ConfirmationRegistry>,
     /// Active identity port (snapshot source, shared with the core).
     pub identity: Arc<ServerIdentitySource>,
     pub settings: crate::config::DiscordGatewaySettings,
@@ -138,6 +142,7 @@ impl GatewayApp {
             delivery,
             api,
             identity,
+            confirmations: gw::confirmation::shared(),
             settings: config,
         })
     }
@@ -480,13 +485,11 @@ pub async fn discord_interactions(
         discord::ParsedRequest::SlashCommand { command, options } => {
             slash_command(&app, &interaction, command, options.clone(), !state.ready()).await
         }
-        discord::ParsedRequest::ComponentClick { .. } => axum::Json(json!({
-            "type": 4,
-            "data": {
-                "content": "Interactive components arrive in the intervention phase; use slash commands for now.",
-            },
-        }))
-        .into_response(),
+        discord::ParsedRequest::ComponentClick { custom_id } => {
+            // The HTTP response body IS the interaction reply here.
+            let reply = component_click_reply(&app, &state, &interaction, custom_id).await;
+            axum::Json(reply).into_response()
+        },
         discord::ParsedRequest::Autocomplete { .. } => {
             // Autocomplete is conversational; the HTTP interactions
             // surface keeps it WS-side in this phase.
@@ -575,6 +578,136 @@ fn help_text() -> String {
      help. Starting, approving, retrying and cancelling land with the \
      intervention phase."
         .into()
+}
+
+/// Click dispatch. Single-use expiring token, owner = bound principal;
+/// the decision lands through the audited WorkflowApi (same path as the
+/// HTTP endpoint, so events + audit + idempotency rules hold).
+async fn component_click_reply(
+    app: &GatewayApp,
+    state: &Arc<ServerState>,
+    interaction: &discord::DiscordInteraction,
+    custom_id: &str,
+) -> Value {
+    let Some((kind, token)) = parse_custom_id(custom_id) else {
+        return sticky_response(
+            "That button is not part of the gateway command set.",
+        );
+    };
+    let approved = match kind.as_str() {
+        "apr" => true,
+        "rej" => false,
+        _ => {
+            return sticky_response(
+                "That button is not part of the gateway command set.",
+            )
+        }
+    };
+
+    // Click-time authorization (the mint is not the grant): the
+    // binding table resolves the principal; an unbound user is refused
+    // before the token is even looked at.
+    let authorized = match app
+        .core
+        .authorizer
+        .resolve_principal(&gw::domain::ExternalPrincipal {
+            provider: MessageProvider::Discord,
+            installation_id: app
+                .settings
+                .application_id
+                .clone()
+                .unwrap_or_default(),
+            external_user_id: interaction.user_id.clone(),
+        })
+        .await
+    {
+        Ok(gw::authorize::AuthorizationDecision::Allowed(_)) => true,
+        _ => false,
+    };
+    if !authorized {
+        return sticky_response("Not authorized for approval actions.");
+    }
+    let Some(entry) = app
+        .confirmations
+        .consume(&token, APPROVALS_OWNER, std::time::SystemTime::now())
+    else {
+        // Expired, reused, or minted for another owner: uniform.
+        return sticky_response(
+            "That action expired or was already used — ask for a fresh status with /agentos approvals.",
+        );
+    };
+    let payload: Value = match serde_json::from_str(&entry.payload) {
+        Ok(payload) => payload,
+        Err(_) => return sticky_response("That action's context is unreadable; use /agentos approvals."),
+    };
+    let Some(workflow) = payload.get("workflow").and_then(Value::as_str) else {
+        return sticky_response("That action's context is unreadable; use /agentos approvals.");
+    };
+    let Some(fingerprint) = payload.get("fingerprint").and_then(Value::as_str) else {
+        return sticky_response("That action's context is unreadable; use /agentos approvals.");
+    };
+    // The decision lands through the audited WorkflowApi (same path as
+    // the HTTP approval endpoint, so events + audit rules hold).
+    let workflow_id = agentos_team::WorkflowId(workflow.to_owned());
+    match state
+        .workflows
+        .decide(&workflow_id, fingerprint, approved)
+        .await
+    {
+        Ok(_) => decision_update(app, approved, workflow),
+        Err(_) => sticky_response("The decision did not record cleanly; use /agentos approvals."),
+    }
+}
+
+/// Custom-id scheme (Discord component ids): `gw:<apr|rej>:<token>`.
+fn parse_custom_id(custom_id: &str) -> Option<(String, String)> {
+    let rest = custom_id.strip_prefix("gw:")?;
+    let (kind, token) = rest.split_once(':')?;
+    (!token.is_empty()).then(|| (kind.to_owned(), token.to_owned()))
+}
+
+/// Owner key minted on approval tokens: any clicker may consume AFTER
+/// the binding table authorizes their principal (§17: two users must
+/// never double-execute — the first authorized click wins).
+const APPROVALS_OWNER: &str = "gw:approvals";
+
+/// Ephemeral (only-clicker-visible) type-4 response.
+fn sticky_response(text: &str) -> Value {
+    json!({ "type": 4, "data": { "content": text, "flags": 64 } })
+}
+
+/// Updates the approval message in place (type 7): verdict headline,
+/// buttons removed. The state change itself is durably recorded by the
+/// WorkflowApi decision path; the edit is delivery UX.
+fn decision_update(app: &GatewayApp, approved: bool, workflow_id: &str) -> Value {
+    let renderer = discord::DiscordRenderer::from_snapshot(app.identity.snapshot());
+    let title = if approved {
+        format!("Approved — {workflow_id}")
+    } else {
+        format!("Rejected — {workflow_id}")
+    };
+    let message = gw::domain::OutboundMessage {
+        conversation: gw::domain::ConversationAddress {
+            provider: MessageProvider::Discord,
+            installation_id: app.settings.application_id.clone().unwrap_or_default(),
+            scope_id: None,
+            channel_id: String::new(),
+            thread_id: None,
+        },
+        kind: gw::domain::MessageKind::Notice,
+        severity: Severity::Information,
+        title: Some(title),
+        body: "The decision is recorded in AgentOS audit history.".into(),
+        fields: Vec::new(),
+        actions: Vec::new(),
+        link: None,
+        replaces: None,
+        reply_to: None,
+    };
+    let mut payload = renderer.interaction_reply(&message);
+    payload["type"] = json!(7); // UPDATE_MESSAGE: edit the approval notice
+    payload["data"]["components"] = json!([]); // buttons gone once decided
+    payload
 }
 
 async fn slash_command(
@@ -894,6 +1027,18 @@ async fn handle_socket_interaction(app: Arc<GatewayApp>, state: Arc<ServerState>
                 .await
             {
                 tracing::warn!(%error, "discord socket interaction reply failed");
+            }
+        }
+        discord::ParsedRequest::ComponentClick { custom_id } => {
+            // The WS transport answers through the REST callback (the
+            // socket stream itself is not a reply surface).
+            let reply = component_click_reply(&app, &state, &interaction, custom_id).await;
+            if let Err(error) = app
+                .api
+                .interaction_callback(&interaction.interaction_id, &interaction.token, &reply)
+                .await
+            {
+                tracing::warn!(%error, "discord socket component reply failed");
             }
         }
         _ => { /* pings are HTTP-only; components land in a later phase */ }
@@ -1467,17 +1612,50 @@ fn attention_message(
     event: &WorkflowEvent,
     channel_id: &str,
 ) -> Option<agentos_gateway::domain::OutboundMessage> {
-    let (kind, severity, title, body) = match event {
+    // (kind, severity, title, body, actions)
+    let (kind, severity, title, body, actions): (
+        agentos_gateway::domain::MessageKind,
+        Severity,
+        String,
+        String,
+        Vec<gw::domain::MessageAction>,
+    ) = match event {
         WorkflowEvent::ApprovalRequested {
             workflow_id,
+            fingerprint,
             action,
-            ..
-        } => (
-            agentos_gateway::domain::MessageKind::ApprovalNotice,
-            Severity::Attention,
-            format!("Approval requested — {}", workflow_id.0),
-            action.clone(),
-        ),
+        } => {
+            // Decision buttons ride the attention notice: expiring
+            // single-use tokens. The mint is NOT the grant: click-time
+            // authorization resolves the principal first, then the
+            // registry's single-use rule guarantees one decision.
+            let payload =
+                json!({"workflow": workflow_id.0, "fingerprint": fingerprint}).to_string();
+            let approve = app.confirmations.mint(&payload, APPROVALS_OWNER).token;
+            let reject = app.confirmations.mint(&payload, APPROVALS_OWNER).token;
+            (
+                agentos_gateway::domain::MessageKind::ApprovalNotice,
+                Severity::Attention,
+                format!("Approval requested — {}", workflow_id.0),
+                format!(
+                    "{action}\n\nApproving runs the requested action; \
+                     rejecting leaves the workflow as-is.\n\
+                     Buttons expire in 5 minutes and work once."
+                ),
+                vec![
+                    gw::domain::MessageAction {
+                        label: "Approve".into(),
+                        action: format!("gw:apr:{approve}"),
+                        style: gw::domain::ActionStyle::Primary,
+                    },
+                    gw::domain::MessageAction {
+                        label: "Reject".into(),
+                        action: format!("gw:rej:{reject}"),
+                        style: gw::domain::ActionStyle::Danger,
+                    },
+                ],
+            )
+        }
         WorkflowEvent::WorkflowTerminal {
             workflow_id,
             phase,
@@ -1488,12 +1666,14 @@ fn attention_message(
                 Severity::Failure,
                 format!("Workflow failed — {}", workflow_id.0),
                 detail.clone(),
+                Vec::new(),
             ),
             agentos_team::WorkflowPhase::Completed => (
                 agentos_gateway::domain::MessageKind::Notice,
                 Severity::Information,
                 format!("Workflow completed — {}", workflow_id.0),
                 detail.clone(),
+                Vec::new(),
             ),
             _ => return None,
         },
@@ -1507,6 +1687,7 @@ fn attention_message(
             Severity::Attention,
             format!("Gate failed — {} ({gate})", workflow_id.0),
             "A quality gate failed; the workflow may block or rework.".into(),
+            Vec::new(),
         ),
         _ => return None,
     };
@@ -1523,7 +1704,7 @@ fn attention_message(
         title: Some(title),
         body,
         fields: Vec::new(),
-        actions: Vec::new(),
+        actions,
         link: None,
         replaces: None,
         reply_to: None,

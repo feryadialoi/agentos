@@ -602,8 +602,17 @@ async fn build_agent_builder(
         Decision::Deny => Arc::new(agentos::policies::DenyAll),
         Decision::Ask => Arc::new(SideEffectPolicy),
     };
-    // The default decision also applies per-tool unless overridden.
+    // The default decision also applies per-tool unless overridden, but
+    // not for observation tools: with an `ask` default the blanket
+    // override used to force approvals on read-only tools and stall
+    // every fetch (measured: 8.6 s of a 19 s read was the human click,
+    // reads without operators timed out after 300 s). SideEffectPolicy
+    // already allows read-only traffic; shell/writes keep asking.
+    const READ_ONLY_TOOLS: [&str; 4] = ["read_file", "list_files", "glob", "grep"];
     for tool in default_tool_names() {
+        if READ_ONLY_TOOLS.contains(&tool) && resolved.permission_default == Decision::Ask {
+            continue;
+        }
         overrides
             .entry(tool.to_owned())
             .or_insert(resolved.permission_default);

@@ -154,10 +154,9 @@ impl Agent {
 
     /// Starts a stream with per-run overrides.
     ///
-    /// [`RunOptions`] currently supports replacing the approval handler for
-    /// this run only — used by external controllers (HTTP server, test
-    /// harnesses) that need approvals correlated with their own execution
-    /// identity. The runtime's built-in handler is the default.
+    /// [`RunOptions`] supports replacing the approval handler for this
+    /// run and attaching image content blocks to the user turn
+    /// (multimodal input from message gateways).
     pub fn stream_with_options(
         &self,
         session: Option<SessionId>,
@@ -170,14 +169,16 @@ impl Agent {
         let executor = self.executor.clone();
         let prompt = prompt.to_owned();
         let approval = options.approval;
+        let images = options.images;
 
         let handle = tokio::spawn(async move {
             match session {
                 Some(session) => {
                     executor
-                        .run_in_session_with_approval(
+                        .run_in_session_with_images(
                             session,
                             &prompt,
+                            images,
                             run_token,
                             Some(sender),
                             approval,
@@ -186,7 +187,7 @@ impl Agent {
                 }
                 None => {
                     executor
-                        .run_with_approval(&prompt, run_token, Some(sender), approval)
+                        .run_with_images(&prompt, images, run_token, Some(sender), approval)
                         .await
                 }
             }
@@ -230,6 +231,9 @@ pub struct RunOptions {
     /// controllers use this to correlate `ask` resolutions with the
     /// execution identity that triggered the run.
     pub approval: Option<Arc<dyn ApprovalHandler>>,
+    /// Image content blocks attached to the user turn (multimodal
+    /// input; empty for plain-text runs).
+    pub images: Vec<agentos_core::message::ContentBlock>,
 }
 
 /// An observable agent run: a stream of [`AgentEvent`] plus the eventual

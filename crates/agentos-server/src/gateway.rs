@@ -1272,10 +1272,14 @@ async fn handle_socket_message(app: Arc<GatewayApp>, state: Arc<ServerState>, pa
         if text.is_empty() {
             return;
         }
-        run_discord_chat(app, state, payload, text.to_owned()).await;
+        let mut text = text.to_owned();
+        if let Some(note) = attachment_note(&payload) {
+            text.push_str("\n\n");
+            text.push_str(&note);
+        }
+        run_discord_chat(app, state, payload, text).await;
         return;
-    };
-    let mut words = command_tail
+    };    let mut words = command_tail
         .split_whitespace()
         .map(str::to_owned)
         .collect::<Vec<_>>();
@@ -1434,6 +1438,53 @@ async fn resolve_surface(app: &GatewayApp, raw_channel: &str) -> (String, Option
 }
 
 // ------------------------------------------------------- chat runtime
+
+/// Attachment awareness (§13, media deferred to Phase 4): turn input is
+/// text-only through the supervisor and the model layer (no image
+/// content blocks yet), so the gateway records what ARRIVED rather than
+/// silently dropping it — the agent can then answer honestly about what
+/// it can and cannot see.
+fn attachment_note(payload: &Value) -> Option<String> {
+    let attachments = payload.get("attachments")?.as_array()?;
+    if attachments.is_empty() {
+        return None;
+    }
+    let listed = attachments
+        .iter()
+        .map(|attachment| {
+            let name = attachment
+                .get("filename")
+                .and_then(Value::as_str)
+                .unwrap_or("unnamed");
+            let media = attachment
+                .get("content_type")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown type");
+            let size = attachment
+                .get("size")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let kind = if media.starts_with("image/") {
+                "image"
+            } else if media.starts_with("audio/") {
+                "audio"
+            } else if media.starts_with("video/") {
+                "video"
+            } else {
+                "file"
+            };
+            format!("- {name} — {kind}, {media}, {size} bytes")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(format!(
+        "[The message arrived with attachments; the gateway cannot pass \
+         media into agent turns yet, so only this metadata is visible:]\n\
+         {listed}\n\
+         If answering depends on seeing the media, say so plainly instead \
+         of guessing at the content.]"
+    ))
+}
 
 /// One best-effort reaction add/remove on a chat trigger message.
 async fn react(
@@ -1966,6 +2017,27 @@ mod tests {
             drifted
         };
         assert!(needs_registration(&[drifted], &desired));
+    }
+
+    #[test]
+    fn attachments_are_recorded_not_dropped() {
+        let payload = json!({
+            "attachments": [
+                { "filename": "status.png", "content_type": "image/png", "size": 245120 },
+            ],
+        });
+        let note = attachment_note(&payload).expect("note");
+        assert!(
+            note.contains("status.png") && note.contains("image/png"),
+            "{note}"
+        );
+        assert!(
+            note.contains("cannot pass media"),
+            "honesty marker: the agent must not pretend it saw pixels"
+        );
+        // No attachments: no note.
+        assert!(attachment_note(&json!({ "attachments": [] })).is_none());
+        assert!(attachment_note(&json!({ "id": "x" })).is_none());
     }
 
     #[test]

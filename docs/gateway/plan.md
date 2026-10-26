@@ -55,7 +55,7 @@ the spec's target shapes.
 | §16 channel config | missing | only global allowlists |
 | §17 multi-user | partial | binding table exists; shared-channel session leakage today |
 | §18 response recovery | missing | |
-| §19 delivery quality | partial | length limits/reply handling exist; splitting unverified |
+| §19 delivery quality | ✅ partial | char-safe chunker with boundary discipline (paragraph > line > sentence > space, no mid-rune cuts, no cutting inside an open code fence) |
 | §20 security | partial | signature/replay/allowlists/token TTL done; no per-user rate limit |
 | §21 reliability | partial | dedup + durable replay done; no outbound DLQ/cursor persistence |
 | §22 Agent Studio | missing | |

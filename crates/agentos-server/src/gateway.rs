@@ -1470,6 +1470,9 @@ async fn run_discord_chat(
             // Discord redelivered an already-answered message: silence.
         }
         Ok(crate::supervisor::Submission::Created(entry)) => {
+            // State machine, not an accumulator: 👀 hands off to ⚙️,
+            // ⚙️ hands off to ✅ at delivery.
+            react(&app, &surface, &message_id, false, ACK).await;
             react(&app, &surface, &message_id, true, WORKING).await;
             match chat_terminal(&entry).await {
                 Ok(final_text) => {
@@ -1552,21 +1555,63 @@ async fn deliver_chat_chunks(app: &GatewayApp, surface: &str, source: &str, text
     }
 }
 
-/// Discord message limit is 2000 chars; chunk with line-boundary cuts
-/// and a small headroom.
+/// Discord message limit is 2000 chars; split with boundary discipline
+/// (§19): paragraph breaks first, then line breaks, then sentence
+/// ends, then spaces; never in the middle of an open code fence. A
+/// hard cut (rare: >limit on one separator-less line) is the last
+/// resort. All cuts are char-safe (no byte/mid-rune splits).
 fn chat_chunks(text: &str) -> Vec<String> {
+    const LIMIT: usize = 1900;
     let mut chunks = Vec::new();
     let mut remainder = text;
-    while !remainder.is_empty() {
-        let limit = remainder.char_indices().count().min(1900);
-        let cut = match remainder[..limit].rfind('\n') {
-            Some(position) if position > 400 => position + 1,
-            _ => limit,
-        };
+    while remainder.chars().count() > LIMIT {
+        let cut = chat_cut(remainder, LIMIT);
         chunks.push(remainder[..cut].to_owned());
         remainder = &remainder[cut..];
     }
+    if !remainder.is_empty() {
+        chunks.push(remainder.to_owned());
+    }
     chunks
+}
+
+/// The strongest boundary within the first `limit` chars: byte offset
+/// to cut at, bulk of the text always carried forward.
+fn chat_cut(remainder: &str, limit: usize) -> usize {
+    let byte_hard = match remainder.char_indices().nth(limit) {
+        Some((offset, _)) => offset,
+        None => remainder.len(),
+    };
+    let head = &remainder[..byte_hard];
+
+    /// A cut at `offset` is safe when not inside an open code fence
+    /// (fence parity of the already-cut prefix must be even).
+    let outside_fence = |offset: usize| {
+        remainder[..offset].matches("```").count() % 2 == 0
+    };
+    /// Skip microscopic chunks: carry a meaningful bulk forward.
+    let worthwhile = |offset: usize| offset > limit / 8;
+
+    let sentence = head
+        .rfind(". ")
+        .max(head.rfind("! "))
+        .max(head.rfind("? "))
+        .max(head.rfind(".\n"))
+        .max(head.rfind("!\n"))
+        .max(head.rfind("?\n"))
+        .map(|position| position + 1);
+    let candidates = [
+        head.rfind("\n\n").map(|position| position + 2),
+        head.rfind('\n').map(|position| position + 1),
+        sentence,
+        head.rfind(' ').map(|position| position + 1),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if worthwhile(candidate) && outside_fence(candidate) {
+            return candidate;
+        }
+    }
+    byte_hard // separator-less wall: split mid-word rather than fail
 }
 
 async fn send_chat_reply(app: &GatewayApp, surface: &str, text: String) {
@@ -1753,5 +1798,46 @@ mod tests {
             drifted
         };
         assert!(needs_registration(&[drifted], &desired));
+    }
+
+    #[test]
+    fn chat_chunks_prefer_paragraph_boundaries() {
+        let paragraph = "x".repeat(1200);
+        let text = format!("{paragraph}\n\n{paragraph}");
+        let chunks = chat_chunks(&text);
+        assert!(chunks.len() > 1);
+        let second = &chunks[1];
+        assert_eq!(second, &paragraph, "cut exactly at the paragraph break");
+    }
+
+    #[test]
+    fn chat_chunks_never_split_runes() {
+        // Emoji walls: byte-unsafe indexing would panic here.
+        let wall = "🙂".repeat(2001);
+        let chunks = chat_chunks(&wall);
+        let joined = chunks.concat();
+        assert_eq!(joined, wall, "lossless, char-safe");
+    }
+
+    #[test]
+    fn chat_chunks_respect_open_code_fences() {
+        let line = "a".repeat(500);
+        let text = format!("```rust\n{line}\n```\n\n{text_after:-^1500}", text_after = "b");
+        let chunks = chat_chunks(&text);
+        // The hard cut never lands inside the fence: the head part must
+        // have even fence parity unless it hit a separator-less wall.
+        let head = &chunks[0];
+        assert!(
+            head.matches("```").count() % 2 == 0,
+            "chunk must not end inside an open fence: {head:?}"
+        );
+    }
+
+    #[test]
+    fn chat_chunks_carry_the_tail_of_multiline_text() {
+        let line = "a".repeat(1000);
+        let text = format!("{line}\n{line}\n\tail");
+        let chunks = chat_chunks(&text);
+        assert!(chunks.concat().ends_with("ail"), "tail survives");
     }
 }

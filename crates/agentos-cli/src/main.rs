@@ -916,6 +916,19 @@ async fn serve(
         || std::env::var("OPENAI_API_KEY").is_ok_and(|v| !v.is_empty())
         || std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.is_empty());
     let mut resolved_for_agent = resolved.clone();
+    // Context-budgeting default for server mode (ADR 0008/0010, spec §4):
+    // gateway conversations are durable and grow unbounded, and an
+    // unbounded transcript starves the model's attention on the recent
+    // turns (measured drift: old tool denials dominating answers). With
+    // no explicit `[context] compaction`, server agents default to the
+    // sliding-window compactor over recent turns at a chat-sized
+    // threshold; explicit config wins (including "none").
+    if resolved_for_agent.compaction.is_none() {
+        resolved_for_agent.compaction = Some("sliding".into());
+        if resolved_for_agent.compaction_soft_tokens.is_none() {
+            resolved_for_agent.compaction_soft_tokens = Some(24_000);
+        }
+    }
     let fallback_mock = resolved_for_agent.model.is_none() && !has_any_provider;
     if fallback_mock {
         eprintln!(

@@ -518,8 +518,7 @@ fn parse_command(command: &str, options: &[(String, String)]) -> Result<GatewayC
         }),
         "help" => Err(help_text()),
         // A bare `/agentos` group (nothing typed yet) answers with help.
-        "agentos" => Err(help_text()),
-        other => Err(format!(
+        "agentos" => Err(help_text()),        other => Err(format!(
             "unknown command `{other}` — state-changing commands land in later phases"
         )),
     }
@@ -1274,28 +1273,14 @@ async fn handle_socket_message(app: Arc<GatewayApp>, state: Arc<ServerState>, pa
         }
         run_discord_chat(app, state, payload, text.to_owned()).await;
         return;
-    };    let mut words = command_tail
+    };
+    let mut words = command_tail
         .split_whitespace()
         .map(str::to_owned)
         .collect::<Vec<_>>();
     let Some(command_name) = (!words.is_empty()).then(|| words.remove(0)) else {
         return;
     };
-    // Message commands stay positional-less: exactly the no-arg set.
-    let (command, _options): (Result<GatewayCommand, String>, Vec<(String, String)>) =
-        match command_name.as_str() {
-            "status" | "health" => (Ok(GatewayCommand::Status), Vec::new()),
-            "tasks" | "workflows" | "missions" => {
-                (Ok(GatewayCommand::ListWorkflows { limit: 10 }), Vec::new())
-            }
-            "help" => (Err(help_text()), Vec::new()),
-            _ => (
-                Err(format!(
-                    "unknown command `{command_name}` — /status, /tasks and /help are the message commands"
-                )),
-                Vec::new(),
-            ),
-        };
     let message_id = payload
         .get("id")
         .and_then(Value::as_str)
@@ -1313,6 +1298,29 @@ async fn handle_socket_message(app: Arc<GatewayApp>, state: Arc<ServerState>, pa
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
+
+    // Message commands stay positional-less: exactly the no-arg set.
+    let (command, _options): (Result<GatewayCommand, String>, Vec<(String, String)>) =
+        match command_name.as_str() {
+            "status" | "health" => (Ok(GatewayCommand::Status), Vec::new()),
+            "tasks" | "workflows" | "missions" => {
+                (Ok(GatewayCommand::ListWorkflows { limit: 10 }), Vec::new())
+            }
+            // Conversation reset (spec §4): the surface's chat session
+            // starts fresh; operational data is untouched. Deliberately
+            // a parse-Err reply (the registry question isn't asked).
+            "reset" | "new" => {
+                let outcome = reset_chat_session(app.clone(), state.clone(), payload.clone()).await;
+                (Err(outcome), Vec::new())
+            }
+            "help" => (Err(help_text()), Vec::new()),
+            _ => (
+                Err(format!(
+                    "unknown command `{command_name}` — /status, /tasks and /help are the message commands"
+                )),
+                Vec::new(),
+            ),
+        };
     let (parent_channel, thread_id) = resolve_surface(&app, &raw_channel).await;
     let conversation = ConversationAddress {
         provider: MessageProvider::Discord,
@@ -1433,6 +1441,55 @@ async fn resolve_surface(app: &GatewayApp, raw_channel: &str) -> (String, Option
 }
 
 // ------------------------------------------------------- chat runtime
+
+/// Deterministic durable session key for this message's conversation
+/// scope (§4): thread → per thread; DM → per user; shared channel →
+/// per user and channel. Shared by the chat runtime and `/reset`.
+async fn chat_session_key(app: &GatewayApp, payload: &Value) -> String {
+    let raw_channel = payload
+        .get("channel_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let (parent, thread) = resolve_surface(app, raw_channel).await;
+    let author_id = payload
+        .pointer("/author/id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if let Some(thread) = thread {
+        format!("discord:thread:{thread}")
+    } else if payload.get("guild_id").is_none() {
+        format!("discord:dm:{author_id}")
+    } else {
+        format!("discord:channel:{parent}:{author_id}")
+    }
+}
+
+/// `/agentos reset`: retire the surface's cached session binding and
+/// start a fresh durable session under the same deterministic key.
+/// Operational data (workflows, approvals, audit) is untouched.
+async fn reset_chat_session(
+    app: Arc<GatewayApp>,
+    state: Arc<ServerState>,
+    payload: Value,
+) -> String {
+    let key = chat_session_key(&app, &payload).await;
+    let session = match state.store.create_session(&key).await {
+        Ok(session) => session,
+        Err(error) => return format!("internal error: {error}"),
+    };
+    let previous = chat_sessions()
+        .lock()
+        .expect("chat sessions")
+        .insert(key.clone(), session);
+    match previous {
+        Some(_) => "started a fresh conversation for this channel — older \
+                    context no longer applies (workflows and approvals are \
+                    unaffected)"
+            .to_owned(),
+        None => format!("no prior conversation to reset — this channel \
+                         already starts fresh ({key})"),
+    }
+}
 
 /// Attachment handling (§13 metadata + §13 media): images board the
 /// agent turn as real content blocks — downloaded from Discord's CDN
@@ -1635,18 +1692,7 @@ async fn run_discord_chat(
     const DONE: &str = "✅";
     react(&app, &surface, &message_id, true, ACK).await;
 
-    let session_key = if thread_id.as_ref().is_some() {
-        // A thread is one conversation surface: per spec, one session
-        // per thread regardless of who contributes.
-        format!("discord:thread:{surface}")
-    } else if payload.get("guild_id").is_none() {
-        // DM: one private session per user.
-        format!("discord:dm:{author_id}")
-    } else {
-        // Shared channel: one session per user and channel, so private
-        // context never leaks between participants.
-        format!("discord:channel:{surface}:{author_id}")
-    };
+    let session_key = chat_session_key(&app, &payload).await;
     // Scoped lock: the guard must never span an await (send-bound).
     let existing = chat_sessions()
         .lock()

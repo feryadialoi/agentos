@@ -594,15 +594,9 @@ async fn component_click_reply(
             "That button is not part of the gateway command set.",
         );
     };
-    let approved = match kind.as_str() {
-        "apr" => true,
-        "rej" => false,
-        _ => {
-            return sticky_response(
-                "That button is not part of the gateway command set.",
-            )
-        }
-    };
+    // Permission-grant buttons rejoin the approval flow code-wise below
+    // (approval cards decide a workflow; these decide a tool gate).
+    let permission_flow = matches!(kind.as_str(), "pmallow" | "pmsession" | "pmdeny");
 
     // Click-time authorization (the mint is not the grant): the
     // binding table resolves the principal; an unbound user is refused
@@ -638,14 +632,45 @@ async fn component_click_reply(
     };
     let payload: Value = match serde_json::from_str(&entry.payload) {
         Ok(payload) => payload,
-        Err(_) => return sticky_response("That action's context is unreadable; use /agentos approvals."),
+        Err(_) => return sticky_response("That action's context is unreadable."),
     };
+
+    if permission_flow {
+        // Tool-gate decision: registered PermissionBroker decides (the
+        // broker itself is idempotent on decided permissions).
+        let Some(execution) = payload.get("execution").and_then(Value::as_str) else {
+            return sticky_response("That action's context is unreadable.");
+        };
+        let Some(permission) = payload.get("permission").and_then(Value::as_str) else {
+            return sticky_response("That action's context is unreadable.");
+        };
+        let decision = if kind == "pmallow" {
+            crate::broker::Decision::AllowOnce
+        } else if kind == "pmsession" {
+            crate::broker::Decision::AllowSession
+        } else {
+            crate::broker::Decision::Deny
+        };
+        let outcome = state
+            .broker
+            .decide(execution, permission, decision)
+            .await;
+        return match outcome {
+            Ok(_) => permission_update(app, &kind),
+            Err(_) => sticky_response(
+                "That permission decision did not record — it may have \
+                 timed out; ask again and I'll re-request.",
+            ),
+        };
+    }
+
     let Some(workflow) = payload.get("workflow").and_then(Value::as_str) else {
         return sticky_response("That action's context is unreadable; use /agentos approvals.");
     };
     let Some(fingerprint) = payload.get("fingerprint").and_then(Value::as_str) else {
         return sticky_response("That action's context is unreadable; use /agentos approvals.");
     };
+    let approved = kind == "apr";
     // The decision lands through the audited WorkflowApi (same path as
     // the HTTP approval endpoint, so events + audit rules hold).
     let workflow_id = agentos_team::WorkflowId(workflow.to_owned());
@@ -671,6 +696,100 @@ fn parse_custom_id(custom_id: &str) -> Option<(String, String)> {
 /// never double-execute — the first authorized click wins).
 const APPROVALS_OWNER: &str = "gw:approvals";
 
+/// The chat turn hit the tool-permission gate: tell the clicker in
+/// Discord and attach Allow-once/Deny buttons (same expiring
+/// single-use token machinery as approval cards).
+async fn send_permission_notice(
+    app: &GatewayApp,
+    state: &Arc<ServerState>,
+    surface: &str,
+    execution_id: &str,
+) {
+    let pending = state.broker.pending_permission_ids(execution_id).await;
+    if pending.is_empty() {
+        send_chat_reply(
+            app,
+            surface,
+            "I need a tool approval to continue — decide in Agent \
+             Studio's Approvals inbox and I'll finish the turn here."
+                .to_owned(),
+        )
+        .await;
+        return;
+    }
+    let mut actions = Vec::new();
+    for (index, permission_id) in pending.iter().take(4).enumerate() {
+        let allow_payload = json!({
+            "execution": execution_id,
+            "permission": permission_id,
+            "decision": "allow_once",
+        })
+        .to_string();
+        let allow_session_payload = json!({
+            "execution": execution_id,
+            "permission": permission_id,
+            "decision": "allow_session",
+        })
+        .to_string();
+        let deny_payload = json!({
+            "execution": execution_id,
+            "permission": permission_id,
+            "decision": "deny",
+        })
+        .to_string();
+        let allow = app.confirmations.mint(allow_payload, APPROVALS_OWNER).token;
+        let allow_session = app
+            .confirmations
+            .mint(allow_session_payload, APPROVALS_OWNER)
+            .token;
+        let deny = app.confirmations.mint(deny_payload, APPROVALS_OWNER).token;
+        let ordinal =
+            if pending.len() > 1 { format!(" (1 of {})", pending.len()) } else { String::new() };
+        actions.push(gw::domain::MessageAction {
+            label: format!("Allow once{ordinal}"),
+            action: format!("gw:pmallow:{allow}"),
+            style: gw::domain::ActionStyle::Primary,
+        });
+        actions.push(gw::domain::MessageAction {
+            label: "Always allow".into(),
+            action: format!("gw:pmsession:{allow_session}"),
+            style: gw::domain::ActionStyle::Secondary,
+        });
+        if index == 0 {
+            actions.push(gw::domain::MessageAction {
+                label: "Deny".into(),
+                action: format!("gw:pmdeny:{deny}"),
+                style: gw::domain::ActionStyle::Danger,
+            });
+        }
+    }
+    let message = gw::domain::OutboundMessage {
+        conversation: gw::domain::ConversationAddress {
+            provider: MessageProvider::Discord,
+            installation_id: app.settings.application_id.clone().unwrap_or_default(),
+            scope_id: None,
+            channel_id: surface.to_owned(),
+            thread_id: None,
+        },
+        kind: gw::domain::MessageKind::Notice,
+        severity: Severity::Attention,
+        title: Some("Tool permission needed".into()),
+        body: "Allowing runs the pending tool (once, or for the rest of \
+               this session). You can also decide in Agent Studio's \
+               Approvals inbox."
+            .into(),
+        fields: Vec::new(),
+        actions,
+        link: None,
+        replaces: None,
+        reply_to: None,
+    };
+    match app.delivery.send(message).await {
+        Ok(_receipt) => {}
+        Err(error) => tracing::warn!(%error, "permission notice delivery failed"),
+    }
+}
+
 /// Ephemeral (only-clicker-visible) type-4 response.
 fn sticky_response(text: &str) -> Value {
     json!({ "type": 4, "data": { "content": text, "flags": 64 } })
@@ -681,11 +800,46 @@ fn sticky_response(text: &str) -> Value {
 /// WorkflowApi decision path; the edit is delivery UX.
 fn decision_update(app: &GatewayApp, approved: bool, workflow_id: &str) -> Value {
     let renderer = discord::DiscordRenderer::from_snapshot(app.identity.snapshot());
-    let title = if approved {
-        format!("Approved — {workflow_id}")
+    let (title, body) = if approved {
+        (format!("Approved — {workflow_id}"), "The decision is recorded in AgentOS audit history.")
     } else {
-        format!("Rejected — {workflow_id}")
+        (format!("Rejected — {workflow_id}"), "The decision is recorded in AgentOS audit history.")
     };
+    decision_card(app, &renderer, &title, body)
+}
+
+/// Tool-gate resolution card (Allow once / Always allow / Deny).
+fn permission_update(app: &GatewayApp, kind: &str) -> Value {
+    let renderer = discord::DiscordRenderer::from_snapshot(app.identity.snapshot());
+    let (title, body) = if kind == "pmsession" {
+        (
+            "Always allowed in this session".to_owned(),
+            "This tool no longer asks for the rest of the session; the \
+             turn continues and I'll report when the answer is ready."
+                .to_owned(),
+        )
+    } else if kind == "pmallow" {
+        (
+            "Granted — continuing".to_owned(),
+            "The tool runs once in this turn; I'll report when the answer is ready."
+                .to_owned(),
+        )
+    } else {
+        (
+            "Denied".to_owned(),
+            "I'll wrap up the turn without that tool.".to_owned(),
+        )
+    };
+    decision_card(app, &renderer, &title, &body)
+}
+
+/// Shared type-7 update: headline + cleared buttons.
+fn decision_card(
+    app: &GatewayApp,
+    renderer: &discord::DiscordRenderer,
+    title: &str,
+    body: &str,
+) -> Value {
     let message = gw::domain::OutboundMessage {
         conversation: gw::domain::ConversationAddress {
             provider: MessageProvider::Discord,
@@ -696,8 +850,8 @@ fn decision_update(app: &GatewayApp, approved: bool, workflow_id: &str) -> Value
         },
         kind: gw::domain::MessageKind::Notice,
         severity: Severity::Information,
-        title: Some(title),
-        body: "The decision is recorded in AgentOS audit history.".into(),
+        title: Some(title.to_owned()),
+        body: body.to_owned(),
         fields: Vec::new(),
         actions: Vec::new(),
         link: None,
@@ -705,7 +859,7 @@ fn decision_update(app: &GatewayApp, approved: bool, workflow_id: &str) -> Value
         reply_to: None,
     };
     let mut payload = renderer.interaction_reply(&message);
-    payload["type"] = json!(7); // UPDATE_MESSAGE: edit the approval notice
+    payload["type"] = json!(7); // UPDATE_MESSAGE: edit the notice in place
     payload["data"]["components"] = json!([]); // buttons gone once decided
     payload
 }
@@ -1474,7 +1628,7 @@ async fn run_discord_chat(
             // ⚙️ hands off to ✅ at delivery.
             react(&app, &surface, &message_id, false, ACK).await;
             react(&app, &surface, &message_id, true, WORKING).await;
-            match chat_terminal(&entry).await {
+            match chat_terminal(&app, &state, &surface, &entry).await {
                 Ok(final_text) => {
                     react(&app, &surface, &message_id, false, WORKING).await;
                     react(&app, &surface, &message_id, true, DONE).await;
@@ -1504,25 +1658,37 @@ async fn run_discord_chat(
 }
 
 /// Waits (bounded) for the execution entry to reach terminal state and
-/// returns its final text; errors surface what actually happened.
+/// returns its final text; errors surface what actually happened. When
+/// the run enters `waiting_permission`, the clicker is told immediately
+/// (§10: streaming progress) instead of staying silent until the
+/// wait deadline.
 const CHAT_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(570);
 
-async fn chat_terminal(entry: &Arc<crate::registry::ExecutionEntry>) -> Result<String, String> {
+async fn chat_terminal(
+    app: &GatewayApp,
+    state: &Arc<ServerState>,
+    surface: &str,
+    entry: &Arc<crate::registry::ExecutionEntry>,
+) -> Result<String, String> {
     let deadline = std::time::Instant::now() + CHAT_WAIT_LIMIT;
+    let mut permission_notice = false;
     loop {
         let live = entry.status_async().await;
-        let running = !live.status.is_terminal();
-        if !running {
+        if live.status.is_terminal() {
             break;
         }
+        if matches!(live.status, crate::api::RunStatus::WaitingPermission) && !permission_notice {
+            permission_notice = true;
+            send_permission_notice(app, state, surface, &entry.spec.id).await;
+        }
         if std::time::Instant::now() >= deadline {
-            return Err(
-                if matches!(live.status, crate::api::RunStatus::WaitingPermission) {
-                    "waiting for your tool approval — decide in Agent Studio (Approvals inbox), then ask again".into()
-                } else {
-                    "still running — nudge with any message and I'll report".into()
-                },
-            );
+            return Err(if permission_notice {
+                "still waiting for your tool approval — decide in Agent \
+                 Studio (Approvals inbox), then ask again"
+            } else {
+                "still running — nudge with any message and I'll report"
+            }
+            .to_owned());
         }
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     }
@@ -1584,12 +1750,12 @@ fn chat_cut(remainder: &str, limit: usize) -> usize {
     };
     let head = &remainder[..byte_hard];
 
-    /// A cut at `offset` is safe when not inside an open code fence
-    /// (fence parity of the already-cut prefix must be even).
+    // A cut at `offset` is safe when not inside an open code fence
+    // (fence parity of the already-cut prefix must be even).
     let outside_fence = |offset: usize| {
         remainder[..offset].matches("```").count() % 2 == 0
     };
-    /// Skip microscopic chunks: carry a meaningful bulk forward.
+    // Skip microscopic chunks: carry a meaningful bulk forward.
     let worthwhile = |offset: usize| offset > limit / 8;
 
     let sentence = head

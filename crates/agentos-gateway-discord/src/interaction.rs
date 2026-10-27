@@ -106,7 +106,9 @@ fn focused_option(data: &Value, depth: usize) -> Option<(String, String)> {
         .and_then(|sub| focused_option(sub, depth + 1))
 }
 
-fn resolve_command_focused(data: &Value) -> (String, Vec<(String, String)>, Option<(String, String)>) {
+fn resolve_command_focused(
+    data: &Value,
+) -> (String, Vec<(String, String)>, Option<(String, String)>) {
     let command = data
         .get("name")
         .and_then(Value::as_str)
@@ -449,7 +451,11 @@ mod tests {
             },
         });
         match DiscordInteraction::parse(&payload).expect("parsed").request {
-            ParsedRequest::Autocomplete { command, option, value } => {
+            ParsedRequest::Autocomplete {
+                command,
+                option,
+                value,
+            } => {
                 assert_eq!(command, "approvals");
                 assert_eq!(option, "workflow");
                 assert_eq!(value, "pass");

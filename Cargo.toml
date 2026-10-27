@@ -6,6 +6,7 @@ members = [
     "crates/agentos-tools",
     "crates/agentos-runtime",
     "crates/agentos-session",
+    "crates/agentos-memory",
     "crates/agentos-skills",
     "crates/agentos-mcp",
     "crates/agentos-codemode",
@@ -36,6 +37,7 @@ agentos-provider = { path = "crates/agentos-provider" }
 agentos-tools = { path = "crates/agentos-tools" }
 agentos-runtime = { path = "crates/agentos-runtime" }
 agentos-session = { path = "crates/agentos-session" }
+agentos-memory = { path = "crates/agentos-memory" }
 agentos-skills = { path = "crates/agentos-skills" }
 agentos-mcp = { path = "crates/agentos-mcp" }
 agentos-codemode = { path = "crates/agentos-codemode" }
@@ -72,7 +74,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tempfile = "3"
 regex = "1"
 glob = "0.3"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "uuid", "json"] }
+pgvector = { version = "0.4", features = ["sqlx"] }
 toml = "1"
 axum = { version = "0.8", features = ["json", "ws"] }
 rquickjs = { version = "0.14", features = ["full-async"] }

@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use agentos::{Agent, RunOptions, RunResult, SessionId, SessionStore, Usage};
+use agentos::{Agent, RunOptions, RunResult, RunToolPolicy, SessionId, SessionStore, Usage};
 
 use crate::ServerSettings;
 use crate::api::{ApiError, RunStatus};
@@ -34,6 +34,8 @@ struct Job {
     /// Image content blocks for this run's user turn (multimodal
     /// input; in-memory only, like the entry itself).
     images: Vec<agentos_core::message::ContentBlock>,
+    tool_policy: RunToolPolicy,
+    required_files: Vec<std::path::PathBuf>,
 }
 
 /// Runs the bounded queue and the concurrency semaphore.
@@ -146,6 +148,36 @@ impl Supervisor {
         idempotency_key: Option<String>,
         request_hash: &str,
     ) -> Result<Submission, ApiError> {
+        self.submit_with_images_and_policy(
+            session_id,
+            input_text,
+            images,
+            model,
+            working_directory,
+            principal,
+            idempotency_key,
+            request_hash,
+            RunToolPolicy::default(),
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// Submits a run with an SDK-style per-run tool allowlist.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_with_images_and_policy(
+        &self,
+        session_id: String,
+        input_text: String,
+        images: Vec<agentos_core::message::ContentBlock>,
+        model: Option<String>,
+        working_directory: Option<String>,
+        principal: &str,
+        idempotency_key: Option<String>,
+        request_hash: &str,
+        tool_policy: RunToolPolicy,
+        required_files: Vec<std::path::PathBuf>,
+    ) -> Result<Submission, ApiError> {
         if !self.accepting.load(Ordering::SeqCst) {
             return Err(ApiError::shutting_down());
         }
@@ -217,6 +249,8 @@ impl Supervisor {
             .try_send(Arc::new(Job {
                 entry: entry.clone(),
                 images,
+                tool_policy,
+                required_files,
             }))
             .is_err()
         {
@@ -522,8 +556,16 @@ async fn dispatcher(supervisor: Arc<Supervisor>, mut queue_rx: mpsc::Receiver<Ar
 
         let entry = job.entry.clone();
         let images = job.images.clone();
-        let handle =
-            tokio::spawn(run_pump(supervisor.clone(), entry.clone(), images, permit));
+        let tool_policy = job.tool_policy.clone();
+        let required_files = job.required_files.clone();
+        let handle = tokio::spawn(run_pump(
+            supervisor.clone(),
+            entry.clone(),
+            images,
+            tool_policy,
+            required_files,
+            permit,
+        ));
         // Panic witness: a panicked pump never stamps terminal itself, so
         // the entry would sit non-terminal forever (registry eviction only
         // reaps terminal entries) and the session would stay busy. The
@@ -610,6 +652,8 @@ async fn run_pump(
     supervisor: Arc<Supervisor>,
     entry: Arc<ExecutionEntry>,
     images: Vec<agentos_core::message::ContentBlock>,
+    tool_policy: RunToolPolicy,
+    required_files: Vec<std::path::PathBuf>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     // Transition to running (a raced cancellation skips it).
@@ -658,6 +702,7 @@ async fn run_pump(
         RunOptions {
             approval: Some(scoped_approval),
             images,
+            tool_policy,
         },
     );
 
@@ -687,12 +732,36 @@ async fn run_pump(
 
     let finished_ms = now_ms();
     match outcome {
-        Ok(result) => finish_completed(&supervisor, &entry, result).await,
+        Ok(result) => {
+            let missing = missing_required_files(&required_files);
+            if missing.is_empty() {
+                finish_completed(&supervisor, &entry, result).await
+            } else {
+                finish_failed(
+                    &supervisor,
+                    &entry,
+                    finished_ms,
+                    AgentError::Internal(format!(
+                        "required artifact was not created: {}",
+                        missing.join(", ")
+                    )),
+                )
+                .await
+            }
+        }
         Err(agent_error) if agent_error.is_cancellation() => {
             finish_cancelled(&supervisor, &entry, finished_ms, "cancelled".into()).await
         }
         Err(agent_error) => finish_failed(&supervisor, &entry, finished_ms, agent_error).await,
     }
+}
+
+fn missing_required_files(paths: &[std::path::PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .filter(|path| !path.is_file())
+        .map(|path| path.display().to_string())
+        .collect()
 }
 
 /// Sends an event into the pump's pipeline: bounded Mr Writer first, then
@@ -880,6 +949,19 @@ async fn finish_failed(
 mod tests {
     use super::*;
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn required_artifacts_are_runtime_postconditions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let present = dir.path().join("index.html");
+        let absent = dir.path().join("missing.css");
+        std::fs::write(&present, "<!doctype html>").expect("fixture");
+
+        assert_eq!(
+            missing_required_files(&[present, absent.clone()]),
+            vec![absent.display().to_string()]
+        );
+    }
 
     async fn test_supervisor() -> (Arc<Supervisor>, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");

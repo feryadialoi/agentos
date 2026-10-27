@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 
-use crate::fs_safety::{canonical_workspace, resolve_in_workspace};
+use crate::fs_safety::{canonical_workspace, effective_workspace, resolve_in_workspace};
 use crate::trunc::truncate_bytes;
 
 const DEFAULT_MAX_BYTES: usize = 200 * 1024;
@@ -94,10 +94,11 @@ impl Tool for ReadFileTool {
         SideEffect::ReadOnly
     }
 
-    async fn execute(&self, input: &Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+    async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let parsed: ReadFileInput = serde_json::from_value(input.clone())
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
-        let path = resolve_in_workspace(&self.root, &parsed.path)?;
+        let root = effective_workspace(&self.root, &ctx.workspace)?;
+        let path = resolve_in_workspace(&root, &parsed.path)?;
 
         let meta = tokio::fs::metadata(&path)
             .await

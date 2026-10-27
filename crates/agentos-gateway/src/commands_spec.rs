@@ -143,7 +143,10 @@ mod tests {
         assert_eq!(payload["name"], "agentos");
         let subs = payload["options"].as_array().expect("subcommands");
         assert_eq!(subs[0]["type"], 1, "SUB_COMMAND");
-        let inspect = subs.iter().find(|s| s["name"] == "workflow").expect("workflow");
+        let inspect = subs
+            .iter()
+            .find(|s| s["name"] == "workflow")
+            .expect("workflow");
         assert_eq!(inspect["options"][0]["autocomplete"], true);
         assert_eq!(subs[0]["options"].as_array().expect("empty").len(), 0);
     }

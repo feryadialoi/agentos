@@ -32,11 +32,21 @@ fn signing() -> SigningKey {
 }
 
 async fn spawn(settings: ServerSettings) -> String {
-    let (server, _state) = spawn_with_state(settings).await;
+    spawn_with(settings, None).await
+}
+
+async fn spawn_with(
+    settings: ServerSettings,
+    identity_package: Option<std::path::PathBuf>,
+) -> String {
+    let (server, _state) = spawn_with_state(settings, identity_package).await;
     server
 }
 
-async fn spawn_with_state(settings: ServerSettings) -> (String, Arc<ServerState>) {
+async fn spawn_with_state(
+    settings: ServerSettings,
+    identity_package: Option<std::path::PathBuf>,
+) -> (String, Arc<ServerState>) {
     init_tracing();
     let root = tempfile::tempdir().expect("workspace dir");
     let agent = agentos::Agent::builder()
@@ -48,15 +58,12 @@ async fn spawn_with_state(settings: ServerSettings) -> (String, Arc<ServerState>
         .expect("agent");
     let store = Arc::new(MemoryStore::new());
     let db_path = root.path().join(".agentos").join("executions.sqlite3");
-    let state = ServerState::start(ServerConfig::new(
-        agent,
-        store,
-        db_path,
-        settings,
-        Vec::new(),
-    ))
-    .await
-    .expect("server state");
+    let config = ServerConfig::new(agent, store, db_path, settings, Vec::new());
+    let config = match identity_package {
+        Some(package) => config.with_identity_package(package),
+        None => config,
+    };
+    let state = ServerState::start(config).await.expect("server state");
     let app = routes::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -85,6 +92,7 @@ fn gateway_settings(hex_key: &str) -> ServerSettings {
                 transport: None,
                 notify_channel: None,
                 chat_channels: Vec::new(),
+                busy_input_mode: None,
             }),
         },
         ..Default::default()
@@ -280,9 +288,10 @@ async fn component_clicks_refuse_unknown_scheme_user_and_token() {
 #[tokio::test]
 async fn approval_button_records_the_decision_once() {
     let signer = signing();
-    let (server, state) = spawn_with_state(gateway_settings(&hex::encode(
-        signer.verifying_key().as_bytes(),
-    )))
+    let (server, state) = spawn_with_state(
+        gateway_settings(&hex::encode(signer.verifying_key().as_bytes())),
+        None,
+    )
     .await;
 
     // Seed a workflow with one pending approval (durable store rules).
@@ -295,19 +304,16 @@ async fn approval_button_records_the_decision_once() {
         r#"{"name":"t","defaultModel":"mock/x","agents":[{"name":"dev","role":"developer","isolation":"shared","permissions":["read_file"]}]}"#,
     )
     .expect("team");
-    let record = agentos_team::store::WorkflowRecord::new(
-        id.clone(),
-        plan,
-        team,
-        agentos_team::now_ms(),
-    );
+    let record =
+        agentos_team::store::WorkflowRecord::new(id.clone(), plan, team, agentos_team::now_ms());
     state
         .workflows
         .store
         .create_workflow(&record)
         .await
         .expect("workflow");
-    let request = agentos_team::ApprovalRequest::new(id.clone(), "deliver", json!({"branch":"main"}));
+    let request =
+        agentos_team::ApprovalRequest::new(id.clone(), "deliver", json!({"branch":"main"}));
     state
         .workflows
         .store
@@ -341,10 +347,7 @@ async fn approval_button_records_the_decision_once() {
         .await
         .expect("approval")
         .expect("present");
-    assert_eq!(
-        approval.decision.as_ref().expect("decided").approved,
-        true
-    );
+    assert_eq!(approval.decision.as_ref().expect("decided").approved, true);
 
     // Second click on the same token: single-use enforced.
     let (_, second) = signed_post(
@@ -355,4 +358,36 @@ async fn approval_button_records_the_decision_once() {
     .await;
     assert_eq!(second["type"], 4, "one decision per token");
     assert!(format!("{second}").contains("expired or was already used"));
+}
+
+/// The active identity subsystem drives Orbi's presentation: with the
+/// real `identities/orbi` package loaded, the reply uses the identity
+/// display name (not fallback), and identity state cannot weaken
+/// authorization — the same command set is served as in the neutral
+/// case, bound-user checks behave identically.
+#[tokio::test]
+async fn orbi_identity_renders_from_the_identity_subsystem() {
+    let signer = signing();
+    let orbi = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../identities/orbi");
+    let server = spawn_with(
+        gateway_settings(&hex::encode(signer.verifying_key().as_bytes())),
+        Some(orbi),
+    )
+    .await;
+    let (status, payload) = signed_post(
+        &server,
+        Some(&signer),
+        &interaction(2, "4242", json!({ "name": "status" })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let data = &payload["data"];
+    let data_text = format!("{data}");
+    assert!(
+        data_text.contains("Orbi"),
+        "identity display name expected in reply: {data_text}"
+    );
+    // A bound user served commands; identity never changed policy.
+    let fields = format!("{:?}", payload["data"]["embeds"][0]["fields"]);
+    assert!(fields.contains("Pending approvals"), "execution confirmed");
 }

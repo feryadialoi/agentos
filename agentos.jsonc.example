@@ -1,4 +1,11 @@
 {
+	"sessions": {
+		"enabled": true,
+		// SQLite is the zero-setup local default.
+		"db": ".agentos/sessions.sqlite3",
+		// Production: export this variable with a PostgreSQL URL.
+		// "database_url_env": "AGENTOS_DATABASE_URL"
+	},
 	"server": {
 		"gateway": {
 			"discord": {
@@ -20,10 +27,7 @@
 					}
 				],
 				"notify_channel": "<channel id>",
-				// channels where Orbi chats without an explicit mention
-				"chat_channels": [
-					"<channel id>"
-				],
+				"busy_input_mode": "queue",
 				// "interactions" (default, needs a public interactions URL) or "ws" (outbound, no tunnel needed)
 				"transport": "ws"
 			}

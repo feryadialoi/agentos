@@ -40,13 +40,14 @@ use std::sync::Arc;
 
 pub use agentos_core::permission::ApprovalHandler;
 pub use agentos_core::prelude::*;
-pub use agentos_runtime::{AgentError, ExecutionConfig, RunResult};
+pub use agentos_runtime::{AgentError, ExecutionConfig, RunResult, RunToolPolicy};
 pub use agentos_session::{RunSummary, SessionError, SessionStore, SessionSummary};
 pub use agentos_tools::ToolRegistry;
 
 /// Re-export of the session subsystem (stores + SQLite backend).
 pub mod session {
     pub use agentos_session::memory;
+    pub use agentos_session::postgres;
     pub use agentos_session::sqlite;
     pub use agentos_session::{RunSummary, SessionError, SessionStore, SessionSummary};
 }
@@ -170,24 +171,33 @@ impl Agent {
         let prompt = prompt.to_owned();
         let approval = options.approval;
         let images = options.images;
+        let tool_policy = options.tool_policy;
 
         let handle = tokio::spawn(async move {
             match session {
                 Some(session) => {
                     executor
-                        .run_in_session_with_images(
+                        .run_in_session_with_images_and_policy(
                             session,
                             &prompt,
                             images,
                             run_token,
                             Some(sender),
                             approval,
+                            tool_policy,
                         )
                         .await
                 }
                 None => {
                     executor
-                        .run_with_images(&prompt, images, run_token, Some(sender), approval)
+                        .run_with_images_and_policy(
+                            &prompt,
+                            images,
+                            run_token,
+                            Some(sender),
+                            approval,
+                            tool_policy,
+                        )
                         .await
                 }
             }
@@ -234,6 +244,9 @@ pub struct RunOptions {
     /// Image content blocks attached to the user turn (multimodal
     /// input; empty for plain-text runs).
     pub images: Vec<agentos_core::message::ContentBlock>,
+    /// Restricts which tools are exposed to and executable by the model for
+    /// this run. The restriction is enforced again at dispatch time.
+    pub tool_policy: RunToolPolicy,
 }
 
 /// An observable agent run: a stream of [`AgentEvent`] plus the eventual

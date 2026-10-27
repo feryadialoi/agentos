@@ -12,7 +12,9 @@ use walkdir::WalkDir;
 
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 
-use crate::fs_safety::{SKIPPED_DIRS, canonical_workspace, resolve_in_workspace};
+use crate::fs_safety::{
+    SKIPPED_DIRS, canonical_workspace, effective_workspace, resolve_in_workspace,
+};
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const DEFAULT_MAX_MATCHES: usize = 50;
@@ -69,7 +71,7 @@ impl Tool for GrepTool {
         SideEffect::ReadOnly
     }
 
-    async fn execute(&self, input: &Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+    async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let parsed: GrepInput = serde_json::from_value(input.clone())
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
         let max_matches = parsed
@@ -81,13 +83,13 @@ impl Tool for GrepTool {
             .build()
             .map_err(|e| ToolError::InvalidInput(format!("invalid pattern: {e}")))?;
 
+        let root = Arc::new(effective_workspace(&self.root, &ctx.workspace)?);
         let base = match parsed.path.as_deref().filter(|p| !p.is_empty()) {
-            Some(sub) => resolve_in_workspace(&self.root, sub)?,
-            None => (*self.root).clone(),
+            Some(sub) => resolve_in_workspace(&root, sub)?,
+            None => (*root).clone(),
         };
 
         // Blocking directory traversal + file reads run off the async core.
-        let root = self.root.clone();
         let walk_span = tracing::trace_span!("grep", base = %base.display());
         let collected = tokio::task::spawn_blocking(move || {
             let _guard = walk_span.enter();

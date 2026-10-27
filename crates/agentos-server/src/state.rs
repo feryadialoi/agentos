@@ -107,8 +107,13 @@ pub struct ServerState {
     pub settings: ServerSettings,
     pub agent: Agent,
     pub store: Arc<dyn SessionStore>,
+    /// Scoped conversational memory. Present for PostgreSQL deployments;
+    /// SQLite remains a transcript-only local-development backend.
+    pub memory: Option<Arc<dyn agentos_memory::MemoryStore>>,
     pub executions: Arc<ExecutionStore>,
     pub supervisor: Arc<Supervisor>,
+    /// Provider-neutral runtime control boundary used by gateways.
+    pub runtime: Arc<dyn crate::runtime_control::ConversationRuntime>,
     pub broker: Arc<PermissionBroker>,
     /// Workflow API (v0.10): durable store + bus + engine handles.
     pub workflows: Arc<crate::workflows::WorkflowApi>,
@@ -149,6 +154,15 @@ impl ServerState {
         settings.validate().map_err(|error| error.to_string())?;
 
         let shutdown = CancellationToken::new();
+        let memory: Option<Arc<dyn agentos_memory::MemoryStore>> =
+            match config.store.postgres_pool_handle() {
+                Some(pool) => Some(Arc::new(
+                    agentos_memory::PostgresMemoryStore::from_pool(pool)
+                        .await
+                        .map_err(|error| format!("memory store: {error}"))?,
+                )),
+                None => None,
+            };
         let executions = match config.store.sqlite_pool_handle() {
             Some(pool) => Arc::new(ExecutionStore::with_pool(pool).await?),
             // Non-SQLite session stores (memory, future Postgres) get their
@@ -234,8 +248,10 @@ impl ServerState {
             settings: settings.clone(),
             agent: config.agent.clone(),
             store: config.store.clone(),
+            memory,
             executions,
             supervisor: supervisor.clone(),
+            runtime: supervisor.clone(),
             broker: supervisor.broker.clone(),
             workflows,
             providers: config.providers,

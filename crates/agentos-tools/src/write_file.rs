@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 
-use crate::fs_safety::{atomic_write, canonical_workspace, looks_like_text};
+use crate::fs_safety::{atomic_write, canonical_workspace, effective_workspace, looks_like_text};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(
@@ -72,7 +72,7 @@ impl Tool for WriteFileTool {
         SideEffect::MutatesWorkspace
     }
 
-    async fn execute(&self, input: &Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+    async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let parsed: WriteFileInput = serde_json::from_value(input.clone())
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
         let bytes = parsed.content.as_bytes();
@@ -97,7 +97,8 @@ impl Tool for WriteFileTool {
         if normalized.is_empty() {
             return Err(ToolError::InvalidInput("path must be a file".into()));
         }
-        let target = (*self.root).join(normalized);
+        let root = effective_workspace(&self.root, &ctx.workspace)?;
+        let target = root.join(normalized);
         if !allow_overwrite && tokio::fs::try_exists(&target).await.unwrap_or(false) {
             return Err(ToolError::Execution(format!(
                 "{} already exists and allow_overwrite is false",
@@ -106,7 +107,7 @@ impl Tool for WriteFileTool {
         }
         let _ = parsed.create_directories; // dirs are always created by atomic_write
 
-        atomic_write(&self.root, &parsed.path, bytes).await?;
+        atomic_write(&root, &parsed.path, bytes).await?;
 
         Ok(ToolOutput {
             content: format!("wrote {} bytes to {}", bytes.len(), parsed.path),

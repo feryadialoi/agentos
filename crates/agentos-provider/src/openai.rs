@@ -15,9 +15,9 @@ use crate::sse;
 
 use agentos_core::ids::ToolCallId;
 use agentos_core::message::{ContentBlock, Message, Role};
-use base64::Engine as _;
 use agentos_core::model::{ModelRequest, ModelResponse, ProviderEvent, StopReason, Usage};
 use agentos_core::provider::{Capabilities, ModelStream, Provider, ProviderError};
+use base64::Engine as _;
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const COMPLETIONS_PATH: &str = "/chat/completions";

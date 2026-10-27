@@ -7,12 +7,14 @@
 //! The [`SessionStore`] trait is the storage abstraction. Backends:
 //! - [`memory::MemoryStore`]: tests and ephemeral use.
 //! - [`sqlite::SqliteSessionStore`]: the default durable backend.
+//! - [`postgres::PostgresSessionStore`]: the production durable backend.
 //!
 //! Persistence is **best-effort at the runtime level** (ADR 0007): a
 //! storage failure is logged and the run continues in memory; it never
 //! corrupts the conversation the model sees.
 
 pub mod memory;
+pub mod postgres;
 pub mod sqlite;
 
 use agentos_core::ids::{RunId, SessionId};
@@ -111,6 +113,11 @@ pub trait SessionStore: Send + Sync {
     /// without a SQLite pool (memory store) — the server then opens its
     /// own pool for the execution tables.
     fn sqlite_pool_handle(&self) -> Option<sqlx::SqlitePool> {
+        None
+    }
+
+    /// Returns the backend's PostgreSQL pool when PostgreSQL-backed.
+    fn postgres_pool_handle(&self) -> Option<sqlx::PgPool> {
         None
     }
 }

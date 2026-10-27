@@ -59,10 +59,47 @@ Deterministic rules:
   },
   "sessions": {
     "enabled": true,
-    "db": ".agentos/sessions.sqlite3"
+    "db": ".agentos/sessions.sqlite3",
+    // "database_url_env": "AGENTOS_DATABASE_URL"
   },
 }
 ```
+
+SQLite remains the zero-setup local backend. For a durable multi-process
+deployment, run PostgreSQL with the `vector` extension and export
+`AGENTOS_DATABASE_URL`. The direct environment variable takes precedence;
+`database_url_env` can name a differently managed secret variable. AgentOS
+applies idempotent session and conversational-memory migrations at startup,
+so the deployment database role needs schema creation rights. Provision the
+`vector` extension separately with an administrative migration; the supplied
+`compose.postgres.yml` initialization does this for local deployments.
+
+## Discord chat addressing
+
+| Where a message arrives | When Orbi responds |
+|---|---|
+| Server channel | Only when the message explicitly mentions Orbi's bot user. Replying to an Orbi message without the mention does not count. |
+| Thread Orbi has not joined | The first chat message must explicitly mention Orbi's bot user. |
+| Thread Orbi has joined | Follow-up chat messages do not need another mention. An Orbi-created thread is joined when its chat session is recorded; that record survives restarts. |
+| Direct message | No mention is needed. |
+
+Guild and channel allowlists and the Discord user-to-principal binding still
+apply. Message commands such as `/status` are explicit invocations and follow
+their own command routing. The legacy `chat_channels` setting may still add a
+channel to the allowed scope, but it no longer makes chat mention-free.
+Discord also offers an `@Orbi` role in some servers. Mentioning that role
+(`<@&role-id>`) does **not** address the bot; choose the Orbi bot user
+(`<@bot-user-id>`) from Discord's mention list. `/stop` works without a
+mention in a joined thread or a direct message; in a server channel it
+requires the bot-user mention like other chat messages.
+
+Discord chat accepts `server.gateway.discord.busy_input_mode` with three
+policies: `queue` (the safe default, durable FIFO follow-ups), `interrupt`
+(cancel the active turn and run the new message next), and `steer` (persist the
+message for the next safe model boundary; AgentOS never mutates a running tool
+call). `/stop` is a deterministic control command: it cancels the active turn,
+invalidates pending approvals, and clears queued follow-ups for that
+conversation.
 
 ### `[context]` keys (v0.7)
 
@@ -139,6 +176,13 @@ Precedence is deterministic: built-in workspace root (`.agents/skills`)
 first, then `directories` roots in declaration order, then the global root;
 earlier roots win name conflicts (shadow notes are reported by
 `agentos skill list/inspect`).
+
+The agent registers validated `SKILL.md` packages when it starts. `load_skill`
+uses a registered name to read that exact package, and accepts an optional
+`resource` path such as `references/copy.md` for bundled text. Its response
+includes the package directory for scripts and assets. New packages become
+available after restarting the agent; the agent does not search the filesystem
+for a skill during a turn.
 
 ### Knowledge Base (v0.9)
 

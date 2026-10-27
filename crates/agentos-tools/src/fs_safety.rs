@@ -10,6 +10,18 @@ pub fn canonical_workspace(root: &Path) -> Result<PathBuf, ToolError> {
         .map_err(|e| ToolError::Execution(format!("workspace root {}: {e}", root.display())))
 }
 
+/// Resolves the runtime-provided workspace, falling back to the tool's
+/// registered root for legacy direct invocations. Runtime paths are
+/// canonicalized before containment checks (notably `/var` → `/private/var`
+/// on macOS).
+pub fn effective_workspace(registered: &Path, runtime: &Path) -> Result<PathBuf, ToolError> {
+    if runtime.as_os_str().is_empty() {
+        Ok(registered.to_path_buf())
+    } else {
+        canonical_workspace(runtime)
+    }
+}
+
 /// Directory names that are never interesting to a coding agent, and must
 /// never appear in profiles of workspace content.
 pub const SKIPPED_DIRS: [&str; 7] = [

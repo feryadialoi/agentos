@@ -16,8 +16,8 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use agentos::MockTurn;
-use agentos::session::memory::MemoryStore;
 use agentos::SessionStore;
+use agentos::session::memory::MemoryStore;
 use agentos_server::{GatewaySettings, ServerConfig, ServerSettings, ServerState};
 use serde_json::{Value, json};
 
@@ -39,7 +39,9 @@ type AuxLog = Arc<std::sync::Mutex<Vec<String>>>;
 /// vars, so concurrent setups would cross-wire each other.
 fn transport_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().expect("lock")
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .expect("lock")
 }
 
 /// Captured delivery artifact: channel plus rendered payload.
@@ -182,8 +184,7 @@ fn dm_event(content: &str, author: &str, id: &str) -> (String, Value) {
     )
 }
 
-/// A reply to Orbi: the `mentions` array carries the bot even when the
-/// raw content has no `<@id>` text.
+/// A reply to Orbi may carry an automatic mention without an explicit ping.
 fn reply_event(author: &str, id: &str, channel: &str) -> (String, Value) {
     (
         "MESSAGE_CREATE".to_owned(),
@@ -193,6 +194,25 @@ fn reply_event(author: &str, id: &str, channel: &str) -> (String, Value) {
             "content": "what is blocking?",
             "message_reference": { "message_id": "orbi-m-0" },
             "mentions": [ { "id": "app-1", "username": "Orbi" } ],
+        }),
+    )
+}
+
+/// Discord replies can disable the automatic author ping.
+fn reply_without_ping_event(author: &str, id: &str, channel: &str) -> (String, Value) {
+    (
+        "MESSAGE_CREATE".to_owned(),
+        json!({
+            "id": id,
+            "channel_id": channel,
+            "guild_id": "guild-1",
+            "content": "following up without a ping",
+            "author": { "id": author, "username": "operator", "bot": false },
+            "mentions": [],
+            "referenced_message": {
+                "id": "orbi-message-1",
+                "author": { "id": "app-1", "username": "Orbi", "bot": true }
+            }
         }),
     )
 }
@@ -235,6 +255,7 @@ async fn socket_chat_ux_thread_typing_and_replies() {
                 notify_channel: None,
                 transport: Some("ws".into()),
                 chat_channels: Vec::new(),
+                busy_input_mode: None,
             }),
         },
         ..Default::default()
@@ -314,11 +335,10 @@ async fn socket_chat_ux_thread_typing_and_replies() {
 }
 
 /// Conversation routing rules (handoff §3/§4): DMs answer without a
-/// mention, configured chat channels answer without a mention, normal
-/// channels ignore bystander chatter, replies to Orbi count as
-/// addressed, and shared-channel sessions stay isolated per user.
+/// mention, all server channels ignore unmentioned chatter (including
+/// replies to Orbi), and shared-channel sessions stay isolated per user.
 #[tokio::test]
-async fn socket_chat_routing_dm_chat_channel_reply_and_bystander() {
+async fn socket_chat_requires_channel_mention_and_joins_threads() {
     init_tracing();
     let _guard = transport_lock();
     let deliveries: DeliveryLog = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -351,6 +371,7 @@ async fn socket_chat_routing_dm_chat_channel_reply_and_bystander() {
                 notify_channel: None,
                 transport: Some("ws".into()),
                 chat_channels: vec!["chan-2".to_owned()],
+                busy_input_mode: None,
             }),
         },
         ..Default::default()
@@ -364,13 +385,20 @@ async fn socket_chat_routing_dm_chat_channel_reply_and_bystander() {
         .model("mock/text")
         .with_mock_provider(vec![
             MockTurn::Text("dm answer".into()),
-            MockTurn::Text("chat channel answer".into()),
-            MockTurn::Text("reply answer".into()),
+            MockTurn::Text("mentioned answer".into()),
+            MockTurn::Text("thread started".into()),
+            MockTurn::Text("thread follow-up".into()),
+            MockTurn::Text("joined thread follow-up".into()),
         ])
         .with_session_store(store.clone())
         .build()
         .expect("agent");
     let db_path = root.path().join(".agentos").join("executions.sqlite3");
+    // A prior Orbi conversation survives a gateway restart in the store.
+    store
+        .create_session("discord:thread:thr-joined:4242")
+        .await
+        .expect("prior thread session");
     let server_state = ServerState::start(ServerConfig::new(
         agent,
         store.clone(),
@@ -388,10 +416,17 @@ async fn socket_chat_routing_dm_chat_channel_reply_and_bystander() {
             message_event("hello there", "4242", "byst-1", "chan-1"),
             // DM: answered without any mention.
             dm_event("hello orbi", "4242", "dm-msg-1"),
-            // Chat channel: no mention required.
+            // A configured chat channel still requires an explicit mention.
             message_event("hello orbi", "4242", "chat-msg-1", "chan-2"),
-            // Reply to Orbi in the normal channel: addressed.
+            // A reply's automatic mention is not an explicit ping.
             reply_event("4242", "reply-msg-1", "chan-1"),
+            // A reply without a ping is also ignored.
+            reply_without_ping_event("4242", "reply-no-ping-1", "chan-1"),
+            message_event("<@app-1> hello", "4242", "ping-msg-1", "chan-1"),
+            message_event("hello", "4242", "unjoined-msg-1", "thr-new"),
+            message_event("<@app-1> start here", "4242", "thread-first-1", "thr-new"),
+            message_event("continue", "4242", "thread-next-1", "thr-new"),
+            message_event("continue", "4242", "joined-next-1", "thr-joined"),
         ],
     ));
 
@@ -408,14 +443,24 @@ async fn socket_chat_routing_dm_chat_channel_reply_and_bystander() {
                 .map(str::to_owned)
         })
         .collect();
-    assert!(
-        !answered_ids.iter().any(|id| id == "byst-1"),
-        "bystander chatter must be ignored: {answered_ids:?}"
-    );
+    for id in [
+        "byst-1",
+        "chat-msg-1",
+        "reply-msg-1",
+        "reply-no-ping-1",
+        "unjoined-msg-1",
+    ] {
+        assert!(
+            !answered_ids.iter().any(|seen| seen == id),
+            "unaddressed message {id} must be ignored: {answered_ids:?}"
+        );
+    }
     for (id, surface) in [
         ("dm-msg-1", "dm-1"),
-        ("chat-msg-1", "chan-2"),
-        ("reply-msg-1", "chan-1"),
+        ("ping-msg-1", "chan-1"),
+        ("thread-first-1", "thr-new"),
+        ("thread-next-1", "thr-new"),
+        ("joined-next-1", "thr-joined"),
     ] {
         assert!(
             answered_ids.iter().any(|seen| seen == id),
@@ -425,7 +470,10 @@ async fn socket_chat_routing_dm_chat_channel_reply_and_bystander() {
             .iter()
             .find(|d| d["payload"]["message_reference"]["message_id"] == id)
             .expect("delivery row");
-        assert_eq!(deliveries["channel_id"], surface, "reply destination for {id}");
+        assert_eq!(
+            deliveries["channel_id"], surface,
+            "reply destination for {id}"
+        );
     }
     drop(answered);
 
@@ -438,8 +486,12 @@ async fn socket_chat_routing_dm_chat_channel_reply_and_bystander() {
         .into_iter()
         .map(|s| s.title)
         .collect::<Vec<_>>();
-    for expected in ["discord:dm:4242", "discord:channel:chan-2:4242", "discord:channel:chan-1:4242"]
-    {
+    for expected in [
+        "discord:dm:4242",
+        "discord:channel:chan-1:4242",
+        "discord:thread:thr-new:4242",
+        "discord:thread:thr-joined:4242",
+    ] {
         assert!(
             titles.iter().any(|t| t == expected),
             "expected session title {expected} in {titles:?}"

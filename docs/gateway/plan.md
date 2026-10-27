@@ -1,8 +1,8 @@
 # Message Gateway Plan (Discord, provider-neutral core)
 
 Status ledger for the Message Gateway handoff (spec: gateway handoff doc).
-Interfaces below reflect the **audited** repository state (2026-10-26), not
-the spec's target shapes.
+This handoff ledger began from the **audited** repository state on 2026-10-26.
+The conversation routing entries below reflect the later Discord rule update.
 
 ## What exists today (verified)
 
@@ -22,8 +22,9 @@ the spec's target shapes.
   delivery, with gateway audit rows (category `"gateway"`).
 - **Commands**: read-only `Status`, `ListWorkflows`, `GetWorkflow`,
   `ListApprovals` (typed `GatewayCommand` enum).
-- **Conversation**: mention-triggered chat per surface; per-surface sessions;
-  10-minute mention-free follow-up window; typing heartbeat.
+- **Conversation**: explicit mention in server channels and unjoined threads;
+  mention-free follow-ups in joined threads and DMs; durable per-surface
+  sessions; typing heartbeat.
 - **Notifications**: `run_notifier` pumps attention-class workflow events
   (approval requested, terminal failure/success, gate fail) to `notify_channel`.
 - **Confirmation** (`agentos-gateway/src/confirmation.rs`): mint/consume
@@ -39,8 +40,8 @@ the spec's target shapes.
 |---|---|---|
 | §1 architecture | partial | adapter/gateway split exists; components/mockups missing |
 | §2 Orbi identity | done | — |
-| §3 conversation routing | partial | DM rules, reply-to-Orbi, mention-free channels missing (`chat_channels` config) |
-| §4 sessions | partial | keys not per-user in shared channels; durable re-bind on restart missing |
+| §3 conversation routing | implemented | Channels require explicit mention; joined threads and DMs allow mention-free follow-ups; reply-only channel messages are ignored |
+| §4 sessions | implemented for chat | Per-user channel/thread keys and durable re-bind on restart |
 | §5 native commands + autocomplete | ✅ partial | single `/agentos` group registered via canonical diff-sync (skip-when-unchanged, bounded retries); subcommand-aware parsing + JSON autocomplete on workflow ids; progress still open for phase-2 additions |
 | §6 free-text intents | missing | no typed proposal pipeline; only portal chat + read commands |
 | §7 dynamic messages | partial | buttons render on approval notices (Approve/Reject, expiring single-use tokens, update-in-place resolution); menus/modals open |
@@ -53,7 +54,7 @@ the spec's target shapes.
 | §14 reactions | missing | |
 | §15 notifications | partial | attention pump only; no subscriptions/quiet hours/digest |
 | §16 channel config | missing | only global allowlists |
-| §17 multi-user | partial | binding table exists; shared-channel session leakage today |
+| §17 multi-user | partial | Binding table and per-user chat sessions exist; broader collaboration rules remain open |
 | §18 response recovery | missing | |
 | §19 delivery quality | ✅ partial | char-safe chunker with boundary discipline (paragraph > line > sentence > space, no mid-rune cuts, no cutting inside an open code fence) |
 | §20 security | partial | signature/replay/allowlists/token TTL done; no per-user rate limit |
@@ -63,13 +64,13 @@ the spec's target shapes.
 
 ## Phase 1 backlog (current work)
 
-1. **Routing rules** (this session): DM without mention; reply-to-Orbi;
-   `chat_channels` mention-free config; follow-up window restricted to
-   DM / chat channels / threads (spec: normal channels keep requiring mention).
-2. **Session scopes**: DM per user; shared channel per user+channel;
-   thread per thread.
-3. **Session durability**: re-bind cached surface session to the durable
-   store latest session with the same title on restart; then create.
+1. **Routing rules** (implemented): DM without mention; server channels and
+   unjoined threads require explicit mention; joined threads allow mention-free
+   follow-ups. Reply-only channel messages do not count as mentions.
+2. **Session scopes** (implemented): DM per user; shared channel per
+   user+channel; thread per user+thread.
+3. **Session durability** (implemented): re-bind cached surface session to
+   the latest matching durable session on restart; then create.
 4. Tests for 1–3 in `gateway_ws.rs`/new routing tests.
 5. `/agentos` command group (§5 start): central typed registry
    (`agentos-gateway/src/commands_spec.rs`), subcommand-group flattening

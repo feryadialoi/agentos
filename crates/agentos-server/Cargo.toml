@@ -12,6 +12,7 @@ publish = false
 agentos.workspace = true
 agentos-core.workspace = true
 agentos-identity.workspace = true
+agentos-memory.workspace = true
 agentos-skills.workspace = true
 agentos-team.workspace = true
 agentos-runtime.workspace = true

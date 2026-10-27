@@ -475,7 +475,7 @@
           }
         },
         "chat_channels": {
-          "description": "Orbi channels: conversation in these channels does not\nrequire an explicit mention. Normal channels still require\none. Channel ids (threads follow their parent automatically).",
+          "description": "Legacy channel scope entries. Chat still requires an explicit mention in every server channel.",
           "type": [
             "array",
             "null"

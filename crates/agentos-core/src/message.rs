@@ -32,7 +32,11 @@ pub enum ContentBlock {
     Text { text: String },
     /// An image supplied by a participant (user turns). `data` is raw
     /// bytes; serialization is base64 so durable stores stay text-safe.
-    Image { media_type: String, #[serde(with = "image_bytes")] data: Vec<u8> },
+    Image {
+        media_type: String,
+        #[serde(with = "image_bytes")]
+        data: Vec<u8>,
+    },
     /// A tool invocation requested by the model.
     ToolUse {
         id: ToolCallId,

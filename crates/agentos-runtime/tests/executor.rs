@@ -11,8 +11,8 @@ use agentos_core::permission::{ApprovalHandler, Decision, PermissionPolicy, Perm
 use agentos_core::provider::{ModelStream, Provider, ProviderError};
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 use agentos_provider::{MockProvider, MockTurn};
-use agentos_runtime::{AgentError, Executor};
-use agentos_tools::{ReadFileTool, ToolRegistry};
+use agentos_runtime::{AgentError, Executor, RunToolPolicy};
+use agentos_tools::{ReadFileTool, ToolRegistry, WriteFileTool};
 use tokio_util::sync::CancellationToken;
 
 struct FixedPolicy(Decision);
@@ -30,6 +30,74 @@ struct FixedApproval(bool);
 impl ApprovalHandler for FixedApproval {
     async fn request_approval(&self, _req: &PermissionRequest) -> bool {
         self.0
+    }
+}
+
+#[derive(Default)]
+struct CountingApproval(AtomicUsize);
+
+#[async_trait::async_trait]
+impl ApprovalHandler for CountingApproval {
+    async fn request_approval(&self, _req: &PermissionRequest) -> bool {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+}
+
+struct PreflightRejectingTool;
+
+#[async_trait::async_trait]
+impl Tool for PreflightRejectingTool {
+    fn name(&self) -> &str {
+        "preflight_reject"
+    }
+    fn description(&self) -> &str {
+        "rejects malformed semantic input"
+    }
+    fn input_schema(&self) -> &serde_json::Value {
+        static SCHEMA: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+        SCHEMA.get_or_init(|| serde_json::json!({"type": "object"}))
+    }
+    fn side_effect(&self) -> SideEffect {
+        SideEffect::ExternalProcess
+    }
+    fn validate_input(&self, _input: &serde_json::Value) -> Result<(), ToolError> {
+        Err(ToolError::InvalidInput("malformed command".into()))
+    }
+    async fn execute(
+        &self,
+        _input: &serde_json::Value,
+        _ctx: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        panic!("preflight-rejected tool must not execute")
+    }
+}
+
+#[derive(Default)]
+struct CountingSkillTool(AtomicUsize);
+
+#[async_trait::async_trait]
+impl Tool for CountingSkillTool {
+    fn name(&self) -> &str {
+        "load_skill"
+    }
+    fn description(&self) -> &str {
+        "test skill loader"
+    }
+    fn input_schema(&self) -> &serde_json::Value {
+        static SCHEMA: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+        SCHEMA.get_or_init(|| serde_json::json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}))
+    }
+    fn side_effect(&self) -> SideEffect {
+        SideEffect::ReadOnly
+    }
+    async fn execute(
+        &self,
+        _input: &serde_json::Value,
+        _ctx: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(ToolOutput::text("skill body"))
     }
 }
 
@@ -91,6 +159,278 @@ fn executor_with(
         None,
         None,
     )
+}
+
+#[tokio::test]
+async fn semantic_preflight_errors_do_not_request_permission() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut registry = ToolRegistry::new();
+    registry
+        .register(Arc::new(PreflightRejectingTool))
+        .expect("register");
+    let approval = Arc::new(CountingApproval::default());
+    let executor = executor_with(
+        Arc::new(MockProvider::new(vec![
+            MockTurn::ToolUses(vec![("preflight_reject".into(), serde_json::json!({}))]),
+            MockTurn::Text("recovered".into()),
+        ])),
+        Arc::new(registry),
+        Arc::new(FixedPolicy(Decision::Ask)),
+        approval.clone(),
+        dir.path(),
+    );
+
+    let result = executor
+        .run("test", CancellationToken::new(), None)
+        .await
+        .expect("run recovers from model-visible tool error");
+
+    assert_eq!(result.text(), "recovered");
+    assert_eq!(approval.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_skill_body_loads_at_most_once_per_execution() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let skill = Arc::new(CountingSkillTool::default());
+    let mut registry = ToolRegistry::new();
+    registry.register(skill.clone()).expect("register");
+    let executor = executor_with(
+        Arc::new(MockProvider::new(vec![
+            MockTurn::ToolUses(vec![(
+                "load_skill".into(),
+                serde_json::json!({"name":"frontend"}),
+            )]),
+            MockTurn::ToolUses(vec![(
+                "load_skill".into(),
+                serde_json::json!({"name":"frontend"}),
+            )]),
+            MockTurn::ToolUses(vec![(
+                "load_skill".into(),
+                serde_json::json!({"name":"frontend","resource":"references/copy.md"}),
+            )]),
+            MockTurn::Text("done".into()),
+        ])),
+        Arc::new(registry),
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        dir.path(),
+    );
+
+    let result = executor
+        .run("test", CancellationToken::new(), None)
+        .await
+        .expect("run");
+
+    assert_eq!(result.text(), "done");
+    assert_eq!(
+        skill.0.load(Ordering::SeqCst),
+        2,
+        "body once, resource once"
+    );
+}
+
+#[tokio::test]
+async fn failed_skill_load_can_be_retried() {
+    struct FlakySkill(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl Tool for FlakySkill {
+        fn name(&self) -> &str {
+            "load_skill"
+        }
+        fn description(&self) -> &str {
+            "test loader"
+        }
+        fn input_schema(&self) -> &serde_json::Value {
+            static SCHEMA: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+            SCHEMA.get_or_init(|| serde_json::json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}))
+        }
+        fn side_effect(&self) -> SideEffect {
+            SideEffect::ReadOnly
+        }
+        async fn execute(
+            &self,
+            _input: &serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> Result<ToolOutput, ToolError> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(ToolError::Execution("temporary read error".into()))
+            } else {
+                Ok(ToolOutput::text("skill body"))
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let skill = Arc::new(FlakySkill(AtomicUsize::new(0)));
+    let mut registry = ToolRegistry::new();
+    registry.register(skill.clone()).expect("register");
+    let executor = executor_with(
+        Arc::new(MockProvider::new(vec![
+            MockTurn::ToolUses(vec![(
+                "load_skill".into(),
+                serde_json::json!({"name":"frontend"}),
+            )]),
+            MockTurn::ToolUses(vec![(
+                "load_skill".into(),
+                serde_json::json!({"name":"frontend"}),
+            )]),
+            MockTurn::Text("done".into()),
+        ])),
+        Arc::new(registry),
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        dir.path(),
+    );
+
+    executor
+        .run("test", CancellationToken::new(), None)
+        .await
+        .expect("run");
+    assert_eq!(skill.0.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn run_tool_policy_hides_disallowed_tools_from_the_model() {
+    struct CapturingProvider(Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl Provider for CapturingProvider {
+        fn name(&self) -> &str {
+            "capturing"
+        }
+
+        async fn complete_stream(
+            &self,
+            request: ModelRequest,
+        ) -> Result<ModelStream, ProviderError> {
+            *self.0.lock().expect("capture lock") =
+                request.tools.into_iter().map(|tool| tool.name).collect();
+            let response = ModelResponse {
+                content: vec![ContentBlock::Text {
+                    text: "done".into(),
+                }],
+                stop_reason: StopReason::EndTurn,
+                usage: Usage::default(),
+            };
+            Ok(Box::pin(futures::stream::iter([Ok(
+                ProviderEvent::Completed(Box::new(response)),
+            )])))
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("README.md"), "hello").expect("fixture");
+    let mut registry = ToolRegistry::new();
+    registry
+        .register(Arc::new(ReadFileTool::new(dir.path()).expect("read tool")))
+        .expect("register read");
+    registry
+        .register(Arc::new(CountingSkillTool::default()))
+        .expect("register skill");
+    let provider = Arc::new(CapturingProvider(Mutex::new(Vec::new())));
+    let executor = executor_with(
+        provider.clone(),
+        Arc::new(registry),
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        dir.path(),
+    );
+
+    executor
+        .run_with_images_and_policy(
+            "read the file",
+            Vec::new(),
+            CancellationToken::new(),
+            None,
+            None,
+            RunToolPolicy::allow_only(["read_file"]),
+        )
+        .await
+        .expect("run");
+
+    assert_eq!(
+        *provider.0.lock().expect("capture lock"),
+        vec!["read_file"],
+        "load_skill must not be visible to the model"
+    );
+}
+
+#[tokio::test]
+async fn run_tool_policy_rejects_hidden_tool_at_dispatch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let skill = Arc::new(CountingSkillTool::default());
+    let mut registry = ToolRegistry::new();
+    registry.register(skill.clone()).expect("register skill");
+    let executor = executor_with(
+        Arc::new(MockProvider::new(vec![
+            MockTurn::ToolUses(vec![(
+                "load_skill".into(),
+                serde_json::json!({"name":"design-taste-frontend"}),
+            )]),
+            MockTurn::Text("continued without it".into()),
+        ])),
+        Arc::new(registry),
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        dir.path(),
+    );
+
+    let result = executor
+        .run_with_images_and_policy(
+            "create index.html",
+            Vec::new(),
+            CancellationToken::new(),
+            None,
+            None,
+            RunToolPolicy::allow_only(["write_file"]),
+        )
+        .await
+        .expect("model receives a tool error and can recover");
+
+    assert_eq!(result.text(), "continued without it");
+    assert_eq!(skill.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn run_tool_policy_applies_runtime_workspace_to_file_tools() {
+    let registered_root = tempfile::tempdir().expect("registered root");
+    let requested_root = tempfile::tempdir().expect("requested root");
+    let mut registry = ToolRegistry::new();
+    registry
+        .register(Arc::new(
+            WriteFileTool::new(registered_root.path()).expect("write tool"),
+        ))
+        .expect("register write");
+    let executor = executor_with(
+        Arc::new(MockProvider::new(vec![
+            MockTurn::ToolUses(vec![(
+                "write_file".into(),
+                serde_json::json!({"path":"index.html","content":"<!doctype html>"}),
+            )]),
+            MockTurn::Text("done".into()),
+        ])),
+        Arc::new(registry),
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        registered_root.path(),
+    );
+
+    executor
+        .run_with_images_and_policy(
+            "create index.html",
+            Vec::new(),
+            CancellationToken::new(),
+            None,
+            None,
+            RunToolPolicy::allow_only(["write_file"]).with_workspace(requested_root.path()),
+        )
+        .await
+        .expect("run");
+
+    assert!(requested_root.path().join("index.html").is_file());
+    assert!(!registered_root.path().join("index.html").exists());
 }
 
 #[tokio::test]

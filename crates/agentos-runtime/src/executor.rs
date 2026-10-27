@@ -26,6 +26,35 @@ use agentos_tools::ToolRegistry;
 use crate::compaction::{ContextCompactor, pairing_is_intact};
 use crate::error::AgentError;
 
+/// Per-run tool exposure and execution policy. This mirrors the Agent SDK's
+/// `allowed_tools` boundary: tools outside the allowlist are neither shown to
+/// the model nor executable if a provider nevertheless requests one.
+#[derive(Debug, Clone, Default)]
+pub struct RunToolPolicy {
+    pub allowed_tools: Option<HashSet<String>>,
+    pub workspace: Option<std::path::PathBuf>,
+}
+
+impl RunToolPolicy {
+    pub fn allow_only(names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            allowed_tools: Some(names.into_iter().map(Into::into).collect()),
+            workspace: None,
+        }
+    }
+
+    pub fn with_workspace(mut self, workspace: impl Into<std::path::PathBuf>) -> Self {
+        self.workspace = Some(workspace.into());
+        self
+    }
+
+    fn allows(&self, name: &str) -> bool {
+        self.allowed_tools
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(name))
+    }
+}
+
 /// Tunables of the execution loop.
 #[derive(Debug, Clone)]
 pub struct ExecutionConfig {
@@ -344,6 +373,27 @@ impl Executor {
         events: EventSink,
         approval: Option<Arc<dyn ApprovalHandler>>,
     ) -> Result<RunResult, AgentError> {
+        self.run_with_images_and_policy(
+            input,
+            images,
+            cancel,
+            events,
+            approval,
+            RunToolPolicy::default(),
+        )
+        .await
+    }
+
+    /// Starts a run with per-run tool exposure controls.
+    pub async fn run_with_images_and_policy(
+        &self,
+        input: &str,
+        images: Vec<agentos_core::message::ContentBlock>,
+        cancel: CancellationToken,
+        events: EventSink,
+        approval: Option<Arc<dyn ApprovalHandler>>,
+        tool_policy: RunToolPolicy,
+    ) -> Result<RunResult, AgentError> {
         let session = match &self.store {
             None => None,
             Some(store) => {
@@ -360,8 +410,17 @@ impl Executor {
                 })
             }
         };
-        self.drive(session, Vec::new(), input, images, cancel, events, approval)
-            .await
+        self.drive(
+            session,
+            Vec::new(),
+            input,
+            images,
+            cancel,
+            events,
+            approval,
+            tool_policy,
+        )
+        .await
     }
 
     /// Continues an existing durable session with a new user input.
@@ -401,6 +460,30 @@ impl Executor {
         events: EventSink,
         approval: Option<Arc<dyn ApprovalHandler>>,
     ) -> Result<RunResult, AgentError> {
+        self.run_in_session_with_images_and_policy(
+            session_id,
+            input,
+            images,
+            cancel,
+            events,
+            approval,
+            RunToolPolicy::default(),
+        )
+        .await
+    }
+
+    /// Continues a durable session with per-run tool exposure controls.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_in_session_with_images_and_policy(
+        &self,
+        session_id: SessionId,
+        input: &str,
+        images: Vec<agentos_core::message::ContentBlock>,
+        cancel: CancellationToken,
+        events: EventSink,
+        approval: Option<Arc<dyn ApprovalHandler>>,
+        tool_policy: RunToolPolicy,
+    ) -> Result<RunResult, AgentError> {
         let store = self
             .store
             .clone()
@@ -435,6 +518,7 @@ impl Executor {
             cancel,
             events,
             approval,
+            tool_policy,
         )
         .await
     }
@@ -448,6 +532,7 @@ impl Executor {
         cancel: CancellationToken,
         events: EventSink,
         approval_override: Option<Arc<dyn ApprovalHandler>>,
+        tool_policy: RunToolPolicy,
     ) -> Result<RunResult, AgentError> {
         let run_id = RunId::new();
         let started_at_ms = now_ms();
@@ -456,6 +541,10 @@ impl Executor {
         // Every tool-call id ever requested in this run; duplicates are
         // rejected instead of re-executed (double side effects).
         let mut seen_call_ids = HashSet::new();
+        // Skill bodies are large, stable for the duration of a run, and
+        // especially expensive after compaction. Loading the same skill
+        // twice is never useful work.
+        let mut loaded_skills = HashSet::new();
 
         transition(&mut state, &events, run_id, AgentState::Ready).await?;
         agentos_core::metrics::global().run_started();
@@ -498,7 +587,9 @@ impl Executor {
                 &mut final_text,
                 &session,
                 &mut seen_call_ids,
+                &mut loaded_skills,
                 approval_override,
+                &tool_policy,
             )
             .await;
 
@@ -608,7 +699,9 @@ impl Executor {
         final_text: &mut String,
         session: &Option<SessionHandle>,
         seen_call_ids: &mut HashSet<ToolCallId>,
+        loaded_skills: &mut HashSet<String>,
         approval_override: Option<Arc<dyn ApprovalHandler>>,
+        tool_policy: &RunToolPolicy,
     ) -> Result<(), AgentError> {
         loop {
             if cancel.is_cancelled() {
@@ -676,11 +769,17 @@ impl Executor {
 
             emit(events, AgentEvent::TurnStarted { index: *turn }).await;
 
+            let tools = self
+                .registry
+                .definitions()
+                .into_iter()
+                .filter(|definition| tool_policy.allows(&definition.name))
+                .collect();
             let request = ModelRequest {
                 model: self.model.clone(),
                 system: self.system.clone(),
                 messages: messages.clone(),
-                tools: self.registry.definitions(),
+                tools,
                 max_output_tokens: self.config.max_output_tokens,
                 temperature: self.config.temperature,
             };
@@ -800,11 +899,13 @@ impl Executor {
                 .process_tool_calls(
                     &tool_uses,
                     seen_call_ids,
+                    loaded_skills,
                     state,
                     &cancel,
                     events,
                     run_id,
                     approval_override.clone(),
+                    tool_policy,
                 )
                 .await?;
             *tool_calls_total += tool_uses.len() as u32;
@@ -835,11 +936,13 @@ impl Executor {
         &self,
         calls: &[(ToolCallId, String, serde_json::Value)],
         seen_call_ids: &mut HashSet<ToolCallId>,
+        loaded_skills: &mut HashSet<String>,
         state: &mut AgentState,
         cancel: &CancellationToken,
         events: &EventSink,
         run_id: RunId,
         approval_override: Option<Arc<dyn ApprovalHandler>>,
+        tool_policy: &RunToolPolicy,
     ) -> Result<Vec<ContentBlock>, AgentError> {
         // A per-run override (installed by external controllers such as the
         // server execution supervisor) shadows the executor-wide handler.
@@ -859,8 +962,20 @@ impl Executor {
         let mut results: Vec<Option<ContentBlock>> = vec![None; calls.len()];
         let mut fresh: Vec<(usize, &(ToolCallId, String, serde_json::Value))> =
             Vec::with_capacity(calls.len());
+        let mut requested_skills = HashSet::new();
         for (index, call) in calls.iter().enumerate() {
-            if seen_call_ids.insert(call.0.clone()) {
+            let repeated_skill = call.1 == "load_skill"
+                && skill_request_key(&call.2).is_some_and(|key| {
+                    loaded_skills.contains(&key) || !requested_skills.insert(key)
+                });
+            if repeated_skill {
+                results[index] = Some(ContentBlock::ToolResult {
+                    tool_use_id: call.0.clone(),
+                    content: "skill already loaded in this execution; continue using the existing instructions"
+                        .into(),
+                    is_error: true,
+                });
+            } else if seen_call_ids.insert(call.0.clone()) {
                 fresh.push((index, call));
             } else {
                 results[index] = Some(ContentBlock::ToolResult {
@@ -887,6 +1002,25 @@ impl Executor {
                 },
             )
             .await;
+
+            if !tool_policy.allows(name) {
+                clearances.push(Clearance::Denied(format!(
+                    "tool `{name}` is not available for this run"
+                )));
+                continue;
+            }
+
+            let preflight = match self.registry.get(name) {
+                None => Err(ToolError::Execution(format!("unknown tool {name:?}"))),
+                Some(tool) => self
+                    .registry
+                    .validate(name, input)
+                    .and_then(|_| tool.validate_input(input)),
+            };
+            if let Err(error) = preflight {
+                clearances.push(Clearance::Denied(error.to_string()));
+                continue;
+            }
 
             let request = PermissionRequest {
                 tool: name.clone(),
@@ -986,12 +1120,33 @@ impl Executor {
             })
             .collect();
 
+        let workspace = tool_policy.workspace.as_deref().unwrap_or(&self.workspace);
         let mut executed = futures::stream::iter(runnable)
-            .map(|(i, call)| async move { (i, self.execute_one(&call, cancel, events).await) })
+            .map(|(i, call)| async move {
+                (i, self.execute_one(&call, cancel, events, workspace).await)
+            })
             .buffer_unordered(self.config.tool_concurrency.max(1));
 
         while let Some((index, block)) = executed.next().await {
             results[index] = Some(block);
+        }
+
+        for (index, call) in &fresh {
+            if call.1 == "load_skill"
+                && results[*index].as_ref().is_some_and(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::ToolResult {
+                            is_error: false,
+                            ..
+                        }
+                    )
+                })
+            {
+                if let Some(key) = skill_request_key(&call.2) {
+                    loaded_skills.insert(key);
+                }
+            }
         }
 
         results
@@ -1012,6 +1167,7 @@ impl Executor {
         call: &(ToolCallId, String, serde_json::Value),
         cancel: &CancellationToken,
         events: &EventSink,
+        workspace: &std::path::Path,
     ) -> ContentBlock {
         let (id, name, input) = call;
         let started = Instant::now();
@@ -1031,7 +1187,7 @@ impl Executor {
                 Err(e) => Err(e),
                 Ok(()) => {
                     let ctx = ToolContext {
-                        workspace: self.workspace.clone(),
+                        workspace: workspace.to_path_buf(),
                         cancellation: cancel.child_token(),
                     };
                     let fut = tool.execute(input, &ctx);
@@ -1086,6 +1242,15 @@ impl Executor {
             }
         }
     }
+}
+
+fn skill_request_key(input: &serde_json::Value) -> Option<String> {
+    let name = input.get("name")?.as_str()?;
+    let resource = input
+        .get("resource")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("SKILL.md");
+    Some(format!("{name}:{resource}"))
 }
 
 fn elapsed_ms(started: Instant) -> u64 {

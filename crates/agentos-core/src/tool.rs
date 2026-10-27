@@ -98,6 +98,13 @@ pub trait Tool: Send + Sync {
     /// Side-effect classification used by permission policies.
     fn side_effect(&self) -> SideEffect;
 
+    /// Performs cheap, side-effect-free semantic validation before the
+    /// permission policy runs. Invalid calls are returned to the model as
+    /// tool errors and must never produce an approval prompt.
+    fn validate_input(&self, _input: &serde_json::Value) -> Result<(), ToolError> {
+        Ok(())
+    }
+
     /// Maximum execution duration before the runtime aborts the tool.
     fn timeout(&self) -> Duration {
         Duration::from_secs(120)

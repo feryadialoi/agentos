@@ -10,7 +10,9 @@ use serde_json::Value;
 
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 
-use crate::fs_safety::{atomic_write, canonical_workspace, resolve_in_workspace};
+use crate::fs_safety::{
+    atomic_write, canonical_workspace, effective_workspace, resolve_in_workspace,
+};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(
@@ -64,7 +66,7 @@ impl Tool for EditFileTool {
         SideEffect::MutatesWorkspace
     }
 
-    async fn execute(&self, input: &Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+    async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let parsed: EditFileInput = serde_json::from_value(input.clone())
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
         if parsed.old_string.is_empty() {
@@ -79,7 +81,8 @@ impl Tool for EditFileTool {
         }
 
         // Existence + containment via the read-path resolver.
-        let path = resolve_in_workspace(&self.root, &parsed.path)?;
+        let root = effective_workspace(&self.root, &ctx.workspace)?;
+        let path = resolve_in_workspace(&root, &parsed.path)?;
         let bytes = tokio::fs::read(&path)
             .await
             .map_err(|e| ToolError::Execution(format!("{}: {e}", parsed.path)))?;
@@ -115,7 +118,7 @@ impl Tool for EditFileTool {
 
         // Raw byte length may differ from the lossy view for invalid UTF-8,
         // but files are pre-validated as text above, so lossy == original.
-        atomic_write(&self.root, &parsed.path, updated.as_bytes()).await?;
+        atomic_write(&root, &parsed.path, updated.as_bytes()).await?;
 
         Ok(ToolOutput {
             content: format!(

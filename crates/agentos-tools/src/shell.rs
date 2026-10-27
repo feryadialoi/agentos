@@ -20,7 +20,7 @@ use tokio::process::Command;
 
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 
-use crate::fs_safety::{canonical_workspace, resolve_in_workspace};
+use crate::fs_safety::{canonical_workspace, effective_workspace, resolve_in_workspace};
 use crate::sandbox;
 use crate::sandbox::SandboxPreference;
 use crate::trunc::truncate_bytes;
@@ -107,6 +107,12 @@ impl Tool for ShellTool {
         SideEffect::ExternalProcess
     }
 
+    fn validate_input(&self, input: &Value) -> Result<(), ToolError> {
+        let parsed: ShellInput = serde_json::from_value(input.clone())
+            .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
+        validate_shell_command(&parsed.command)
+    }
+
     fn timeout(&self) -> Duration {
         self.config.max_timeout
     }
@@ -118,7 +124,8 @@ impl Tool for ShellTool {
             return Err(ToolError::InvalidInput("command must not be empty".into()));
         }
 
-        let cwd = resolve_in_workspace(&self.root, parsed.cwd.as_deref().unwrap_or("."))?;
+        let root = effective_workspace(&self.root, &ctx.workspace)?;
+        let cwd = resolve_in_workspace(&root, parsed.cwd.as_deref().unwrap_or("."))?;
         if !cwd.is_dir() {
             return Err(ToolError::InvalidInput(format!(
                 "cwd {:?} is not a directory",
@@ -226,6 +233,116 @@ impl Tool for ShellTool {
                 "command failed with exit code {exit_code}\nstdout:\n{out_text}\nstderr:\n{err_text}"
             )))
         }
+    }
+}
+
+/// Rejects a common model composition error before asking a human to approve
+/// it: `cd DIR next-command` is valid shell syntax but invokes `cd` with too
+/// many arguments because the command separator was omitted.
+fn validate_shell_command(command: &str) -> Result<(), ToolError> {
+    if command.trim().is_empty() {
+        return Err(ToolError::InvalidInput("command must not be empty".into()));
+    }
+    let forbidden_agent_paths = [
+        "~/.claude",
+        "~/.codex",
+        "~/.agents",
+        "$HOME/.claude",
+        "$HOME/.codex",
+        "$HOME/.agents",
+        "/.claude/skills",
+        "/.codex/skills",
+        "/.agents/skills",
+    ];
+    let probes_agent_paths = command.split([';', '\n', '|', '&']).any(|segment| {
+        let words = segment.split_whitespace().collect::<Vec<_>>();
+        let probing_command = words.iter().any(|word| {
+            matches!(
+                *word,
+                "cat" | "find" | "grep" | "head" | "ls" | "rg" | "sed" | "tail"
+            )
+        });
+        probing_command
+            && forbidden_agent_paths
+                .iter()
+                .any(|path| segment.contains(path))
+    });
+    if probes_agent_paths {
+        return Err(ToolError::InvalidInput(
+            "agent configuration and skill directories are not shell discovery surfaces; use `load_skill`"
+                .into(),
+        ));
+    }
+    for segment in command.split([';', '\n']) {
+        for pipeline_part in segment.split(['|', '&']) {
+            let words = pipeline_part.split_whitespace().collect::<Vec<_>>();
+            let Some(cd_index) = words.iter().position(|word| *word == "cd") else {
+                continue;
+            };
+            let after_cd = &words[cd_index + 1..];
+            let next_command = after_cd.iter().skip(1).find(|word| {
+                !word.starts_with('-') && !word.starts_with('>') && !word.starts_with('<')
+            });
+            let is_probable_executable = next_command.is_some_and(|word| {
+                matches!(
+                    *word,
+                    "agentos"
+                        | "cargo"
+                        | "cat"
+                        | "echo"
+                        | "find"
+                        | "git"
+                        | "head"
+                        | "ls"
+                        | "node"
+                        | "npm"
+                        | "pnpm"
+                        | "rg"
+                        | "sed"
+                        | "tail"
+                        | "yarn"
+                )
+            });
+            if is_probable_executable {
+                return Err(ToolError::InvalidInput(
+                    "`cd` received extra command words; add `&&` or `;` before the next command"
+                        .into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod command_validation_tests {
+    use super::validate_shell_command;
+
+    #[test]
+    fn missing_separator_after_cd_is_rejected_before_approval() {
+        let error = validate_shell_command(
+            "SKILL=/tmp/skill cd /workspace node $SKILL/scripts/draw.mjs --show",
+        )
+        .expect_err("missing separator");
+        assert!(error.to_string().contains("add `&&` or `;`"));
+    }
+
+    #[test]
+    fn explicit_command_chaining_remains_valid() {
+        validate_shell_command("SKILL=/tmp/skill; cd /workspace && node $SKILL/scripts/draw.mjs")
+            .expect("valid command");
+    }
+
+    #[test]
+    fn agent_skill_directories_must_use_load_skill() {
+        let error =
+            validate_shell_command("ls ~/.claude/skills && cat ~/.agents/skills/x/SKILL.md")
+                .expect_err("agent directories are not shell discovery surfaces");
+        assert!(error.to_string().contains("use `load_skill`"));
+        validate_shell_command(
+            "node /Users/test/.agents/skills/design-taste-frontend/scripts/draw.mjs --show",
+        )
+        .expect("a script in a registered package can run after its path is loaded");
     }
 }
 

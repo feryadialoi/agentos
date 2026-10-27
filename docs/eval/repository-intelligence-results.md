@@ -174,8 +174,8 @@ re-validated with live trials (`AGENTOS_COMMIT` recorded per run):
 
 | Cell | Before fix | After fix | Notes from traces |
 |---|---|---|---|
-| cross-module glm | 1/5 (q3 fails 4/5) | **5/5** (`run-01a16ec0…`, 135.6 s) | all completed, no infra deaths |
-| cross-module deepseek | 1/5 (same) | **5/5** (`run-01a16ec2…`, 184.6 s) | same |
+| cross-module glm | 1/5 (q3 fails 4/5) | **5/5** (`run-01a16ec0…`, trial latencies sum 135.4 s — med 21.9 s) | all completed, no infra deaths |
+| cross-module deepseek | 1/5 (same) | **5/5** (`run-01a16ec2…`, trial latencies sum 184.3 s — med 23.4 s) | same |
 | glm refactor | 3/5 + 2 SSE deaths | **5/5** (parallel, ~37–114 s/trial) | retry absorber observed in logs: two consecutive `bad SSE data` truncations recovered (attempt 1, attempt 2) before the trial completed |
 | glm bugfix | 4/5 + 1 SSE death | **5/5** twice: sequential re-run and `--concurrency 5` run in **47.8 s** (was ~130 s sequential) — with one live `bad SSE data` truncation absorbed mid-run (executor WARN at attempt 1) | the pre-fix failure was pure infra |
 | deepseek refactor | 5/5 (oracle had excluded grader artifact) | **5/5** re-confirm under hardened runtime | throughput-only check |
@@ -202,6 +202,38 @@ for s in live-rust-navigation-001 live-rust-cross-module-001 \
 done
 ```
 
+## Post-campaign lineage (same revision chain, unadjudicated until now)
+
+Two more live glm refactor runs exist after the post-fix table but before
+the series was closed — `run-01a16f02` and `run-01a16f08`. Audited now,
+in full, from traces + grading evidence:
+
+- `run-01a16f02`: 4/5 passed; 1 trial (`01a16f05…`) **failed the critical
+  diff policy — forbidden `tests/test_render.rs` was modified** by the
+  agent's own final command: a crate-wide `cargo fmt` reformatted the
+  test file. Every correctness grader (tests, byte-parity) passed first.
+  Classification (Jev `jev_classify`, `jev-1.14.0`): near-tie
+  `model_instruction_violation` 0.41 / `infrastructure_failure` 0.36 /
+  `harness_artifact` 0.22, decision `review` — the modification is real
+  and agent-caused, but "crate-wide fmt counts as modifying tests/" was
+  never stated in the prompt. Scope-limiting guidance (`cargo fmt src/`)
+  is a cheap prompt-side hardening; the diff policy caught it exactly as
+  designed. This is the **only recorded task-relevant failure of the
+  whole campaign that is not an infra death** — with the caveat that its
+  classification is genuinely ambiguous.
+- `run-01a16f08`: 3/5 completed passed; 2 trials died with
+  `bad SSE data` truncations surfaced as `provider_error` *despite* the
+  bounded mid-stream retry — retry absorbed single truncations earlier in
+  the day, but two trials hit truncations it could not absorb (attempt
+  exhaustion or non-retryable phase). Infra ceiling persists on this
+  gateway even after hardening.
+
+Net for the report's top-3 findings: Finding 2 ("infra reliability, not
+model capability, is the ceiling") still stands — one ambiguous
+fmt-scope violation is the sole non-infra failure in ~86 scheduled
+glm trials. The approximately-uniform claim in the post-fix section is
+softened by these two runs and now reads accurately above.
+
 ## Limits
 
 - n=5 per arm: differences are suggestive only; Wilson intervals would
@@ -215,3 +247,15 @@ done
 - `crates/agentos-eval/src/probe_tmp.rs` is an orphaned debug test
   (unwired, not executed by cargo test) — cleanup candidate, not
   evidence-bearing.
+- **Rebuild blocker found on audit (2026-10-26)**: after `cargo clean`,
+  `cargo build --release` fails on `rquickjs` with
+  `can't find crate for rquickjs_macro`. Verified pristine (fresh
+  target dir) and isolated (cargo profile overrides): the failure
+  reproduces whenever the *release* profile strips the proc-macro
+  (`-C strip=debuginfo` on current stable macOS toolchain); debug
+  builds succeed. Workaround without touching the repo:
+  `CARGO_PROFILE_RELEASE_STRIP=none cargo build --release`. The
+  campaigns' evidence used the release binaries built before
+  2026-10-24 and debug binaries afterward; results cited here are not
+  affected. Flagged as a toolchain regression to report upstream, not
+  an AgentOS defect.

@@ -52,6 +52,7 @@ pub mod persist;
 pub mod providers;
 pub mod registry;
 pub mod routes;
+pub mod runtime_control;
 pub mod skills;
 pub mod sse;
 pub mod state;

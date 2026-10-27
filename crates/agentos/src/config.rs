@@ -50,6 +50,7 @@ use std::sync::Arc;
 /// [sessions]
 /// enabled = true
 /// db = ".agentos/sessions.sqlite3"
+/// database_url_env = "AGENTOS_DATABASE_URL"
 ///
 /// [server]
 /// host = "127.0.0.1"
@@ -265,6 +266,9 @@ pub struct PermissionsSection {
 pub struct SessionsSection {
     pub enabled: Option<bool>,
     pub db: Option<String>,
+    /// Environment variable containing the production PostgreSQL URL.
+    /// Keeping the secret out of the JSONC file is intentional.
+    pub database_url_env: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
@@ -361,10 +365,12 @@ pub mod gateway_discord {
         /// Channel that receives attention notifications (approvals
         /// requested, workflow failures). Absent = no notifications.
         pub notify_channel: Option<String>,
-        /// Orbi channels: conversation in these channels does not
-        /// require an explicit mention. Normal channels still require
-        /// one. Channel ids (threads follow their parent automatically).
+        /// Legacy channel scope entries. Chat still requires an explicit
+        /// mention in every server channel.
         pub chat_channels: Option<Vec<String>>,
+        /// What a new message does while its conversation is busy:
+        /// `queue` (default), `interrupt`, or `steer` (next safe boundary).
+        pub busy_input_mode: Option<String>,
         /// Gateway transport: `"interactions"` (default; Discord posts
         /// to the public endpoint URL) or `"ws"` (bot connects outbound
         /// to Discord's gateway socket — no public URL needed).

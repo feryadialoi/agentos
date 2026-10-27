@@ -130,8 +130,10 @@ pub struct DiscordGatewaySettings {
     pub user_bindings: Vec<(String, String, String)>,
     pub studio_base_url: Option<String>,
     pub notify_channel: Option<String>,
-    /// Channels where conversation does not require an explicit mention.
+    /// Legacy channel scope entries. Chat still requires an explicit mention.
     pub chat_channels: Vec<String>,
+    /// `queue` (default), `interrupt`, or `steer`.
+    pub busy_input_mode: Option<String>,
     /// Gateway transport: `interactions` (default) or `ws`.
     pub transport: Option<String>,
 }
@@ -222,6 +224,7 @@ impl ServerSettings {
                     studio_base_url: discord.studio_base_url.clone(),
                     notify_channel: discord.notify_channel.clone(),
                     chat_channels: discord.chat_channels.clone().unwrap_or_default(),
+                    busy_input_mode: discord.busy_input_mode.clone(),
                     transport: {
                         // Unknown values fall back to the default
                         // transport with a loud log, never a boot failure.

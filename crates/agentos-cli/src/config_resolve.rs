@@ -22,6 +22,8 @@ pub struct ResolvedConfig {
     pub remember_approvals: bool,
     pub sessions_enabled: bool,
     pub session_db: PathBuf,
+    /// Production PostgreSQL URL. `None` keeps the SQLite local default.
+    pub session_database_url: Option<String>,
     pub skills_enabled: bool,
     pub use_global_skills: bool,
     /// Extra skill roots from `[skills].directories` (precedence after the
@@ -108,6 +110,19 @@ impl ResolvedConfig {
                 .map(|db| resolve_relative(&workspace, &db))
                 .unwrap_or_else(|| workspace.join(".agentos").join("sessions.sqlite3")),
         };
+        let configured_database_env = config
+            .sessions
+            .as_ref()
+            .and_then(|sessions| sessions.database_url_env.as_deref());
+        let session_database_url = match std::env::var("AGENTOS_DATABASE_URL") {
+            Ok(url) => Some(url),
+            Err(_) => match configured_database_env {
+                Some(name) => Some(std::env::var(name).map_err(|_| {
+                    format!("sessions.database_url_env names missing environment variable {name:?}")
+                })?),
+                None => None,
+            },
+        };
 
         let skill_directories = config
             .skills
@@ -134,6 +149,7 @@ impl ResolvedConfig {
             remember_approvals,
             sessions_enabled,
             session_db,
+            session_database_url,
             skills_enabled: config
                 .skills
                 .as_ref()

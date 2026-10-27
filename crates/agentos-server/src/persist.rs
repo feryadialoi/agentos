@@ -70,7 +70,54 @@ CREATE TABLE IF NOT EXISTS audit_log (
     action TEXT NOT NULL,
     detail_json TEXT
 );
+CREATE TABLE IF NOT EXISTS gateway_ingress (
+    provider TEXT NOT NULL,
+    installation_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    received_ms INTEGER NOT NULL,
+    PRIMARY KEY (provider, installation_id, message_id)
+);
+CREATE TABLE IF NOT EXISTS gateway_inbox (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_key TEXT NOT NULL,
+    message_id TEXT NOT NULL UNIQUE,
+    payload_json TEXT NOT NULL,
+    input_text TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    claimed_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS ix_gateway_inbox_ready
+    ON gateway_inbox(conversation_key, state, seq);
+CREATE TABLE IF NOT EXISTS gateway_turns (
+    conversation_key TEXT PRIMARY KEY,
+    generation INTEGER NOT NULL,
+    execution_id TEXT,
+    source_message_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS gateway_deliveries (
+    idempotency_key TEXT PRIMARY KEY,
+    conversation_key TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    provider_message_id TEXT,
+    state TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
 "#;
+
+/// A persisted Discord message claimed from a conversation inbox.
+#[derive(Debug, Clone)]
+pub struct GatewayInboxRow {
+    pub conversation_key: String,
+    pub message_id: String,
+    pub payload_json: String,
+    pub input_text: String,
+}
 
 /// A durable execution record.
 #[derive(Debug, Clone)]
@@ -168,6 +215,16 @@ impl ExecutionStore {
             .execute(&pool)
             .await
             .map_err(|e| e.to_string())?;
+        // A process cannot still own an ingress or inbox claim after it has
+        // restarted. Make abandoned work eligible for Discord redelivery.
+        sqlx::query("DELETE FROM gateway_ingress WHERE state = 'processing'")
+            .execute(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE gateway_inbox SET state = 'queued' WHERE state = 'claimed'")
+            .execute(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
         Ok(Self { pool })
     }
 
@@ -181,7 +238,273 @@ impl ExecutionStore {
             .execute(&pool)
             .await
             .map_err(|e| e.to_string())?;
+        sqlx::query("DELETE FROM gateway_ingress WHERE state = 'processing'")
+            .execute(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE gateway_inbox SET state = 'queued' WHERE state = 'claimed'")
+            .execute(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
         Ok(Self { pool })
+    }
+
+    /// Claims one provider event before any externally visible side effect.
+    /// Discord may redeliver after reconnects; only the first delivery wins.
+    pub async fn claim_gateway_ingress(
+        &self,
+        provider: &str,
+        installation_id: &str,
+        message_id: &str,
+    ) -> Result<bool, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO gateway_ingress \
+             (provider, installation_id, message_id, state, received_ms) \
+             VALUES (?, ?, ?, 'processing', ?)",
+        )
+        .bind(provider)
+        .bind(installation_id)
+        .bind(message_id)
+        .bind(now_ms() as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn complete_gateway_ingress(
+        &self,
+        provider: &str,
+        installation_id: &str,
+        message_id: &str,
+    ) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        sqlx::query(
+            "UPDATE gateway_ingress SET state = 'processed' \
+             WHERE provider = ? AND installation_id = ? AND message_id = ?",
+        )
+        .bind(provider)
+        .bind(installation_id)
+        .bind(message_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    /// Persists a follow-up while its conversation has an active turn.
+    pub async fn enqueue_gateway_message(
+        &self,
+        conversation_key: &str,
+        message_id: &str,
+        payload_json: &str,
+        input_text: &str,
+    ) -> Result<bool, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO gateway_inbox \
+             (conversation_key, message_id, payload_json, input_text, state, created_ms) \
+             VALUES (?, ?, ?, ?, 'queued', ?)",
+        )
+        .bind(conversation_key)
+        .bind(message_id)
+        .bind(payload_json)
+        .bind(input_text)
+        .bind(now_ms() as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Atomically claims the oldest queued follow-up for one conversation.
+    pub async fn claim_next_gateway_message(
+        &self,
+        conversation_key: &str,
+    ) -> Result<Option<GatewayInboxRow>, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let mut tx = self.pool.begin().await.map_err(|error| error.to_string())?;
+        let row: Option<(i64, String, String, String)> = sqlx::query_as(
+            "SELECT seq, message_id, payload_json, input_text FROM gateway_inbox \
+             WHERE conversation_key = ? AND state = 'queued' ORDER BY seq LIMIT 1",
+        )
+        .bind(conversation_key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+        let Some((seq, message_id, payload_json, input_text)) = row else {
+            tx.commit().await.map_err(|error| error.to_string())?;
+            return Ok(None);
+        };
+        sqlx::query(
+            "UPDATE gateway_inbox SET state = 'claimed', claimed_ms = ? \
+             WHERE seq = ? AND state = 'queued'",
+        )
+        .bind(now_ms() as i64)
+        .bind(seq)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+        tx.commit().await.map_err(|error| error.to_string())?;
+        Ok(Some(GatewayInboxRow {
+            conversation_key: conversation_key.to_owned(),
+            message_id,
+            payload_json,
+            input_text,
+        }))
+    }
+
+    pub async fn finish_gateway_message(&self, message_id: &str) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        sqlx::query("UPDATE gateway_inbox SET state = 'done' WHERE message_id = ?")
+            .bind(message_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    /// Cancels only messages that have not started yet.
+    pub async fn cancel_gateway_queue(&self, conversation_key: &str) -> Result<u64, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let result = sqlx::query(
+            "UPDATE gateway_inbox SET state = 'cancelled' \
+             WHERE conversation_key = ? AND state = 'queued'",
+        )
+        .bind(conversation_key)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(result.rows_affected())
+    }
+
+    /// Advances the durable generation for a conversation turn.
+    pub async fn begin_gateway_turn(
+        &self,
+        conversation_key: &str,
+        source_message_id: &str,
+    ) -> Result<u64, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        sqlx::query(
+            "INSERT INTO gateway_turns \
+             (conversation_key, generation, source_message_id, status, updated_ms) \
+             VALUES (?, 1, ?, 'starting', ?) \
+             ON CONFLICT(conversation_key) DO UPDATE SET \
+             generation = gateway_turns.generation + 1, execution_id = NULL, \
+             source_message_id = excluded.source_message_id, status = 'starting', \
+             updated_ms = excluded.updated_ms",
+        )
+        .bind(conversation_key)
+        .bind(source_message_id)
+        .bind(now_ms() as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        let generation: i64 =
+            sqlx::query_scalar("SELECT generation FROM gateway_turns WHERE conversation_key = ?")
+                .bind(conversation_key)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|error| error.to_string())?;
+        Ok(generation as u64)
+    }
+
+    pub async fn bind_gateway_execution(
+        &self,
+        conversation_key: &str,
+        generation: u64,
+        execution_id: &str,
+    ) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        sqlx::query(
+            "UPDATE gateway_turns SET execution_id = ?, status = 'running', updated_ms = ? \
+             WHERE conversation_key = ? AND generation = ?",
+        )
+        .bind(execution_id)
+        .bind(now_ms() as i64)
+        .bind(conversation_key)
+        .bind(generation as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub async fn finish_gateway_turn(
+        &self,
+        conversation_key: &str,
+        generation: u64,
+        status: &str,
+    ) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        sqlx::query(
+            "UPDATE gateway_turns SET status = ?, updated_ms = ? \
+             WHERE conversation_key = ? AND generation = ?",
+        )
+        .bind(status)
+        .bind(now_ms() as i64)
+        .bind(conversation_key)
+        .bind(generation as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    /// Reserves one outbound semantic delivery. A replay cannot post it twice.
+    pub async fn claim_gateway_delivery(
+        &self,
+        idempotency_key: &str,
+        conversation_key: &str,
+        generation: u64,
+        kind: &str,
+    ) -> Result<bool, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let now = now_ms() as i64;
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO gateway_deliveries \
+             (idempotency_key, conversation_key, generation, kind, state, created_ms, updated_ms) \
+             VALUES (?, ?, ?, ?, 'reserved', ?, ?)",
+        )
+        .bind(idempotency_key)
+        .bind(conversation_key)
+        .bind(generation as i64)
+        .bind(kind)
+        .bind(now)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn complete_gateway_delivery(&self, idempotency_key: &str) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        sqlx::query(
+            "UPDATE gateway_deliveries SET state = 'delivered', updated_ms = ? \
+             WHERE idempotency_key = ?",
+        )
+        .bind(now_ms() as i64)
+        .bind(idempotency_key)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub async fn fail_gateway_delivery(&self, idempotency_key: &str) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        sqlx::query(
+            "UPDATE gateway_deliveries SET state = 'failed', updated_ms = ? \
+             WHERE idempotency_key = ? AND state = 'reserved'",
+        )
+        .bind(now_ms() as i64)
+        .bind(idempotency_key)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(())
     }
 
     /// Inserts a queued execution; returns `false` when the idempotency key
@@ -974,5 +1297,96 @@ mod tests {
             RunStatus::Failed,
             "terminal rows are immutable"
         );
+    }
+
+    #[tokio::test]
+    async fn gateway_ingress_queue_turns_and_delivery_are_idempotent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExecutionStore::open(&dir.path().join("gateway.sqlite3"))
+            .await
+            .expect("store");
+
+        assert!(
+            store
+                .claim_gateway_ingress("discord", "app", "m1")
+                .await
+                .expect("first ingress")
+        );
+        assert!(
+            !store
+                .claim_gateway_ingress("discord", "app", "m1")
+                .await
+                .expect("duplicate ingress")
+        );
+
+        for id in ["m2", "m3"] {
+            assert!(
+                store
+                    .enqueue_gateway_message("conversation", id, "{}", id)
+                    .await
+                    .expect("enqueue")
+            );
+        }
+        assert!(
+            !store
+                .enqueue_gateway_message("conversation", "m2", "{}", "duplicate")
+                .await
+                .expect("duplicate enqueue")
+        );
+        let first = store
+            .claim_next_gateway_message("conversation")
+            .await
+            .expect("claim")
+            .expect("queued row");
+        assert_eq!(first.message_id, "m2", "inbox is FIFO");
+        store
+            .finish_gateway_message(&first.message_id)
+            .await
+            .expect("finish message");
+        assert_eq!(
+            store
+                .cancel_gateway_queue("conversation")
+                .await
+                .expect("cancel queue"),
+            1
+        );
+        assert!(
+            store
+                .claim_next_gateway_message("conversation")
+                .await
+                .expect("empty after cancel")
+                .is_none()
+        );
+
+        let generation = store
+            .begin_gateway_turn("conversation", "m2")
+            .await
+            .expect("begin turn");
+        assert_eq!(generation, 1);
+        store
+            .bind_gateway_execution("conversation", generation, "execution")
+            .await
+            .expect("bind execution");
+        store
+            .finish_gateway_turn("conversation", generation, "completed")
+            .await
+            .expect("finish turn");
+
+        assert!(
+            store
+                .claim_gateway_delivery("answer:1", "conversation", generation, "answer")
+                .await
+                .expect("first delivery")
+        );
+        assert!(
+            !store
+                .claim_gateway_delivery("answer:1", "conversation", generation, "answer")
+                .await
+                .expect("duplicate delivery")
+        );
+        store
+            .complete_gateway_delivery("answer:1")
+            .await
+            .expect("complete delivery");
     }
 }

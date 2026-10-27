@@ -64,8 +64,8 @@ pub use model::{
     MAX_AVATAR_BYTES, MAX_LIST_ITEMS, MAX_SOUL_BYTES, PersonalityProfile, StudioChannel,
     SuccessStyle, Warmth,
 };
-pub use presentation::{ApprovalAction, ApprovalRequested, PresentationPolicy, neutral_policy};
 pub use persona::{persona_prompt, persona_prompt_guarded};
+pub use presentation::{ApprovalAction, ApprovalRequested, PresentationPolicy, neutral_policy};
 pub use service::{FileIdentityService, IdentityService};
 
 #[cfg(test)]

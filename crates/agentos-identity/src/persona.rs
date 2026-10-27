@@ -6,8 +6,8 @@
 //! carry permissions, commands, or operational policy (the loader
 //! structurally refuses that; see crate docs).
 
-use crate::model::IdentityProfile;
 use crate::error::LoadStatus;
+use crate::model::IdentityProfile;
 
 /// Renders the persona block that a runtime appends to its system
 /// prompt. Stable, bounded, Markdown-light (the block joins a tooling

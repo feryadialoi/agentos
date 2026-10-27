@@ -12,7 +12,7 @@ use walkdir::WalkDir;
 
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 
-use crate::fs_safety::{SKIPPED_DIRS, canonical_workspace};
+use crate::fs_safety::{SKIPPED_DIRS, canonical_workspace, effective_workspace};
 
 const MAX_CANDIDATES: usize = 20_000;
 const MAX_MATCHES: usize = 500;
@@ -126,12 +126,12 @@ impl Tool for GlobTool {
         SideEffect::ReadOnly
     }
 
-    async fn execute(&self, input: &Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+    async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let parsed: GlobInput = serde_json::from_value(input.clone())
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
         let segments = parse_pattern(&parsed.pattern)?;
 
-        let root = self.root.clone();
+        let root = Arc::new(effective_workspace(&self.root, &ctx.workspace)?);
         let (matches, truncated) = tokio::task::spawn_blocking(move || glob_walk(&root, &segments))
             .await
             .map_err(|e| ToolError::Execution(format!("glob task failed: {e}")))?

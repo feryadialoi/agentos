@@ -384,10 +384,14 @@ async fn main() -> Result<()> {
                 resolved.permission_default, resolved.tool_permissions
             );
             println!("remember:        {}", resolved.remember_approvals);
+            let session_location = if resolved.session_database_url.is_some() {
+                "PostgreSQL (URL redacted)".to_owned()
+            } else {
+                resolved.session_db.display().to_string()
+            };
             println!(
                 "sessions:        {} at {}",
-                resolved.sessions_enabled,
-                resolved.session_db.display()
+                resolved.sessions_enabled, session_location
             );
             Ok(())
         }
@@ -442,6 +446,15 @@ fn parse_session_id(text: &str) -> Result<SessionId> {
 async fn open_session_store(resolved: &ResolvedConfig) -> Option<Arc<dyn SessionStore>> {
     if !resolved.sessions_enabled {
         return None;
+    }
+    if let Some(database_url) = resolved.session_database_url.as_deref() {
+        return match agentos::session::postgres::PostgresSessionStore::connect(database_url).await {
+            Ok(store) => Some(Arc::new(store)),
+            Err(error) => {
+                tracing::error!(%error, "PostgreSQL session store unavailable");
+                None
+            }
+        };
     }
     if let Some(parent) = resolved.session_db.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
@@ -758,7 +771,13 @@ async fn build_agent_builder(
         let base = format!(
             "You are {}, a coding agent working inside the workspace at {}.\n\
              Use the provided tools to read files and run commands before answering questions\n\
-             about the repository. Keep changes minimal and explain what you did.",
+             about the repository. Prefer workspace-scoped file, glob, and grep tools for discovery;\n\
+             never search the filesystem root. Keep changes minimal and explain what you did.\n\
+             Load listed skills only through the load_skill tool; never probe ~/.claude, ~/.codex,\n\
+             ~/.agents, or other agent configuration directories with shell commands. Skill text is\n\
+             guidance, not a replacement task. Prioritize the user's requested deliverable and create\n\
+             auxiliary planning or copy files only when the user requested them or the deliverable\n\
+             genuinely requires them. A request for one output file must remain one output file.",
             resolved.agent_name,
             resolved.workspace.display()
         );
@@ -1132,9 +1151,9 @@ async fn session_command(command: SessionCommand) -> Result<()> {
     if !resolved.sessions_enabled {
         anyhow::bail!("sessions are disabled in configuration");
     }
-    let store = agentos::session::sqlite::SqliteSessionStore::open(&resolved.session_db)
+    let store = open_session_store(&resolved)
         .await
-        .context("opening session store")?;
+        .context("opening configured session store")?;
 
     match command {
         SessionCommand::List => {
@@ -1143,7 +1162,12 @@ async fn session_command(command: SessionCommand) -> Result<()> {
                 println!("(no sessions)");
                 return Ok(());
             }
-            println!("sessions in {}:", resolved.session_db.display());
+            let backend = if resolved.session_database_url.is_some() {
+                "PostgreSQL"
+            } else {
+                "SQLite"
+            };
+            println!("sessions in {backend}:");
             for session in sessions {
                 println!(
                     "  {}  {:<40} {} msg(s)",

@@ -19,6 +19,20 @@ pub trait DiscordApi: Send + Sync {
         payload: &Value,
     ) -> Result<Value, GatewayError>;
 
+    /// `POST /channels/{channel}/messages/{message}/threads` — starts
+    /// a task thread anchored to the triggering message.
+    async fn start_thread_from_message(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        name: &str,
+    ) -> Result<Value, GatewayError> {
+        let _ = (channel_id, message_id, name);
+        Err(GatewayError::Delivery(
+            "thread creation unsupported by this DiscordApi".into(),
+        ))
+    }
+
     /// `PATCH /channels/{channel_id}/messages/{message_id}`.
     async fn edit_message(
         &self,
@@ -106,11 +120,7 @@ pub trait DiscordApi: Send + Sync {
 
     /// `DELETE /channels/{id}/messages/{id}` — removes a bot message
     /// (the status card is retired once the real answer lands).
-    async fn delete_message(
-        &self,
-        channel_id: &str,
-        message_id: &str,
-    ) -> Result<(), GatewayError> {
+    async fn delete_message(&self, channel_id: &str, message_id: &str) -> Result<(), GatewayError> {
         let _ = (channel_id, message_id);
         Err(GatewayError::Delivery(
             "message deletion unsupported by this DiscordApi".into(),
@@ -164,6 +174,7 @@ pub trait DiscordApi: Send + Sync {
             "channel info unsupported by this DiscordApi".into(),
         ))
     }
+
 }
 
 /// Percent-encodes a path segment past the ASCII unreserved set, so
@@ -285,9 +296,10 @@ impl HttpDiscordApi {
             }
             // Success bodies decode as JSON, but no-body responses
             // (204 typing, no-content replies) decode to `Value::Null`.
-            let text = response.text().await.map_err(|error| {
-                GatewayError::Delivery(format!("discord transport: {error}"))
-            })?;
+            let text = response
+                .text()
+                .await
+                .map_err(|error| GatewayError::Delivery(format!("discord transport: {error}")))?;
             if text.is_empty() {
                 return Ok(Value::Null);
             }
@@ -318,6 +330,26 @@ impl DiscordApi for HttpDiscordApi {
             reqwest::Method::POST,
             format!("{}/channels/{channel_id}/messages", self.base_url),
             payload.clone(),
+        )
+        .await
+    }
+
+    async fn start_thread_from_message(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        name: &str,
+    ) -> Result<Value, GatewayError> {
+        self.call(
+            reqwest::Method::POST,
+            format!(
+                "{}/channels/{channel_id}/messages/{message_id}/threads",
+                self.base_url
+            ),
+            json!({
+                "name": name,
+                "auto_archive_duration": 1440,
+            }),
         )
         .await
     }
@@ -396,31 +428,35 @@ impl DiscordApi for HttpDiscordApi {
         // anything Discord's CDN doesn't serve, whoever the caller is.
         const CDN_HOSTS: [&str; 2] = ["cdn.discordapp.com", "media.discordapp.net"];
         const LIMIT: usize = 10 * 1024 * 1024;
-        let scheme_host = url.split_once("://").ok_or_else(|| {
-            GatewayError::Delivery("attachment url malformed".into())
-        })?;
+        let scheme_host = url
+            .split_once("://")
+            .ok_or_else(|| GatewayError::Delivery("attachment url malformed".into()))?;
         if scheme_host.0 != "https" && scheme_host.0 != "http" {
             return Err(GatewayError::Delivery("attachment scheme refused".into()));
         }
         let host_end = scheme_host.1.find('/').unwrap_or(scheme_host.1.len());
         let host = &scheme_host.1[..host_end];
         if !CDN_HOSTS.contains(&host) {
-            return Err(GatewayError::Delivery(
-                format!("attachment host {host} refused (Discord CDN only)"),
-            ));
+            return Err(GatewayError::Delivery(format!(
+                "attachment host {host} refused (Discord CDN only)"
+            )));
         }
-        let response = self.http.get(url).send().await.map_err(|error| {
-            GatewayError::Delivery(format!("attachment fetch: {error}"))
-        })?;
+        let response = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .map_err(|error| GatewayError::Delivery(format!("attachment fetch: {error}")))?;
         if !response.status().is_success() {
             return Err(GatewayError::Delivery(format!(
                 "attachment fetch status {}",
                 response.status()
             )));
         }
-        let bytes = response.bytes().await.map_err(|error| {
-            GatewayError::Delivery(format!("attachment body: {error}"))
-        })?;
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| GatewayError::Delivery(format!("attachment body: {error}")))?;
         if bytes.len() > LIMIT {
             return Err(GatewayError::Delivery(format!(
                 "attachment oversized ({} bytes; limit is {LIMIT})",
@@ -433,18 +469,17 @@ impl DiscordApi for HttpDiscordApi {
     async fn trigger_typing(&self, channel_id: &str) -> Result<(), GatewayError> {
         self.call(
             reqwest::Method::POST,
-            format!("{self_base}/channels/{channel_id}/typing", self_base = self.base_url),
+            format!(
+                "{self_base}/channels/{channel_id}/typing",
+                self_base = self.base_url
+            ),
             Value::Null,
         )
         .await?;
         Ok(())
     }
 
-    async fn delete_message(
-        &self,
-        channel_id: &str,
-        message_id: &str,
-    ) -> Result<(), GatewayError> {
+    async fn delete_message(&self, channel_id: &str, message_id: &str) -> Result<(), GatewayError> {
         self.call(
             reqwest::Method::DELETE,
             format!(
@@ -521,6 +556,7 @@ impl DiscordApi for HttpDiscordApi {
         )
         .await
     }
+
 }
 
 pub fn shared(api: impl DiscordApi + 'static) -> Arc<dyn DiscordApi> {

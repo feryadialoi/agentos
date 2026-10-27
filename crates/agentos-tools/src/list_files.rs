@@ -11,7 +11,9 @@ use walkdir::WalkDir;
 
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 
-use crate::fs_safety::{SKIPPED_DIRS, canonical_workspace, resolve_in_workspace};
+use crate::fs_safety::{
+    SKIPPED_DIRS, canonical_workspace, effective_workspace, resolve_in_workspace,
+};
 
 const DEFAULT_DEPTH: usize = 4;
 const MAX_ENTRIES: usize = 2000;
@@ -62,13 +64,14 @@ impl Tool for ListFilesTool {
         SideEffect::ReadOnly
     }
 
-    async fn execute(&self, input: &Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+    async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let parsed: ListFilesInput = serde_json::from_value(input.clone())
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
         let depth = parsed.depth.unwrap_or(DEFAULT_DEPTH as u32).max(1) as usize;
+        let root = effective_workspace(&self.root, &ctx.workspace)?;
         let base = match parsed.path.as_deref() {
-            Some(sub) => resolve_in_workspace(&self.root, sub)?,
-            None => (*self.root).clone(),
+            Some(sub) => resolve_in_workspace(&root, sub)?,
+            None => root,
         };
 
         let mut entries: Vec<String> = Vec::new();

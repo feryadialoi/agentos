@@ -457,6 +457,35 @@
             "description": "Providers"
           }
         }
+      },
+      "post": {
+        "summary": "Create or update a provider instance (registry-owned; config-file instances are read-only here)",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Masked provider info",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderInfo"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unsupported kind, ambiguous credential, or construction failure"
+          }
+        }
       }
     },
     "/api/v1/tools": {
@@ -899,6 +928,358 @@
           },
           "404": {
             "description": "Active identity has no avatar"
+          }
+        }
+      }
+    },
+    "/api/v1/providers/{name}": {
+      "delete": {
+        "summary": "Remove a registry-owned provider (config-owned refused)",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Removed"
+          },
+          "400": {
+            "description": "Owned by agentos.jsonc"
+          },
+          "404": {
+            "description": "Unknown instance"
+          }
+        }
+      }
+    },
+    "/api/v1/providers/{name}/verify": {
+      "post": {
+        "summary": "Verify reachability, credential, and models (discovery or a tiny probe)",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Verification result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerifyResult"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown instance"
+          }
+        }
+      }
+    },
+    "/api/v1/providers/{name}/models": {
+      "get": {
+        "summary": "Discover model ids served by this instance",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Model list or classified failure"
+          }
+        }
+      }
+    },
+    "/api/v1/models/registry": {
+      "get": {
+        "summary": "The verified model registry + server defaults",
+        "responses": {
+          "200": {
+            "description": "Registry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Upsert one model entry (enable/disable, alias, purposes, context window)",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModelEntry"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Stored entry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelEntry"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/models/registry/{provider}/{model}": {
+      "delete": {
+        "summary": "Remove a model registry entry",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "model",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Removed"
+          }
+        }
+      }
+    },
+    "/api/v1/models/registry/{provider}/{model}/verify": {
+      "post": {
+        "summary": "Verify one model with a small real inference request",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "model",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Verification outcome"
+          }
+        }
+      }
+    },
+    "/api/v1/models/defaults": {
+      "get": {
+        "summary": "Server default + fallback model",
+        "responses": {
+          "200": {
+            "description": "Defaults",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelDefaults"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Set server default + fallback model",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModelDefaults"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Defaults",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelDefaults"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/approvals": {
+      "get": {
+        "summary": "All undecided approvals across workflows (canonical aggregation)",
+        "responses": {
+          "200": {
+            "description": "Pending approvals, oldest request first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PendingApproval"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/workflows/validate": {
+      "post": {
+        "summary": "Validate team + plan + workspace + model readiness with zero side effects",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Field-mapped issues + workspace facts + model readiness",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowValidation"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/workflows/propose": {
+      "post": {
+        "summary": "Draft a plan from mission text with one model call (generation, not execution)",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Proposed plan or raw output with parse issues",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposedPlan"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/workspaces/validate": {
+      "post": {
+        "summary": "Read-only git inspection of a candidate workspace",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Workspace facts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceInfo"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/mission/propose": {
+      "post": {
+        "summary": "Draft team + plan from mission text in one planner call (the default authoring flow; the review screen is the human approval)",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Proposed team and plan with structured issues when the draft needs adjustment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MissionProposal"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No verified default model / no planner provider configured"
           }
         }
       }
@@ -1422,6 +1803,51 @@
             "type": "string"
           }
         }
+      },
+      "ProviderInfo": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "Provider instance description (masked credential only, never secrets)."
+      },
+      "VerifyResult": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "Structured verification outcome: connected | auth_failed | unreachable | no_models | degraded | disabled."
+      },
+      "ModelEntry": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "One verified-model registry entry."
+      },
+      "ModelDefaults": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "Server default + fallback model specs (<instance>/<model>)."
+      },
+      "PendingApproval": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "One undecided approval joined with its workflow's identity (canonical aggregation)."
+      },
+      "WorkflowValidation": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "Full start-path validation result with JSON-path-mapped issues and model readiness."
+      },
+      "WorkspaceInfo": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "Read-only git inspection of a candidate workspace."
+      },
+      "ProposedPlan": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "Draft plan from one planner model call (generation, not execution)."
+      },
+      "MissionProposal": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "ONE AI proposal covering both team (members/roles/permissions/models/policy) and plan (tasks/dependencies/criteria) — validated against the deterministic validators; generation is not execution."
       }
     }
   }

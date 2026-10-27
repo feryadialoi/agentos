@@ -9,6 +9,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::WorkflowError;
 
+/// Advanced fields the typed config does not model yet, preserved
+/// verbatim through parse/serialize round trips: the declarative config
+/// evolves faster than the typed surface, and a builder UI that edits
+/// forms must never silently drop fields it does not render (v0.12).
+pub type ExtraFields = std::collections::BTreeMap<String, serde_json::Value>;
+
+/// One structured team-config issue with a JSON path, for form UIs that
+/// map server validation onto visible fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigIssue {
+    /// JSON path into the team config (e.g. `agents[0].name`).
+    pub path: String,
+    /// Stable machine code (`name_required`, `duplicate_agent`, ...).
+    pub code: String,
+    /// Human-readable corrective message.
+    pub message: String,
+}
+
 /// One named agent identity available to the workflow.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,6 +68,10 @@ pub struct AgentDef {
     /// MCP servers the role may discover/execute through Code Mode.
     #[serde(default)]
     pub mcp_servers: Vec<String>,
+    /// Unknown/advanced fields, preserved verbatim (v0.12: builders must
+    /// round-trip what they do not render).
+    #[serde(flatten, default, skip_serializing_if = "ExtraFields::is_empty")]
+    pub extra: ExtraFields,
 }
 
 /// File-isolation strategy (mirrors `agentos_multi::Isolation`).
@@ -113,6 +136,9 @@ pub struct WorkflowConfig {
     /// into the parent working branch) and/or `"external"` (any
     /// non-workspace side effect a task explicitly requests).
     pub approvals: Vec<String>,
+    /// Unknown/advanced fields, preserved verbatim.
+    #[serde(flatten, default, skip_serializing_if = "ExtraFields::is_empty")]
+    pub extra: ExtraFields,
 }
 
 impl Default for WorkflowConfig {
@@ -125,6 +151,7 @@ impl Default for WorkflowConfig {
             task_timeout_secs: None,
             delivery_gates: Vec::new(),
             approvals: Vec::new(),
+            extra: ExtraFields::new(),
         }
     }
 }
@@ -154,6 +181,9 @@ pub struct TeamConfig {
     /// Declared gates (referenced by delivery policy and plans).
     #[serde(default)]
     pub gates: Vec<GateDef>,
+    /// Unknown/advanced fields, preserved verbatim.
+    #[serde(flatten, default, skip_serializing_if = "ExtraFields::is_empty")]
+    pub extra: ExtraFields,
 }
 
 impl TeamConfig {
@@ -196,69 +226,111 @@ impl TeamConfig {
             .unwrap_or_else(|| agentos::builder::DEFAULT_MODEL.to_owned())
     }
 
-    /// Structural names-check without a parse round trip.
-    pub fn validate_names(&self) -> Result<(), WorkflowError> {
+    /// Structured names-check: collects **every** issue with its JSON
+    /// path so form UIs can map server validation onto visible fields.
+    pub fn validate_issues(&self) -> Vec<ConfigIssue> {
+        let mut issues = Vec::new();
+        let mut push = |path: &str, code: &str, message: String| {
+            issues.push(ConfigIssue {
+                path: path.to_owned(),
+                code: code.to_owned(),
+                message,
+            });
+        };
         if self.name.trim().is_empty() {
-            return Err(WorkflowError::Config("team name must be non-empty".into()));
+            push("name", "name_required", "Name the team.".into());
+        }
+        if self.agents.is_empty() {
+            push(
+                "agents",
+                "agents_required",
+                "Add at least one team member.".into(),
+            );
         }
         let mut seen = std::collections::HashSet::new();
-        for agent in &self.agents {
+        for (index, agent) in self.agents.iter().enumerate() {
             if agent.name.trim().is_empty() {
-                return Err(WorkflowError::Config("agent name must be non-empty".into()));
-            }
-            if !seen.insert(agent.name.clone()) {
-                return Err(WorkflowError::Config(format!(
-                    "duplicate agent name {:?}",
-                    agent.name
-                )));
+                push(
+                    &format!("agents[{index}].name"),
+                    "agent_name_required",
+                    "Give this member a name.".into(),
+                );
+            } else if !seen.insert(agent.name.clone()) {
+                push(
+                    &format!("agents[{index}].name"),
+                    "duplicate_agent",
+                    format!("Another member is already named {:?}.", agent.name),
+                );
             }
             if agent.role.trim().is_empty() {
-                return Err(WorkflowError::Config(format!(
-                    "agent {:?} lacks a role",
-                    agent.name
-                )));
+                push(
+                    &format!("agents[{index}].role"),
+                    "agent_role_required",
+                    format!("Pick the role {:?} works as.", agent.name),
+                );
             }
         }
         let mut gate_names = std::collections::HashSet::new();
-        for gate in &self.gates {
+        for (index, gate) in self.gates.iter().enumerate() {
             if gate.name.trim().is_empty() {
-                return Err(WorkflowError::Config("gate name must be non-empty".into()));
-            }
-            if !gate_names.insert(gate.name.clone()) {
-                return Err(WorkflowError::Config(format!(
-                    "duplicate gate name {:?}",
-                    gate.name
-                )));
+                push(
+                    &format!("gates[{index}].name"),
+                    "gate_name_required",
+                    "Name this gate.".into(),
+                );
+            } else if !gate_names.insert(gate.name.clone()) {
+                push(
+                    &format!("gates[{index}].name"),
+                    "duplicate_gate",
+                    format!("Another gate is already named {:?}.", gate.name),
+                );
             }
             if let GateKind::Shell {
                 timeout_secs: Some(0),
                 ..
             } = &gate.kind
             {
-                return Err(WorkflowError::Config(format!(
-                    "gate {:?} timeout must be positive",
-                    gate.name
-                )));
+                push(
+                    &format!("gates[{index}].timeoutSecs"),
+                    "gate_timeout_invalid",
+                    "The timeout must be greater than zero.".into(),
+                );
             }
         }
         for gate in &self.workflow.delivery_gates {
             if !gate_names.contains(gate) {
-                return Err(WorkflowError::Config(format!(
-                    "delivery_gates references undeclared gate {gate:?}"
-                )));
+                push(
+                    "workflow.deliveryGates",
+                    "undeclared_gate",
+                    format!("Delivery runs gate {gate:?}, which is not declared."),
+                );
             }
         }
         for kind in &self.workflow.approvals {
             if !matches!(kind.as_str(), "deliver" | "external") {
-                return Err(WorkflowError::Config(format!(
-                    "unknown approval kind {kind:?} (expected \"deliver\" or \"external\")"
-                )));
+                push(
+                    "workflow.approvals",
+                    "unknown_approval_kind",
+                    format!(
+                        "Unknown approval kind {kind:?} (expected \"deliver\" or \"external\")."
+                    ),
+                );
             }
         }
         if self.workflow.max_concurrent == 0 {
-            return Err(WorkflowError::Config(
-                "workflow.maxConcurrent must be positive".into(),
-            ));
+            push(
+                "workflow.maxConcurrent",
+                "max_concurrent_invalid",
+                "At least one task must be able to run at a time.".into(),
+            );
+        }
+        issues
+    }
+
+    /// Structural names-check without a parse round trip.
+    pub fn validate_names(&self) -> Result<(), WorkflowError> {
+        if let Some(issue) = self.validate_issues().into_iter().next() {
+            return Err(WorkflowError::Config(issue.message));
         }
         Ok(())
     }
@@ -305,12 +377,69 @@ mod tests {
     }
 
     #[test]
+    fn unknown_fields_round_trip_verbatim() {
+        let config = TeamConfig::parse(
+            r#"{
+            "name":"t",
+            "agents":[{"name":"a","role":"r","futureField":{"nested":[1,2]}}],
+            "customFlag":true
+        }"#,
+        )
+        .expect("parses");
+        assert_eq!(
+            config.extra.get("customFlag"),
+            Some(&serde_json::json!(true)),
+            "unknown top-level fields are captured"
+        );
+        assert_eq!(
+            config.agents[0].extra.get("futureField"),
+            Some(&serde_json::json!({"nested":[1,2]})),
+            "unknown agent fields are captured"
+        );
+        let round: TeamConfig =
+            serde_json::from_value(serde_json::to_value(&config).expect("serialize"))
+                .expect("deserialize");
+        assert_eq!(round, config, "verbatim round trip");
+    }
+
+    #[test]
+    fn validate_issues_map_json_paths() {
+        let mut config = TeamConfig::parse(r#"{"name":"t","agents":[{"name":"a","role":"r"}]}"#)
+            .expect("valid team");
+        config.name = " ".into();
+        config.workflow.max_concurrent = 0;
+        let issues = config.validate_issues();
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.path == "name" && i.code == "name_required")
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.path == "workflow.maxConcurrent" && i.code == "max_concurrent_invalid")
+        );
+
+        config.agents.push(AgentDef {
+            name: "a".into(),
+            role: "r2".into(),
+            ..Default::default()
+        });
+        let issues = config.validate_issues();
+        let duplicate = issues
+            .iter()
+            .find(|i| i.code == "duplicate_agent")
+            .expect("duplicate issue");
+        assert_eq!(duplicate.path, "agents[1].name");
+    }
+
+    #[test]
     fn rejects_duplicates_and_bad_references() {
         let config = TeamConfig::parse(
             r#"{"name":"t","agents":[{"name":"a","role":"r"},{"name":"a","role":"r2"}]}"#,
         );
         let err = config.expect_err("duplicate agent name");
-        assert!(err.to_string().contains("duplicate agent name"));
+        assert!(err.to_string().contains("already named"));
 
         TeamConfig::parse(
             r#"{"name":"t","agents":[{"name":"a","role":"r"}],"workflow":{"deliveryGates":["nope"]}}"#,

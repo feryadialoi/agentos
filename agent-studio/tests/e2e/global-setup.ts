@@ -41,10 +41,12 @@ function cmdGit(): string {
 }
 
 export default async function globalSetup() {
-  // Attach mode: STUDIO_URL + E2E_REPO point at an already-running stack
-  // (used when a Studio dev server owns the .next directory).
-  if (process.env.STUDIO_URL && process.env.E2E_REPO) {
-    console.log(`[e2e] attach mode: studio=${process.env.STUDIO_URL} repo=${process.env.E2E_REPO}`);
+  // Attach mode: STUDIO_URL points at an already-running stack (used
+  // when a Studio dev server owns the .next directory). The repo is
+  // optional — the spec creates a hermetic scratch repo when E2E_REPO
+  // is unset or empty.
+  if (process.env.STUDIO_URL) {
+    console.log(`[e2e] attach mode: studio=${process.env.STUDIO_URL} repo=${process.env.E2E_REPO || "(hermetic per-run)"}`);
     await waitForServer(process.env.STUDIO_URL);
     return;
   }

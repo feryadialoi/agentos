@@ -357,6 +357,152 @@ export type SkillsList = z.infer<typeof skillsListSchema>;
 export const skillDetailSchema = skillMetadataSchema.extend({ body: z.string() });
 export type SkillDetail = z.infer<typeof skillDetailSchema>;
 
+// ---------------------------------------------------------------- provider + model registry (v0.12)
+
+export const credentialInfoSchema = z.object({
+  source: z.enum(["env", "stored", "none"]),
+  env: z.string().nullable().optional(),
+  hint: z.string().nullable().optional(),
+});
+export type CredentialInfo = z.infer<typeof credentialInfoSchema>;
+
+export const verifyStateSchema = z.object({
+  status: z.string(),
+  checkedAtMs: z.number(),
+  detail: z.string().nullable().optional(),
+});
+export type VerifyState = z.infer<typeof verifyStateSchema>;
+
+export const modelsSummarySchema = z.object({
+  total: z.number(),
+  enabled: z.number(),
+  verified: z.number(),
+});
+export type ModelsSummary = z.infer<typeof modelsSummarySchema>;
+
+export const providerInfoSchema = z.object({
+  name: z.string(),
+  kind: z.string(),
+  baseUrl: z.string().nullable().optional(),
+  source: z.enum(["config", "registry"]),
+  enabled: z.boolean(),
+  credential: credentialInfoSchema,
+  verification: verifyStateSchema.nullable().optional(),
+  models: modelsSummarySchema,
+});
+export type ProviderInfo = z.infer<typeof providerInfoSchema>;
+
+export const modelEntrySchema = z.object({
+  provider: z.string(),
+  model: z.string(),
+  alias: z.string().nullable().optional(),
+  enabled: z.boolean(),
+  purposes: z.array(z.string()),
+  contextWindow: z.number().nullable().optional(),
+  /** verified | discovered | failed | unknown */
+  verifyStatus: z.string(),
+  verifiedAtMs: z.number().nullable().optional(),
+  verifyDetail: z.string().nullable().optional(),
+});
+export type ModelEntry = z.infer<typeof modelEntrySchema>;
+
+export const modelRegistrySchema = z.object({
+  defaults: z.object({
+    defaultModel: z.string().nullable().optional(),
+    fallbackModel: z.string().nullable().optional(),
+  }),
+  models: z.array(modelEntrySchema),
+});
+export type ModelRegistry = z.infer<typeof modelRegistrySchema>;
+
+export const verifyResultSchema = z.object({
+  name: z.string(),
+  status: z.string(),
+  checkedAtMs: z.number(),
+  detail: z.string().nullable().optional(),
+  models: z.array(z.string()).nullable().optional(),
+  model: z.string().nullable().optional(),
+});
+export type VerifyResult = z.infer<typeof verifyResultSchema>;
+
+// ---------------------------------------------------------------- canonical approvals (v0.12)
+
+export const pendingApprovalSchema = z.object({
+  workflowId: z.string(),
+  workflowName: z.string().nullable().optional(),
+  workflowGoal: z.string().nullable().optional(),
+  workflowPhase: z.string().nullable().optional(),
+  fingerprint: z.string(),
+  actionKind: z.string(),
+  action: z.unknown(),
+  requestedAtMs: z.number(),
+});
+export type PendingApproval = z.infer<typeof pendingApprovalSchema>;
+
+// ---------------------------------------------------------------- validation (v0.12)
+
+export const validationIssueSchema = z.object({
+  path: z.string(),
+  code: z.string(),
+  message: z.string(),
+  severity: z.enum(["error", "warning"]),
+});
+export type ValidationIssue = z.infer<typeof validationIssueSchema>;
+
+export const modelReadinessSchema = z.object({
+  spec: z.string(),
+  /** ready | not_ready | unknown */
+  status: z.string(),
+  detail: z.string().nullable().optional(),
+});
+export type ModelReadiness = z.infer<typeof modelReadinessSchema>;
+
+export const workspaceInfoSchema = z.object({
+  path: z.string(),
+  exists: z.boolean(),
+  isGitRepo: z.boolean(),
+  branch: z.string().nullable().optional(),
+  headCommit: z.string().nullable().optional(),
+  dirty: z.boolean(),
+  dirtyCount: z.number(),
+  worktreeCompatible: z.boolean(),
+  error: z.string().nullable().optional(),
+});
+export type WorkspaceInfo = z.infer<typeof workspaceInfoSchema>;
+
+export const workflowValidationSchema = z.object({
+  ok: z.boolean(),
+  issues: z.array(validationIssueSchema),
+  workspace: workspaceInfoSchema.nullable().optional(),
+  models: z.array(modelReadinessSchema).nullable().optional(),
+});
+export type WorkflowValidation = z.infer<typeof workflowValidationSchema>;
+
+export const proposedPlanSchema = z.object({
+  ok: z.boolean(),
+  plan: z.unknown().nullable().optional(),
+  raw: z.string(),
+  issues: z.array(validationIssueSchema),
+});
+export type ProposedPlan = z.infer<typeof proposedPlanSchema>;
+
+/**
+ * Mission-first proposal (v0.12): ONE server call drafts BOTH the team
+ * and the plan from the mission text (the planner agent drafts; humans
+ * approve — plans/v0.10 §6). `team`/`plan` are untyped drafts (the
+ * canonical TeamConfig/WorkflowPlan JSON) validated server-side; the
+ * review screen renders them and "Approve & start" submits them as-is.
+ */
+export const missionProposalSchema = z.object({
+  ok: z.boolean(),
+  rationale: z.string().nullable().optional(),
+  team: z.record(z.string(), z.unknown()).nullable().optional(),
+  plan: z.record(z.string(), z.unknown()).nullable().optional(),
+  raw: z.string(),
+  issues: z.array(validationIssueSchema),
+});
+export type MissionProposal = z.infer<typeof missionProposalSchema>;
+
 // ---------------------------------------------------------------- team config / plan (client-authored, server-validated)
 
 export const agentDefSchema = z.object({

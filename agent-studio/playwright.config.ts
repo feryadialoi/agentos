@@ -17,6 +17,11 @@ export default defineConfig({
   use: {
     baseURL: process.env.STUDIO_URL ?? "http://127.0.0.1:3100",
     trace: "retain-on-failure",
+    // A blocked control (disabled/covered) must fail fast with a clear
+    // step, not retry silently until the suite timeout (v0.12 lesson:
+    // actions otherwise retry unbounded and swallow the diagnosis).
+    actionTimeout: 20_000,
+    navigationTimeout: 30_000,
   },  globalSetup: "./tests/e2e/global-setup.ts",
   globalTeardown: "./tests/e2e/global-teardown.ts",
 });

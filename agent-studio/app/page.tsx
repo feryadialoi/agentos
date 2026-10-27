@@ -17,7 +17,7 @@ import {
   Workflow as WorkflowIcon,
   Clock,
 } from "lucide-react";
-import { useWorkflows, useWorkflowEvents } from "@/lib/api/hooks";
+import { useWorkflows, useWorkflowEvents, usePendingApprovals } from "@/lib/api/hooks";
 import { deriveWorkflowState } from "@/lib/events/derive";
 import { PageHeader } from "@/components/layout/page-header";
 import { Badge, statusTone } from "@/components/ui/badge";
@@ -31,7 +31,10 @@ export default function MissionControlPage() {
   const active = workflows.filter((w) => !["completed", "failed", "cancelled"].includes(w.phase));
   const terminal = workflows.filter((w) => ["completed", "failed", "cancelled"].includes(w.phase));
 
-  const pendingTotal = usePendingApprovalTotal(active);
+  // Canonical count: the server's cross-workflow pending-approval
+  // aggregation (v0.12) — the same source the Approval Inbox and
+  // workflow detail read, so the numbers cannot disagree.
+  const approvals = usePendingApprovals();
 
   return (
     <div className="flex h-full flex-col">
@@ -45,7 +48,21 @@ export default function MissionControlPage() {
             <Total icon={WorkflowIcon} label="Active workflows" value={active.length} />
           </Link>
           <Link href="/approvals">
-            <Total icon={ShieldCheck} label="Approvals waiting" value={pendingTotal} tone={pendingTotal > 0 ? "approval" : undefined} />
+            {approvals.isError ? (
+              <Total
+                icon={ShieldCheck}
+                label="Approvals waiting — could not load"
+                value="?"
+                tone="approval"
+              />
+            ) : (
+              <Total
+                icon={ShieldCheck}
+                label="Approvals waiting"
+                value={approvals.isPending ? "…" : (approvals.data?.length ?? 0)}
+                tone={(approvals.data?.length ?? 0) > 0 ? "approval" : undefined}
+              />
+            )}
           </Link>
           <Link href="/workflows">
             <Total icon={Activity} label="On record" value={workflows.length} />
@@ -78,7 +95,13 @@ export default function MissionControlPage() {
           ) : (
             <ul className="grid gap-2">
               {active.map((workflow) => (
-                <ActiveWorkflowRow key={workflow.id} workflow={workflow} />
+                <ActiveWorkflowRow
+                  key={workflow.id}
+                  workflow={workflow}
+                  pendingApprovals={
+                    approvals.data?.filter((a) => a.workflowId === workflow.id).length
+                  }
+                />
               ))}
             </ul>
           )}
@@ -136,17 +159,17 @@ function Total({
 
 /** Each active workflow contributes its own event-log subscription; the
  * active set is small (bounded by server concurrency), so fan-out stays
- * bounded. */
-function usePendingApprovalTotal(workflows: WorkflowSummary[]): number {
-  const firstId = workflows[0]?.id ?? null;
-  const events = useWorkflowEvents(firstId);
-  const derived = useMemo(() => deriveWorkflowState(events.data ?? []), [events.data]);
-  // Full multi-workflow aggregation lives on the Approvals page, which
-  // lists every active workflow's pending set individually.
-  return derived.pendingApprovals.length;
-}
+ * bounded. Per-workflow pending counts here come from the same canonical
+ * derivation the detail page uses. */
 
-function ActiveWorkflowRow({ workflow }: { workflow: WorkflowSummary }) {
+function ActiveWorkflowRow({
+  workflow,
+  pendingApprovals,
+}: {
+  workflow: WorkflowSummary;
+  /** Count from the canonical pending-approvals endpoint (undefined while loading). */
+  pendingApprovals?: number;
+}) {
   const { data: events } = useWorkflowEvents(workflow.id);
   const derived = useMemo(() => deriveWorkflowState(events ?? []), [events]);
 
@@ -154,7 +177,7 @@ function ActiveWorkflowRow({ workflow }: { workflow: WorkflowSummary }) {
   const blocked = tasks.filter((t) => t.state === "blocked").length;
   const failed = tasks.filter((t) => t.state === "failed").length;
   const running = tasks.filter((t) => t.state === "running" || t.state === "assigned").length;
-  const approvals = derived.pendingApprovals.length;
+  const approvals = pendingApprovals ?? derived.pendingApprovals.length;
 
   return (
     <li>

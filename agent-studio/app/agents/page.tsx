@@ -47,15 +47,28 @@ export default function AgentWorkspacePage() {
       {active.length > 1 && (
         <div className="flex flex-wrap items-center gap-1.5 border-b px-6 py-2" role="tablist" aria-label="Active workflows">
           <span className="mr-1 text-[11px] uppercase tracking-wider text-muted-foreground">Workflow</span>
-          {active.map((w) => (
+          {active.map((w, index) => (
             <button
               key={w.id}
               type="button"
               role="tab"
+              id={`agent-tab-${w.id}`}
               aria-selected={w.id === currentId}
+              aria-controls="agent-workflow-panel"
+              tabIndex={w.id === currentId ? 0 : -1}
+              onKeyDown={(event) => {
+                // Roving focus: arrows move selection, Home/End jump.
+                const delta = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+                if (delta === 0) return;
+                event.preventDefault();
+                const next = (index + delta + active.length) % active.length;
+                setSelectedId(active[next].id);
+                document.getElementById(`agent-tab-${active[next].id}`)?.focus();
+              }}
               onClick={() => setSelectedId(w.id)}
+              title={w.goal}
               className={cn(
-                "max-w-72 truncate rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+                "max-w-72 truncate rounded-md px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary",
                 w.id === currentId
                   ? "bg-secondary text-foreground"
                   : "text-muted-foreground hover:bg-accent hover:text-foreground",
@@ -67,7 +80,12 @@ export default function AgentWorkspacePage() {
         </div>
       )}
 
-      <div className="flex flex-col gap-4 overflow-y-auto p-6">
+      <div
+        id="agent-workflow-panel"
+        role="tabpanel"
+        aria-labelledby={`agent-tab-${currentId}`}
+        className="flex flex-col gap-4 overflow-y-auto p-6"
+      >
         {workflowsQuery.isLoading ? (
           <div className="grid gap-3">
             <Skeleton className="h-40 w-full" />

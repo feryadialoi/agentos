@@ -215,6 +215,11 @@ pub trait WorkflowStore: Send + Sync {
         id: &WorkflowId,
     ) -> Result<Vec<ApprovalRequest>, WorkflowError>;
 
+    /// All undecided approvals across every workflow (v0.12: the
+    /// canonical pending-approval aggregation the Approval Inbox and
+    /// Mission Control render), oldest request first.
+    async fn pending_approvals_all(&self) -> Result<Vec<ApprovalRequest>, WorkflowError>;
+
     /// Records a workflow event; returns the persistent sequence number.
     async fn record_event(
         &self,
@@ -504,6 +509,18 @@ impl WorkflowStore for MemoryWorkflowStore {
                 .cloned()
                 .collect())
         })
+    }
+
+    async fn pending_approvals_all(&self) -> Result<Vec<ApprovalRequest>, WorkflowError> {
+        let guard = self.workflows.lock().expect("workflow store lock");
+        let mut pending: Vec<ApprovalRequest> = guard
+            .values()
+            .flat_map(|wf| wf.approvals.values())
+            .filter(|r| r.decision.is_none())
+            .cloned()
+            .collect();
+        pending.sort_by_key(|r| r.requested_at_ms);
+        Ok(pending)
     }
 
     async fn record_event(

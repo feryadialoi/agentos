@@ -49,6 +49,7 @@ pub mod events;
 pub mod gateway;
 pub mod identity;
 pub mod persist;
+pub mod providers;
 pub mod registry;
 pub mod routes;
 pub mod skills;

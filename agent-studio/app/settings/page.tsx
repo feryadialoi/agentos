@@ -7,6 +7,7 @@
  */
 
 import { useState } from "react";
+import Link from "next/link";
 import { useTheme } from "next-themes";
 import { Moon, Save, Sun } from "lucide-react";
 import { PageHeader } from "@/components/layout/page-header";
@@ -18,17 +19,18 @@ import { Separator, Skeleton } from "@/components/ui/misc";
 import { toast } from "@/components/layout/toast";
 import { useStudioStore } from "@/lib/store/studio";
 import { useServerHealth } from "@/lib/api/health";
-import { useIdentity, useModels, useProviders, useTools } from "@/lib/api/hooks";
+import { useIdentity, useModels, useTools } from "@/lib/api/hooks";
 import { resolveUrl } from "@/lib/api/client";
+import { useMounted } from "@/lib/hooks/use-mounted";
 
 export default function SettingsPage() {
   const connection = useStudioStore();
   const health = useServerHealth();
   const identity = useIdentity();
   const models = useModels();
-  const providers = useProviders();
   const tools = useTools();
   const theme = useTheme();
+  const mounted = useMounted();
 
   const [baseUrl, setBaseUrl] = useState(() => connection.baseUrl);
   const [token, setToken] = useState(() => connection.token);
@@ -196,23 +198,27 @@ export default function SettingsPage() {
               )}
             </div>
             <Separator />
+            <div className="grid gap-1.5">
+              <p className="text-[10px] font-semibold uppercase tracking-widest text-muted-foreground/70">
+                Models &amp; providers
+              </p>
+              <p className="text-xs text-muted-foreground">
+                Provider connection, verification, and the verified model registry moved to{" "}
+                <Link href="/models" className="text-primary underline underline-offset-2">
+                  Models &amp; providers
+                </Link>
+                .
+              </p>
+            </div>
+            <Separator />
             <MetaBlock
-              label="Models"
+              label="Configured default model"
               head={["provider", "model"]}
               isLoading={models.isLoading}
               error={models.error}
               data={models.data}
               keyOf={(m) => `${m.provider}/${m.model}`}
               cell={(m) => [m.provider, m.model]}
-            />
-            <MetaBlock
-              label="Providers"
-              head={["name", "kind", "baseUrl"]}
-              isLoading={providers.isLoading}
-              error={providers.error}
-              data={providers.data}
-              keyOf={(p) => p.name}
-              cell={(p) => [p.name, p.kind, p.baseUrl ?? <span className="text-muted-foreground">—</span>]}
             />
             <MetaBlock
               label="Tools"
@@ -232,16 +238,20 @@ export default function SettingsPage() {
             <CardDescription>Dark-first studio theme, kept in this browser.</CardDescription>
           </CardHeader>
           <CardContent className="flex items-center gap-2">
+            {/* mounted-gated: theme.resolvedTheme is undefined during SSR,
+                and the variant (className) would differ between server and
+                client render — the reported hydration mismatch. Both
+                renders agree on "outline" until hydration completes. */}
             <Button
               size="sm"
-              variant={theme.resolvedTheme === "dark" ? "default" : "outline"}
+              variant={mounted && theme.resolvedTheme === "dark" ? "default" : "outline"}
               onClick={() => theme.setTheme("dark")}
             >
               <Moon /> Dark
             </Button>
             <Button
               size="sm"
-              variant={theme.resolvedTheme === "light" ? "default" : "outline"}
+              variant={mounted && theme.resolvedTheme === "light" ? "default" : "outline"}
               onClick={() => theme.setTheme("light")}
             >
               <Sun /> Light
@@ -295,7 +305,7 @@ function KeyValue({
         <Skeleton className="h-14 w-full" />
       ) : error ? (
         <div className="flex items-center gap-2 text-xs">
-          <Badge status="failed">server offline</Badge>
+          <Badge status="failed">could not load</Badge>
           <span className="text-failed">{error instanceof Error ? error.message : String(error)}</span>
         </div>
       ) : !data || data.length === 0 ? (

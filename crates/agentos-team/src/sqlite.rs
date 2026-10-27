@@ -649,6 +649,23 @@ impl WorkflowStore for SqliteWorkflowStore {
             .collect()
     }
 
+    async fn pending_approvals_all(&self) -> Result<Vec<ApprovalRequest>, WorkflowError> {
+        let rows: Vec<(String,)> = sqlx::query_as("SELECT request_json FROM team_approvals")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(store_error)?;
+        let mut pending: Vec<ApprovalRequest> = rows
+            .iter()
+            .map(|(json,)| serde_json::from_str::<ApprovalRequest>(json).map_err(store_error))
+            .filter_map(|parsed| match parsed {
+                Ok(request) if request.decision.is_none() => Some(request),
+                _ => None,
+            })
+            .collect();
+        pending.sort_by_key(|r| r.requested_at_ms);
+        Ok(pending)
+    }
+
     async fn record_event(
         &self,
         id: &WorkflowId,

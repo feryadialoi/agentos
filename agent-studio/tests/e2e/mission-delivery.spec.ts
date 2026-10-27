@@ -1,94 +1,74 @@
 /**
- * End-to-end acceptance scenario (v0.11 §9), executed against a real
- * AgentOS server with a live model:
+ * End-to-end acceptance scenario (v0.12, mission-first), executed
+ * against a real AgentOS server with a live model — the DEFAULT
+ * authoring journey:
  *
- *   open Studio → select a team → target a repository → submit a
- *   mission → watch the plan execute on the graph → approve the
- *   delivery → verify the delivered report.
+ *   describe the mission in one prompt → AgentOS drafts BOTH the team
+ *   and the plan (one planner call) → single review screen → validate
+ *   the workspace → Approve & start (server-validated) → watch the
+ *   graph → approve the delivery → verify the delivered report.
  *
- * The server runs the real engine (durable store, scheduler, gates,
- * integration) with the ambiently configured model provider.
+ * The planner drafts are validated by the deterministic server
+ * validators before start unlocks; the operator never writes JSON.
  */
+import { execSync } from "node:child_process";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 
-const repo = process.env.E2E_REPO ?? "/tmp/fixture-repo-missing";
+// A fresh repo per run: the acceptance journey must not contend with
+// leftovers from earlier runs (a dirty workspace correctly blocks start).
+let repo: string;
+test.beforeAll(() => {
+  if (process.env.E2E_REPO) {
+    repo = process.env.E2E_REPO;
+    return;
+  }
+  repo = mkdtempSync(join(tmpdir(), "agentos-e2e-"));
+  const git = (cmd: string) => execSync(`git ${cmd}`, { cwd: repo, stdio: "pipe" });
+  git("init -b main");
+  git(`-c user.email=e2e@agentos.local -c user.name="AgentOS E2E" commit --allow-empty -m "init"`);
+});
 
-const TEAM_JSONC = `{
-  // Studio E2E team: one developer, one reviewer, delivery approval.
-  // defaultModel must be "<provider-instance>/<model-id>" as configured
-  // in the server's agentos.jsonc (this deployment: instance "opencode").
-  "name": "studio-e2e",
-  "defaultModel": "opencode/glm-5.3-flash",
-  "agents": [
-    {
-      "name": "dev",
-      "role": "developer",
-      "isolation": "git_worktree",
-      "permissions": ["write_file", "edit_file", "read_file", "list_files", "git_commit"],
-      "maxTurns": 24
-    },
-    {
-      "name": "rev",
-      "role": "reviewer",
-      "isolation": "shared",
-      "permissions": ["read_file", "list_files"]
-    }
-  ],
-  "workflow": {
-    "maxConcurrent": 2,
-    "reworkRounds": 1,
-    "maxReworkTasks": 2,
-    "deliveryGates": ["artifact"],
-    "approvals": ["deliver"]
-  },
-  "gates": [
-    { "name": "artifact", "type": "shell", "command": "test -f artifacts/done.md", "timeoutSecs": 60 }
-  ]
-}`;
-
-function plan(goal: string): string {
-  return JSON.stringify(
-    {
-      goal,
-      tasks: [
-        {
-          id: "t1",
-          title: "Write the delivery artifact",
-          description: `Create the file artifacts/done.md (create the artifacts directory) containing exactly one line: delivered by agent studio e2e. Then commit it with git_commit.`,
-          acceptanceCriteria: ["artifacts/done.md exists and contains the expected line"],
-          deps: [],
-          role: "developer",
-        },
-      ],
-    },
-    null,
-    2,
-  );
-}
-
-test("mission → execution → approval → delivery, through the UI", async ({ page }) => {
+test("mission-first: AI proposal → one approval → execution → delivery, through the UI", async ({ page }) => {
   test.setTimeout(900_000); // live model execution
 
-  await page.goto("/");
-
-  // --- Team selection: paste the TeamConfig JSONC in the start wizard.
+  // --- Mission: one prompt describes everything. The artifact content
+  //     carries a per-run marker so every run delivers a REAL new
+  //     commit (the repo keeps prior deliveries on main).
+  const marker = `run ${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}`;
   await page.goto("/workflows/new");
-  await page.getByLabel("Team config JSONC").fill(TEAM_JSONC);
-  await expect(page.getByText("Valid team config.")).toBeVisible();
-  await page.getByRole("button", { name: "Use this team" }).click();
+  await page
+    .getByLabel("Mission goal")
+    .fill(`Studio E2E: write the delivery artifact. Create the file artifacts/done.md (create the artifacts directory) whose entire content is exactly one line: delivered by agent studio e2e ${marker}. Then commit it with git_commit.`);
 
-  // --- Mission: plan + workspace.
-  await page.getByLabel("Workflow plan JSON").fill(plan("Studio E2E: write the delivery artifact"));
-  await page.getByLabel("Workspace path").fill(repo);
-  await page.getByRole("button", { name: "Review" }).click();
+  // --- Workspace: server-validated before start.
+  await page.getByLabel("Repository path").fill(repo);
+  await page.getByRole("button", { name: "Validate", exact: true }).click();
+  await expect(page.getByText(/Valid: branch/)).toBeVisible({ timeout: 15_000 });
 
-  // --- Review shows the real team and task DAG before the launch.
-  await expect(page.getByText("studio-e2e", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "Start workflow" }).click();
+  // --- ONE planner call drafts the team AND the plan.
+  await page.getByRole("button", { name: /Propose with AgentOS/ }).click();
+  await expect(page.getByText("Review the proposal")).toBeVisible({ timeout: 90_000 });
+
+  // The review screen must show the proposed team + plan; the server
+  // verdict lands automatically. Start unlocks only when it accepts.
+  await expect(page.getByText("Proposed team")).toBeVisible();
+  await expect(page.getByText("Proposed plan")).toBeVisible();
+  await expect(
+    page.getByText(/The server accepts this proposal|The server found problems|needs adjustments/),
+  ).toBeVisible({ timeout: 60_000 });
+
+  const startButton = page.getByRole("button", { name: /Approve & start/ });
+  await expect(startButton).toBeEnabled({ timeout: 60_000 });
+  await startButton.click();
 
   // --- Redirects to the live workflow detail; the graph renders.
   await expect(page.getByTestId("workflow-graph")).toBeVisible({ timeout: 30_000 });
-  await expect(page.getByText("studio E2E: write the delivery artifact", { exact: false })).toBeVisible();
+  // The planner rephrases the mission goal — assert on the durable
+  // per-run marker it must carry through, not the exact prose.
+  await expect(page.getByText(/run \d{10,}/i).first()).toBeVisible({ timeout: 30_000 });
 
   // --- The engine executes for real: the workflow parks on the
   //     delivery approval (badge count on the Approvals tab).

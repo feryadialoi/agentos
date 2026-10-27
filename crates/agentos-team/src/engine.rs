@@ -1554,13 +1554,19 @@ impl Engine {
         self.store
             .decide_approval(&self.id, fingerprint, &decision)
             .await?;
-        self.emit_event(WorkflowEvent::ApprovalDecided {
-            workflow_id: self.id.clone(),
-            fingerprint: fingerprint.to_owned(),
-            approved: decision.approved,
-            authority: decision.authority.clone(),
-        })
-        .await?;
+        // The HTTP surface records ApprovalDecided the moment the operator
+        // decides (authority `operator-over-http`) so UIs see it instantly;
+        // emitting again here would duplicate the audit trail. Only
+        // engine-internal decisions emit their own event.
+        if decision.authority != "operator-over-http" {
+            self.emit_event(WorkflowEvent::ApprovalDecided {
+                workflow_id: self.id.clone(),
+                fingerprint: fingerprint.to_owned(),
+                approved: decision.approved,
+                authority: decision.authority.clone(),
+            })
+            .await?;
+        }
         Ok(decision.approved)
     }
 

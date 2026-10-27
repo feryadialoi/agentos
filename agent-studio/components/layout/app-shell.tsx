@@ -21,7 +21,8 @@ import {
   Workflow,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { useServerHealth } from "@/lib/api/health";
+import { connectionLabel, useConnection } from "@/lib/api/health";
+import { useMounted } from "@/lib/hooks/use-mounted";
 import { IdentityChip } from "@/components/identity/identity-chip";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -66,6 +67,7 @@ const NAV_SECTIONS: {
       { href: "/knowledge", label: "Knowledge", icon: Library },
       { href: "/skills", label: "Skills", icon: Puzzle },
       { href: "/mcp", label: "MCP", icon: Plug },
+      { href: "/models", label: "Models & providers", icon: PlugZap },
       { href: "/evaluations", label: "Evaluations", icon: FlaskConical },
       { href: "/settings", label: "Settings", icon: PlugZap },
     ],
@@ -74,7 +76,7 @@ const NAV_SECTIONS: {
 
 export function Sidebar() {
   const pathname = usePathname();
-  const health = useServerHealth();
+  const connection = useConnection();
 
   return (
     <aside className="flex h-full w-56 shrink-0 flex-col border-r bg-sidebar text-sidebar-foreground">
@@ -123,11 +125,19 @@ export function Sidebar() {
               aria-hidden
               className={cn(
                 "size-2 rounded-full",
-                health.data?.ok ? "bg-completed" : "bg-failed",
+                connection.state === "connected" || connection.state === "refreshing"
+                  ? "bg-completed"
+                  : connection.state === "checking"
+                    ? "bg-muted-foreground/40 animate-pulse"
+                    : "bg-failed",
               )}
             />
             <span className="text-[11px] text-muted-foreground">
-              {health.data?.ok ? `server ${health.data.version ?? ""}` : "server offline"}
+              {connection.state === "offline"
+                ? "server offline"
+                : connection.state === "checking"
+                  ? "checking server…"
+                  : `server ${connection.version ?? ""}`.trimEnd()}
             </span>
           </div>
           <GitBranch className="size-3 text-muted-foreground/50" />
@@ -139,7 +149,8 @@ export function Sidebar() {
 
 export function Topbar() {
   const theme = useTheme();
-  const health = useServerHealth();
+  const connection = useConnection();
+  const mounted = useMounted();
 
   return (
     <header className="flex h-12 shrink-0 items-center justify-between border-b bg-topbar px-4">
@@ -149,15 +160,31 @@ export function Topbar() {
           nameClassName="font-mono text-foreground"
           iconClassName="size-4 text-primary"
         />
-        <Badge status={health.data?.ok ? "completed" : "failed"}>
-          {health.data?.ok ? "connected" : "offline"}
+        <span className="font-mono">AgentOS</span>
+        <Badge
+          status={
+            connection.state === "connected" || connection.state === "refreshing"
+              ? "completed"
+              : connection.state === "checking"
+                ? "pending"
+                : "failed"
+          }
+        >
+          {connectionLabel[connection.state]}
         </Badge>
       </div>
 
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <Button variant="ghost" size="icon-sm" aria-label="Appearance">
-            {theme.resolvedTheme === "light" ? <Sun className="size-4" /> : <Moon className="size-4" />}
+            {/* Server and first client render must agree: before mount
+                both render the neutral moon (theme.resolvedTheme is
+                undefined during SSR). */}
+            {mounted && theme.resolvedTheme === "light" ? (
+              <Sun className="size-4" />
+            ) : (
+              <Moon className="size-4" />
+            )}
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">

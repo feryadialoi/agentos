@@ -996,6 +996,11 @@ async fn serve(
                 None => "unknown".into(),
             },
             base_url: entry.base_url.clone(),
+            credential: entry
+                .api_key_env
+                .as_ref()
+                .map(|env| format!("env:{env}"))
+                .or_else(|| entry.api_key.as_ref().map(|_| "inline".into())),
         })
         .collect();
 

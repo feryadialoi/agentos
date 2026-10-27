@@ -145,6 +145,7 @@ mod tests {
                 acceptance_criteria: vec!["works".into()],
                 deps: deps.iter().map(|d| (*d).to_owned()).collect(),
                 role: "developer".into(),
+                extra: Default::default(),
             },
             crate::now_ms(),
         );

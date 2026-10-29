@@ -1663,7 +1663,7 @@ async fn handle_socket_message(
             "help" => (Err(help_text()), Vec::new()),
             _ => (
                 Err(format!(
-                    "unknown command `{command_name}` — /status, /tasks and /help are the message commands"
+                    "unknown message command `{command_name}` — sent as plain text, only /status, /tasks and /help are available; full commands like /mcp go through Discord's slash picker (type `/`, then choose the command from the popup)"
                 )),
                 Vec::new(),
             ),

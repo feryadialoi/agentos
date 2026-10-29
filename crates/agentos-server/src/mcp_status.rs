@@ -354,7 +354,9 @@ pub fn logout(state: &Arc<ServerState>, name: &str) -> Result<ServerRuntime, Str
     let (name_of, entry) = configured(state, name)?;
     let params = oauth_params(state, name, &entry).map_err(|e| e.to_string())?;
     agentos_mcp::oauth::clear_credentials(&params);
-    state.mcp.record(&name_of, STATUS_PENDING, None);
+    // A deliberately cleared OAuth server is not "never checked": it
+    // needs a fresh sign-in before any run can use it again.
+    state.mcp.record(&name_of, STATUS_NEEDS_AUTH, None);
     Ok(runtime_view(state, name, &entry))
 }
 

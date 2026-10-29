@@ -352,7 +352,14 @@ impl gw::actions::McpActions for ServerMcpActions {
     async fn logout(&self, name: &str) -> Result<gw::actions::McpServerSummary, gw::GatewayError> {
         crate::mcp_status::logout(&self.state, name)
             .map_err(gw::GatewayError::Invalid)
-            .map(|view| self.summary(view, None))
+            .map(|mut view| {
+                // A deliberate user action, not a failure: the reply
+                // should say what changed and how to go back.
+                view.detail = Some(format!(
+                    "Stored OAuth tokens cleared; run /mcp login {name} to link again."
+                ));
+                self.summary(view, None)
+            })
     }
 
     async fn login_url(&self, name: &str) -> Result<String, gw::GatewayError> {

@@ -61,14 +61,16 @@ impl SseDecoder {
             return Err(SseDecodeError::Overflow);
         }
         let block = std::mem::take(&mut self.buffer);
-        Ok(vec![parse_block(&block)])
+        let mut events = Vec::new();
+        emit_block(&block, &mut events);
+        Ok(events)
     }
 
     fn drain_complete(&mut self) -> Vec<SseEvent> {
         let mut events = Vec::new();
         while let Some((idx, len)) = find_terminator(&self.buffer) {
             let block: Vec<u8> = self.buffer.drain(..idx + len).collect();
-            events.push(parse_block(&block[..idx]));
+            emit_block(&block[..idx], &mut events);
         }
         events
     }
@@ -87,6 +89,17 @@ fn find_terminator(buf: &[u8]) -> Option<(usize, usize)> {
         }
     }
     None
+}
+
+/// Comment-only blocks and blank heartbeats decode to an event with no
+/// name and no data; emitting them makes consumers parse an empty
+/// payload. Blocks that name an event or carry data lines still emit.
+fn emit_block(block: &[u8], events: &mut Vec<SseEvent>) {
+    let event = parse_block(block);
+    if event.data.is_empty() && event.event.is_empty() {
+        return;
+    }
+    events.push(event);
 }
 
 fn parse_block(block: &[u8]) -> SseEvent {
@@ -125,6 +138,30 @@ mod tests {
                 data: "{\"a\":1}".into(),
             }]
         );
+    }
+
+    #[test]
+    fn comment_only_and_blank_blocks_are_not_events() {
+        // Proxy keepalives (`: ping`) and blank heartbeat blocks carry
+        // nothing; emitting them has consumers parse an empty payload.
+        let mut dec = SseDecoder::new();
+        let events = dec
+            .push(b": keepalive\n\n\n\nevent: x\ndata: {\"a\":1}\n\n")
+            .expect("push");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, "x");
+
+        // A bare `data:` line with an empty value is equally empty.
+        let mut dec = SseDecoder::new();
+        let events = dec.push(b"data:\n\n").expect("push");
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn finish_of_empty_buffer() {
+        let mut dec = SseDecoder::new();
+        dec.push(b": comment\n\n").expect("push");
+        assert!(dec.finish().expect("finish").is_empty());
     }
 
     #[test]

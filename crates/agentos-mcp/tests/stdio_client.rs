@@ -173,9 +173,10 @@ async fn oversized_line_fails_as_protocol_error_within_deadline() {
 
 /// A server that ignores a call: the request times out, the child is killed
 /// (timeout is an explicitly ambiguous outcome — no at-least-once claim),
-/// and the next call fails fast as `Closed` instead of hanging.
+/// and the next call revives a fresh server lazily instead of leaving the
+/// connection dead for the session.
 #[tokio::test]
-async fn timeout_kills_child_and_next_call_is_closed() {
+async fn timeout_kills_child_and_next_call_revives() {
     let (client, _) = connect_prefix("killable").await;
     let client = client.with_request_timeout(std::time::Duration::from_millis(400));
     let started = std::time::Instant::now();
@@ -185,17 +186,30 @@ async fn timeout_kills_child_and_next_call_is_closed() {
         .expect_err("hang must time out");
     assert!(matches!(err, McpError::Timeout), "{err:?}");
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert!(!client.is_connected(), "the kill must mark the client dead");
 
+    // The next call restarts the server lazily and the call runs.
     let started = std::time::Instant::now();
-    let err = client
+    let out = client
         .call_tool("echo", serde_json::json!({"text": "again"}))
         .await
-        .expect_err("killed connection must fail fast");
-    assert!(matches!(err, McpError::Closed), "{err:?}");
+        .expect("killed connection must revive on the next call");
+    assert_eq!(
+        out.pointer("/content/0/text").and_then(Value::as_str),
+        Some("echo: again")
+    );
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(2),
+        started.elapsed() < std::time::Duration::from_secs(10),
         "no hang"
     );
+
+    // And the revived server is a fresh process: `hang` again times out on
+    // it rather than hanging forever.
+    let err = client
+        .call_tool("hang", serde_json::json!({"text": "x"}))
+        .await
+        .expect_err("hang must time out on the revived child too");
+    assert!(matches!(err, McpError::Timeout), "{err:?}");
 }
 
 /// A server returning huge content is capped in the adapter: assembled

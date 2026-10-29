@@ -71,16 +71,27 @@ impl EngineConfig {
     /// enhancement (skills/knowledge/MCP) is wired by default through
     /// per-role grants only — roles without grants get nothing.
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
+        Self::with_mcp_control(workspace, None)
+    }
+
+    /// [`EngineConfig::new`] with runtime MCP control: a disabled
+    /// server installs no tools for any role agent in this run.
+    pub fn with_mcp_control(
+        workspace: impl Into<PathBuf>,
+        control: Option<Arc<dyn agentos::mcp_registration::McpRuntimeControl>>,
+    ) -> Self {
         let workspace: PathBuf = workspace.into();
+        let mut enhancer = crate::enhancers::SubsystemEnhancer::new(
+            workspace.clone(),
+            crate::enhancers::Subsystems {
+                knowledge: true,
+                skills: true,
+                mcp: true,
+            },
+        );
+        enhancer.mcp_control = control;
         Self {
-            enhancer: Arc::new(crate::enhancers::SubsystemEnhancer::new(
-                workspace.clone(),
-                crate::enhancers::Subsystems {
-                    knowledge: true,
-                    skills: true,
-                    mcp: true,
-                },
-            )),
+            enhancer: Arc::new(enhancer),
             workspace,
             approvals: Arc::new(crate::approvals::DenyAllApprovals::default()),
             session_store: None,

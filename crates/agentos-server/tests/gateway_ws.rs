@@ -455,6 +455,7 @@ async fn socket_chat_requires_channel_mention_and_joins_threads() {
             "unaddressed message {id} must be ignored: {answered_ids:?}"
         );
     }
+    // Every answered chat turn quotes its own trigger message.
     for (id, surface) in [
         ("dm-msg-1", "dm-1"),
         ("ping-msg-1", "chan-1"),

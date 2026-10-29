@@ -118,9 +118,9 @@ impl AuthorizationService for BindingTable {
 
     async fn authorize(
         &self,
-        _principal: &str,
+        principal: &str,
         conversation: &ConversationAddress,
-        _command: &GatewayCommand,
+        command: &GatewayCommand,
     ) -> Result<(), GatewayError> {
         if !self.scope_allowed(conversation) {
             return Err(GatewayError::Unauthorized(
@@ -132,9 +132,14 @@ impl AuthorizationService for BindingTable {
                 "channel is not on the gateway allowlist".into(),
             ));
         }
-        // Read-only commands pass once conversation policy holds; write
-        // commands are added in later phases with command-specific
-        // checks here (never adapter-side).
+        // State-changing commands (MCP management) bind to the
+        // deployment's operator principal: a bound member can look, only
+        // an operator can change (membership is never authorization).
+        if command.requires_operator() && principal != "operator" {
+            return Err(GatewayError::Unauthorized(
+                "state-changing commands need the operator principal".into(),
+            ));
+        }
         Ok(())
     }
 }

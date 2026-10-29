@@ -341,6 +341,11 @@ fn handle_sse_event(
 ) -> Result<Option<ProviderEvent>, ProviderError> {
     match event.event.as_str() {
         "ping" => Ok(None),
+        _ if event.data.trim().is_empty() => {
+            // Gateways can terminate a block with a bare `data:` line;
+            // nothing decodable, so observe and continue.
+            Ok(None)
+        }
         "message_start" => {
             let data: Value = parse_data(&event.data)?;
             let input = data

@@ -123,6 +123,9 @@ pub struct ServerState {
     pub providers_catalog: Arc<ProviderCatalog>,
     /// Durable provider + model registry (v0.12).
     pub provider_registry: Arc<crate::providers::ProviderRegistry>,
+    /// MCP server runtime control: status / toggle / reconnect state for
+    /// every configured server, consulted by upcoming agent builds.
+    pub mcp: Arc<crate::mcp_status::McpManager>,
     /// The workflow SQLite pool when one exists (registry + audit
     /// persistence); `None` in memory-store deployments.
     pub workflow_pool: Option<sqlx::SqlitePool>,
@@ -214,6 +217,14 @@ impl ServerState {
         provider_registry
             .load_into_catalog(&providers_catalog)
             .await;
+        // MCP runtime control: config inventory + toggle/reconnect state
+        // consulted at each agent build (a disabled server installs no
+        // tools; config edits land on the next build anyway).
+        let mcp_manager = {
+            let loaded =
+                agentos::config::Config::load(config.agent.workspace()).unwrap_or_default();
+            crate::mcp_status::McpManager::from_config(&loaded)
+        };
         let workflows = Arc::new(crate::workflows::WorkflowApi {
             store: match &workflow_pool {
                 Some(pool) => Arc::new(
@@ -227,6 +238,7 @@ impl ServerState {
             active: std::sync::Mutex::new(std::collections::HashMap::new()),
             finished: std::sync::Mutex::new(std::collections::HashMap::new()),
             providers: providers_catalog.clone(),
+            mcp_control: Some(mcp_manager.control()),
         });
 
         // Identity loads at startup and never fails the deployment: a
@@ -257,6 +269,7 @@ impl ServerState {
             providers: config.providers,
             providers_catalog,
             provider_registry: Arc::new(provider_registry),
+            mcp: mcp_manager,
             workflow_pool,
             skill_roots: config.skill_roots,
             identity,

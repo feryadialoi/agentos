@@ -174,7 +174,6 @@ pub trait DiscordApi: Send + Sync {
             "channel info unsupported by this DiscordApi".into(),
         ))
     }
-
 }
 
 /// Percent-encodes a path segment past the ASCII unreserved set, so
@@ -288,8 +287,21 @@ impl HttpDiscordApi {
                 )));
             }
             if !status.is_success() {
-                // Only method+route+status is ever logged.
-                tracing::warn!(%status, url = %redact_url(&url), "discord rest failed");
+                // Method+route+status is logged; for 4xx the body names
+                // the offending field exactly, which is the difference
+                // between guessing and fixing a malformed payload. The
+                // body never contains secrets (it echoes the rejected
+                // fields Discord parsed).
+                let detail = if status.is_client_error() {
+                    response
+                        .text()
+                        .await
+                        .map(|body| format!(" {body}"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                tracing::warn!(%status, url = %redact_url(&url), "discord rest failed{detail}");
                 return Err(GatewayError::Delivery(format!(
                     "discord rest status {status}"
                 )));
@@ -556,7 +568,6 @@ impl DiscordApi for HttpDiscordApi {
         )
         .await
     }
-
 }
 
 pub fn shared(api: impl DiscordApi + 'static) -> Arc<dyn DiscordApi> {

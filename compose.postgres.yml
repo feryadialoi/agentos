@@ -4,7 +4,7 @@ services:
     environment:
       POSTGRES_DB: agentos
       POSTGRES_USER: agentos
-      POSTGRES_PASSWORD: ${AGENTOS_POSTGRES_PASSWORD:-agentos-local}
+      POSTGRES_PASSWORD: ${AGENTOS_POSTGRES_PASSWORD:-agentos}
     ports:
       - "${AGENTOS_POSTGRES_PORT:-5432}:5432"
     healthcheck:

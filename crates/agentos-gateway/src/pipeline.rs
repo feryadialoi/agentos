@@ -13,7 +13,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::actions::WorkflowActions;
+use crate::actions::{McpActions, WorkflowActions};
 use crate::audit::{GatewayAudit, GatewayAuditRecord, now_ms};
 use crate::authorize::{AuthorizationDecision, AuthorizationService};
 use crate::domain::{InboundCommand, MessageKind, OutboundMessage, Severity};
@@ -91,6 +91,7 @@ pub struct GatewayCore {
     pub authorizer: Arc<dyn AuthorizationService>,
     pub identity: Arc<dyn IdentitySource>,
     pub actions: Arc<dyn WorkflowActions>,
+    pub mcp: Arc<dyn McpActions>,
     pub audit: Arc<dyn GatewayAudit>,
     pub dedup: InboundDedup,
 }
@@ -101,6 +102,7 @@ impl Default for GatewayCore {
             authorizer: Arc::new(crate::authorize::DenyAll),
             identity: Arc::new(crate::identity::NeutralIdentitySource),
             actions: Arc::new(actions_stub::DenyAllActions),
+            mcp: Arc::new(actions_stub::DenyAllMcp),
             audit: Arc::new(crate::audit::NullAudit),
             dedup: InboundDedup::default(),
         }
@@ -114,6 +116,7 @@ pub struct GatewayCoreBuilder {
     authorizer: Option<Arc<dyn AuthorizationService>>,
     identity: Option<Arc<dyn IdentitySource>>,
     actions: Option<Arc<dyn WorkflowActions>>,
+    mcp: Option<Arc<dyn McpActions>>,
     audit: Option<Arc<dyn GatewayAudit>>,
     dedup: Option<InboundDedup>,
 }
@@ -133,6 +136,10 @@ impl GatewayCoreBuilder {
     }
     pub fn actions(mut self, value: Arc<dyn WorkflowActions>) -> Self {
         self.actions = Some(value);
+        self
+    }
+    pub fn mcp_actions(mut self, value: Arc<dyn McpActions>) -> Self {
+        self.mcp = Some(value);
         self
     }
     pub fn audit(mut self, value: Arc<dyn GatewayAudit>) -> Self {
@@ -155,6 +162,9 @@ impl GatewayCoreBuilder {
             actions: self
                 .actions
                 .ok_or_else(|| GatewayError::Invalid("workflow actions port missing".into()))?,
+            mcp: self
+                .mcp
+                .unwrap_or_else(|| Arc::new(actions_stub::DenyAllMcp)),
             audit: self
                 .audit
                 .ok_or_else(|| GatewayError::Invalid("audit port missing".into()))?,
@@ -281,6 +291,67 @@ impl GatewayCore {
                     &approvals,
                 ))
             }
+            crate::domain::GatewayCommand::McpList => {
+                let servers = self.mcp.list_servers().await?;
+                Ok(render::render_mcp_list(
+                    &conversation,
+                    &self.identity.snapshot(),
+                    &servers,
+                ))
+            }
+            crate::domain::GatewayCommand::McpStatus { server } => {
+                let summary = self.mcp.server_status(server).await?;
+                Ok(render::render_mcp_server(
+                    &conversation,
+                    &self.identity.snapshot(),
+                    &summary,
+                ))
+            }
+            crate::domain::GatewayCommand::McpTools { server } => {
+                let tools = self.mcp.server_tools(server).await?;
+                Ok(render::render_mcp_tools(
+                    &conversation,
+                    &self.identity.snapshot(),
+                    server,
+                    &tools,
+                ))
+            }
+            crate::domain::GatewayCommand::McpReconnect { server } => {
+                let summary = self.mcp.reconnect(server).await?;
+                Ok(render::render_mcp_server(
+                    &conversation,
+                    &self.identity.snapshot(),
+                    &summary,
+                ))
+            }
+            crate::domain::GatewayCommand::McpToggle { server } => {
+                // The flip itself goes through the confirmation button,
+                // never the slash command; this renders the prompt.
+                let (summary, actions) = self.mcp.toggle_confirm(server).await?;
+                Ok(render::render_mcp_toggle_confirm(
+                    &conversation,
+                    &self.identity.snapshot(),
+                    &summary,
+                    actions,
+                ))
+            }
+            crate::domain::GatewayCommand::McpLogin { server } => {
+                let url = self.mcp.login_url(server).await?;
+                Ok(render::render_mcp_login(
+                    &conversation,
+                    &self.identity.snapshot(),
+                    server,
+                    &url,
+                ))
+            }
+            crate::domain::GatewayCommand::McpLogout { server } => {
+                let summary = self.mcp.logout(server).await?;
+                Ok(render::render_mcp_server(
+                    &conversation,
+                    &self.identity.snapshot(),
+                    &summary,
+                ))
+            }
         }
     }
 }
@@ -309,8 +380,10 @@ mod actions_stub {
     use async_trait::async_trait;
 
     use crate::actions::{
-        ApprovalSummary, LinkKind, StatusReport, WorkflowActions, WorkflowDetail, WorkflowSummary,
+        ApprovalSummary, LinkKind, McpActions, McpServerSummary, McpToolSummary, StatusReport,
+        WorkflowActions, WorkflowDetail, WorkflowSummary,
     };
+    use crate::domain::MessageAction;
     use crate::error::GatewayError;
 
     /// Actions for the deny-all default core; never actually called.
@@ -347,6 +420,42 @@ mod actions_stub {
         }
         async fn studio_link(&self, _kind: LinkKind, _target: &str) -> Option<String> {
             None
+        }
+    }
+
+    /// MCP actions for the deny-all default core; never actually called.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct DenyAllMcp;
+
+    fn unconfigured() -> GatewayError {
+        GatewayError::Unauthorized("no MCP port configured".into())
+    }
+
+    #[async_trait]
+    impl McpActions for DenyAllMcp {
+        async fn list_servers(&self) -> Result<Vec<McpServerSummary>, GatewayError> {
+            Err(unconfigured())
+        }
+        async fn server_status(&self, _name: &str) -> Result<McpServerSummary, GatewayError> {
+            Err(unconfigured())
+        }
+        async fn server_tools(&self, _name: &str) -> Result<Vec<McpToolSummary>, GatewayError> {
+            Err(unconfigured())
+        }
+        async fn reconnect(&self, _name: &str) -> Result<McpServerSummary, GatewayError> {
+            Err(unconfigured())
+        }
+        async fn toggle_confirm(
+            &self,
+            _name: &str,
+        ) -> Result<(McpServerSummary, Vec<MessageAction>), GatewayError> {
+            Err(unconfigured())
+        }
+        async fn logout(&self, _name: &str) -> Result<McpServerSummary, GatewayError> {
+            Err(unconfigured())
+        }
+        async fn login_url(&self, _name: &str) -> Result<String, GatewayError> {
+            Err(unconfigured())
         }
     }
 }
@@ -442,6 +551,7 @@ mod tests {
             authorizer: Arc::new(table),
             identity: Arc::new(crate::identity::NeutralIdentitySource),
             actions: Arc::new(StaticActions),
+            mcp: Arc::new(actions_stub::DenyAllMcp),
             audit: Arc::new(NullAudit),
             dedup: InboundDedup::default(),
         }
@@ -530,6 +640,7 @@ mod tests {
             authorizer: Arc::new(table),
             identity: Arc::new(DegradedSource),
             actions: Arc::new(StaticActions),
+            mcp: Arc::new(actions_stub::DenyAllMcp),
             audit: Arc::new(NullAudit),
             dedup: InboundDedup::default(),
         };
@@ -576,5 +687,168 @@ mod tests {
         // The oldest entry was evicted, so it is new again.
         assert!(dedup.register("key-0"));
         assert!(!dedup.register("key-3"));
+    }
+
+    /// MCP actions fixture over one fake server.
+    struct FakeMcp;
+
+    use crate::actions::{McpActions, McpServerSummary, McpToolSummary};
+    use crate::domain::MessageAction;
+
+    fn fake_summary(enabled: bool) -> McpServerSummary {
+        McpServerSummary {
+            name: "playwright".into(),
+            transport: "stdio".into(),
+            status: "connected".into(),
+            enabled,
+            detail: None,
+            tool_count: Some(25),
+        }
+    }
+
+    #[async_trait]
+    impl McpActions for FakeMcp {
+        async fn list_servers(&self) -> Result<Vec<McpServerSummary>, GatewayError> {
+            Ok(vec![fake_summary(true)])
+        }
+        async fn server_status(&self, _name: &str) -> Result<McpServerSummary, GatewayError> {
+            Ok(fake_summary(true))
+        }
+        async fn server_tools(&self, _name: &str) -> Result<Vec<McpToolSummary>, GatewayError> {
+            Ok(vec![McpToolSummary {
+                name: "browser_navigate".into(),
+                description: "Open a URL".into(),
+            }])
+        }
+        async fn reconnect(&self, _name: &str) -> Result<McpServerSummary, GatewayError> {
+            Ok(fake_summary(true))
+        }
+        async fn toggle_confirm(
+            &self,
+            _name: &str,
+        ) -> Result<(McpServerSummary, Vec<MessageAction>), GatewayError> {
+            Ok((
+                fake_summary(true),
+                vec![MessageAction {
+                    label: "Confirm disable".into(),
+                    action: "gw:mcptoggle:tok".into(),
+                    style: crate::domain::ActionStyle::Danger,
+                }],
+            ))
+        }
+        async fn logout(&self, _name: &str) -> Result<McpServerSummary, GatewayError> {
+            Ok(fake_summary(true))
+        }
+        async fn login_url(&self, _name: &str) -> Result<String, GatewayError> {
+            Ok("https://example.test/authorize".into())
+        }
+    }
+
+    fn mcp_core(principal: &str) -> GatewayCore {
+        let mut table = BindingTable::new();
+        table.bind_user("Discord/inst:4242", principal);
+        GatewayCore {
+            authorizer: Arc::new(table),
+            identity: Arc::new(crate::identity::NeutralIdentitySource),
+            actions: Arc::new(StaticActions),
+            mcp: Arc::new(FakeMcp),
+            audit: Arc::new(NullAudit),
+            dedup: InboundDedup::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_list_flows_for_bound_users() {
+        let core = mcp_core("anything");
+        let outcome = core
+            .handle(inbound("m1", GatewayCommand::McpList), false)
+            .await
+            .expect("handled");
+        let GatewayOutcome::Reply(message) = outcome else {
+            panic!("expected reply");
+        };
+        assert!(
+            message
+                .title
+                .as_deref()
+                .is_some_and(|t| t.contains("MCP servers")),
+            "{:?}",
+            message.title
+        );
+        let values: Vec<String> = message.fields.iter().map(|f| f.value.clone()).collect();
+        assert!(
+            values
+                .iter()
+                .any(|v| v.contains("playwright") && v.contains("25 tools")),
+            "{values:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_state_changes_need_the_operator_principal() {
+        // A non-operator bound user is refused before execution.
+        let core = mcp_core("member");
+        let outcome = core
+            .handle(
+                inbound(
+                    "m2",
+                    GatewayCommand::McpReconnect {
+                        server: "playwright".into(),
+                    },
+                ),
+                false,
+            )
+            .await
+            .expect("handled");
+        match outcome {
+            GatewayOutcome::Rejected(reason) => {
+                assert!(reason.contains("operator"), "{reason}");
+            }
+            other => panic!("expected rejection, got {other:?}"),
+        }
+
+        // The operator principal drives the same verb.
+        let core = mcp_core("operator");
+        let outcome = core
+            .handle(
+                inbound(
+                    "m3",
+                    GatewayCommand::McpReconnect {
+                        server: "playwright".into(),
+                    },
+                ),
+                false,
+            )
+            .await
+            .expect("handled");
+        assert!(matches!(outcome, GatewayOutcome::Reply(_)));
+    }
+
+    #[tokio::test]
+    async fn mcp_toggle_never_flips_state_from_the_slash_command() {
+        // The command renders a confirmation prompt with one button;
+        // the actual flip is a click-time decision.
+        let core = mcp_core("operator");
+        let outcome = core
+            .handle(
+                inbound(
+                    "m4",
+                    GatewayCommand::McpToggle {
+                        server: "playwright".into(),
+                    },
+                ),
+                false,
+            )
+            .await
+            .expect("handled");
+        let GatewayOutcome::Reply(message) = outcome else {
+            panic!("expected reply");
+        };
+        assert!(
+            message.body.contains("Confirm?"),
+            "prompt asks for confirmation: {message:?}"
+        );
+        assert_eq!(message.actions.len(), 1);
+        assert_eq!(message.actions[0].action, "gw:mcptoggle:tok");
     }
 }

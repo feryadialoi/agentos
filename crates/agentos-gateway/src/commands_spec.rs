@@ -3,9 +3,9 @@
 //! serialize to their platform's shapes; the registration flow diffs
 //! desired against registered and updates only on change.
 //!
-//! Phase 1 scope: one top-level `agentos` group exposing the read-only
-//! command set. State-changing commands join as the intervention phases
-//! land (they bring confirmation rules this registry will also carry).
+//! Shape: flat top-level commands (`/status`, `/workflows`, …) plus the
+//! `/mcp` management group. State-changing commands carry their
+//! authorization expectations in [`crate::domain::GatewayCommand`].
 
 use serde_json::{Value, json};
 
@@ -18,7 +18,7 @@ pub struct CommandOption {
     pub autocomplete: bool,
 }
 
-/// One subcommand.
+/// One subcommand (of the `/mcp` group).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubCommandSpec {
     pub name: &'static str,
@@ -26,65 +26,29 @@ pub struct SubCommandSpec {
     pub options: Vec<CommandOption>,
 }
 
-/// A top-level command group.
+/// One top-level command. `options` carries string parameters directly;
+/// `subcommands` (Discord SUB_COMMAND options) turns it into a group.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommandGroupSpec {
+pub struct TopCommandSpec {
     pub name: &'static str,
     pub description: &'static str,
+    pub options: Vec<CommandOption>,
     pub subcommands: Vec<SubCommandSpec>,
 }
 
-/// The canonical `/agentos` group.
-pub fn agentos_group() -> CommandGroupSpec {
-    CommandGroupSpec {
-        name: "agentos",
-        description: "AgentOS gateway — read-only operational command set (phase 1)",
-        subcommands: vec![
-            SubCommandSpec {
-                name: "status",
-                description: "Gateway readiness summary",
-                options: vec![],
-            },
-            SubCommandSpec {
-                name: "workflows",
-                description: "Recent workflows being executed by the team",
-                options: vec![],
-            },
-            SubCommandSpec {
-                name: "workflow",
-                description: "Inspect one workflow in detail",
-                options: vec![CommandOption {
-                    name: "id",
-                    description: "The workflow id to inspect",
-                    autocomplete: true,
-                }],
-            },
-            SubCommandSpec {
-                name: "approvals",
-                description: "Pending approvals, optionally scoped to a workflow",
-                options: vec![CommandOption {
-                    name: "workflow",
-                    description: "Scope to one workflow",
-                    autocomplete: true,
-                }],
-            },
-            SubCommandSpec {
-                name: "help",
-                description: "List gateway commands",
-                options: vec![],
-            },
-        ],
-    }
-}
-
-impl CommandGroupSpec {
-    /// Discord payload shape (SUB_COMMAND options; STRING value type).
+impl TopCommandSpec {
     pub fn to_discord_json(&self) -> Value {
         json!({
             "name": self.name,
             "description": self.description,
-            "options": self.subcommands.iter()
-                .map(|sub| json!({
+            "options": self.options.iter()
+                .map(|opt| json!({
+                    "name": opt.name,
+                    "description": opt.description,
+                    "type": 3, // STRING
+                    "autocomplete": opt.autocomplete,
+                }))
+                .chain(self.subcommands.iter().map(|sub| json!({
                     "name": sub.name,
                     "description": sub.description,
                     "type": 1, // SUB_COMMAND
@@ -96,30 +60,106 @@ impl CommandGroupSpec {
                             "autocomplete": opt.autocomplete,
                         }))
                         .collect::<Vec<_>>(),
-                }))
+                })))
                 .collect::<Vec<_>>(),
         })
     }
+}
 
-    /// Canonical fingerprint for diff-sync: registry-order subcommand
-    /// names, descriptions, and option shapes.
-    pub fn canonical(&self) -> Value {
-        json!({
-            "name": self.name,
-            "description": self.description,
-            "subcommands": self.subcommands.iter()
-                .map(|sub| json!({
-                    "name": sub.name,
-                    "description": sub.description,
-                    "options": sub.options.iter()
-                        .map(|opt| json!({
-                            "name": opt.name,
-                            "autocomplete": opt.autocomplete,
-                        }))
-                        .collect::<Vec<_>>(),
-                }))
-                .collect::<Vec<_>>(),
-        })
+/// The flat surface (the former `/agentos` group) plus the `/mcp`
+/// management group.
+pub fn command_set() -> Vec<TopCommandSpec> {
+    vec![
+        TopCommandSpec {
+            name: "status",
+            description: "AgentOS gateway status",
+            options: vec![],
+            subcommands: vec![],
+        },
+        TopCommandSpec {
+            name: "workflows",
+            description: "Recent workflows being executed by the team",
+            options: vec![],
+            subcommands: vec![],
+        },
+        TopCommandSpec {
+            name: "workflow",
+            description: "Inspect one workflow in detail",
+            options: vec![CommandOption {
+                name: "id",
+                description: "The workflow id to inspect",
+                autocomplete: true,
+            }],
+            subcommands: vec![],
+        },
+        TopCommandSpec {
+            name: "approvals",
+            description: "Pending approvals, optionally scoped to a workflow",
+            options: vec![CommandOption {
+                name: "workflow",
+                description: "Scope to one workflow",
+                autocomplete: true,
+            }],
+            subcommands: vec![],
+        },
+        mcp_command(),
+        TopCommandSpec {
+            name: "help",
+            description: "List gateway commands",
+            options: vec![],
+            subcommands: vec![],
+        },
+    ]
+}
+
+/// The `/mcp` management group: operators manage servers from chat.
+pub fn mcp_command() -> TopCommandSpec {
+    let server = || CommandOption {
+        name: "name",
+        description: "Configured MCP server name",
+        autocomplete: true,
+    };
+    TopCommandSpec {
+        name: "mcp",
+        description: "Manage MCP servers (list/show/tools are read-only; changes are operator actions)",
+        options: vec![],
+        subcommands: vec![
+            SubCommandSpec {
+                name: "list",
+                description: "Configured servers with status and tool counts",
+                options: vec![],
+            },
+            SubCommandSpec {
+                name: "show",
+                description: "One server's detail (status, last probe, error)",
+                options: vec![server()],
+            },
+            SubCommandSpec {
+                name: "tools",
+                description: "The tool catalog of a connected server",
+                options: vec![server()],
+            },
+            SubCommandSpec {
+                name: "reconnect",
+                description: "Force a fresh connection probe (operator)",
+                options: vec![server()],
+            },
+            SubCommandSpec {
+                name: "toggle",
+                description: "Enable or disable for future runs (operator; confirm button)",
+                options: vec![server()],
+            },
+            SubCommandSpec {
+                name: "login",
+                description: "Start the OAuth sign-in for a remote server (operator)",
+                options: vec![server()],
+            },
+            SubCommandSpec {
+                name: "logout",
+                description: "Discard the stored OAuth tokens (operator)",
+                options: vec![server()],
+            },
+        ],
     }
 }
 
@@ -128,26 +168,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn group_covers_the_phase1_readonly_set() {
-        let group = agentos_group();
-        let names: Vec<_> = group.subcommands.iter().map(|s| s.name).collect();
+    fn command_set_covers_the_flattened_surface() {
+        let names: Vec<_> = command_set().iter().map(|c| c.name).collect();
         assert_eq!(
             names,
-            ["status", "workflows", "workflow", "approvals", "help"]
+            [
+                "status",
+                "workflows",
+                "workflow",
+                "approvals",
+                "mcp",
+                "help"
+            ]
+        );
+        let mcp = mcp_command();
+        let mcp_subs: Vec<_> = mcp.subcommands.iter().map(|s| s.name).collect();
+        assert_eq!(
+            mcp_subs,
+            [
+                "list",
+                "show",
+                "tools",
+                "reconnect",
+                "toggle",
+                "login",
+                "logout"
+            ]
         );
     }
 
     #[test]
-    fn discord_json_spreads_subcommands_and_autocomplete() {
-        let payload = agentos_group().to_discord_json();
-        assert_eq!(payload["name"], "agentos");
-        let subs = payload["options"].as_array().expect("subcommands");
-        assert_eq!(subs[0]["type"], 1, "SUB_COMMAND");
-        let inspect = subs
-            .iter()
-            .find(|s| s["name"] == "workflow")
+    fn discord_json_carries_string_options_and_subcommands() {
+        let workflow = command_set()
+            .into_iter()
+            .find(|c| c.name == "workflow")
             .expect("workflow");
-        assert_eq!(inspect["options"][0]["autocomplete"], true);
-        assert_eq!(subs[0]["options"].as_array().expect("empty").len(), 0);
+        let payload = workflow.to_discord_json();
+        assert_eq!(payload["name"], "workflow");
+        let options = payload["options"].as_array().expect("options");
+        assert_eq!(options[0]["type"], 3, "STRING option");
+        assert_eq!(options[0]["autocomplete"], true);
+
+        let mcp = mcp_command().to_discord_json();
+        let options = mcp["options"].as_array().expect("options");
+        assert_eq!(options[0]["type"], 1, "SUB_COMMAND");
+        assert_eq!(options[0]["name"], "list");
+        let show = options.iter().find(|s| s["name"] == "show").expect("show");
+        assert_eq!(show["options"][0]["autocomplete"], true);
     }
 }

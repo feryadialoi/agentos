@@ -1,0 +1,486 @@
+//! MCP OAuth 2.1 client for remote Streamable HTTP servers (the
+//! Claude-Code-authentication model): protected-resource metadata, the
+//! authorization-server well-knowns, dynamic client registration,
+//! authorization-code + PKCE, and a file-backed token cache with
+//! refresh. Server config selects it with `auth: "oauth"`; the host
+//! surfaces `POST .../login` (returns the authorize URL) and a public
+//! `.../callback` route where the authorization server redirects back.
+//!
+//! Strictness carried from the reference host: credentials go only to
+//! the configured token endpoint; login state is single-use; tokens
+//! live in the local secrets domain (`.agentos/`), never in logs,
+//! errors, or traces.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use serde::{Deserialize, Serialize};
+
+use crate::McpError;
+
+const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Static OAuth parameters derived from one server's config entry.
+#[derive(Debug, Clone)]
+pub struct OAuthParams {
+    /// Config key of the server (store-file namespace).
+    pub server: String,
+    /// The Streamable HTTP resource endpoint being accessed.
+    pub url: String,
+    /// Absolute URL the authorization server redirects back to (the
+    /// host's public callback route).
+    pub redirect_uri: String,
+    /// File-backed token cache location (`.agentos/mcp-auth.json`).
+    pub store_path: PathBuf,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// PKCE verifier/challenge (RFC 7636, S256).
+fn pkce_pair() -> Result<(String, String), McpError> {
+    use base64::Engine as _;
+    use rand::RngCore as _;
+    use sha2::{Digest, Sha256};
+
+    let mut random = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut random);
+    let verifier = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random);
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(Sha256::digest(verifier.as_bytes()));
+    Ok((verifier, challenge))
+}
+
+fn random_state() -> String {
+    use base64::Engine as _;
+    use rand::RngCore as _;
+    let mut random = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut random);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random)
+}
+
+/// OAuth resource-server metadata (RFC 9728): which authorization
+/// servers guard this resource.
+#[derive(Debug, Deserialize)]
+struct ProtectedResourceMetadata {
+    #[serde(default)]
+    authorization_servers: Vec<String>,
+}
+
+/// Authorization-server metadata (RFC 8414 subset).
+#[derive(Debug, Deserialize)]
+struct AuthorizationServerMetadata {
+    authorization_endpoint: String,
+    token_endpoint: String,
+    #[serde(default)]
+    registration_endpoint: Option<String>,
+    #[serde(default)]
+    scopes_supported: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RegistrationResponse {
+    client_id: String,
+}
+
+/// Token-endpoint response subset.
+#[derive(Debug, Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<u64>,
+}
+
+/// Issued token set (persisted; secrets stay in the store file).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenSet {
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    /// Millisecond epoch when `access_token` stops being valid.
+    #[serde(default)]
+    pub expires_at_ms: Option<u64>,
+    /// The registered client id used during the exchange.
+    pub client_id: String,
+}
+
+/// A pending login awaiting the browser round trip.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingLogin {
+    /// Single-use CSRF check: the callback must echo this exactly.
+    pub state: String,
+    pub code_verifier: String,
+    pub client_id: String,
+}
+
+/// File-backed store: pending logins and issued tokens per server.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Store {
+    #[serde(default)]
+    pending: std::collections::BTreeMap<String, PendingLogin>,
+    #[serde(default)]
+    tokens: std::collections::BTreeMap<String, TokenSet>,
+}
+
+impl Store {
+    fn load(path: &Path) -> Store {
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, path: &Path) -> Result<(), McpError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| McpError::Protocol(e.to_string()))?;
+        }
+        let json =
+            serde_json::to_vec_pretty(self).map_err(|e| McpError::Protocol(e.to_string()))?;
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .map_err(|e| McpError::Protocol(e.to_string()))?;
+        // Local secrets domain: 0600 where the platform represents it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        file.write_all(&json)
+            .map_err(|e| McpError::Protocol(e.to_string()))
+    }
+}
+
+/// Well-known URL candidates for the protected-resource metadata:
+/// RFC 9728 inserts the resource path between `.well-known` and the
+/// rest; some hosts expose it at the origin instead. `url` is the MCP
+/// endpoint.
+fn resource_metadata_candidates(url: &str) -> Vec<String> {
+    let trimmed = url.trim_end_matches('/');
+    let mut out = Vec::new();
+    if let Some((origin, path)) = trimmed.split_once("://") {
+        if let Some(slash) = path.find('/') {
+            // Origin + standard path-insertion layouts.
+            let base = format!("{origin}://{}", &path[..slash]);
+            out.push(format!(
+                "{base}/.well-known/oauth-protected-resource{}",
+                path[slash..].trim_end_matches('/')
+            ));
+            out.push(format!("{base}/.well-known/oauth-protected-resource"));
+        } else {
+            out.push(format!("{trimmed}/.well-known/oauth-protected-resource"));
+        }
+    }
+    out
+}
+
+fn oauth_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(HTTP_TIMEOUT)
+        .timeout(HTTP_TIMEOUT)
+        .build()
+        .expect("http client built")
+}
+
+/// In-memory snapshot of one server's token cache, shared by every
+/// connection the host opens against it.
+pub struct OAuthRuntime {
+    params: OAuthParams,
+    tokens: RwLock<Option<TokenSet>>,
+}
+
+impl std::fmt::Debug for OAuthRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthRuntime")
+            .field("server", &self.params.server)
+            .field("url", &self.params.url)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OAuthRuntime {
+    /// Loads the cached token set (if any); an expired token is kept
+    /// and repaired by the next request's refresh.
+    pub fn session(params: OAuthParams) -> Arc<Self> {
+        let tokens = Store::load(&params.store_path)
+            .tokens
+            .remove(&params.server);
+        Arc::new(Self {
+            params,
+            tokens: RwLock::new(tokens),
+        })
+    }
+
+    pub fn params(&self) -> &OAuthParams {
+        &self.params
+    }
+
+    pub fn has_token(&self) -> bool {
+        self.tokens.read().expect("oauth token lock").is_some()
+    }
+
+    /// Walks resource metadata → issuer → endpoints. Only the first
+    /// non-empty authorization server is used (one client per host).
+    async fn endpoints(&self) -> Result<AuthorizationServerMetadata, McpError> {
+        let client = oauth_client();
+        let mut metadata_urls = Vec::new();
+        // Candidate layouts first; the caller may add the canonical URL
+        // from the WWW-Authenticate challenge later.
+        metadata_urls.extend(resource_metadata_candidates(&self.params.url));
+        for url in &metadata_urls {
+            let response = client
+                .get(url)
+                .timeout(HTTP_TIMEOUT)
+                .send()
+                .await
+                .map_err(|e| McpError::Http(format!("resource metadata request failed: {e}")))?;
+            if response.status().is_success() {
+                let metadata: ProtectedResourceMetadata = response
+                    .json()
+                    .await
+                    .map_err(|e| McpError::Protocol(format!("resource metadata decode: {e}")))?;
+                let Some(issuer) = metadata.authorization_servers.first().cloned() else {
+                    continue;
+                };
+                let well_known = format!(
+                    "{}/.well-known/oauth-authorization-server",
+                    issuer.trim_end_matches('/')
+                );
+                let server_metadata = client
+                    .get(&well_known)
+                    .timeout(HTTP_TIMEOUT)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        McpError::Http(format!("authorization metadata request failed: {e}"))
+                    })?
+                    .error_for_status()
+                    .map_err(|e| McpError::Protocol(format!("authorization metadata: {e}")))?
+                    .json::<AuthorizationServerMetadata>()
+                    .await
+                    .map_err(|e| {
+                        McpError::Protocol(format!("authorization metadata decode: {e}"))
+                    })?;
+                return Ok(server_metadata);
+            }
+        }
+        Err(McpError::NeedsAuth)
+    }
+
+    /// Dynamic client registration (RFC 7591); falls back to an error
+    /// when the server declares no registration endpoint (pre-registered
+    /// client ids arrive via config instead).
+    async fn register_client(&self) -> Result<String, McpError> {
+        let metadata = self.endpoints().await?;
+        let Some(registration) = &metadata.registration_endpoint else {
+            return Err(McpError::NeedsAuth);
+        };
+        let body = serde_json::json!({
+            "client_name": format!("agentos-{}", self.params.server),
+            "redirect_uris": [self.params.redirect_uri],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        });
+        let registered: RegistrationResponse = oauth_client()
+            .post(registration)
+            .timeout(HTTP_TIMEOUT)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| McpError::Http(format!("client registration failed: {e}")))?
+            .error_for_status()
+            .map_err(|e| McpError::Protocol(format!("client registration: {e}")))?
+            .json()
+            .await
+            .map_err(|e| McpError::Protocol(format!("client registration decode: {e}")))?;
+        Ok(registered.client_id)
+    }
+
+    /// The current bearer token, refreshing first when the cached one
+    /// is past its expiry. No token or a dead refresh path yields
+    /// [`McpError::NeedsAuth`]: interactive sign-in is required.
+    pub async fn bearer(&self) -> Result<String, McpError> {
+        let current = self.tokens.read().expect("oauth token lock").clone();
+        match current {
+            Some(set) if set.expires_at_ms.map(|at| now_ms() < at).unwrap_or(true) => {
+                Ok(set.access_token)
+            }
+            Some(set) if set.refresh_token.is_some() => {
+                self.refresh().await?;
+                let fresh = self.tokens.read().expect("oauth token lock").clone();
+                fresh.map(|s| s.access_token).ok_or(McpError::NeedsAuth)
+            }
+            _ => Err(McpError::NeedsAuth),
+        }
+    }
+
+    /// Silent renewal with the refresh token; a rejected refresh is the
+    /// canonical `NeedsAuth` situation (the user signs in again).
+    pub async fn refresh(&self) -> Result<(), McpError> {
+        let refresh_token = self
+            .tokens
+            .read()
+            .expect("oauth token lock")
+            .clone()
+            .and_then(|set| set.refresh_token)
+            .ok_or(McpError::NeedsAuth)?;
+        let metadata = self.endpoints().await?;
+        let client_id = Store::load(&self.params.store_path)
+            .tokens
+            .get(&self.params.server)
+            .map(|set| set.client_id.clone())
+            .ok_or(McpError::NeedsAuth)?;
+        let form = [
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token.as_str()),
+            ("client_id", client_id.as_str()),
+        ];
+        let issued: TokenResponse = oauth_client()
+            .post(&metadata.token_endpoint)
+            .timeout(HTTP_TIMEOUT)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| McpError::Http(format!("token refresh failed: {e}")))?
+            .error_for_status()
+            .map_err(|_| McpError::NeedsAuth)? // dead refresh => sign in
+            .json()
+            .await
+            .map_err(|e| McpError::Protocol(format!("token refresh decode: {e}")))?;
+        self.persist_tokens(issued, client_id);
+        Ok(())
+    }
+
+    fn persist_tokens(&self, issued: TokenResponse, client_id: String) {
+        let expires_at_ms = issued
+            .expires_in
+            .map(|secs| now_ms().saturating_add(secs.saturating_mul(1_000)));
+        let set = TokenSet {
+            access_token: issued.access_token,
+            refresh_token: issued.refresh_token,
+            expires_at_ms,
+            client_id,
+        };
+        let mut store = Store::load(&self.params.store_path);
+        store.tokens.insert(self.params.server.clone(), set.clone());
+        store.pending.remove(&self.params.server);
+        let _ = store.save(&self.params.store_path);
+        *self.tokens.write().expect("oauth token lock") = Some(set);
+    }
+}
+
+/// The interactive login start: metadata + registration + a persisted
+/// pending state. Returns the URL to open in a browser.
+pub async fn start_login(params: &OAuthParams) -> Result<String, McpError> {
+    let runtime = OAuthRuntime::session(params.clone());
+    let registration = runtime.register_client().await?;
+    let metadata = runtime.endpoints().await?;
+    let (code_verifier, code_challenge) = pkce_pair()?;
+
+    // Scope defaults to whatever the authorization server advertises;
+    // a dedicated `scope` config is a later addition, not a guess.
+    let mut authorize = reqwest::Url::parse(&metadata.authorization_endpoint)
+        .map_err(|e| McpError::Protocol(format!("authorization endpoint: {e}")))?;
+    let mut query = authorize.query_pairs_mut();
+    query.append_pair("response_type", "code");
+    query.append_pair("client_id", &registration);
+    query.append_pair("redirect_uri", &params.redirect_uri);
+    query.append_pair("code_challenge", &code_challenge);
+    query.append_pair("code_challenge_method", "S256");
+    query.append_pair("resource", &params.url);
+    let state = random_state();
+    query.append_pair("state", &state);
+    if !metadata.scopes_supported.is_empty() {
+        query.append_pair("scope", &metadata.scopes_supported.join(" "));
+    }
+    drop(query);
+
+    let pending = PendingLogin {
+        state: state.clone(),
+        code_verifier,
+        client_id: registration,
+    };
+    let mut store = Store::load(&params.store_path);
+    store.pending.insert(params.server.clone(), pending);
+    store.save(&params.store_path)?;
+    let authorize_url = authorize.to_string();
+    Ok(authorize_url)
+}
+
+/// Completes a login from the browser callback: single-use state
+/// check, authorization-code exchange, tokens persisted. Failed or
+/// forged callbacks never overwrite an existing token set.
+pub async fn complete_login(params: &OAuthParams, code: &str, state: &str) -> Result<(), McpError> {
+    let store = Store::load(&params.store_path);
+    let Some(pending) = store.pending.get(&params.server).cloned() else {
+        return Err(McpError::Protocol(
+            "no login in progress for this server".to_owned(),
+        ));
+    };
+    // Constant-time-comparable length guard: a wrong state is a forged
+    // callback; the string match itself stays plain (no secrets in it).
+    if pending.state != state {
+        return Err(McpError::Protocol("callback state mismatch".to_owned()));
+    }
+    let metadata = {
+        let runtime = OAuthRuntime::session(params.clone());
+        runtime.endpoints().await?
+    };
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("code_verifier", pending.code_verifier.as_str()),
+        ("redirect_uri", params.redirect_uri.as_str()),
+        ("client_id", pending.client_id.as_str()),
+    ];
+    let issued: TokenResponse = oauth_client()
+        .post(&metadata.token_endpoint)
+        .timeout(HTTP_TIMEOUT)
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| McpError::Http(format!("token exchange failed: {e}")))?
+        .error_for_status()
+        .map_err(|e| McpError::Protocol(format!("token exchange: {e}")))?
+        .json()
+        .await
+        .map_err(|e| McpError::Protocol(format!("token exchange decode: {e}")))?;
+
+    let runtime = OAuthRuntime::session(params.clone());
+    runtime.persist_tokens(issued, pending.client_id);
+    Ok(())
+}
+
+/// Removes any stored tokens for one server (the `/mcp`-panel "clear
+/// authentication" semantic).
+pub fn clear_credentials(params: &OAuthParams) {
+    let mut store = Store::load(&params.store_path);
+    store.tokens.remove(&params.server);
+    let _ = store.save(&params.store_path);
+}
+
+/// OAuth params for one configured HTTP server: the store lives under
+/// the workspace (same trust domain as other local secrets) and the
+/// callback lands on the host's public MCP surface.
+pub fn params_for(server: &str, url: &str, workspace: &Path, public_base: &str) -> OAuthParams {
+    OAuthParams {
+        server: server.to_owned(),
+        url: url.to_owned(),
+        redirect_uri: format!(
+            "{}/api/v1/mcp/servers/{}/callback",
+            public_base.trim_end_matches('/'),
+            server
+        ),
+        store_path: workspace.join(".agentos").join("mcp-auth.json"),
+    }
+}

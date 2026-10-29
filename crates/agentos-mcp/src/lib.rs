@@ -10,12 +10,14 @@
 //! they are shown to the model but never executed directly.
 
 pub mod client;
+pub mod oauth;
 pub mod tool;
 
 pub use client::{
     Client, ConnectionCapabilities, HttpConfig, HttpOptions, McpServerConfig, Transport,
     TransportKind, expand_env_vars,
 };
+pub use oauth::{OAuthParams, OAuthRuntime, TokenSet};
 pub use tool::McpToolAdapter;
 
 /// Protocol errors.
@@ -31,6 +33,8 @@ pub enum McpError {
     Timeout,
     #[error("connection closed")]
     Closed,
+    #[error("authentication required: sign in to this server before use")]
+    NeedsAuth,
     #[error("server does not declare the {0} capability")]
     CapabilityMissing(String),
     #[error("json mapping: {0}")]

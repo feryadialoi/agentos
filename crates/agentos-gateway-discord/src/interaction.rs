@@ -32,10 +32,10 @@ impl std::fmt::Display for InteractionError {
 
 impl std::error::Error for InteractionError {}
 
-/// Flatten a possibly-grouped command payload: `/agentos workflow` arrives as
-/// top-level name `agentos` plus one SUB_COMMAND option. Returns the effective
-/// (sub)command name and its resolved option values.
-fn resolve_command(data: &Value, depth: usize) -> (String, Vec<(String, String)>) {
+/// Flatten a possibly-grouped command payload: `/mcp show` arrives as
+/// top-level name `mcp` plus one SUB_COMMAND option. Returns the root
+/// name, the effective (sub)command name, and resolved option values.
+fn resolve_command(data: &Value, depth: usize) -> (String, String, Vec<(String, String)>) {
     let command = data
         .get("name")
         .and_then(Value::as_str)
@@ -54,15 +54,15 @@ fn resolve_command(data: &Value, depth: usize) -> (String, Vec<(String, String)>
                 .find(|option| option.get("type").and_then(Value::as_u64) == Some(1))
         })
     {
-        let (sub_name, sub_options) = resolve_command(sub, depth + 1);
+        let (root, sub_name, sub_options) = resolve_command(sub, depth + 1);
         // A bare group (no subcommand typed yet) keeps its own name so
         // the caller can answer with help text instead of failing.
         if depth == 0 && (sub_name.is_empty() || sub_options.is_empty()) {
-            return (command.clone(), options);
+            return (command.clone(), command.clone(), options);
         }
-        return (sub_name, sub_options);
+        return (root, sub_name, sub_options);
     }
-    (command, options)
+    (command.clone(), command, options)
 }
 
 fn option_values(options: &[Value]) -> Vec<(String, String)> {
@@ -106,9 +106,11 @@ fn focused_option(data: &Value, depth: usize) -> Option<(String, String)> {
         .and_then(|sub| focused_option(sub, depth + 1))
 }
 
-fn resolve_command_focused(
-    data: &Value,
-) -> (String, Vec<(String, String)>, Option<(String, String)>) {
+/// Resolved slash-command focus: the command surface name, its resolved
+/// `(name, value)` options, and the autocomplete-focused option.
+type ResolvedFocus = (String, Vec<(String, String)>, Option<(String, String)>);
+
+fn resolve_command_focused(data: &Value) -> ResolvedFocus {
     let command = data
         .get("name")
         .and_then(Value::as_str)
@@ -127,8 +129,10 @@ fn resolve_command_focused(
         .map(|list| option_values(list))
         .unwrap_or_default();
     if let Some(sub) = subcommands {
-        let (sub_name, sub_options) = resolve_command(sub, 0);
-        return (sub_name, sub_options, focused_option(sub, 0));
+        // Autocomplete carries the root name (the command surface the
+        // user invoked); the focused option resolves inside the sub.
+        let (root, _sub_name, sub_options) = resolve_command(sub, 0);
+        return (root, sub_options, focused_option(sub, 0));
     }
     (command, options, focused_option(data, 0))
 }
@@ -229,7 +233,14 @@ impl DiscordInteraction {
                 let data = object
                     .get("data")
                     .ok_or(InteractionError::MissingFields("data"))?;
-                let (command, options) = resolve_command(data, 0);
+                let (root, sub_name, options) = resolve_command(data, 0);
+                // Grouped commands name the subcommand path (`mcp show`);
+                // flat commands carry just their own name.
+                let command = if root != sub_name {
+                    format!("{root} {sub_name}")
+                } else {
+                    root
+                };
                 ParsedRequest::SlashCommand { command, options }
             }
             TYPE_AUTOCOMPLETE => {

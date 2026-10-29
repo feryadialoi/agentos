@@ -715,6 +715,7 @@ async fn build_agent_builder(
         builder,
         &resolved.workspace,
         Arc::new(agentos_codemode::PolicyGate::new(session_policy.clone())),
+        None,
     )
     .await
     .map_err(|e| anyhow::anyhow!("{e}"))?;

@@ -359,6 +359,11 @@ fn handle_event(
             response,
         ))]));
     }
+    if data.is_empty() {
+        // An empty payload carries nothing decodable (some gateways end
+        // a block with a bare `data:` line). Skip instead of failing.
+        return Ok(VecDeque::new());
+    }
     let value: Value = serde_json::from_str(data)
         .map_err(|e| ProviderError::Protocol(format!("bad SSE data: {e}")))?;
 

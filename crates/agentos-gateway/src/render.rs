@@ -50,6 +50,21 @@ fn provider_line(providers: Option<&[ProviderReadiness]>) -> Option<crate::domai
     })
 }
 
+/// One-line form of an MCP server summary for list output.
+fn mcp_line(summary: &crate::actions::McpServerSummary) -> String {
+    let mut line = format!(
+        "{} · {} · {}",
+        summary.name, summary.transport, summary.status
+    );
+    if !summary.enabled {
+        line.push_str(" · disabled");
+    }
+    if let Some(count) = summary.tool_count {
+        line.push_str(&format!(" · {count} tools"));
+    }
+    line
+}
+
 /// `/status`.
 pub fn render_status(
     conversation: &ConversationAddress,
@@ -238,6 +253,181 @@ pub fn render_approvals(
             value: truncate(&approval.action_display, 120),
         })
         .collect();
+    message
+}
+
+/// `/mcp`: every configured server, one line each (cap per embed).
+pub fn render_mcp_list(
+    conversation: &ConversationAddress,
+    persona: &IdentitySnapshot,
+    servers: &[crate::actions::McpServerSummary],
+) -> OutboundMessage {
+    let mut message = base(
+        conversation,
+        persona,
+        "MCP servers",
+        MessageKind::Status,
+        if servers.iter().any(|s| {
+            let degraded = s.status == "failed" || s.status == "needs-auth";
+            degraded || !s.enabled
+        }) {
+            Severity::Attention
+        } else {
+            Severity::Information
+        },
+    );
+    if servers.is_empty() {
+        message.body = "No MCP servers are configured in agentos.jsonc.".into();
+        return message;
+    }
+    for summary in servers.iter().take(10) {
+        // A failing detail rides onto its line, truncated, so the
+        // operator sees the reason without a second command.
+        let mut line = mcp_line(summary);
+        if let Some(detail) = &summary.detail {
+            line.push_str(&format!(" — {}", truncate(detail, 80)));
+        }
+        message.fields.push(crate::domain::MessageField {
+            label: "Server".into(),
+            value: truncate(&line, 200),
+        });
+    }
+    if servers.len() > 10 {
+        message.body = format!("and {} more configured", servers.len() - 10);
+    }
+    message
+}
+
+/// `/mcp show <name>` and `/mcp reconnect <name>`: one server's view.
+pub fn render_mcp_server(
+    conversation: &ConversationAddress,
+    persona: &IdentitySnapshot,
+    summary: &crate::actions::McpServerSummary,
+) -> OutboundMessage {
+    let mut message = base(
+        conversation,
+        persona,
+        format!("MCP server {}", truncate(&summary.name, 60)),
+        MessageKind::Status,
+        if summary.status == "failed" || summary.status == "needs-auth" {
+            Severity::Attention
+        } else {
+            Severity::Information
+        },
+    );
+    message.fields.push(crate::domain::MessageField {
+        label: "Status".into(),
+        value: if summary.enabled {
+            summary.status.clone()
+        } else {
+            format!("{} · disabled", summary.status)
+        },
+    });
+    message.fields.push(crate::domain::MessageField {
+        label: "Transport".into(),
+        value: summary.transport.clone(),
+    });
+    if let Some(count) = summary.tool_count {
+        message.fields.push(crate::domain::MessageField {
+            label: "Tools".into(),
+            value: count.to_string(),
+        });
+    }
+    if let Some(detail) = &summary.detail {
+        message.fields.push(crate::domain::MessageField {
+            label: "Detail".into(),
+            value: truncate(detail, 300),
+        });
+    }
+    message
+}
+
+/// `/mcp tools <name>`: the discovered tool catalog (capped).
+pub fn render_mcp_tools(
+    conversation: &ConversationAddress,
+    persona: &IdentitySnapshot,
+    server: &str,
+    tools: &[crate::actions::McpToolSummary],
+) -> OutboundMessage {
+    let mut message = base(
+        conversation,
+        persona,
+        format!("MCP tools: {}", truncate(server, 60)),
+        MessageKind::Status,
+        Severity::Information,
+    );
+    if tools.is_empty() {
+        message.body =
+            "No tools discovered. Run /mcp reconnect gateos-style when the server is connected."
+                .into();
+        return message;
+    }
+    for tool in tools.iter().take(10) {
+        message.fields.push(crate::domain::MessageField {
+            label: tool.name.clone(),
+            value: truncate(&tool.description, 150),
+        });
+    }
+    let shown = tools.len().min(10);
+    if tools.len() > shown {
+        message.body = format!("and {} more", tools.len() - shown);
+    }
+    message
+}
+
+/// `/mcp toggle <name>`: the confirm prompt. The flip itself happens
+/// only through the single-use confirmation button.
+pub fn render_mcp_toggle_confirm(
+    conversation: &ConversationAddress,
+    persona: &IdentitySnapshot,
+    summary: &crate::actions::McpServerSummary,
+    actions: Vec<crate::domain::MessageAction>,
+) -> OutboundMessage {
+    let mut message = base(
+        conversation,
+        persona,
+        format!("MCP toggle: {}", truncate(&summary.name, 60)),
+        MessageKind::ConfirmationPrompt,
+        Severity::Attention,
+    );
+    message.body = if summary.enabled {
+        "Disabling removes this server's tools from future agent runs. Confirm?".into()
+    } else {
+        "Enabling makes this server available to future agent runs. Confirm?".into()
+    };
+    message.fields.push(crate::domain::MessageField {
+        label: "Current".into(),
+        value: if summary.enabled {
+            "enabled".into()
+        } else {
+            "disabled".into()
+        },
+    });
+    message.actions = actions;
+    message
+}
+
+/// `/mcp login <name>`: the authorize URL as a tappable link.
+pub fn render_mcp_login(
+    conversation: &ConversationAddress,
+    persona: &IdentitySnapshot,
+    server: &str,
+    url: &str,
+) -> OutboundMessage {
+    let mut message = base(
+        conversation,
+        persona,
+        format!("MCP sign in: {}", truncate(server, 60)),
+        MessageKind::ConfirmationPrompt,
+        Severity::Attention,
+    );
+    message.body = "Open the link, approve the server, and the tokens land \
+                    here. Follow up with /mcp show <name> for the verdict."
+        .into();
+    message.link = Some(crate::domain::MessageLink {
+        label: "Authorize".into(),
+        url: url.to_owned(),
+    });
     message
 }
 

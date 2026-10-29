@@ -159,7 +159,9 @@ impl AgentRuntimeAdapter for AgentAdapter {
         } else {
             Arc::new(agentos_codemode::DenyAllGate)
         };
-        match agentos::mcp_registration::register_configured(builder, &ctx.workspace, gate).await {
+        match agentos::mcp_registration::register_configured(builder, &ctx.workspace, gate, None)
+            .await
+        {
             Ok((b, loaded)) => {
                 for warning in &loaded.warnings {
                     tracing::warn!(target: "agentos_codemode", "{warning}");

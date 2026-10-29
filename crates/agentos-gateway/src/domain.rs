@@ -146,14 +146,22 @@ pub struct DeliveryReceipt {
 }
 
 /// A typed command, already extracted from a platform interaction.
-/// Phase 1 permits only read-only commands (0035 §Phase 1); approval
-/// decisions, retries and cancellation arrive later.
+/// Phase 1 permitted only read-only commands; MCP management joins the
+/// state-changing surface (operator-gated through authorization, never
+/// adapter-side).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GatewayCommand {
     Status,
     ListWorkflows { limit: usize },
     GetWorkflow { workflow_id: String },
     ListApprovals { workflow_id: Option<String> },
+    McpList,
+    McpStatus { server: String },
+    McpTools { server: String },
+    McpReconnect { server: String },
+    McpToggle { server: String },
+    McpLogin { server: String },
+    McpLogout { server: String },
 }
 
 impl GatewayCommand {
@@ -164,18 +172,45 @@ impl GatewayCommand {
             Self::ListWorkflows { .. } => "list_workflows",
             Self::GetWorkflow { .. } => "get_workflow",
             Self::ListApprovals { .. } => "list_approvals",
+            Self::McpList => "mcp_list",
+            Self::McpStatus { .. } => "mcp_status",
+            Self::McpTools { .. } => "mcp_tools",
+            Self::McpReconnect { .. } => "mcp_reconnect",
+            Self::McpToggle { .. } => "mcp_toggle",
+            Self::McpLogin { .. } => "mcp_login",
+            Self::McpLogout { .. } => "mcp_logout",
         }
     }
 
     /// Optional target resource identifiers for authorization + audit.
     pub fn target(&self) -> Option<&str> {
         match self {
-            Self::GetWorkflow { workflow_id }
-            | Self::ListApprovals {
+            Self::GetWorkflow { workflow_id } => Some(workflow_id.as_str()),
+            Self::ListApprovals {
                 workflow_id: Some(workflow_id),
             } => Some(workflow_id.as_str()),
+            Self::McpStatus { server }
+            | Self::McpTools { server }
+            | Self::McpReconnect { server }
+            | Self::McpToggle { server }
+            | Self::McpLogin { server }
+            | Self::McpLogout { server } => Some(server.as_str()),
             _ => None,
         }
+    }
+
+    /// State-changing commands require the deployment's operator
+    /// principal (see the binding-table authorization rule). Approval
+    /// *decisions* arrive as button clicks whose own click-time
+    /// authorization re-checks the binding, not through this path.
+    pub fn requires_operator(&self) -> bool {
+        matches!(
+            self,
+            Self::McpReconnect { .. }
+                | Self::McpToggle { .. }
+                | Self::McpLogin { .. }
+                | Self::McpLogout { .. }
+        )
     }
 }
 

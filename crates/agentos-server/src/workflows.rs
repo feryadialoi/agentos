@@ -39,6 +39,9 @@ pub struct WorkflowApi {
     /// shared with the registry so runtime-added providers reach the
     /// next started workflow.
     pub providers: Arc<crate::providers::ProviderCatalog>,
+    /// Runtime MCP control: the server's manager view (toggle/status).
+    /// `None` in tests that build the API directly.
+    pub mcp_control: Option<Arc<dyn agentos::mcp_registration::McpRuntimeControl>>,
 }
 
 impl std::fmt::Debug for WorkflowApi {
@@ -56,6 +59,7 @@ impl WorkflowApi {
             active: std::sync::Mutex::new(HashMap::new()),
             finished: std::sync::Mutex::new(HashMap::new()),
             providers: catalog,
+            mcp_control: None,
         })
     }
 
@@ -89,8 +93,9 @@ impl WorkflowApi {
             Ok(team) => team,
             Err(response) => return Err(*response),
         };
-        let mut config = EngineConfig::new(
+        let mut config = agentos_team::EngineConfig::with_mcp_control(
             workspace.unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
+            self.mcp_control.clone(),
         );
         config.approvals = Arc::new(PollingApprovals {
             store: self.store.clone(),

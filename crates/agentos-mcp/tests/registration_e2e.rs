@@ -37,6 +37,89 @@ fn tool_context(workspace: PathBuf) -> ToolContext {
     }
 }
 
+const URL_WITHOUT_TYPE_HELP: &str = "add \"type\": \"http\"";
+
+#[test]
+fn url_without_transport_type_fails_with_the_reference_help() {
+    // Claude Code message parity: a `url` with no `type`/`transport`
+    // reads as stdio (the default) and silently loses the endpoint;
+    // refuse it instead.
+    let entry = agentos::config::McpServerEntry {
+        url: Some("https://example.test/mcp".to_owned()),
+        ..Default::default()
+    };
+    let error = agentos::mcp_registration::transport_for("gateos", &entry)
+        .expect_err("a bare url must be rejected");
+    assert!(error.contains(URL_WITHOUT_TYPE_HELP), "{error}");
+    assert!(error.contains("gateos"), "names the server: {error}");
+}
+
+#[test]
+fn http_type_alias_selects_the_streamable_http_transport() {
+    for key in ["type", "transport"] {
+        let entry: agentos::config::McpServerEntry = serde_json::from_value(serde_json::json!({
+            key: "http",
+            "url": "https://example.test/mcp"
+        }))
+        .expect("entry parses");
+        match agentos::mcp_registration::transport_for("remote", &entry) {
+            Ok(agentos_mcp::client::Transport::Http(config)) => {
+                assert_eq!(config.url, "https://example.test/mcp");
+            }
+            other => panic!("{key}: expected the http transport, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn unknown_fields_are_rejected() {
+    let parsed: Result<agentos::config::McpServerEntry, _> =
+        serde_json::from_value(serde_json::json!({"command": "x", "typo_field": true}));
+    assert!(parsed.is_err(), "typo'd entry fields must fail loudly");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bad_server_entries_surface_as_warnings_not_failures() {
+    let dir_holder = tempfile::tempdir().expect("tmp");
+    let dir = dir_holder.path().to_path_buf();
+    std::fs::create_dir_all(dir.join(".agentos")).unwrap();
+    // gateos has a url but no transport type; playwright is fine.
+    std::fs::write(
+        dir.join(".agentos").join("agentos.jsonc"),
+        r#"{
+        "mcp": { "servers": {
+            "gateos": { "url": "https://example.test/mcp" }
+        } }
+    }"#,
+    )
+    .unwrap();
+    let (builder, loaded) = register_configured(
+        agentos::Agent::builder(),
+        &dir,
+        Arc::new(AllowAllGate),
+        None,
+    )
+    .await
+    .expect("registration continues past the broken server");
+    assert_eq!(loaded.clients.len(), 0);
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("gateos") && w.contains(URL_WITHOUT_TYPE_HELP)),
+        "the broken server is reported with the fix hint: {:?}",
+        loaded.warnings
+    );
+    let names = builder
+        .with_mock_provider(Vec::new())
+        .model("mock/mock")
+        .build()
+        .unwrap()
+        .tool_names();
+    // The two agent-facing tools always exist in code mode.
+    assert!(names.iter().any(|n| n == "mcp_execute"), "{names:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn codemode_registration_installs_the_two_agent_facing_tools() {
     let (_dir, workspace) = workspace_with_fake_server();
@@ -44,6 +127,7 @@ async fn codemode_registration_installs_the_two_agent_facing_tools() {
         agentos::Agent::builder(),
         &workspace,
         Arc::new(AllowAllGate),
+        None,
     )
     .await
     .expect("registration works");
@@ -73,6 +157,7 @@ async fn registered_code_mode_tools_execute_over_the_real_server() {
         agentos::Agent::builder(),
         &workspace,
         Arc::new(AllowAllGate),
+        None,
     )
     .await
     .expect("registration works");
@@ -117,10 +202,14 @@ async fn registered_code_mode_tools_execute_over_the_real_server() {
 #[tokio::test(flavor = "multi_thread")]
 async fn deny_gate_yields_permission_denied_as_data() {
     let (_dir, workspace) = workspace_with_fake_server();
-    let (builder, _loaded) =
-        register_configured(agentos::Agent::builder(), &workspace, Arc::new(DenyAllGate))
-            .await
-            .expect("registration works");
+    let (builder, _loaded) = register_configured(
+        agentos::Agent::builder(),
+        &workspace,
+        Arc::new(DenyAllGate),
+        None,
+    )
+    .await
+    .expect("registration works");
     let agent = builder
         .workspace(&workspace)
         .with_mock_provider(Vec::new())

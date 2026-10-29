@@ -52,6 +52,8 @@ pub struct SubsystemEnhancer {
     /// Stable live MCP clients (kept so connections stay open for the
     /// engines that installed role tools).
     clients: Arc<Mutex<Vec<Arc<agentos_mcp::client::Client>>>>,
+    /// Runtime MCP control (toggle/status). `None` = everything enabled.
+    pub mcp_control: Option<std::sync::Arc<dyn agentos::mcp_registration::McpRuntimeControl>>,
 }
 
 impl std::fmt::Debug for SubsystemEnhancer {
@@ -128,6 +130,7 @@ impl SubsystemEnhancer {
             home: std::env::var("HOME").ok().map(PathBuf::from),
             subsystems,
             clients: Arc::new(Mutex::new(Vec::new())),
+            mcp_control: None,
         }
     }
 
@@ -142,6 +145,7 @@ impl SubsystemEnhancer {
             home,
             subsystems,
             clients: Arc::new(Mutex::new(Vec::new())),
+            mcp_control: None,
         }
     }
 
@@ -208,11 +212,23 @@ impl SubsystemEnhancer {
                 tracing::warn!(server = %name, "granted MCP server not configured in workspace");
                 continue;
             };
+            if let Some(control) = &self.mcp_control {
+                if !control.enabled(&name) {
+                    tracing::info!(
+                        target: "agentos_mcp",
+                        server = %name,
+                        "mcp server disabled at runtime; skipping"
+                    );
+                    continue;
+                }
+            }
             use agentos_core::tool::Tool as _;
             let bind = agentos::mcp_registration::transport_for(&name, entry);
             let Ok(transport) = bind else { continue };
+            let oauth = agentos::mcp_registration::oauth_runtime_for(&name, entry, &self.workspace);
+            let Ok(oauth) = oauth else { continue };
             if let Ok((client, descriptors)) =
-                agentos_mcp::Client::connect_transport(&transport).await
+                agentos_mcp::Client::connect_transport_with(&transport, oauth).await
             {
                 for descriptor in &descriptors {
                     if let Ok(adapter) = agentos_mcp::tool::McpToolAdapter::from_descriptor(

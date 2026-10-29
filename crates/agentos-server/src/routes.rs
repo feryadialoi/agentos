@@ -76,6 +76,27 @@ pub fn router(state: Arc<ServerState>) -> Router {
             "/api/v1/workflows/{id}/events/stream",
             get(crate::workflows::workflow_events_stream),
         )
+        .route("/api/v1/mcp/servers", get(crate::mcp_status::list_servers))
+        .route(
+            "/api/v1/mcp/servers/{name}/verify",
+            get(crate::mcp_status::verify_server),
+        )
+        .route(
+            "/api/v1/mcp/servers/{name}/reconnect",
+            post(crate::mcp_status::reconnect_server),
+        )
+        .route(
+            "/api/v1/mcp/servers/{name}/toggle",
+            post(crate::mcp_status::toggle_server),
+        )
+        .route(
+            "/api/v1/mcp/servers/{name}/login",
+            post(crate::mcp_status::login_server),
+        )
+        .route(
+            "/api/v1/mcp/servers/{name}/callback",
+            get(crate::mcp_status::oauth_callback),
+        )
         .route("/api/v1/skills", get(crate::skills::list_skills))
         .route("/api/v1/skills/{name}", get(crate::skills::skill_detail))
         .route(
@@ -243,10 +264,15 @@ async fn auth_middleware(
     mut request: axum::extract::Request,
     next: Next,
 ) -> Response {
+    let matched = path.as_str().to_owned();
     let public = matches!(
-        path.as_str(),
+        matched.as_str(),
         "/health/live" | "/health/ready" | "/v1/health"
-    );
+    ) || (matched.starts_with("/api/v1/mcp/servers/")
+        && matched.ends_with("/callback"));
+    // MCP OAuth callbacks arrive from the browser after the identity
+    // provider's redirect: no bearer is carried, and the single-use
+    // state+code check is the proof (matching the gateway webhook rule).
     if public || method == Method::OPTIONS {
         return next.run(request).await;
     }

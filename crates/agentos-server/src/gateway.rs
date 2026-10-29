@@ -98,8 +98,13 @@ impl GatewayApp {
         }
         let authorizer: Arc<dyn AuthorizationService> = Arc::new(table);
 
+        let confirmations = gw::confirmation::shared();
         let actions: Arc<dyn WorkflowActions> = Arc::new(ServerWorkflowActions {
             state: state.clone(),
+        });
+        let mcp: Arc<dyn gw::actions::McpActions> = Arc::new(ServerMcpActions {
+            state: state.clone(),
+            confirmations: confirmations.clone(),
         });
         let audit: Arc<dyn GatewayAudit> = Arc::new(ServerAudit {
             state: state.clone(),
@@ -112,6 +117,7 @@ impl GatewayApp {
             .authorizer(authorizer)
             .identity(identity.clone() as Arc<dyn IdentitySource>)
             .actions(actions)
+            .mcp_actions(mcp)
             .audit(audit)
             .build()
         {
@@ -150,7 +156,7 @@ impl GatewayApp {
             delivery,
             api,
             identity,
-            confirmations: gw::confirmation::shared(),
+            confirmations,
             settings: config,
             recent_mentions: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
@@ -222,6 +228,138 @@ impl IdentitySource for ServerIdentitySource {
 /// Provider-neutral commands execute against the team workflow store.
 struct ServerWorkflowActions {
     state: Arc<ServerState>,
+}
+
+/// MCP management surface over the shared [`crate::mcp_status`] action
+/// layer (the same functions behind the HTTP routes: one behavior, two
+/// surfaces). Read verbs are open to bound users; mutating verbs are
+/// operator-gated at the authorization layer.
+struct ServerMcpActions {
+    state: Arc<ServerState>,
+    confirmations: Arc<gw::ConfirmationRegistry>,
+}
+
+impl ServerMcpActions {
+    fn summary(
+        &self,
+        view: crate::mcp_status::ServerRuntime,
+        tool_count: Option<usize>,
+    ) -> gw::actions::McpServerSummary {
+        gw::actions::McpServerSummary {
+            name: view.name,
+            transport: view.transport,
+            status: view.status,
+            enabled: view.enabled,
+            detail: view.detail,
+            tool_count,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl gw::actions::McpActions for ServerMcpActions {
+    async fn list_servers(&self) -> Result<Vec<gw::actions::McpServerSummary>, gw::GatewayError> {
+        let entries =
+            crate::mcp_status::list_configured(&self.state).map_err(gw::GatewayError::Invalid)?;
+        Ok(entries
+            .into_iter()
+            .map(|(name, entry)| {
+                self.summary(
+                    crate::mcp_status::runtime_view(&self.state, &name, &entry),
+                    None,
+                )
+            })
+            .collect())
+    }
+
+    async fn server_status(
+        &self,
+        name: &str,
+    ) -> Result<gw::actions::McpServerSummary, gw::GatewayError> {
+        let (_, entry) =
+            crate::mcp_status::configured(&self.state, name).map_err(gw::GatewayError::Invalid)?;
+        Ok(self.summary(
+            crate::mcp_status::runtime_view(&self.state, name, &entry),
+            None,
+        ))
+    }
+
+    async fn server_tools(
+        &self,
+        name: &str,
+    ) -> Result<Vec<gw::actions::McpToolSummary>, gw::GatewayError> {
+        crate::mcp_status::tools(&self.state, name)
+            .await
+            .map_err(gw::GatewayError::Invalid)
+            .map(|tools| {
+                tools
+                    .into_iter()
+                    .map(|(name, description)| gw::actions::McpToolSummary { name, description })
+                    .collect()
+            })
+    }
+
+    async fn reconnect(
+        &self,
+        name: &str,
+    ) -> Result<gw::actions::McpServerSummary, gw::GatewayError> {
+        let (view, tool_count) = crate::mcp_status::probe_and_record(&self.state, name)
+            .await
+            .map_err(gw::GatewayError::Invalid)?;
+        Ok(self.summary(view, tool_count))
+    }
+
+    async fn toggle_confirm(
+        &self,
+        name: &str,
+    ) -> Result<
+        (
+            gw::actions::McpServerSummary,
+            Vec<gw::domain::MessageAction>,
+        ),
+        gw::GatewayError,
+    > {
+        let (_, entry) =
+            crate::mcp_status::configured(&self.state, name).map_err(gw::GatewayError::Invalid)?;
+        let view = crate::mcp_status::runtime_view(&self.state, name, &entry);
+        let target_state = !view.enabled;
+        let payload = json!({
+            "kind": "mcptoggle",
+            "server": name,
+            "enabled": target_state,
+        });
+        let token = self
+            .confirmations
+            .mint(payload.to_string(), APPROVALS_OWNER)
+            .token;
+        let action_label = if target_state {
+            "Confirm enable"
+        } else {
+            "Confirm disable"
+        };
+        let actions = vec![gw::domain::MessageAction {
+            label: action_label.to_owned(),
+            action: format!("gw:mcptoggle:{token}"),
+            style: if target_state {
+                gw::domain::ActionStyle::Primary
+            } else {
+                gw::domain::ActionStyle::Danger
+            },
+        }];
+        Ok((self.summary(view, None), actions))
+    }
+
+    async fn logout(&self, name: &str) -> Result<gw::actions::McpServerSummary, gw::GatewayError> {
+        crate::mcp_status::logout(&self.state, name)
+            .map_err(gw::GatewayError::Invalid)
+            .map(|view| self.summary(view, None))
+    }
+
+    async fn login_url(&self, name: &str) -> Result<String, gw::GatewayError> {
+        crate::mcp_status::login_url(&self.state, name)
+            .await
+            .map_err(gw::GatewayError::Invalid)
+    }
 }
 
 fn upstream(error: impl std::fmt::Display) -> gw::GatewayError {
@@ -526,10 +664,24 @@ fn parse_command(command: &str, options: &[(String, String)]) -> Result<GatewayC
             workflow_id: find("workflow"),
         }),
         "help" => Err(help_text()),
-        // A bare `/agentos` group (nothing typed yet) answers with help.
-        "agentos" => Err(help_text()),
+        // `/mcp` (bare group) answers with the list; subcommands route
+        // through `mcp <sub>`.
+        "mcp" => Ok(GatewayCommand::McpList),
+        other if other.starts_with("mcp ") => {
+            let server = find("name").ok_or("pass `name: <server name>`")?;
+            match other.split_once(' ').map(|(_, sub)| sub) {
+                Some("list") => Ok(GatewayCommand::McpList),
+                Some("show") | Some("status") => Ok(GatewayCommand::McpStatus { server }),
+                Some("tools") => Ok(GatewayCommand::McpTools { server }),
+                Some("reconnect") => Ok(GatewayCommand::McpReconnect { server }),
+                Some("toggle") => Ok(GatewayCommand::McpToggle { server }),
+                Some("login") => Ok(GatewayCommand::McpLogin { server }),
+                Some("logout") => Ok(GatewayCommand::McpLogout { server }),
+                _ => Err("unknown /mcp subcommand — /help lists the set".into()),
+            }
+        }
         other => Err(format!(
-            "unknown command `{other}` — state-changing commands land in later phases"
+            "unknown command `{other}` — /help lists the command set"
         )),
     }
 }
@@ -548,6 +700,20 @@ async fn autocomplete_choices(
 ) -> Vec<Value> {
     let _ = (app, interaction); // user-scoped filtering widens with permission phases
     let needle = value.to_lowercase();
+    if matches!((command, option), ("mcp", "name")) {
+        // Server-name candidates come from the configured set; prefix
+        // filter on the name (the manager view is not queried: names
+        // come from config, exactly like the workflow candidates).
+        let servers = crate::mcp_status::list_configured(state)
+            .map_err(|_| ())
+            .unwrap_or_default();
+        return servers
+            .into_iter()
+            .filter(|(name, _)| name.to_lowercase().contains(&needle))
+            .take(25)
+            .map(|(name, _)| json!({ "name": name, "value": name }))
+            .collect();
+    }
     let is_workflow_option = matches!(
         (command, option),
         ("workflow", "id") | ("workflow" | "approvals", "workflow")
@@ -582,10 +748,10 @@ async fn autocomplete_choices(
 }
 
 fn help_text() -> String {
-    "AgentOS gateway commands (phase 1, read-only): /agentos status, /agentos \
-     workflows, /agentos workflow <id>, /agentos approvals [workflow], /agentos \
-     help. Starting, approving, retrying and cancelling land with the \
-     intervention phase."
+    "Commands: /status, /workflows, /workflow <id>, /approvals [workflow], \
+     /mcp [list], /mcp show|tools|reconnect|toggle|login|logout <name>, /help. \
+     MCP state changes (reconnect, toggle, login, logout) need the operator \
+     principal; toggles confirm through a button."
         .into()
 }
 
@@ -608,19 +774,17 @@ async fn component_click_reply(
     // Click-time authorization (the mint is not the grant): the
     // binding table resolves the principal; an unbound user is refused
     // before the token is even looked at.
-    let authorized = match app
-        .core
-        .authorizer
-        .resolve_principal(&gw::domain::ExternalPrincipal {
-            provider: MessageProvider::Discord,
-            installation_id: app.settings.application_id.clone().unwrap_or_default(),
-            external_user_id: interaction.user_id.clone(),
-        })
-        .await
-    {
-        Ok(gw::authorize::AuthorizationDecision::Allowed(_)) => true,
-        _ => false,
-    };
+    let authorized = matches!(
+        app.core
+            .authorizer
+            .resolve_principal(&gw::domain::ExternalPrincipal {
+                provider: MessageProvider::Discord,
+                installation_id: app.settings.application_id.clone().unwrap_or_default(),
+                external_user_id: interaction.user_id.clone(),
+            })
+            .await,
+        Ok(gw::authorize::AuthorizationDecision::Allowed(_))
+    );
     if !authorized {
         return sticky_response("Not authorized for approval actions.");
     }
@@ -630,13 +794,79 @@ async fn component_click_reply(
     else {
         // Expired, reused, or minted for another owner: uniform.
         return sticky_response(
-            "That action expired or was already used — ask for a fresh status with /agentos approvals.",
+            "That action expired or was already used — ask for a fresh status with /mcp show.",
         );
     };
     let payload: Value = match serde_json::from_str(&entry.payload) {
         Ok(payload) => payload,
         Err(_) => return sticky_response("That action's context is unreadable."),
     };
+
+    let mcptoggle_flow = kind.as_str() == "mcptoggle";
+    if mcptoggle_flow {
+        // Operator gate re-checked at click time (the mint is not the
+        // grant), then the same shared action layer the HTTP surface
+        // uses decides the state.
+        let bound_principal = match app
+            .core
+            .authorizer
+            .resolve_principal(&gw::domain::ExternalPrincipal {
+                provider: MessageProvider::Discord,
+                installation_id: app.settings.application_id.clone().unwrap_or_default(),
+                external_user_id: interaction.user_id.clone(),
+            })
+            .await
+        {
+            Ok(gw::authorize::AuthorizationDecision::Allowed(principal)) => principal,
+            _ => return sticky_response("Not authorized for MCP management."),
+        };
+        let Some(server) = payload.get("server").and_then(Value::as_str) else {
+            return sticky_response("That action's context is unreadable.");
+        };
+        let enabled = payload
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let view = match crate::mcp_status::apply_toggle(state, server, enabled) {
+            Ok(view) => view,
+            Err(error) => return sticky_response(&error),
+        };
+        tracing::info!(
+            server = %server,
+            enabled,
+            principal = %bound_principal,
+            "mcp toggle via gateway"
+        );
+        let renderer = discord::DiscordRenderer::from_snapshot(app.identity.snapshot());
+        let summary = gw::actions::McpServerSummary {
+            name: view.name.clone(),
+            transport: view.transport.clone(),
+            status: view.status.clone(),
+            enabled: view.enabled,
+            detail: view.detail.clone(),
+            tool_count: None,
+        };
+        return decision_card(
+            app,
+            &renderer,
+            &format!("MCP toggle: {server}"),
+            if enabled {
+                "Enabled: future agent runs may use this server."
+            } else {
+                "Disabled: future agent runs skip this server."
+            },
+            vec![
+                gw::domain::MessageField {
+                    label: "Status".into(),
+                    value: summary.status.clone(),
+                },
+                gw::domain::MessageField {
+                    label: "Transport".into(),
+                    value: summary.transport.clone(),
+                },
+            ],
+        );
+    }
 
     if permission_flow {
         // Tool-gate decision: registered PermissionBroker decides (the
@@ -655,20 +885,12 @@ async fn component_click_reply(
             crate::broker::Decision::Deny
         };
         let outcome = state.broker.decide(execution, permission, decision).await;
-        let tool = payload
-            .get("tool")
-            .and_then(Value::as_str)
-            .unwrap_or("tool");
         let request = payload
             .get("request")
             .and_then(Value::as_str)
             .unwrap_or("Request details unavailable");
-        let access = payload
-            .get("access")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
         return match outcome {
-            Ok(_) => permission_update(app, &kind, tool, request, access),
+            Ok(_) => permission_update(app, &kind, request),
             Err(_) => sticky_response(
                 "That permission decision did not record — it may have \
                  timed out; ask again and I'll re-request.",
@@ -677,10 +899,10 @@ async fn component_click_reply(
     }
 
     let Some(workflow) = payload.get("workflow").and_then(Value::as_str) else {
-        return sticky_response("That action's context is unreadable; use /agentos approvals.");
+        return sticky_response("That action's context is unreadable; use /approvals.");
     };
     let Some(fingerprint) = payload.get("fingerprint").and_then(Value::as_str) else {
-        return sticky_response("That action's context is unreadable; use /agentos approvals.");
+        return sticky_response("That action's context is unreadable; use /approvals.");
     };
     let approved = kind == "apr";
     // The decision lands through the audited WorkflowApi (same path as
@@ -692,7 +914,7 @@ async fn component_click_reply(
         .await
     {
         Ok(_) => decision_update(app, approved, workflow),
-        Err(_) => sticky_response("The decision did not record cleanly; use /agentos approvals."),
+        Err(_) => sticky_response("The decision did not record cleanly; use /approvals."),
     }
 }
 
@@ -773,18 +995,13 @@ async fn send_permission_notices(
             },
             kind: gw::domain::MessageKind::Notice,
             severity: Severity::Attention,
-            title: Some("Tool permission needed".into()),
-            body: "Allowing runs this tool once or for the rest of this \
-                   session. If the approval window expires, I’ll stop this \
-                   turn instead of retrying silently."
+            title: Some(format!("Permission needed: {}", notice.tool)),
+            body: "Allow once runs it in this turn. Always allow for the rest \
+                   of the session. An expired ask stops this turn."
                 .into(),
             fields: vec![
                 gw::domain::MessageField {
-                    label: "Tool".into(),
-                    value: notice.tool.clone(),
-                },
-                gw::domain::MessageField {
-                    label: "Requested action".into(),
+                    label: "Action".into(),
                     value: notice.request.clone(),
                 },
                 gw::domain::MessageField {
@@ -846,30 +1063,19 @@ fn decision_update(app: &GatewayApp, approved: bool, workflow_id: &str) -> Value
 }
 
 /// Tool-gate resolution card (Allow once / Always allow / Deny).
-fn permission_update(
-    app: &GatewayApp,
-    kind: &str,
-    tool: &str,
-    request: &str,
-    access: &str,
-) -> Value {
+fn permission_update(app: &GatewayApp, kind: &str, request: &str) -> Value {
     let renderer = discord::DiscordRenderer::from_snapshot(app.identity.snapshot());
     let (title, body) = if kind == "pmsession" {
         (
-            "Always allowed in this session".to_owned(),
-            "This tool no longer asks for the rest of the session; the \
-             turn continues and I'll report when the answer is ready."
-                .to_owned(),
+            "Allowed for this session".to_owned(),
+            "Prompts for this tool are off until the session ends.".to_owned(),
         )
     } else if kind == "pmallow" {
-        (
-            "Granted — continuing".to_owned(),
-            "The tool runs once in this turn; I'll report when the answer is ready.".to_owned(),
-        )
+        ("Granted, continuing".to_owned(), String::new())
     } else {
         (
             "Denied".to_owned(),
-            "I'll wrap up the turn without that tool.".to_owned(),
+            "The turn continues without this tool.".to_owned(),
         )
     };
     decision_card(
@@ -877,20 +1083,10 @@ fn permission_update(
         &renderer,
         &title,
         &body,
-        vec![
-            gw::domain::MessageField {
-                label: "Tool".into(),
-                value: tool.to_owned(),
-            },
-            gw::domain::MessageField {
-                label: "Requested action".into(),
-                value: request.to_owned(),
-            },
-            gw::domain::MessageField {
-                label: "Access".into(),
-                value: access.to_owned(),
-            },
-        ],
+        vec![gw::domain::MessageField {
+            label: "Action".into(),
+            value: request.to_owned(),
+        }],
     )
 }
 
@@ -1075,46 +1271,50 @@ pub fn spawn_discord_socket(
 /// Guild registration diff-sync: whether the currently registered
 /// commands diverge from the registry's canonical shape. Extra Discord
 /// platform fields (ids, permissions, contexts) never participate.
-fn needs_registration(registered: &[serde_json::Value], desired: &serde_json::Value) -> bool {
-    let canonical_command = |command: &serde_json::Value| {
-        let subcommands = command
-            .get("options")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+fn canonical_command(command: &serde_json::Value) -> Option<serde_json::Value> {
+    Some(json!({
+        "name": command.get("name").and_then(Value::as_str)?,
+        "description": command.get("description").and_then(Value::as_str)?,
+        "options": command.get("options").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
             .iter()
-            .filter(|option| option.get("type").and_then(Value::as_u64) == Some(1))
-            .map(|sub| {
-                json!({
-                    "name": sub.get("name").and_then(Value::as_str).unwrap_or_default(),
-                    "description": sub.get("description").and_then(Value::as_str).unwrap_or_default(),
-                    "options": sub.get("options").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
-                        .iter()
-                        .map(|option| {
-                            json!({
-                                "name": option.get("name").and_then(Value::as_str).unwrap_or_default(),
-                                "autocomplete": option.get("autocomplete").and_then(Value::as_bool).unwrap_or(false),
-                            })
-                        })
-                        .collect::<Vec<_>>(),
-                })
-            });
-        Some(json!({
-            "name": command.get("name").and_then(Value::as_str)?,
-            "description": command.get("description").and_then(Value::as_str)?,
-            "subcommands": subcommands.collect::<Vec<_>>(),
-        }))
-    };
-    let mut registered_canonical: Vec<Value> =
+            .map(|option| json!({
+                "name": option.get("name").and_then(Value::as_str).unwrap_or_default(),
+                "description": option.get("description").and_then(Value::as_str).unwrap_or_default(),
+                "type": option.get("type").and_then(Value::as_u64).unwrap_or(0),
+                "autocomplete": option.get("autocomplete").and_then(Value::as_bool).unwrap_or(false),
+                "options": option.get("options").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
+                    .iter()
+                    .map(|inner| json!({
+                        "name": inner.get("name").and_then(Value::as_str).unwrap_or_default(),
+                        "autocomplete": inner.get("autocomplete").and_then(Value::as_bool).unwrap_or(false),
+                    }))
+                    .collect::<Vec<_>>(),
+            }))
+            .collect::<Vec<_>>(),
+    }))
+}
+
+/// Guild registration diff-sync: whether the currently registered
+/// commands diverge from the registry's desired set. Extra Discord
+/// platform fields (ids, permissions, contexts) never participate; the
+/// comparison is per-command by name, order-insensitive.
+fn needs_registration(registered: &[serde_json::Value], desired: &[serde_json::Value]) -> bool {
+    let mut registered: Vec<serde_json::Value> =
         registered.iter().filter_map(canonical_command).collect();
-    // Exact name match, order-insensitive (Discord preserves our order;
-    // sorting only removes false diffs from reordering noise).
-    let desired_name = desired["name"].as_str().unwrap_or_default();
-    registered_canonical.retain(|command| command["name"] == desired_name);
-    match registered_canonical.first() {
-        Some(found) => found != desired,
-        None => true, // the agentos group is absent: register it
+    registered.sort_by_key(|command| command["name"].as_str().unwrap_or_default().to_owned());
+    for wanted in desired {
+        let Some(wanted) = canonical_command(wanted) else {
+            return true; // unparsable spec: force the refresh
+        };
+        match registered
+            .iter()
+            .find(|registered| registered["name"] == wanted["name"])
+        {
+            Some(found) if *found == wanted => {}
+            _ => return true,
+        }
     }
+    false
 }
 
 /// Registers the read-only command set for each allowlisted guild,
@@ -1126,7 +1326,10 @@ fn spawn_slash_registration(app: Arc<GatewayApp>) {
     let Some(application_id) = app.settings.application_id.clone() else {
         return;
     };
-    let commands = [gw::commands_spec::agentos_group().to_discord_json()];
+    let commands: Vec<serde_json::Value> = gw::commands_spec::command_set()
+        .iter()
+        .map(|command| command.to_discord_json())
+        .collect();
     // Global registration first: the Discord client's mention-command
     // search indexes global commands (guild-scoped references lag or
     // fail to surface "/"-queries in mention completion).
@@ -1163,8 +1366,10 @@ fn spawn_slash_registration(app: Arc<GatewayApp>) {
     for guild in app.settings.guild_allowlist.clone() {
         let app = app.clone();
         let application_id = application_id.clone();
+        // The diff normalizes raw Discord payload shapes on both sides;
+        // canonical() stays for spec-level inspection only.
         let commands = commands.clone();
-        let desired = gw::commands_spec::agentos_group().canonical();
+        let desired = commands.clone();
         tokio::spawn(async move {
             // Diff-synced registration with bounded retries: the diff
             // gates the PUT; failure retries until Discord accepts.
@@ -1568,7 +1773,7 @@ async fn joined_discord_thread(
                 return false;
             }
         }
-        if !recent_mention.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(2)) {
+        if recent_mention.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(2)) {
             return false;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -2042,7 +2247,7 @@ async fn run_discord_chat(
         } else {
             "Stopped the current task and cleared its queued follow-ups. Any pending permission request for it is no longer valid."
         };
-        let _ = deliver_chat_chunks(&app, &surface, &message_id, reply).await;
+        let _ = deliver_chat_chunks(&app, &surface, &message_id, &raw_channel, reply).await;
         let _ = state
             .executions
             .complete_gateway_ingress("discord", &memory_scope.installation_id, &message_id)
@@ -2264,8 +2469,14 @@ async fn run_discord_chat(
                         .await
                     {
                         Ok(true) => {
-                            match deliver_chat_chunks(&app, &surface, &message_id, &final_text)
-                                .await
+                            match deliver_chat_chunks(
+                                &app,
+                                &surface,
+                                &message_id,
+                                &raw_channel,
+                                &final_text,
+                            )
+                            .await
                             {
                                 Ok(()) => {
                                     if let Err(error) = state
@@ -2868,8 +3079,7 @@ fn sanitize_permission_detail(detail: &str) -> String {
     detail
         .replace('`', "ˋ")
         .replace('@', "＠")
-        .replace('\r', " ")
-        .replace('\n', " ")
+        .replace(['\r', '\n'], " ")
         .trim()
         .to_owned()
 }
@@ -2940,10 +3150,7 @@ fn visible_tool_path(input: &Value) -> Option<String> {
     } else {
         raw.to_owned()
     };
-    shown = shown
-        .replace('`', "ˋ")
-        .replace('\r', " ")
-        .replace('\n', " ");
+    shown = shown.replace('`', "ˋ").replace(['\r', '\n'], " ");
     if shown.chars().count() > 100 {
         shown = format!("{}…", shown.chars().take(99).collect::<String>());
     }
@@ -2996,40 +3203,46 @@ async fn clear_chat_progress(app: &GatewayApp, surface: &str, message_id: Option
 }
 
 /// Chat delivery in Discord-sized chunks (>1900 chars split at line
-/// boundaries): the first chunk quotes the source message.
+/// boundaries): the first chunk quotes the source message. A type-0
+/// reply may only reference a message in the channel being posted to,
+/// and `source_channel` is where that message actually lives (the
+/// thread itself for intra-thread turns) — so the quote is used only
+/// when it *is* `surface`. The one case that differs is a thread newly
+/// started from a parent-channel message: the answer sends unquoted,
+/// with the thread standing in for the quote's context.
 async fn deliver_chat_chunks(
     app: &GatewayApp,
     surface: &str,
     source: &str,
+    source_channel: &str,
     text: &str,
 ) -> Result<(), String> {
+    let same_channel = surface == source_channel;
     for (index, chunk) in chat_chunks(text).iter().enumerate() {
         let mut payload = json!({ "content": chunk });
-        if index == 0 {
+        if index == 0 && same_channel {
             payload["message_reference"] = json!({ "type": 0, "message_id": source });
         }
-        let mut delivered = false;
-        let mut last_error = None;
-        for attempt in 0..3 {
-            match app.api.create_message(surface, &payload).await {
-                Ok(_) => {
-                    delivered = true;
-                    break;
-                }
-                Err(error) => {
-                    last_error = Some(error.to_string());
-                    if attempt < 2 {
-                        tokio::time::sleep(std::time::Duration::from_millis(200 * (attempt + 1)))
-                            .await;
-                    }
+        send_chat_chunk(app, surface, &payload).await?;
+    }
+    Ok(())
+}
+
+/// One Discord send with its bounded retry budget (200/400 ms back-off).
+async fn send_chat_chunk(app: &GatewayApp, surface: &str, payload: &Value) -> Result<(), String> {
+    let mut last_error = None;
+    for attempt in 0..3 {
+        match app.api.create_message(surface, payload).await {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                last_error = Some(error.to_string());
+                if attempt < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(200 * (attempt + 1))).await;
                 }
             }
         }
-        if !delivered {
-            return Err(last_error.unwrap_or_else(|| "unknown Discord delivery error".into()));
-        }
     }
-    Ok(())
+    Err(last_error.unwrap_or_else(|| "unknown Discord delivery error".into()))
 }
 
 /// Discord message limit is 2000 chars; split with boundary discipline
@@ -3234,23 +3447,29 @@ fn attention_message(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agentos_gateway::commands_spec::agentos_group;
+    use agentos_gateway::commands_spec::command_set;
 
-    fn registered_group() -> Value {
-        agentos_group().to_discord_json()
+    fn registered_set() -> Vec<Value> {
+        command_set().iter().map(|c| c.to_discord_json()).collect()
+    }
+
+    fn desired_set() -> Vec<Value> {
+        command_set().iter().map(|c| c.to_discord_json()).collect()
     }
 
     #[test]
-    fn registration_is_stable_when_the_group_matches() {
+    fn registration_is_stable_when_the_commands_match() {
         // Extra platform fields (ids, default permissions) never
         // participate in the diff.
-        let mut current = registered_group();
-        if let Some(object) = current.as_object_mut() {
-            object.insert("id".into(), json!("12345"));
-            object.insert("default_member_permissions".into(), Value::Null);
+        let mut current = registered_set();
+        for command in current.iter_mut() {
+            if let Some(object) = command.as_object_mut() {
+                object.insert("id".into(), json!("12345"));
+                object.insert("default_member_permissions".into(), Value::Null);
+            }
         }
-        let desired = agentos_group().canonical();
-        assert!(!needs_registration(&[current], &desired));
+        let desired = desired_set();
+        assert!(!needs_registration(&current, &desired));
     }
 
     #[test]
@@ -3302,24 +3521,32 @@ mod tests {
 
     #[test]
     fn absent_or_legacy_or_drifted_commands_retrigger_registration() {
-        let desired = agentos_group().canonical();
+        let desired = desired_set();
         // No registration at all.
         assert!(needs_registration(&[], &desired));
-        // Legacy flat names: no agentos group present.
-        let legacy = json!({ "name": "status", "description": "Gateway readiness summary" });
-        assert!(needs_registration(&[legacy], &desired));
-        // Same group name, but the subcommand set drifted.
+        // Legacy flat names missing the /mcp group.
+        let legacy = vec![json!({
+            "name": "status",
+            "description": "Gateway readiness summary",
+            "options": []
+        })];
+        assert!(needs_registration(&legacy, &desired));
+        // Present set but the /mcp subcommands drifted.
         let drifted = {
-            let mut drifted = registered_group();
-            if let Some(object) = drifted.as_object_mut() {
-                object.insert(
-                    "options".into(),
-                    json!([{ "name": "status", "type": 1, "options": [] }]),
-                );
+            let mut drifted = registered_set();
+            for command in drifted.iter_mut() {
+                if command["name"] == "mcp" {
+                    if let Some(object) = command.as_object_mut() {
+                        object.insert(
+                            "options".into(),
+                            json!([{ "name": "list", "type": 1, "options": [] }]),
+                        );
+                    }
+                }
             }
             drifted
         };
-        assert!(needs_registration(&[drifted], &desired));
+        assert!(needs_registration(&drifted, &desired));
     }
 
     #[test]

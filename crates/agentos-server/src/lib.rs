@@ -48,6 +48,7 @@ pub mod config;
 pub mod events;
 pub mod gateway;
 pub mod identity;
+pub mod mcp_status;
 pub mod persist;
 pub mod providers;
 pub mod registry;

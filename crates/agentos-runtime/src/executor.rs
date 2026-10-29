@@ -523,6 +523,9 @@ impl Executor {
         .await
     }
 
+    // The full run context (session, inputs, cancel, sinks, policy) —
+    // kept flat so the call sites read as the pipeline itself.
+    #[allow(clippy::too_many_arguments)]
     async fn drive(
         &self,
         session: Option<SessionHandle>,

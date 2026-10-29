@@ -95,3 +95,45 @@ pub trait WorkflowActions: Send + Sync {
     /// Agent Studio target link when the deployment configures one.
     async fn studio_link(&self, kind: LinkKind, target: &str) -> Option<String>;
 }
+
+/// One configured MCP server, summarized for an operator (the manager's
+/// view: status, toggle, and the last probe's redacted detail).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerSummary {
+    pub name: String,
+    pub transport: String,
+    pub status: String,
+    pub enabled: bool,
+    /// Failure detail (redacted) when the last probe failed.
+    pub detail: Option<String>,
+    pub tool_count: Option<usize>,
+}
+
+/// One MCP tool discovered from a connected server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpToolSummary {
+    pub name: String,
+    pub description: String,
+}
+
+/// The MCP management surface (Claude-Code-convention `/mcp` panel):
+/// list/status are read-shaped; toggle/reconnect/login/logout are
+/// state-shaped.
+#[async_trait]
+pub trait McpActions: Send + Sync {
+    async fn list_servers(&self) -> Result<Vec<McpServerSummary>, GatewayError>;
+    async fn server_status(&self, name: &str) -> Result<McpServerSummary, GatewayError>;
+    async fn server_tools(&self, name: &str) -> Result<Vec<McpToolSummary>, GatewayError>;
+    /// Force a fresh connection probe and return the recorded view.
+    async fn reconnect(&self, name: &str) -> Result<McpServerSummary, GatewayError>;
+    /// The confirm prompt for flipping a server: the current view plus
+    /// the confirmation actions (the mint lives server-side where the
+    /// expiring-token registry is).
+    async fn toggle_confirm(
+        &self,
+        name: &str,
+    ) -> Result<(McpServerSummary, Vec<crate::domain::MessageAction>), GatewayError>;
+    async fn logout(&self, name: &str) -> Result<McpServerSummary, GatewayError>;
+    /// The URL for the interactive OAuth login (browser round trip).
+    async fn login_url(&self, name: &str) -> Result<String, GatewayError>;
+}

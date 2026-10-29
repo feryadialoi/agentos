@@ -474,9 +474,10 @@ pub struct McpSection {
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
 pub struct McpServerEntry {
     /// `"stdio"` (default) or `"http"`.
-    #[serde(default)]
+    #[serde(default, alias = "type")]
     pub transport: Option<String>,
     #[serde(default)]
     pub command: Option<String>,
@@ -489,6 +490,17 @@ pub struct McpServerEntry {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: std::collections::HashMap<String, String>,
+    /// Per-request deadline for tool calls to this server, in
+    /// milliseconds (the `timeout` field from Claude Code conventions
+    /// reads as milliseconds too). Falls through to the provider default
+    /// when unset.
+    #[serde(alias = "timeout")]
+    pub timeout_ms: Option<u64>,
+    /// `"oauth"` selects the MCP OAuth 2.1 flow (metadata discovery,
+    /// dynamic client registration, PKCE, token cache) for HTTP
+    /// servers. Unset = static headers only.
+    #[serde(default)]
+    pub auth: Option<String>,
 }
 
 /// The `[code_mode]` section: sandbox runtime budget (ADR 0027).

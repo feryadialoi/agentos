@@ -32,7 +32,7 @@
 //! needing stronger delivery semantics must deduplicate upstream.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::RwLock as StdRwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -109,6 +109,9 @@ pub struct HttpOptions {
     /// Overrides [`crate::REQUEST_TIMEOUT_MS`] for every request on this
     /// connection (equivalent to [`Client::with_request_timeout`]).
     pub request_timeout: Option<Duration>,
+    /// OAuth session for `auth: "oauth"` HTTP servers: supplies and
+    /// renews the bearer token per request.
+    pub oauth: Option<Arc<crate::oauth::OAuthRuntime>>,
 }
 
 /// What the server declared about itself during the initialize handshake,
@@ -190,12 +193,22 @@ impl McpServerConfig {
     }
 }
 
-/// HTTP transport state owned by an HTTP-mode [`Client`].
+/// HTTP transport state owned by an HTTP-mode [`Client`]. Clones cheaply
+/// per request so no guard is held across an await point.
 struct HttpConn {
     http: reqwest::Client,
     url: String,
     headers: Vec<(String, String)>,
-    session_id: StdMutex<Option<String>>,
+}
+
+impl Clone for HttpConn {
+    fn clone(&self) -> Self {
+        Self {
+            http: self.http.clone(),
+            url: self.url.clone(),
+            headers: self.headers.clone(),
+        }
+    }
 }
 
 pub struct Client {
@@ -208,29 +221,75 @@ pub struct Client {
     closed: Arc<AtomicBool>,
     timeout_override_ms: AtomicU64,
     server_name: String,
-    /// HTTP-only state; `None` on stdio connections.
-    http: Option<HttpConn>,
-    /// Server-side `initialize` snapshot, set exactly once per connection.
-    capabilities: OnceLock<ConnectionCapabilities>,
+    /// HTTP-only state; `None` on stdio connections. Interior-mutable:
+    /// the lazy HTTP revive replaces the whole connection.
+    http: StdRwLock<Option<HttpConn>>,
+    /// Echoed `Mcp-Session-Id` (HTTP only): due back on every request,
+    /// recorded per-connection not per-clone.
+    session_id: StdMutex<Option<String>>,
+    /// Server-side `initialize` snapshot; set once per spawn (replaced on
+    /// a lazy stdio restart, see `spawn_spec`).
+    capabilities: StdRwLock<Option<ConnectionCapabilities>>,
+    /// Original spawn configuration for stdio connections: kept so a
+    /// server process that dies can be restarted lazily on the next tool
+    /// call (Claude Code-style lazy restart). `None` on HTTP connections.
+    spawn_spec: Option<McpServerConfig>,
+    /// Original HTTP configuration: kept so a dead session rebuilds
+    /// lazily (token rotation included). `None` on stdio connections.
+    http_spec: Option<HttpConfig>,
+    /// OAuth session for HTTP servers (`auth: "oauth"` config): supplies
+    /// and renews the bearer token. `None` = static headers only.
+    oauth: Option<Arc<crate::oauth::OAuthRuntime>>,
+    /// Serializes lazy restarts; also prevents concurrent restarts.
+    restart: Mutex<()>,
 }
 
 impl Client {
     /// Spawns the server process and performs the MCP initialize handshake
     /// plus a `tools/list` discovery, making the client immediately usable.
     pub async fn connect(config: &McpServerConfig) -> Result<(Arc<Client>, Vec<Value>), McpError> {
-        let mut command = tokio::process::Command::new(&config.command);
+        let client = Arc::new(Self {
+            child: Arc::new(StdMutex::new(None)),
+            stdin: Mutex::new(None),
+            pending: Arc::new(Mutex::new(Pending::new())),
+            reader: StdMutex::new(None),
+            next_id: AtomicU64::new(1),
+            closed: Arc::new(AtomicBool::new(false)),
+            timeout_override_ms: AtomicU64::new(0),
+            server_name: config.name.clone(),
+            http: StdRwLock::new(None),
+            session_id: StdMutex::new(None),
+            capabilities: StdRwLock::new(None),
+            restart: Mutex::new(()),
+            spawn_spec: Some(config.clone()),
+            http_spec: None,
+            oauth: None,
+        });
+
+        client.spawn_stdio(config).await?;
+
+        let tools = client.list_tools().await?;
+        Ok((client, tools))
+    }
+
+    /// Spawns one stdio server from `spec`, wire it into this client
+    /// (child, stdin, reader task), and completes the initialize
+    /// handshake. Used by [`Client::connect`] initially and by the lazy
+    /// restart path for a dead server.
+    async fn spawn_stdio(&self, spec: &McpServerConfig) -> Result<(), McpError> {
+        let mut command = tokio::process::Command::new(&spec.command);
         command
-            .args(&config.args)
+            .args(&spec.args)
             .env_clear()
             .envs(base_env())
-            .envs(config.env.clone())
+            .envs(spec.env.clone())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit());
 
         let mut child = command
             .spawn()
-            .map_err(|e| McpError::Spawn(format!("{}: {e}", config.command)))?;
+            .map_err(|e| McpError::Spawn(format!("{}: {e}", spec.command)))?;
         let stdin = child
             .stdin
             .take()
@@ -240,18 +299,13 @@ impl Client {
             .take()
             .ok_or_else(|| McpError::Spawn("stdout not captured".into()))?;
 
-        let client = Arc::new(Self {
-            child: Arc::new(StdMutex::new(Some(child))),
-            stdin: Mutex::new(Some(stdin)),
-            pending: Arc::new(Mutex::new(Pending::new())),
-            reader: StdMutex::new(None),
-            next_id: AtomicU64::new(1),
-            closed: Arc::new(AtomicBool::new(false)),
-            timeout_override_ms: AtomicU64::new(0),
-            server_name: config.name.clone(),
-            http: None,
-            capabilities: OnceLock::new(),
-        });
+        // A restart replaces a dead reader task; abort the stale one so
+        // it never parks on the old (dropped) stdout handle.
+        if let Some(stale) = self.reader.lock().expect("reader lock poisoned").take() {
+            stale.abort();
+        }
+        *self.child.lock().expect("child lock poisoned") = Some(child);
+        *self.stdin.lock().await = Some(stdin);
 
         // The dedicated reader task owns the child's stdout for the whole
         // connection: it demultiplexes responses and shuts down when the
@@ -259,19 +313,23 @@ impl Client {
         // explicit shutdown) can reap it — never detached.
         let reader = tokio::spawn(reader_task(
             stdout,
-            client.pending.clone(),
-            client.child.clone(),
-            client.closed.clone(),
+            self.pending.clone(),
+            self.child.clone(),
+            self.closed.clone(),
         ));
-        *client.reader.lock().expect("reader lock poisoned") = Some(reader);
+        *self.reader.lock().expect("reader lock poisoned") = Some(reader);
 
-        client
-            .handshake()
-            .await
-            .map_err(|e| Self::kill_on_handshake_failure(client.clone(), e))?;
-
-        let tools = client.list_tools().await?;
-        Ok((client, tools))
+        // Revive: only flip this before the handshake so the handshake's
+        // own `request` calls are not bounced by the closed check.
+        self.closed.store(false, Ordering::SeqCst);
+        if let Err(e) = self.handshake().await {
+            // A failed handshake leaves a half-connected client; flame it
+            // out so no later caller sees a "connected" client without
+            // capabilities (same contract as the initial connect).
+            self.kill();
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Opens the Streamable HTTP transport (MCP spec 2025-03-26 style):
@@ -279,26 +337,17 @@ impl Client {
     /// from the POST response itself, supporting `application/json` bodies
     /// and hand-parsed `text/event-stream` replies. An `Mcp-Session-Id`
     /// header issued by the server is echoed on every subsequent request.
+    /// An OAuth runtime (when given) supplies the bearer token per
+    /// request and renews it transparently.
     pub async fn connect_http(
         config: &HttpConfig,
         options: HttpOptions,
     ) -> Result<(Arc<Client>, Vec<Value>), McpError> {
-        let http = reqwest::Client::builder()
-            .build()
-            .map_err(|e| McpError::Protocol(format!("http client: {e}")))?;
-        let mut headers: Vec<(String, String)> = config
-            .headers
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        headers.extend(options.headers);
-        let name = options.name.clone().unwrap_or_else(|| config.name.clone());
-        let server_name = if name.is_empty() {
-            "http".to_owned()
-        } else {
-            name
-        };
-
+        let oauth = options.oauth.clone();
+        // The revive path rebuilds only from the stored config, so fold
+        // the connect-time header overrides into it once, here.
+        let mut config = config.clone();
+        config.headers.extend(options.headers.clone());
         let client = Arc::new(Self {
             child: Arc::new(StdMutex::new(None)),
             stdin: Mutex::new(None),
@@ -310,23 +359,51 @@ impl Client {
                 Some(d) => u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
                 None => 0,
             }),
-            server_name,
-            http: Some(HttpConn {
-                http,
-                url: config.url.clone(),
-                headers,
-                session_id: StdMutex::new(None),
-            }),
-            capabilities: OnceLock::new(),
+            server_name: options
+                .name
+                .clone()
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| config.name.clone()),
+            http: StdRwLock::new(None),
+            session_id: StdMutex::new(None),
+            capabilities: StdRwLock::new(None),
+            restart: Mutex::new(()),
+            spawn_spec: None,
+            http_spec: Some(config.clone()),
+            oauth,
         });
 
-        client
-            .handshake()
-            .await
-            .map_err(|e| Self::kill_on_handshake_failure(client.clone(), e))?;
-
+        client.spawn_http(&config).await?;
         let tools = client.list_tools().await?;
         Ok((client, tools))
+    }
+
+    /// (Re)builds the HTTP connection inside this client: reqwest handle,
+    /// static headers, session state, and a fresh initialize handshake.
+    /// Used by [`Client::connect_http`] initially and by the lazy revive
+    /// path for a dead session.
+    async fn spawn_http(&self, config: &HttpConfig) -> Result<(), McpError> {
+        let http = reqwest::Client::builder()
+            .build()
+            .map_err(|e| McpError::Protocol(format!("http client: {e}")))?;
+        let headers: Vec<(String, String)> = config
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        *self.http.write().expect("http lock") = Some(HttpConn {
+            http,
+            url: config.url.clone(),
+            headers,
+        });
+        // Revive: only flip this before the handshake so the handshake's
+        // own `request` calls are not bounced by the closed check.
+        self.closed.store(false, Ordering::SeqCst);
+        if let Err(e) = self.handshake().await {
+            self.kill();
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Connects whichever transport the configuration selects, returning
@@ -334,15 +411,33 @@ impl Client {
     pub async fn connect_transport(
         transport: &Transport,
     ) -> Result<(Arc<Client>, Vec<Value>), McpError> {
+        Self::connect_transport_with(transport, None).await
+    }
+
+    /// [`Client::connect_transport`] with an OAuth session attached (for
+    /// `auth: "oauth"` HTTP servers); stdio ignores it.
+    pub async fn connect_transport_with(
+        transport: &Transport,
+        oauth: Option<Arc<crate::oauth::OAuthRuntime>>,
+    ) -> Result<(Arc<Client>, Vec<Value>), McpError> {
         match transport {
             Transport::Stdio(config) => Self::connect(config).await,
-            Transport::Http(config) => Self::connect_http(config, HttpOptions::default()).await,
+            Transport::Http(config) => {
+                Self::connect_http(
+                    config,
+                    HttpOptions {
+                        oauth,
+                        ..HttpOptions::default()
+                    },
+                )
+                .await
+            }
         }
     }
 
     /// The MCP initialize handshake: captures the server's capability
     /// snapshot, then sends `notifications/initialized`.
-    async fn handshake(self: &Arc<Self>) -> Result<(), McpError> {
+    async fn handshake(&self) -> Result<(), McpError> {
         let result = self
             .request(
                 "initialize",
@@ -372,30 +467,24 @@ impl Client {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned(),
-            transport: if self.http.is_some() {
+            transport: if self.http.read().expect("http lock").is_some() {
                 TransportKind::Http
             } else {
                 TransportKind::Stdio
             },
-            session_id: self.http.as_ref().and_then(|conn| {
-                conn.session_id
-                    .lock()
-                    .expect("session lock poisoned")
-                    .clone()
-            }),
+            session_id: self
+                .session_id
+                .lock()
+                .expect("session lock poisoned")
+                .clone(),
         };
-        let _ = self.capabilities.set(caps);
+        *self
+            .capabilities
+            .write()
+            .expect("capabilities lock poisoned") = Some(caps);
 
         self.notify("notifications/initialized", json!({})).await?;
         Ok(())
-    }
-
-    /// A failed handshake leaves a half-connected client; flame it out so
-    /// no later caller sees a "connected" client without capabilities.
-    /// (The `Arc<Client>` is otherwise never exposed on the error path.)
-    fn kill_on_handshake_failure(client: Arc<Client>, error: McpError) -> McpError {
-        client.kill();
-        error
     }
 
     /// Server name this client was configured with.
@@ -406,7 +495,10 @@ impl Client {
     /// The server's `initialize` snapshot, or `None` before the handshake
     /// completed (never once public construction is finished).
     pub fn capabilities(&self) -> Option<ConnectionCapabilities> {
-        self.capabilities.get().cloned()
+        self.capabilities
+            .read()
+            .expect("capabilities lock poisoned")
+            .clone()
     }
 
     /// Cheap liveness probe: true while no timeout/error has torn the
@@ -510,14 +602,61 @@ impl Client {
 
     /// Sends a request and awaits the matching response id, over either
     /// transport. See the type docs for the timeout contract.
+    ///
+    /// A stdio connection whose server process died is restarted lazily
+    /// here, before the request runs: the next caller revives the server,
+    /// matching the reference host behavior of restarting dead stdio
+    /// servers on the next tool call. A webhook-style in-flight timeout
+    /// that already killed the process is not retried inside this call.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, McpError> {
         if self.closed.load(Ordering::SeqCst) {
-            return Err(McpError::Closed);
+            self.revive().await?;
         }
-        match &self.http {
-            Some(conn) => self.request_http(conn, method, params).await,
+        // Mode check without holding a cross-await guard: HttpConn is
+        // cloned cheaply (reqwest clients are Arc-backed internally).
+        let http = self
+            .http
+            .read()
+            .expect("http lock")
+            .as_ref()
+            .map(HttpConn::clone);
+        match http {
+            Some(conn) => self.request_http(&conn, method, params).await,
             None => self.request_stdio(method, params).await,
         }
+    }
+
+    /// Restarts a dead connection before a new request: stdio respawns
+    /// the child process, HTTP rebuilds the session (the OAuth token
+    /// cache rides along). Under the restart lock another caller's
+    /// in-flight restart may finish first; its success makes this a
+    /// no-op. Restart failure marks the client closed again, so the
+    /// failure repeats per call until the configuration or the endpoint
+    /// is fixed.
+    async fn revive(&self) -> Result<(), McpError> {
+        let _guard = self.restart.lock().await;
+        if !self.closed.load(Ordering::SeqCst) {
+            return Ok(()); // another caller's restart just succeeded
+        }
+        if let Some(spec) = self.spawn_spec.clone() {
+            tracing::info!(
+                target: "agentos_mcp",
+                server = %self.server_name,
+                "stdio server not alive; restarting lazily before the next request"
+            );
+            // Boxed: spawn_stdio → handshake → request → revive is a
+            // struct-level cycle the compiler requires splitting.
+            return Box::pin(self.spawn_stdio(&spec)).await;
+        }
+        if let Some(spec) = self.http_spec.clone() {
+            tracing::info!(
+                target: "agentos_mcp",
+                server = %self.server_name,
+                "http session not alive; restarting lazily before the next request"
+            );
+            return Box::pin(self.spawn_http(&spec)).await;
+        }
+        Err(McpError::Closed)
     }
 
     /// stdio request path: register a pending channel, write the line,
@@ -610,7 +749,7 @@ impl Client {
 
         // The whole send+decode is bounded by the same per-request deadline
         // as stdio; expiry is an ambiguous outcome → flag closed.
-        let work = self.exchange_http(conn, id, message);
+        let work = self.exchange_http_with_retry(conn, id, message);
         match tokio::time::timeout(self.request_timeout(), work).await {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(e @ McpError::Http(_))) => {
@@ -632,6 +771,35 @@ impl Client {
         }
     }
 
+    /// POST with the OAuth renewal rule attached: one transparent
+    /// refresh-and-retry on 401 (the reference host's bearer begets a
+    /// refresh, never a second interactive prompt); NeedsAuth when the
+    /// renewal itself is refused.
+    async fn exchange_http_with_retry(
+        &self,
+        conn: &HttpConn,
+        id: u64,
+        message: Value,
+    ) -> Result<Value, McpError> {
+        let first = self.exchange_http(conn, id, message.clone()).await;
+        match first {
+            Err(McpError::Protocol(detail)) if detail.starts_with("http status 401") => {
+                let Some(oauth) = &self.oauth else {
+                    return Err(McpError::Protocol(
+                        "http status 401 from MCP endpoint; the server requires \
+                         authentication (configure `auth` or headers)"
+                            .to_owned(),
+                    ));
+                };
+                oauth.refresh().await?;
+                // Once, with the fresh token; a second 401 is answered
+                // by NeedsAuth from the refreshed bearer() call.
+                self.exchange_http(conn, id, message).await
+            }
+            other => other,
+        }
+    }
+
     /// Performs the POST and decodes the reply body for `id`.
     ///
     /// Transport-level failures (connect, send, body read) map to
@@ -644,7 +812,7 @@ impl Client {
         id: u64,
         message: Value,
     ) -> Result<Value, McpError> {
-        let request = self.build_http_post(conn, &message);
+        let request = self.build_http_post(conn, &message).await?;
         let mut response = request
             .send()
             .await
@@ -656,8 +824,9 @@ impl Client {
             .map(str::to_owned)
         {
             // Session rotation is legal on long-lived connections: the
-            // captured value applies to every later request.
-            *conn.session_id.lock().expect("session lock poisoned") = Some(session);
+            // captured value applies to every later request. Stored on
+            // the client (conn is a per-request clone).
+            *self.session_id.lock().expect("session lock poisoned") = Some(session);
         }
         let status = response.status();
         let content_type = response
@@ -749,9 +918,15 @@ impl Client {
     /// Sends a notification (no id, no response expected).
     async fn notify(&self, method: &str, params: Value) -> Result<(), McpError> {
         let message = json!({ "jsonrpc": "2.0", "method": method, "params": params });
-        match &self.http {
+        let http = self
+            .http
+            .read()
+            .expect("http lock")
+            .as_ref()
+            .map(HttpConn::clone);
+        match http {
             Some(conn) => {
-                let request = self.build_http_post(conn, &message);
+                let request = self.build_http_post(&conn, &message).await?;
                 let response = request
                     .send()
                     .await
@@ -793,9 +968,15 @@ impl Client {
         }
     }
 
-    /// Assembles a POST with the transport's static headers and the
-    /// captured session id.
-    fn build_http_post(&self, conn: &HttpConn, body: &Value) -> reqwest::RequestBuilder {
+    /// Assembles a POST with the transport's static headers, the OAuth
+    /// bearer (when this session has one), and the captured session id.
+    /// `bearer()` hair-pins: an OAuth server without a signed-in user
+    /// answers [`McpError::NeedsAuth`], no silent unauthenticated call.
+    async fn build_http_post(
+        &self,
+        conn: &HttpConn,
+        body: &Value,
+    ) -> Result<reqwest::RequestBuilder, McpError> {
         let mut request = conn
             .http
             .post(&conn.url)
@@ -803,7 +984,11 @@ impl Client {
         for (key, value) in &conn.headers {
             request = request.header(key.as_str(), value.as_str());
         }
-        let request = match conn
+        if let Some(oauth) = &self.oauth {
+            let token = oauth.bearer().await?;
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
+        let request = match self
             .session_id
             .lock()
             .expect("session lock poisoned")
@@ -812,7 +997,7 @@ impl Client {
             Some(session) => request.header("Mcp-Session-Id", session),
             None => request,
         };
-        request.json(body)
+        Ok(request.json(body))
     }
 
     /// Removes a pending id, dropping its (unused) reply channel.

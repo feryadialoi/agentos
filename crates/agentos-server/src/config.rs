@@ -92,6 +92,10 @@ pub struct ServerSettings {
     pub permissions: PermissionSettings,
     /// Message Gateway (v0.13): Discord adapter when configured.
     pub gateway: GatewaySettings,
+    /// The deployment's public origin (scheme + host), used to build the
+    /// OAuth callback URL for `auth: "oauth"` MCP servers. Falls back to
+    /// `AGENTOS_PUBLIC_URL`, then the local loopback default.
+    pub public_base_url: Option<String>,
 }
 
 impl Default for ServerSettings {
@@ -109,6 +113,7 @@ impl Default for ServerSettings {
             events: EventSettings::default(),
             permissions: PermissionSettings::default(),
             gateway: GatewaySettings::default(),
+            public_base_url: None,
         }
     }
 }

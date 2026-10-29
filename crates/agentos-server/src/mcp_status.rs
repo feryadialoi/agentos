@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use agentos::config::McpServerEntry;
 use agentos::mcp_registration::transport_for;
+use agentos_gateway::domain::{ConversationAddress, MessageProvider};
 use agentos_mcp::client::Transport;
 
 use crate::api::ApiError;
@@ -569,10 +570,98 @@ pub async fn oauth_callback(
     };
     match agentos_mcp::oauth::complete_login(&params, &code, &callback_state).await {
         Ok(()) => {
+            // The browser round trip is done: probe with the fresh
+            // tokens right away and let the chat surface post the
+            // verdict, so the operator does not have to ask with
+            // /mcp show — the token-store write is the event.
+            let notify_state = state.clone();
+            let notify_name = name.clone();
+            tokio::spawn(async move {
+                match probe_and_record(&notify_state, &notify_name).await {
+                    Ok((view, tool_count)) => {
+                        notify_mcp_linked(
+                            &notify_state,
+                            &notify_name,
+                            &view.status,
+                            view.detail.clone(),
+                            tool_count,
+                        )
+                        .await;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, server = %notify_name, "post-auth verify failed");
+                        notify_mcp_linked(
+                            &notify_state,
+                            &notify_name,
+                            VERIFY_FAILED,
+                            Some(error),
+                            None,
+                        )
+                        .await;
+                    }
+                }
+            });
             state.mcp.record(&name, STATUS_PENDING, None);
             axum::response::Html("mcp: signed in. you can close this tab.").into_response()
         }
         Err(e) => ApiError::internal(format!("oauth callback: {e}")).into_response(),
+    }
+}
+
+/// Posts the chat-side verdict of an OAuth round trip to the notify
+/// channel (best-effort: the browser page already confirmed the
+/// sign-in itself; this reports what the tokens achieved).
+async fn notify_mcp_linked(
+    state: &Arc<ServerState>,
+    name: &str,
+    status: &str,
+    detail: Option<String>,
+    tool_count: Option<usize>,
+) {
+    let Some(app) = state.gateway.get() else {
+        return; // gateway not bound: no chat surface to notify through
+    };
+    let Some(channel) = app.settings.notify_channel.clone() else {
+        return; // no channel configured: the pump is deliberately quiet
+    };
+    let connected = status == VERIFY_CONNECTED;
+    let severity = if connected {
+        agentos_gateway::domain::Severity::Information
+    } else {
+        agentos_gateway::domain::Severity::Attention
+    };
+    let title = if connected {
+        format!("MCP auth complete — {name} linked")
+    } else {
+        format!("MCP auth needs a look — {name}: {status}")
+    };
+    let mut body = match tool_count {
+        Some(count) => format!("Verify probe after sign-in: {count} tool(s) ready for runs."),
+        None => "Verify probe after sign-in.".into(),
+    };
+    if let Some(detail) = detail {
+        body = format!("{body} {detail}");
+    }
+    let message = agentos_gateway::domain::OutboundMessage {
+        conversation: ConversationAddress {
+            provider: MessageProvider::Discord,
+            installation_id: app.settings.application_id.clone().unwrap_or_default(),
+            scope_id: None,
+            channel_id: channel,
+            thread_id: None,
+        },
+        kind: agentos_gateway::domain::MessageKind::Notice,
+        severity,
+        title: Some(title),
+        body,
+        fields: Vec::new(),
+        actions: Vec::new(),
+        link: None,
+        replaces: None,
+        reply_to: None,
+    };
+    if let Err(error) = app.delivery.send(message).await {
+        tracing::warn!(%error, "mcp auth notification delivery failed");
     }
 }
 

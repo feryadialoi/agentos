@@ -100,13 +100,29 @@ impl DiscordRenderer {
         if let Some(url) = &self.persona.avatar_url {
             payload["embeds"][0]["thumbnail"] = json!({ "url": url });
         }
+        // Message links: the embed title becomes tappable and the link
+        // ships as a Discord link button (style 5) on its own row —
+        // footer text is plain, never a clickable surface.
         if let Some(link) = &message.link {
             payload["embeds"][0]["url"] = json!(link.url);
-            let label = link.label.clone();
-            payload["embeds"][0]["footer"] = json!({ "text": format!("{label}: {}", link.url) });
         }
-        if self.persona.discord.use_buttons && !message.actions.is_empty() {
-            payload["components"] = json!([{
+        let components = self.component_rows(message);
+        if !components.is_empty() {
+            payload["components"] = json!(components);
+        }
+        payload
+    }
+
+    /// Component rows: custom actions (token buttons), then any message
+    /// link as its own link-style button — no interaction handling, the
+    /// URL opens directly from Discord.
+    fn component_rows(&self, message: &OutboundMessage) -> Vec<Value> {
+        if !self.persona.discord.use_buttons {
+            return Vec::new();
+        }
+        let mut rows = Vec::new();
+        if !message.actions.is_empty() {
+            rows.push(json!({
                 "type": 1,
                 "components": message
                     .actions
@@ -118,9 +134,20 @@ impl DiscordRenderer {
                         "custom_id": action.action,
                     }))
                     .collect::<Vec<_>>(),
-            }]);
+            }));
         }
-        payload
+        if let Some(link) = &message.link {
+            rows.push(json!({
+                "type": 1,
+                "components": [{
+                    "type": 2,
+                    "style": 5, // LINK
+                    "label": truncate(&link.label, 80),
+                    "url": link.url,
+                }],
+            }));
+        }
+        rows
     }
 
     /// Plain-text fallback (identity asked for no embeds).
@@ -136,20 +163,20 @@ impl DiscordRenderer {
         let mut payload = json!({
             "content": truncate(&text, 1900),
         });
-        if self.persona.discord.use_buttons && !message.actions.is_empty() {
-            payload["components"] = json!([{
-                "type": 1,
-                "components": message
-                    .actions
-                    .iter()
-                    .map(|action| json!({
-                        "type": 2,
-                        "style": action_style(action.style),
-                        "label": truncate(&action.label, 80),
-                        "custom_id": action.action,
-                    }))
-                    .collect::<Vec<_>>(),
-            }]);
+        // Links must arrive complete: append after the body truncation,
+        // so the URL can never be cut mid-line (Discord autolinks bare
+        // and markdown links in plain content).
+        if let Some(link) = &message.link {
+            payload["content"] = json!(format!(
+                "{}\n[{}]({})",
+                payload["content"].as_str().unwrap_or_default(),
+                link.label,
+                link.url
+            ));
+        }
+        let components = self.component_rows(message);
+        if !components.is_empty() {
+            payload["components"] = json!(components);
         }
         payload
     }
@@ -282,6 +309,30 @@ mod tests {
             "neutral fallback has no avatar"
         );
         assert_eq!(payload["username"], "Gateway");
+    }
+
+    #[test]
+    fn message_links_render_as_clickable_button() {
+        // The /mcp login reply: the authorize URL must open from
+        // Discord, so it ships as a LINK button (never footer text).
+        let mut outgoing = message();
+        outgoing.link = Some(MessageLink {
+            label: "Authorize".into(),
+            url: "https://gateos.example.dev/auth/authorize?challenge=T".into(),
+        });
+        outgoing.actions = Vec::new();
+        let renderer = DiscordRenderer::from_snapshot(orbi());
+        let payload = renderer.rest_message(&outgoing);
+        let button = &payload["components"][0]["components"][0];
+        assert_eq!(button["type"], 2);
+        assert_eq!(button["style"], 5, "LINK style");
+        assert_eq!(button["label"], "Authorize");
+        assert_eq!(
+            button["url"],
+            "https://gateos.example.dev/auth/authorize?challenge=T"
+        );
+        // No custom_id on a link button: nothing interacts server-side.
+        assert!(button.get("custom_id").is_none());
     }
 
     #[test]

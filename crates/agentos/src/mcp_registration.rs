@@ -27,6 +27,9 @@ pub struct LoadedMcp {
     pub clients: Vec<Arc<agentos_mcp::client::Client>>,
     pub warnings: Vec<String>,
     pub execution_mode: String,
+    /// `name (N tools)` per successfully connected server, for the
+    /// system prompt's capability sheet.
+    pub connected: Vec<String>,
 }
 
 /// Transport construction shared by agent assembly and the MCP CLI.
@@ -161,6 +164,7 @@ pub async fn register_configured(
     let mut clients = Vec::new();
     let mut entries: Vec<agentos_codemode::BridgeEntry> = Vec::new();
     let mut warnings = Vec::new();
+    let mut connected = Vec::new();
 
     for (name, entry) in &servers {
         if let Some(control) = &control {
@@ -217,6 +221,7 @@ pub async fn register_configured(
                         }
                         tracing::info!(target: "agentos_mcp", server = %name, tools = descriptors.len(), "mcp server connected");
                         clients.push(client);
+                        connected.push(format!("{name} ({} tools)", descriptors.len()));
                     }
                     Err(e) => warnings.push(format!("mcp server {name}: connect failed: {e}")),
                 }
@@ -268,6 +273,7 @@ pub async fn register_configured(
             clients,
             warnings,
             execution_mode,
+            connected,
         },
     ))
 }

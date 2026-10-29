@@ -722,6 +722,19 @@ async fn build_agent_builder(
     for warning in &loaded.warnings {
         tracing::warn!("{warning}");
     }
+    if !loaded.connected.is_empty() {
+        if loaded.execution_mode == "direct" {
+            system_suffix.push_str(&format!(
+                "\nExternal tool servers are connected as regular tools: {}.\nJust call them by name.",
+                loaded.connected.join(", ")
+            ));
+        } else {
+            system_suffix.push_str(&format!(
+                "\nExternal tool servers are connected: {}.\nTheir tools are NOT files or shell commands — check `mcp_discover` first when a\nrequest touches a server tool (health probes, remote APIs, branded tool names), and\ncall through `mcp_execute` with the sandboxed JS (`mcp.call(id, args)` per its schemas).\nNever guess capabilities by grepping the workspace.",
+                loaded.connected.join(", ")
+            ));
+        }
+    }
 
     // Extended system prompt: base + skills catalog + subagent identity
     // sheet, assembled once.

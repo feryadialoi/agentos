@@ -1154,7 +1154,7 @@ pub(crate) async fn slash_reply(
             });
         }
         Ok(command) => {
-            let inbound = inbound_command(app, interaction, command);
+            let inbound = inbound_command(app, interaction, command).await;
             match app.core.handle(inbound, degraded).await {
                 Ok(GatewayOutcome::Reply(message)) => *message,
                 Ok(GatewayOutcome::Duplicate) => {
@@ -1178,11 +1178,15 @@ pub(crate) async fn slash_reply(
     renderer.interaction_reply(&message)
 }
 
-fn inbound_command(
+async fn inbound_command(
     app: &GatewayApp,
     interaction: &discord::DiscordInteraction,
     command: GatewayCommand,
 ) -> InboundCommand {
+    // Command surfaces authorize like chat: a thread interaction
+    // re-homes under the parent channel (see resolve_surface), so the
+    // channel allowlist governs the parent, not the thread id.
+    let (parent_channel, thread_id) = resolve_surface(app, &interaction.channel_id).await;
     InboundCommand {
         principal: ExternalPrincipal {
             provider: MessageProvider::Discord,
@@ -1193,7 +1197,17 @@ fn inbound_command(
                 .unwrap_or_else(|| "-".into()),
             external_user_id: interaction.user_id.clone(),
         },
-        conversation: app.conversation(interaction),
+        conversation: gw::domain::ConversationAddress {
+            provider: MessageProvider::Discord,
+            installation_id: app
+                .settings
+                .application_id
+                .clone()
+                .unwrap_or_else(|| "-".into()),
+            scope_id: interaction.guild_id.clone(),
+            channel_id: parent_channel,
+            thread_id: thread_id.or_else(|| interaction.thread_id.clone()),
+        },
         command,
         // Discord's interaction id is idempotent per delivery retry.
         idempotency_key: format!("discord:{}", interaction.interaction_id),

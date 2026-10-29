@@ -54,13 +54,15 @@ fn resolve_command(data: &Value, depth: usize) -> (String, String, Vec<(String, 
                 .find(|option| option.get("type").and_then(Value::as_u64) == Some(1))
         })
     {
-        let (root, sub_name, sub_options) = resolve_command(sub, depth + 1);
+        // The recursion resolves the deepest subcommand's own values;
+        // the root of the effective command is *this* level's name.
+        let (_sub_root, sub_name, sub_options) = resolve_command(sub, depth + 1);
         // A bare group (no subcommand typed yet) keeps its own name so
         // the caller can answer with help text instead of failing.
         if depth == 0 && (sub_name.is_empty() || sub_options.is_empty()) {
             return (command.clone(), command.clone(), options);
         }
-        return (root, sub_name, sub_options);
+        return (command.clone(), sub_name, sub_options);
     }
     (command.clone(), command, options)
 }
@@ -129,10 +131,11 @@ fn resolve_command_focused(data: &Value) -> ResolvedFocus {
         .map(|list| option_values(list))
         .unwrap_or_default();
     if let Some(sub) = subcommands {
-        // Autocomplete carries the root name (the command surface the
-        // user invoked); the focused option resolves inside the sub.
-        let (root, _sub_name, sub_options) = resolve_command(sub, 0);
-        return (root, sub_options, focused_option(sub, 0));
+        // The focused option resolves inside the SUB_COMMAND payload;
+        // the command key stays this level's root name (`mcp`), which
+        // is what the autocomplete routing matches on.
+        let (_, _sub_name, sub_options) = resolve_command(sub, 0);
+        return (command.clone(), sub_options, focused_option(sub, 0));
     }
     (command, options, focused_option(data, 0))
 }
@@ -355,6 +358,62 @@ mod tests {
     }
 
     #[test]
+    fn grouped_command_names_the_subcommand_path() {
+        // Discord payloads for `/mcp login gateos`: a SUB_COMMAND option
+        // nested under the group, carrying the leaf argument inside.
+        let mut payload = serde_json::json!({
+            "id": "43",
+            "type": 2,
+            "token": "tok",
+            "channel_id": "chan-1",
+            "guild_id": "guild-9",
+            "data": {
+                "name": "mcp",
+                "options": [
+                    {
+                        "name": "login",
+                        "type": 1,
+                        "options": [{ "name": "name", "value": "gateos" }],
+                    },
+                ],
+            },
+        });
+        payload["user"] = user_block();
+        let interaction = DiscordInteraction::parse(&payload).expect("parsed");
+        match interaction.request {
+            ParsedRequest::SlashCommand { command, options } => {
+                assert_eq!(command, "mcp login");
+                assert!(options.iter().any(|(k, v)| k == "name" && v == "gateos"));
+            }
+            other => panic!("wrong request kind {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bare_group_without_arguments_keeps_the_group_name() {
+        // `/mcp list` has no arguments: the effective command stays the
+        // group (`mcp`), which the SSH surface maps to the server list.
+        let mut payload = serde_json::json!({
+            "id": "44",
+            "type": 2,
+            "token": "tok",
+            "channel_id": "chan-1",
+            "data": {
+                "name": "mcp",
+                "options": [{ "name": "list", "type": 1, "options": [] }],
+            },
+        });
+        payload["user"] = user_block();
+        let interaction = DiscordInteraction::parse(&payload).expect("parsed");
+        match interaction.request {
+            ParsedRequest::SlashCommand { command, .. } => {
+                assert_eq!(command, "mcp");
+            }
+            other => panic!("wrong request kind {other:?}"),
+        }
+    }
+
+    #[test]
     fn non_thread_has_no_thread_id() {
         let payload = serde_json::json!({
             "id": "43", "type": 1, "token": "txt", "channel_id": "c",
@@ -437,7 +496,9 @@ mod tests {
         });
         match DiscordInteraction::parse(&payload).expect("parsed").request {
             ParsedRequest::SlashCommand { command, options } => {
-                assert_eq!(command, "workflow");
+                // Grouped commands name the subcommand path (`mcp show`
+                // convention), not the bare subcommand.
+                assert_eq!(command, "agentos workflow");
                 assert_eq!(options, vec![("id".to_owned(), "wf-42".to_owned())]);
             }
             other => panic!("wrong kind {other:?}"),
@@ -467,7 +528,9 @@ mod tests {
                 option,
                 value,
             } => {
-                assert_eq!(command, "approvals");
+                // Autocomplete routes on the group's root name — that
+                // is the command surface the caller matched against.
+                assert_eq!(command, "agentos");
                 assert_eq!(option, "workflow");
                 assert_eq!(value, "pass");
             }

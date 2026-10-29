@@ -118,6 +118,12 @@ async fn fake_rest(deliveries: DeliveryLog, aux: AuxLog) -> String {
     let router = axum::Router::new()
         .route("/channels/{channel_id}/messages", messages_route)
         .route(
+            "/channels/{channel_id}/thread-members/@me",
+            axum::routing::put(
+                async || axum::Json(json!({})), // thread join: member added
+            ),
+        )
+        .route(
             "/channels/{channel_id}/messages/{message_id}",
             patch_route.delete(delete_route),
         )

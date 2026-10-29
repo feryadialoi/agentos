@@ -33,6 +33,16 @@ pub trait DiscordApi: Send + Sync {
         ))
     }
 
+    /// `PUT /channels/{thread}/thread-members/@me` — joins a thread so
+    /// its MESSAGE_CREATE events dispatch to the gateway socket. Not
+    /// reliably implicit for REST-created threads.
+    async fn join_thread(&self, thread_id: &str) -> Result<(), GatewayError> {
+        let _ = thread_id;
+        Err(GatewayError::Delivery(
+            "thread joining unsupported by this DiscordApi".into(),
+        ))
+    }
+
     /// `PATCH /channels/{channel_id}/messages/{message_id}`.
     async fn edit_message(
         &self,
@@ -364,6 +374,19 @@ impl DiscordApi for HttpDiscordApi {
             }),
         )
         .await
+    }
+
+    async fn join_thread(&self, thread_id: &str) -> Result<(), GatewayError> {
+        self.call(
+            reqwest::Method::PUT,
+            format!(
+                "{self_base}/channels/{thread_id}/thread-members/@me",
+                self_base = self.base_url
+            ),
+            Value::Null,
+        )
+        .await?;
+        Ok(())
     }
 
     async fn edit_message(

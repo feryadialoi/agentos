@@ -2165,6 +2165,14 @@ async fn run_discord_chat(
                 }
             }
         }
+        if let Some(thread_id) = &thread_id {
+            // The gateway socket only dispatches a thread's
+            // MESSAGE_CREATE to member bots; REST-created threads are
+            // not reliably auto-joined. Join explicitly.
+            if let Err(join_error) = app.api.join_thread(thread_id).await {
+                tracing::debug!(%join_error, %thread_id, "thread join failed; follow-ups may not dispatch");
+            }
+        }
     }
     if let Some(thread_id) = &thread_id {
         app.note_mention(thread_id);

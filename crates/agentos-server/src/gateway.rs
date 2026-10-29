@@ -1344,36 +1344,19 @@ fn spawn_slash_registration(app: Arc<GatewayApp>) {
         .iter()
         .map(|command| command.to_discord_json())
         .collect();
-    // Global registration first: the Discord client's mention-command
-    // search indexes global commands (guild-scoped references lag or
-    // fail to surface "/"-queries in mention completion).
+    // Guild-only registration: every allowlisted guild diff-syncs its
+    // own copy, which is what the slash picker (and the mention-command
+    // search, now that the application carries the applications.commands
+    // scope) actually reads. Registering the same set globally as well
+    // made Discord list every command twice — one global entry and one
+    // guild entry. The empty PUT rewinds the once-registered legacy
+    // global copies; guild puts land right after.
     {
         let app = app.clone();
         let application_id = application_id.clone();
-        let commands = commands.clone();
         tokio::spawn(async move {
-            // Registration retries through Discord/network blips: the
-            // boot-time attempt alone left commands unregistered when
-            // the traffic died mid-outage. Idempotent full-set PUTs.
-            for attempt in 0..10u32 {
-                match app
-                    .api
-                    .register_global_commands(&application_id, &commands)
-                    .await
-                {
-                    Ok(_) => {
-                        tracing::debug!("discord global commands registered");
-                        return;
-                    }
-                    Err(error) => {
-                        if attempt == 9 {
-                            tracing::warn!(%error, "discord global command registration failed");
-                            return;
-                        }
-                        tracing::debug!(attempt, %error, "global registration retrying");
-                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                    }
-                }
+            if let Err(error) = app.api.register_global_commands(&application_id, &[]).await {
+                tracing::warn!(%error, "legacy global command cleanup failed");
             }
         });
     }

@@ -100,6 +100,31 @@ impl McpExecuteTool {
 
 const RUNNER_GUIDE: &str = "Run a sandboxed JavaScript workflow over MCP tool calls. One call to this tool executes a whole workflow (sequential or concurrent) and returns one structured result. The sandbox exposes exactly these globals: `mcp` with `mcp.list()` (all tools incl. input schemas), `mcp.search({query})` (relevant subset), `mcp.inspect(id)` (one tool, with inputSchema), `mcp.call(id, arguments)` (execute a tool), plus JSON, standard ES2023, and a `console.log` whose lines return in metadata. Write your script last: `(async){ ... }` semantics — top-level `await` and `return` as the final statement are both allowed. Attempt tool errors materialize as thrown errors with `.code` (`permission_denied`, `invalid_input`, `mcp_call_failed`); catch them and continue. Neither filesystem, network, timers, processes, nor environment exist here; do not attempt them. Aggregate results yourself to keep the final `return` small.";
 
+/// Tool ids a script declares in `mcp.call("id", …)` literals, in
+/// first-use order, deduplicated. Dynamic inputs are invisible here by
+/// design: this feeds the *operator's* approval card, so it reports what
+/// the operator can see, not everything the sandbox could reach.
+pub fn declared_tool_ids(script: &str) -> Vec<String> {
+    const CALL_MARKER: &str = "mcp.call(";
+    let mut declared = Vec::new();
+    let mut tail = script;
+    while let Some(offset) = tail.find(CALL_MARKER) {
+        tail = &tail[offset + CALL_MARKER.len()..];
+        let first_argument = tail.trim_start();
+        let (quote, quoted) = match first_argument.chars().next() {
+            Some(quote @ ('"' | '\'')) => (quote, &first_argument[1..]),
+            _ => continue,
+        };
+        if let Some(end) = quoted.find(quote) {
+            let id = &quoted[..end];
+            if !id.is_empty() && !declared.iter().any(|seen| seen == id) {
+                declared.push(id.to_owned());
+            }
+        }
+    }
+    declared
+}
+
 #[async_trait::async_trait]
 impl Tool for McpDiscoverTool {
     fn name(&self) -> &str {
@@ -199,5 +224,23 @@ mod tests {
     fn fences_are_stripped() {
         assert_eq!(strip_markdown_fence("```js\nreturn 1;\n```"), "return 1;");
         assert_eq!(strip_markdown_fence("return 1;"), "return 1;");
+    }
+
+    #[test]
+    fn declared_ids_report_first_use_order_without_duplicates() {
+        let script = r#"const a = await mcp.call("gateos.jev__jev_health", {});
+                      const b = await mcp.call('gateos.jev__tool_list', {});
+                      await mcp.call("gateos.jev__jev_health", {});
+                      const dynamic = mcp.call(id);"#;
+        assert_eq!(
+            declared_tool_ids(script),
+            vec!["gateos.jev__jev_health", "gateos.jev__tool_list"]
+        );
+    }
+
+    #[test]
+    fn scripts_without_literal_calls_declare_nothing() {
+        assert!(declared_tool_ids("const w = mcp.wait();\nreturn mcp.search(q);").is_empty());
+        assert!(declared_tool_ids("").is_empty());
     }
 }

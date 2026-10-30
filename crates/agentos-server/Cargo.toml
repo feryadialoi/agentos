@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 agentos.workspace = true
 agentos-core.workspace = true
+agentos-codemode.workspace = true
 agentos-identity.workspace = true
 agentos-mcp.workspace = true
 agentos-memory.workspace = true

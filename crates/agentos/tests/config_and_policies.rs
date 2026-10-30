@@ -62,6 +62,85 @@ fn config_rejects_unknown_permission_names() {
 }
 
 #[test]
+fn mcp_permissions_parse_planes_from_config() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("agentos.jsonc"),
+        r#"{
+        "permissions": {
+            "mcp": {
+                "default": "ask",
+                "servers": { "gateos": "allow" },
+                "tools": { "gateos.crm_read_*": "ask", "gateos.jev__secrets_read": "deny" }
+            },
+        },
+    }"#,
+    )
+    .expect("write config");
+
+    let config = Config::load(dir.path()).expect("load");
+    let rules = config.mcp_permissions().expect("mcp rules");
+    assert_eq!(rules.server_names().collect::<Vec<_>>(), vec!["gateos"]);
+    // Exact, flag, server, and catch-all resolve distinctly.
+    assert_eq!(
+        rules.decide("gateos.jev__secrets_read"),
+        Some(Decision::Deny)
+    );
+    assert_eq!(rules.decide("gateos.crm_read_file"), Some(Decision::Ask));
+    assert_eq!(
+        rules.decide("gateos.jev__jev_health"),
+        Some(Decision::Allow)
+    );
+    // Unmatched tools fall to `[permissions.mcp].default`.
+    assert_eq!(
+        rules.decide("playwright.browser_navigate"),
+        Some(Decision::Ask)
+    );
+}
+
+#[test]
+fn mcp_permissions_default_absent_means_no_catch_all() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("agentos.toml"), "").expect("write config");
+    let config = Config::load(dir.path()).expect("load");
+    assert!(
+        config
+            .mcp_permissions()
+            .expect("mcp rules")
+            .decide("any.tool")
+            .is_none()
+    );
+}
+
+#[test]
+fn mcp_permissions_reject_unknown_pattern_shapes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("agentos.jsonc"),
+        r#"{ "permissions": { "mcp": { "tools": { "gateos.crm_*_cleanup": "allow" } } } }"#,
+    )
+    .expect("write config");
+    let config = Config::load(dir.path()).expect("load");
+    assert!(config.mcp_permissions().is_err(), "mid-pattern star");
+}
+
+#[test]
+fn mcp_permissions_reject_patterns_without_servers() {
+    for pattern in ["jev__jev_health", "gateos.", "*"] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("agentos.jsonc"),
+            format!(
+                r#"{{ "permissions": {{ "mcp": {{ "tools": {{ "{pattern}": "allow" }} }} }} }}"#
+            ),
+        )
+        .expect("write config");
+        let config = Config::load(dir.path()).expect("load");
+        assert!(config.mcp_permissions().is_err(), "pattern {pattern}");
+    }
+}
+
+#[test]
 fn config_jsonc_parses_read_elide_unchanged() {
     let dir = tempfile::tempdir().expect("tempdir");
     // JSONC: comments + the v0.7 `[context]` key.

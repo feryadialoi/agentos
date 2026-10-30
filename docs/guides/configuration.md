@@ -160,6 +160,46 @@ Per-tool permission overrides apply to Code Mode ids as `server.name`
 (`"github.search": "deny"`). `Decision::Ask` denies inside a code execution
 (fail-closed); allow explicitly in policy when auto-approval is intended.
 
+### MCP tool policy (`permissions.mcp`, v0.14)
+
+Underlying MCP calls resolve through a dedicated layer (ADR 0036) instead of
+the flat per-tool map, with fixed precedence — first match wins:
+exact tool id → longest trailing-flag pattern (`server.flag_*`) → server rule
+→ `mcp.default`; anything unmatched falls to the session default, except
+read-only tools, which auto-allow the way built-in read tools do. From
+inside a sandboxed execution an unresolved `ask` is a denial; interactive
+asks belong to the outer `mcp_execute` permission card, which lists the
+`Tools:` ids the script declares in `mcp.call("…")` literals.
+
+```jsonc
+{
+  "permissions": {
+    "default": "ask",
+    "mcp": {
+      // Catch-all for unmatched tools. Absent → session default.
+      "default": "ask",
+      // Trust decision per server namespace (must name a configured
+      // `mcp.servers` entry; unknown names warn at startup).
+      "servers": {
+        "gateos": "allow",    // this whole server is operator-trusted
+        "playwright": "ask"
+      },
+      // Exact ids or trailing-flag patterns (`server.flag_*` only).
+      "tools": {
+        "gateos.jev__jev_health": "allow",
+        "gateos.crm_*": "deny"
+      }
+    }
+  }
+}
+```
+
+Rules in `tools` and `servers` still carry `allow | ask | deny`. Precedence
+is specificity, not deny-dominance: a most-specific match always wins, so an
+exact `allow` overrides a wider `deny` — write the deny narrower when
+meaning it. An explicit `ask` rule always resolves to a denial inside the
+sandbox (fail-closed, ADR 0027).
+
 ### Skills directories (v0.8)
 
 ```jsonc

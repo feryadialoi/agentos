@@ -288,6 +288,7 @@ name = "agentos-server"
 version = "0.1.0"
 dependencies = [
  "agentos",
+ "agentos-codemode",
  "agentos-core",
  "agentos-gateway",
  "agentos-gateway-discord",

@@ -19,6 +19,9 @@ pub struct ResolvedConfig {
     pub max_turns: u32,
     pub permission_default: Decision,
     pub tool_permissions: HashMap<String, Decision>,
+    /// `[permissions.mcp]` rules resolved for the Code Mode gate
+    /// (ADR 0036): exact ids, flag patterns, server rules.
+    pub mcp_rules: agentos::mcp_policy::McpToolRules,
     pub remember_approvals: bool,
     pub sessions_enabled: bool,
     pub session_db: PathBuf,
@@ -86,6 +89,7 @@ impl ResolvedConfig {
             Err(e) => return Err(e.to_string()),
         };
         let tool_permissions = config.tool_decisions().map_err(|e| e.to_string())?;
+        let mcp_rules = config.mcp_permissions().map_err(|e| e.to_string())?;
 
         let remember_approvals = remember_flag
             || auto_approve
@@ -146,6 +150,7 @@ impl ResolvedConfig {
             max_turns,
             permission_default,
             tool_permissions,
+            mcp_rules,
             remember_approvals,
             sessions_enabled,
             session_db,

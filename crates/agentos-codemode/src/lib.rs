@@ -18,4 +18,4 @@ pub use gate::{
 };
 pub use runtime::{ExecutionSummary, RuntimeLimits, execute};
 pub use source::{BridgeEntry, PolicyGate, ToolSource};
-pub use tools::{McpDiscoverTool, McpExecuteTool};
+pub use tools::{McpDiscoverTool, McpExecuteTool, declared_tool_ids};

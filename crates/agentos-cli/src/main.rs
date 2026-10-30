@@ -633,6 +633,18 @@ async fn build_agent_builder(
     let session_policy: Arc<dyn PermissionPolicy> = Arc::new(MapPolicy::new(overrides, base));
     builder = builder.with_policy(session_policy.clone());
 
+    // MCP tool rules ([permissions.mcp], ADR 0036): the Code Mode gate
+    // resolves exact ids / flags / servers without touching the flat
+    // session policy. Server names are validated so a typo warns instead
+    // of a rule silently never matching.
+    for server in resolved.mcp_rules.server_names() {
+        if !resolved.mcp_servers.contains_key(server) {
+            tracing::warn!(
+                "permissions.mcp.names unknown server {server}; no connected MCP server by that name"
+            );
+        }
+    }
+
     // Compaction from config.
     if let Some(name) = resolved.compaction.as_deref() {
         match agentos::builder::CompactionChoice::from_str(name) {
@@ -714,7 +726,10 @@ async fn build_agent_builder(
     let (mut builder, loaded) = agentos::mcp_registration::register_configured(
         builder,
         &resolved.workspace,
-        Arc::new(agentos_codemode::PolicyGate::new(session_policy.clone())),
+        Arc::new(agentos::mcp_policy::McpToolPolicy::new(
+            resolved.mcp_rules.clone(),
+            resolved.permission_default,
+        )),
         None,
     )
     .await

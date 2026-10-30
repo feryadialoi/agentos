@@ -259,6 +259,19 @@ pub struct PermissionsSection {
     pub default: Option<String>,
     pub remember_approvals: Option<bool>,
     pub tools: Option<std::collections::HashMap<String, String>>,
+    /// MCP-aware rules for Code Mode tool calls (ADR 0036).
+    #[serde(rename = "mcp")]
+    pub mcp: Option<McpPermissionsSection>,
+}
+
+/// Rule planes for underlying MCP tool calls. Precedence is fixed by the
+/// resolver: exact id → longest `flag_*` → server rule → `default`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct McpPermissionsSection {
+    pub default: Option<String>,
+    pub servers: Option<std::collections::HashMap<String, String>>,
+    pub tools: Option<std::collections::HashMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
@@ -577,6 +590,8 @@ pub enum ConfigError {
     SecurityConflict { key: String, project: PathBuf },
     #[error("invalid provider entry {instance:?}: {message}")]
     InvalidProvider { instance: String, message: String },
+    #[error("invalid MCP tool pattern {pattern:?}: {reason}")]
+    InvalidMcpPattern { pattern: String, reason: String },
     #[error(
         "missing credential for provider instance {instance:?}: set the `{env}` \
          environment variable"
@@ -916,6 +931,67 @@ impl Config {
             }
         }
         Ok(map)
+    }
+
+    /// The `[permissions.mcp]` rule set the Code Mode gate resolves
+    /// against (ADR 0036). An absent section means no rules: every
+    /// decision falls through to read-only auto-allow and the session
+    /// default — today's behavior, expressed as data.
+    pub fn mcp_permissions(&self) -> Result<crate::mcp_policy::McpToolRules, ConfigError> {
+        let Some(section) = self.permissions.as_ref().and_then(|p| p.mcp.as_ref()) else {
+            return Ok(crate::mcp_policy::McpToolRules::default());
+        };
+        let default = section
+            .default
+            .as_deref()
+            .map(parse_permission)
+            .transpose()?;
+        let servers = section
+            .servers
+            .as_ref()
+            .map(|map| {
+                map.iter()
+                    .map(|(server, name)| parse_permission(name).map(|d| (server.clone(), d)))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let tools = section
+            .tools
+            .as_ref()
+            .map(|map| {
+                map.iter()
+                    .map(|(pattern, name)| {
+                        validate_mcp_pattern(pattern)?;
+                        parse_permission(name).map(|d| (pattern.to_string(), d))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        Ok(crate::mcp_policy::McpToolRules::new(
+            default, servers, tools,
+        ))
+    }
+}
+
+/// Tool patterns name an MCP id exactly (`server.tool`) or as a
+/// trailing-flag wildcard (`server.flag_*`). A typo must fail loudly —
+/// a rule that silently never matches is a policy hole.
+fn validate_mcp_pattern(pattern: &str) -> Result<(), ConfigError> {
+    let body = pattern.strip_suffix('*').unwrap_or(pattern);
+    if body.contains('*') {
+        return Err(ConfigError::InvalidMcpPattern {
+            pattern: pattern.to_owned(),
+            reason: "exactly one trailing `*` is allowed".into(),
+        });
+    }
+    match body.split_once('.') {
+        Some((server, tail)) if !server.is_empty() && !tail.is_empty() => Ok(()),
+        _ => Err(ConfigError::InvalidMcpPattern {
+            pattern: pattern.to_owned(),
+            reason: "patterns look like `server.tool` or `server.flag_*`".into(),
+        }),
     }
 }
 

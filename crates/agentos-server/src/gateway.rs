@@ -943,6 +943,10 @@ struct PermissionNotice {
     tool: String,
     request: String,
     side_effect: String,
+    /// What one approval covers when the asset is the sandbox runner:
+    /// the tool ids the script's `mcp.call("…")` literals declare
+    /// (ADR 0036). Dynamic ids are invisible here by design.
+    tools: Vec<String>,
 }
 
 /// The chat turn hit the tool-permission gate: tell the clicker in
@@ -1006,16 +1010,27 @@ async fn send_permission_notices(
             body: "Allow once runs it in this turn. Always allow for the rest \
                    of the session. An expired ask stops this turn."
                 .into(),
-            fields: vec![
-                gw::domain::MessageField {
-                    label: "Action".into(),
-                    value: notice.request.clone(),
-                },
-                gw::domain::MessageField {
-                    label: "Access".into(),
-                    value: notice.side_effect.clone(),
-                },
-            ],
+            fields: {
+                let mut fields = vec![
+                    gw::domain::MessageField {
+                        label: "Action".into(),
+                        value: notice.request.clone(),
+                    },
+                    gw::domain::MessageField {
+                        label: "Access".into(),
+                        value: notice.side_effect.clone(),
+                    },
+                ];
+                if !notice.tools.is_empty() {
+                    // What one approval actually covers (ADR 0036): the
+                    // ids the sandboxed script declares up front.
+                    fields.push(gw::domain::MessageField {
+                        label: "Tools".into(),
+                        value: notice.tools.join(", "),
+                    });
+                }
+                fields
+            },
             actions: vec![
                 gw::domain::MessageAction {
                     label: "Allow once".into(),
@@ -3023,6 +3038,7 @@ async fn pending_permission_notices(
                     tool: "Unknown tool".into(),
                     request: "Request details are temporarily unavailable".into(),
                     side_effect: "unknown".into(),
+                    tools: Vec::new(),
                 })
                 .collect()
         }
@@ -3030,17 +3046,30 @@ async fn pending_permission_notices(
 }
 
 fn permission_notice(id: &str, tool: &str, input: &Value, side_effect: &str) -> PermissionNotice {
+    let tools = if tool == agentos_codemode::tools::EXECUTE_TOOL_NAME {
+        input
+            .get("script")
+            .and_then(Value::as_str)
+            .map(agentos_codemode::declared_tool_ids)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     PermissionNotice {
         id: id.to_owned(),
         tool: tool.to_owned(),
         request: permission_request_summary(tool, input),
         side_effect: side_effect.to_owned(),
+        tools,
     }
 }
 
 fn permission_request_summary(tool: &str, input: &Value) -> String {
     let path = visible_tool_path(input);
     let summary = match tool {
+        agentos_codemode::tools::EXECUTE_TOOL_NAME => {
+            "Run a sandboxed MCP workflow (see Tools for what it calls)".into()
+        }
         "shell" => input
             .get("command")
             .or_else(|| input.get("cmd"))
@@ -3636,6 +3665,7 @@ mod tests {
             tool: "shell".into(),
             request: "Run command: `cargo test`".into(),
             side_effect: "workspace_write".into(),
+            tools: Vec::new(),
         };
 
         assert_eq!(
@@ -3682,6 +3712,7 @@ mod tests {
             tool: "edit_file".into(),
             request: "Edit `src/main.rs`".into(),
             side_effect: "workspace_write".into(),
+            tools: Vec::new(),
         };
 
         assert_eq!(

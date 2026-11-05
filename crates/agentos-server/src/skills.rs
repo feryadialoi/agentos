@@ -38,6 +38,30 @@ fn error_text(error: &SkillError) -> String {
     error.to_string()
 }
 
+/// The skills an agent turn can load right now, read fresh from the roots:
+/// active (not shadowed) skills in precedence order plus the number of
+/// invalid packages skipped.
+pub(crate) async fn active_skills(
+    state: Arc<ServerState>,
+) -> (Vec<agentos_skills::SkillMetadata>, usize) {
+    let scans = tokio::task::spawn_blocking(move || {
+        let owned = owned_roots(&state);
+        agentos_skills::discover_with_errors(&borrow_roots(&owned))
+    })
+    .await
+    .unwrap_or_default();
+    let mut skills = Vec::new();
+    let mut invalid = 0;
+    for scan in scans {
+        match scan {
+            SkillScan::Valid(metadata) if metadata.shadowed_by.is_none() => skills.push(metadata),
+            SkillScan::Valid(_) => {}
+            SkillScan::Invalid { .. } => invalid += 1,
+        }
+    }
+    (skills, invalid)
+}
+
 /// `GET /api/v1/skills`: discovered skills in precedence order plus the
 /// invalid candidates with their rejection reasons.
 pub async fn list_skills(State(state): State<Arc<ServerState>>) -> Response {

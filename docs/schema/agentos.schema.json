@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Config",
-  "description": "Validated configuration sections (all fields optional; `None` falls\nthrough the precedence chain).\n\n```toml\n[agent]\nname = \"default\"\nmax_turns = 50\n\n[model]\nname = \"anthropic/claude-sonnet-4-5\"\n\n[workspace]\nroot = \".\"\n\n[permissions]\ndefault = \"ask\"              # allow | ask | deny\nremember_approvals = true\n\n[permissions.tools]\nshell = \"allow\"              # per-tool override\n\n[sessions]\nenabled = true\ndb = \".agentos/sessions.sqlite3\"\n\n[server]\nhost = \"127.0.0.1\"\nport = 8089\napi_key = \"secret\"           # prefer the AGENTOS_API_KEY env over files\n\n[context]\ncompaction = \"sliding\"       # none | sliding | summarize\nsoft_tokens = 100000         # compaction trigger threshold\nread_file_elide_unchanged = false  # byte-exact re-read elision (opt-in)\n\n[skills]\nenabled = true\nglobal = true                # also read ~/.agents/skills\n\n[mcp.servers.stdio-echo]\ncommand = \"/path/to/server\"\nargs = [\"--flag\"]\nenv = { \"KEY\" = \"value\" }\n```",
+  "description": "Validated configuration sections (all fields optional; `None` falls\nthrough the precedence chain).\n\n```toml\n[agent]\nname = \"default\"\nmax_turns = 50\n\n[model]\nname = \"anthropic/claude-sonnet-4-5\"\n\n[workspace]\nroot = \".\"\n\n[permissions]\ndefault = \"ask\"              # allow | ask | deny\nremember_approvals = true\n\n[permissions.tools]\nshell = \"allow\"              # per-tool override\n\n[sessions]\nenabled = true\ndb = \".agentos/sessions.sqlite3\"\ndatabase_url_env = \"AGENTOS_DATABASE_URL\"\n\n[server]\nhost = \"127.0.0.1\"\nport = 8089\napi_key = \"secret\"           # prefer the AGENTOS_API_KEY env over files\n\n[context]\ncompaction = \"sliding\"       # none | sliding | summarize\nsoft_tokens = 100000         # compaction trigger threshold\nread_file_elide_unchanged = false  # byte-exact re-read elision (opt-in)\n\n[skills]\nenabled = true\nglobal = true                # also read ~/.agents/skills\n\n[mcp.servers.stdio-echo]\ncommand = \"/path/to/server\"\nargs = [\"--flag\"]\nenv = { \"KEY\" = \"value\" }\n```",
   "type": "object",
   "properties": {
     "$schema": {
@@ -463,6 +463,14 @@
           ],
           "default": null
         },
+        "busy_input_mode": {
+          "description": "What a new message does while its conversation is busy:\n`queue` (default), `interrupt`, or `steer` (next safe boundary).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "channel_allowlist": {
           "description": "Allowed channel ids. Empty = no channel restriction.",
           "type": [
@@ -475,7 +483,7 @@
           }
         },
         "chat_channels": {
-          "description": "Legacy channel scope entries. Chat still requires an explicit mention in every server channel.",
+          "description": "Legacy channel scope entries. Chat still requires an explicit\nmention in every server channel.",
           "type": [
             "array",
             "null"
@@ -613,6 +621,40 @@
       },
       "additionalProperties": false
     },
+    "McpPermissionsSection": {
+      "description": "Rule planes for underlying MCP tool calls. Precedence is fixed by the\nresolver: exact id → longest `flag_*` → server rule → `default`.",
+      "type": "object",
+      "properties": {
+        "default": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "servers": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": null
+        },
+        "tools": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
     "McpSection": {
       "type": "object",
       "properties": {
@@ -646,6 +688,14 @@
             "type": "string"
           }
         },
+        "auth": {
+          "description": "`\"oauth\"` selects the MCP OAuth 2.1 flow (metadata discovery,\ndynamic client registration, PKCE, token cache) for HTTP\nservers. Unset = static headers only.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "command": {
           "type": [
             "string",
@@ -668,6 +718,16 @@
           },
           "default": {}
         },
+        "timeout_ms": {
+          "description": "Per-request deadline for this server, in milliseconds, including\nits connection handshake (the `timeout` field from Claude Code\nconventions reads as milliseconds too). Falls through to the default\nwhen unset.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
         "transport": {
           "description": "`\"stdio\"` (default) or `\"http\"`.",
           "type": [
@@ -681,9 +741,11 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "default": null
         }
-      }
+      },
+      "additionalProperties": false
     },
     "ModelSection": {
       "type": "object",
@@ -707,6 +769,17 @@
             "null"
           ],
           "default": null
+        },
+        "mcp": {
+          "description": "MCP-aware rules for Code Mode tool calls (ADR 0036).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/McpPermissionsSection"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "remember_approvals": {
           "type": [
@@ -1041,6 +1114,14 @@
     "SessionsSection": {
       "type": "object",
       "properties": {
+        "database_url_env": {
+          "description": "Environment variable containing the production PostgreSQL URL.\nKeeping the secret out of the JSONC file is intentional.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "db": {
           "type": [
             "string",

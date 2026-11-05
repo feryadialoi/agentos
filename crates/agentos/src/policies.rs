@@ -74,6 +74,34 @@ impl PermissionPolicy for AllowAll {
     }
 }
 
+/// The session policy for built-in tools: the `permissions.default` class
+/// behavior plus per-tool overrides.
+///
+/// Under `ask`, read-only tools run and everything else asks, decided by each
+/// tool's side-effect class, so a new read-only tool cannot raise cards.
+///
+/// The Code Mode tools stay out of it unless an operator names them: a script
+/// reaches nothing except through the MCP gate, which decides per inner tool id
+/// (ADR 0037). An outer ask would only prompt twice for the same call.
+pub fn session_policy(
+    default: Decision,
+    tool_permissions: &HashMap<String, Decision>,
+) -> Arc<dyn PermissionPolicy> {
+    let mut overrides = tool_permissions.clone();
+    for tool in [
+        agentos_codemode::tools::EXECUTE_TOOL_NAME,
+        agentos_codemode::tools::DISCOVER_TOOL_NAME,
+    ] {
+        overrides.entry(tool.to_owned()).or_insert(Decision::Allow);
+    }
+    let base: Arc<dyn PermissionPolicy> = match default {
+        Decision::Allow => Arc::new(AllowAll),
+        Decision::Deny => Arc::new(DenyAll),
+        Decision::Ask => Arc::new(SideEffectPolicy),
+    };
+    Arc::new(MapPolicy::new(overrides, base))
+}
+
 /// Approval handler approval choice (unchanged alias kept below).
 pub enum ApprovalChoice {
     /// Approve everything (interactive/trusted-development use only).
@@ -136,5 +164,78 @@ impl ApprovalHandler for CachingApproval {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentos_core::SideEffect;
+
+    async fn decide(policy: &Arc<dyn PermissionPolicy>, tool: &str, class: SideEffect) -> Decision {
+        policy
+            .evaluate(&PermissionRequest {
+                tool: tool.to_owned(),
+                input: serde_json::json!({}),
+                side_effect: class,
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn ask_default_decides_built_ins_by_side_effect_class() {
+        let policy = session_policy(Decision::Ask, &HashMap::new());
+        for read_only in ["read_file", "git_status", "git_diff", "load_skill", "kb_x"] {
+            assert_eq!(
+                decide(&policy, read_only, SideEffect::ReadOnly).await,
+                Decision::Allow,
+                "{read_only} must not raise a card"
+            );
+        }
+        assert_eq!(
+            decide(&policy, "shell", SideEffect::ExternalProcess).await,
+            Decision::Ask
+        );
+        assert_eq!(
+            decide(&policy, "write_file", SideEffect::MutatesWorkspace).await,
+            Decision::Ask
+        );
+    }
+
+    #[tokio::test]
+    async fn code_mode_tools_skip_the_outer_ask_under_every_default() {
+        for default in [Decision::Ask, Decision::Allow, Decision::Deny] {
+            let policy = session_policy(default, &HashMap::new());
+            assert_eq!(
+                decide(&policy, "mcp_execute", SideEffect::ExternalProcess).await,
+                Decision::Allow
+            );
+            assert_eq!(
+                decide(&policy, "mcp_discover", SideEffect::ReadOnly).await,
+                Decision::Allow
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn operator_rules_on_built_ins_and_the_runner_are_honored() {
+        let rules = HashMap::from([
+            ("mcp_execute".to_owned(), Decision::Deny),
+            ("shell".to_owned(), Decision::Allow),
+            ("read_file".to_owned(), Decision::Ask),
+        ]);
+        let policy = session_policy(Decision::Ask, &rules);
+        assert_eq!(
+            decide(&policy, "mcp_execute", SideEffect::ExternalProcess).await,
+            Decision::Deny
+        );
+        assert_eq!(
+            decide(&policy, "shell", SideEffect::ExternalProcess).await,
+            Decision::Allow
+        );
+        assert_eq!(
+            decide(&policy, "read_file", SideEffect::ReadOnly).await,
+            Decision::Ask
+        );
     }
 }

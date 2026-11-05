@@ -155,6 +155,7 @@ pub struct AgentBuilder {
     /// v0.7: byte-exact unchanged-read elision for the default `read_file`
     /// tool. Off by default (Jev-consulted); see ADR 0026.
     read_file_elide_unchanged: bool,
+    mcp_hub: Option<Arc<crate::mcp_hub::McpHub>>,
 }
 
 impl Default for AgentBuilder {
@@ -182,8 +183,9 @@ impl Default for AgentBuilder {
             max_context_tokens: None,
             compaction: None,
             compaction_threshold: None,
-            midstream_retry_attempts: 2,
+            midstream_retry_attempts: 4,
             read_file_elide_unchanged: false,
+            mcp_hub: None,
         }
     }
 }
@@ -260,6 +262,13 @@ impl AgentBuilder {
     /// Registers an additional custom tool.
     pub fn with_tool(mut self, tool: Arc<dyn Tool>) -> Self {
         self.tools.push(tool);
+        self
+    }
+
+    /// Attaches the live MCP connections behind this agent's tools, so
+    /// hosts can reach them through [`crate::Agent::mcp_hub`].
+    pub fn with_mcp_hub(mut self, hub: Arc<crate::mcp_hub::McpHub>) -> Self {
+        self.mcp_hub = Some(hub);
         self
     }
 
@@ -513,6 +522,7 @@ impl AgentBuilder {
             model,
             workspace,
             tool_registry: registry,
+            mcp_hub: self.mcp_hub,
         })
     }
 

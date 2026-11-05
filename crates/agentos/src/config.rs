@@ -503,11 +503,11 @@ pub struct McpServerEntry {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: std::collections::HashMap<String, String>,
-    /// Per-request deadline for tool calls to this server, in
-    /// milliseconds (the `timeout` field from Claude Code conventions
-    /// reads as milliseconds too). Falls through to the provider default
+    /// Per-request deadline for this server, in milliseconds, including
+    /// its connection handshake (the `timeout` field from Claude Code
+    /// conventions reads as milliseconds too). Falls through to the default
     /// when unset.
-    #[serde(alias = "timeout")]
+    #[serde(alias = "timeout", alias = "timeoutMs")]
     pub timeout_ms: Option<u64>,
     /// `"oauth"` selects the MCP OAuth 2.1 flow (metadata discovery,
     /// dynamic client registration, PKCE, token cache) for HTTP
@@ -937,18 +937,18 @@ impl Config {
     /// against (ADR 0036). An absent section means no rules: every
     /// decision falls through to read-only auto-allow and the session
     /// default — today's behavior, expressed as data.
+    ///
+    /// `permissions.tools` entries naming an MCP id (`"github.search"`) are
+    /// exact rules too, so a deny written there still binds the gate; an
+    /// exact rule under `permissions.mcp.tools` wins over one for the same id.
     pub fn mcp_permissions(&self) -> Result<crate::mcp_policy::McpToolRules, ConfigError> {
-        let Some(section) = self.permissions.as_ref().and_then(|p| p.mcp.as_ref()) else {
-            return Ok(crate::mcp_policy::McpToolRules::default());
-        };
+        let section = self.permissions.as_ref().and_then(|p| p.mcp.as_ref());
         let default = section
-            .default
-            .as_deref()
+            .and_then(|section| section.default.as_deref())
             .map(parse_permission)
             .transpose()?;
         let servers = section
-            .servers
-            .as_ref()
+            .and_then(|section| section.servers.as_ref())
             .map(|map| {
                 map.iter()
                     .map(|(server, name)| parse_permission(name).map(|d| (server.clone(), d)))
@@ -956,9 +956,8 @@ impl Config {
             })
             .transpose()?
             .unwrap_or_default();
-        let tools = section
-            .tools
-            .as_ref()
+        let mut tools: Vec<(String, crate::policies::Decision)> = section
+            .and_then(|section| section.tools.as_ref())
             .map(|map| {
                 map.iter()
                     .map(|(pattern, name)| {
@@ -969,6 +968,11 @@ impl Config {
             })
             .transpose()?
             .unwrap_or_default();
+        for (tool, decision) in self.tool_decisions()? {
+            if tool.contains('.') && !tools.iter().any(|(pattern, _)| *pattern == tool) {
+                tools.push((tool, decision));
+            }
+        }
         Ok(crate::mcp_policy::McpToolRules::new(
             default, servers, tools,
         ))

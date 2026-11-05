@@ -64,7 +64,7 @@ Symptom walk-through:
    `GET /api/v1/executions/{id}/events` (replay from `Last-Event-ID: <seq>`,
    see §4). A last frame of `permission.requested` without `permission.decided`
    means a run is waiting on a human; the request is auto-**denied** after
-   `permissions.timeoutSeconds` (default 300 s).
+   `permissions.timeoutSeconds` (default 24 h).
 2. `tool.started` without `tool.completed` → hung tool. The executor races tool
    execution on its timeout (test: `tool_timeout_produces_error_result_and_completes_run`)
    and tool cancellation works mid-flight (`shell_respects_cancellation`,
@@ -121,7 +121,7 @@ it to `failed(interrupted_by_restart)`.
 - **Retry semantics** (see [retry-matrix.md](retry-matrix.md) for the full
   policy): `RetryingProvider` retries *stream establishment only* (connection
   errors, `RateLimited` with `Retry-After`, overload) — bounded attempts,
-  exponential backoff with jitter, capped by `max_delay` (8 s default);
+  exponential backoff with jitter, capped by `max_delay` (60 s default);
   non-retryable errors (e.g. invalid request) fail through. Nothing is retried
   after side effects have happened; the executor never auto-resubmits a run.
 

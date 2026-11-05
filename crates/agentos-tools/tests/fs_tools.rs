@@ -10,6 +10,7 @@ fn ctx() -> ToolContext {
     ToolContext {
         workspace: std::path::PathBuf::default(),
         cancellation: CancellationToken::new(),
+        approval: None,
     }
 }
 

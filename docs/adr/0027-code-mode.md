@@ -1,7 +1,7 @@
 # ADR 0027: Code Mode — programmable MCP interface with a sandboxed QuickJS runtime
 
 Date: 2026-10-25
-Status: Accepted
+Status: Accepted; in-flight asks are superseded by ADR 0037.
 
 ## Context
 

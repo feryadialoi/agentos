@@ -30,6 +30,105 @@ pub struct McpToolAdapter {
     qualified_name: String,
     description: String,
     schema: Value,
+    /// The server's `annotations.readOnlyHint`: lets a call be re-sent once
+    /// after a lost connection. Never used to relax permissions.
+    read_only_hint: bool,
+}
+
+/// Failure-class tag on `ToolError::Execution` messages: `[kind] detail`.
+/// [`failure_kind`] is the matching parser, so code callers can branch on
+/// the class while the text stays readable for a model in direct mode.
+fn tagged_failure(kind: &str, detail: &str) -> ToolError {
+    ToolError::Execution(format!("[{kind}] {detail}"))
+}
+
+/// Splits a message written by this adapter into its failure class and
+/// detail; `None` for any other message.
+pub fn failure_kind(message: &str) -> Option<(&str, &str)> {
+    let (kind, detail) = message.strip_prefix('[')?.split_once("] ")?;
+    let known = [
+        TOOL_ERROR_KIND,
+        "needs_auth",
+        "not_delivered",
+        "disconnected",
+        "timeout",
+        "server_error",
+        "protocol",
+    ];
+    known.contains(&kind).then_some((kind, detail))
+}
+
+/// Failure class of a result the tool itself returned with `isError`.
+const TOOL_ERROR_KIND: &str = "tool_error";
+
+/// The message a caller acts on for one transport-level failure.
+fn transport_failure(error: &McpError) -> ToolError {
+    let detail = if error.kind() == "needs_auth" {
+        format!("{error}; an operator can run /mcp login")
+    } else if error.outcome_unknown() {
+        format!(
+            "{error}; the server may already have acted on this call, so check before repeating it"
+        )
+    } else {
+        error.to_string()
+    };
+    tagged_failure(error.kind(), &detail)
+}
+
+/// Readable text for one MCP result: every content block is represented,
+/// so a non-text block is visible as a labelled placeholder, never dropped.
+fn render_content(result: &Value) -> String {
+    let mut parts: Vec<String> = result
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|blocks| blocks.iter().filter_map(render_block).collect())
+        .unwrap_or_default();
+    if parts.is_empty() {
+        if let Some(structured) = result.get("structuredContent") {
+            parts.push(structured.to_string());
+        }
+    }
+    parts.join("\n")
+}
+
+fn render_block(block: &Value) -> Option<String> {
+    let str_field = |key: &str| block.get(key).and_then(Value::as_str);
+    match str_field("type")? {
+        "text" => str_field("text").map(str::to_owned),
+        kind @ ("image" | "audio") => Some(binary_placeholder(
+            kind,
+            str_field("mimeType"),
+            str_field("data"),
+        )),
+        "resource" => {
+            let resource = block.get("resource")?;
+            let field = |key: &str| resource.get(key).and_then(Value::as_str);
+            let uri = field("uri").unwrap_or("unknown uri");
+            Some(match field("text") {
+                Some(text) => format!("[resource {uri}]\n{text}"),
+                None => format!(
+                    "{} from {uri}",
+                    binary_placeholder("resource", field("mimeType"), field("blob"))
+                ),
+            })
+        }
+        "resource_link" => Some(format!(
+            "[resource link: {} ({})]",
+            str_field("uri").unwrap_or("unknown uri"),
+            str_field("name").unwrap_or("unnamed"),
+        )),
+        other => Some(format!("[unsupported content type: {other}]")),
+    }
+}
+
+/// Binary payloads stay out of the text channel (base64 would only burn
+/// context); the label says what was returned and how large it was.
+fn binary_placeholder(kind: &str, mime: Option<&str>, base64: Option<&str>) -> String {
+    let bytes = base64.map_or(0, |data| data.len() / 4 * 3);
+    format!(
+        "[{kind} content omitted: {}, about {bytes} bytes; binary data is not shown as text]",
+        mime.unwrap_or("unknown type")
+    )
 }
 
 impl McpToolAdapter {
@@ -55,6 +154,10 @@ impl McpToolAdapter {
             raw_name: raw_name.to_owned(),
             description: description.to_owned(),
             schema,
+            read_only_hint: descriptor
+                .pointer("/annotations/readOnlyHint")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })
     }
 
@@ -85,12 +188,22 @@ impl Tool for McpToolAdapter {
     }
 
     fn timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(crate::REQUEST_TIMEOUT_MS + 5_000)
+        // The client's own deadline fires first and reports the real cause;
+        // this outer limit honors a per-server override in either direction.
+        self.client.tool_call_timeout() + std::time::Duration::from_secs(5)
     }
 
     async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let arguments = input.clone();
-        let call = async { self.client.call_tool(&self.raw_name, arguments).await };
+        let call = async {
+            if self.read_only_hint {
+                self.client
+                    .call_read_only_tool(&self.raw_name, arguments)
+                    .await
+            } else {
+                self.client.call_tool(&self.raw_name, arguments).await
+            }
+        };
         tokio::pin!(call);
         // Race against the caller's cancellation: a cancelled call returns
         // promptly as `Cancelled` (same pattern as the shell tool). The
@@ -99,47 +212,27 @@ impl Tool for McpToolAdapter {
         // for concurrent callers on the same connection.
         let result = tokio::select! {
             response = &mut call => {
-                response.map_err(|error| ToolError::Execution(error.to_string()))?
+                response.map_err(|error| transport_failure(&error))?
             }
             _ = ctx.cancellation.cancelled() => {
                 return Err(ToolError::Cancelled);
             }
         };
 
-        // MCP tool results carry content blocks; concatenate text parts.
+        // MCP tool results carry content blocks; render each to text.
         let is_error = result
             .get("isError")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let mut text = String::new();
-        if let Some(content) = result.get("content").and_then(Value::as_array) {
-            for block in content {
-                match block.get("type").and_then(Value::as_str) {
-                    Some("text") => {
-                        if let Some(part) = block.get("text").and_then(Value::as_str) {
-                            if !text.is_empty() {
-                                text.push('\n');
-                            }
-                            text.push_str(part);
-                        }
-                    }
-                    Some(other) => {
-                        if !text.is_empty() {
-                            text.push('\n');
-                        }
-                        text.push_str(&format!("[unsupported content type: {other}]"));
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let text = render_content(&result);
         if is_error {
             // Tool-level errors from the server become `is_error` results
             // for the model — never silently converted into successes.
             let (text, _) = truncate_text(&text, MAX_CONTENT_BYTES);
-            return Err(ToolError::Execution(format!(
-                "mcp tool reported error: {text}"
-            )));
+            return Err(tagged_failure(
+                TOOL_ERROR_KIND,
+                &format!("mcp tool reported error: {text}"),
+            ));
         }
         // Third-party output is untrusted and can be arbitrarily large: cap
         // both the assembled content and the raw result so neither the

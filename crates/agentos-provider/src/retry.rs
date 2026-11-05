@@ -30,9 +30,11 @@ pub struct RetryPolicy {
 impl Default for RetryPolicy {
     fn default() -> Self {
         Self {
-            max_attempts: 3,
+            max_attempts: 5,
             initial_delay: Duration::from_millis(500),
-            max_delay: Duration::from_secs(8),
+            // Computed backoff stays under 8 s at 5 attempts; this cap is
+            // what a provider's `Retry-After` is clamped to.
+            max_delay: Duration::from_secs(60),
             jitter: 0.2,
         }
     }

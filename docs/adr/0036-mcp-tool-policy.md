@@ -1,7 +1,8 @@
 # ADR 0036: MCP tool policy — layered rules for sandboxed tool calls
 
 Date: 2026-10-30
-Status: Accepted
+Status: Accepted; the sandbox ask-clamp, the outer `mcp_execute` ask, and the
+read-only pass under a `deny` default are superseded by ADR 0037.
 Supersedes the blanket wiring in ADR 0027's "permission-checked per underlying
 MCP invocation" clause with a dedicated MCP policy surface.
 

@@ -207,6 +207,107 @@ impl ContextCompactor for SummarizingCompactor {
     }
 }
 
+/// Tool whose whole-skill loads survive compaction (see
+/// [`retain_loaded_skills`]).
+pub const LOAD_SKILL_TOOL: &str = "load_skill";
+
+/// Bytes of skill bodies kept across compaction, about a third of the
+/// server's chat-sized window, so loaded skills cannot crowd out the
+/// recent turns the window exists to protect.
+const MAX_RETAINED_SKILL_BYTES: usize = 32 * 1024;
+
+/// Successful `load_skill` calls in `messages`, oldest first, as
+/// `(tool use block, tool result block, input)`.
+pub fn successful_skill_loads(
+    messages: &[Message],
+) -> Vec<(&ContentBlock, &ContentBlock, &serde_json::Value)> {
+    let results: std::collections::HashMap<&str, &ContentBlock> = messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                is_error: false,
+                ..
+            } => Some((tool_use_id.as_str(), block)),
+            _ => None,
+        })
+        .collect();
+    messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { id, name, input } if name == LOAD_SKILL_TOOL => results
+                .get(id.as_str())
+                .map(|result| (block, *result, input)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Keeps loaded skills in force across compaction.
+///
+/// A skill body lives in history as a tool result, so a compactor dropping
+/// that exchange would silently end the skill mid-task. This runs after any
+/// compactor and re-attaches the most recently loaded skills it removed as
+/// their original tool-use/tool-result pair, right after the first request.
+/// Keeping the pair means skill text stays tool output rather than becoming
+/// a user message (ADR 0011) and pairing stays intact (ADR 0010). It needs
+/// no per-session state: compaction rewrites only the in-memory request, so
+/// each run recovers the loads from its durable history.
+///
+/// Skills over the byte budget get a one-line reminder to load them again.
+/// Bundled-file reads are not retained; the model repeats them on demand.
+pub fn retain_loaded_skills(before: &[Message], mut compacted: Vec<Message>) -> Vec<Message> {
+    if compacted.is_empty() || before.len() == compacted.len() {
+        return compacted;
+    }
+    let is_present = |wanted: &str| {
+        compacted
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|block| matches!(block, ContentBlock::ToolUse { id, .. } if id.as_str() == wanted))
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut budget = MAX_RETAINED_SKILL_BYTES;
+    let mut retained = Vec::new();
+    let mut reminders = Vec::new();
+    for (tool_use, result, input) in successful_skill_loads(before).into_iter().rev() {
+        let (ContentBlock::ToolUse { id, .. }, ContentBlock::ToolResult { content, .. }) =
+            (tool_use, result)
+        else {
+            continue;
+        };
+        let Some(name) = input.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if input.get("resource").is_some_and(|v| !v.is_null()) || !seen.insert(name) {
+            continue;
+        }
+        if is_present(id.as_str()) {
+            budget = budget.saturating_sub(content.len());
+        } else if content.len() <= budget {
+            budget -= content.len();
+            retained.push((tool_use.clone(), result.clone()));
+        } else {
+            reminders.push(name);
+        }
+    }
+    let mut restored = Vec::with_capacity(retained.len() * 2 + 1);
+    for (tool_use, result) in retained.into_iter().rev() {
+        restored.push(Message::assistant(vec![tool_use]));
+        restored.push(Message::tool_results(vec![result]));
+    }
+    if !reminders.is_empty() {
+        restored.push(Message::user_text(format!(
+            "[Loaded skills removed from context to fit the budget: {}. Call load_skill again if the task still needs them.]",
+            reminders.join(", ")
+        )));
+    }
+    compacted.splice(1..1, restored);
+    compacted
+}
+
 /// Validates tool-use/result pairing invariants of a conversation.
 pub fn pairing_is_intact(messages: &[Message]) -> bool {
     let mut open: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -241,4 +342,128 @@ pub fn resume_safe_tail(messages: &mut Vec<Message>) -> usize {
         dropped += 1;
     }
     dropped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exchange(id: &str, input: serde_json::Value, body: &str, is_error: bool) -> Vec<Message> {
+        vec![
+            Message::assistant(vec![ContentBlock::ToolUse {
+                id: id.into(),
+                name: LOAD_SKILL_TOOL.into(),
+                input,
+            }]),
+            Message::tool_results(vec![ContentBlock::ToolResult {
+                tool_use_id: id.into(),
+                content: body.into(),
+                is_error,
+            }]),
+        ]
+    }
+
+    fn conversation(loads: Vec<Vec<Message>>, filler: usize) -> Vec<Message> {
+        let mut messages = vec![Message::user_text("first request")];
+        messages.extend(loads.into_iter().flatten());
+        for index in 0..filler {
+            messages.push(Message::user_text(format!("filler {index}")));
+        }
+        messages
+    }
+
+    async fn compact(messages: &[Message]) -> Vec<Message> {
+        let compacted = SlidingWindowCompactor
+            .compact(messages, 4)
+            .await
+            .expect("compact");
+        retain_loaded_skills(messages, compacted)
+    }
+
+    #[tokio::test]
+    async fn a_loaded_skill_survives_repeated_compaction_without_duplicates() {
+        let mut messages = conversation(
+            vec![exchange(
+                "a",
+                serde_json::json!({"name":"alpha"}),
+                "ALPHA BODY",
+                false,
+            )],
+            10,
+        );
+        for round in 0..3 {
+            messages = compact(&messages).await;
+            assert!(pairing_is_intact(&messages), "round {round}");
+            assert_eq!(successful_skill_loads(&messages).len(), 1, "round {round}");
+            messages.push(Message::user_text("more"));
+            messages.push(Message::user_text("more"));
+        }
+        assert!(matches!(
+            messages[1].content.as_slice(),
+            [ContentBlock::ToolUse { .. }]
+        ));
+    }
+
+    #[tokio::test]
+    async fn only_the_latest_successful_whole_skill_loads_are_retained() {
+        let messages = conversation(
+            vec![
+                exchange("old", serde_json::json!({"name":"alpha"}), "OLD", false),
+                exchange("new", serde_json::json!({"name":"alpha"}), "NEW", false),
+                exchange("bad", serde_json::json!({"name":"broken"}), "nope", true),
+                exchange(
+                    "file",
+                    serde_json::json!({"name":"alpha","resource":"references/a.md"}),
+                    "FILE",
+                    false,
+                ),
+                exchange("find", serde_json::json!({"query":"alpha"}), "HITS", false),
+            ],
+            10,
+        );
+        let compacted = compact(&messages).await;
+        let retained = format!("{compacted:?}");
+        assert!(retained.contains("NEW"));
+        for gone in ["OLD", "nope", "FILE", "HITS"] {
+            assert!(!retained.contains(gone), "{gone} in {retained}");
+        }
+        assert!(pairing_is_intact(&compacted));
+    }
+
+    #[tokio::test]
+    async fn skills_over_budget_leave_a_reminder_and_recent_ones_win() {
+        let big = "x".repeat(MAX_RETAINED_SKILL_BYTES - 10);
+        let messages = conversation(
+            vec![
+                exchange("a", serde_json::json!({"name":"older"}), &big, false),
+                exchange("b", serde_json::json!({"name":"newer"}), &big, false),
+            ],
+            10,
+        );
+        let compacted = compact(&messages).await;
+        let loads = successful_skill_loads(&compacted);
+        assert_eq!(loads.len(), 1);
+        assert_eq!(loads[0].2["name"], "newer");
+        let reminder = compacted
+            .iter()
+            .map(Message::text)
+            .find(|text| text.contains("Call load_skill again"))
+            .expect("reminder");
+        assert!(reminder.contains("older") && !reminder.contains("newer"));
+    }
+
+    #[tokio::test]
+    async fn nothing_changes_when_compaction_dropped_nothing() {
+        let messages = conversation(
+            vec![exchange(
+                "a",
+                serde_json::json!({"name":"alpha"}),
+                "BODY",
+                false,
+            )],
+            0,
+        );
+        let compacted = retain_loaded_skills(&messages, messages.clone());
+        assert_eq!(compacted.len(), messages.len());
+    }
 }

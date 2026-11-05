@@ -116,6 +116,29 @@ pub struct McpToolSummary {
     pub description: String,
 }
 
+/// One active skill, summarized for the chat surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillSummary {
+    pub name: String,
+    pub description: String,
+    /// `workspace` or `global`.
+    pub source: String,
+}
+
+/// The skills an agent turn can load right now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkillCatalog {
+    pub skills: Vec<SkillSummary>,
+    /// Skill packages skipped because they failed validation.
+    pub invalid: usize,
+}
+
+/// Read-only skills surface behind `/skills`.
+#[async_trait]
+pub trait SkillActions: Send + Sync {
+    async fn list_skills(&self) -> Result<SkillCatalog, GatewayError>;
+}
+
 /// The MCP management surface (Claude-Code-convention `/mcp` panel):
 /// list/status are read-shaped; toggle/reconnect/login/logout are
 /// state-shaped.

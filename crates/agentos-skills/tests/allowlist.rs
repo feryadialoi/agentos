@@ -9,6 +9,7 @@ fn skill_context(workspace: &std::path::Path) -> ToolContext {
     ToolContext {
         workspace: workspace.to_path_buf(),
         cancellation: tokio_util::sync::CancellationToken::new(),
+        approval: None,
     }
 }
 

@@ -13,8 +13,8 @@ pub mod source;
 pub mod tools;
 
 pub use gate::{
-    AllowAllGate, CodeModeError, DenyAllGate, GateRef, McpCallGate, McpCapabilitySource,
-    ToolSummary,
+    AllowAllGate, CallFailure, CodeModeError, DenyAllGate, GateRef, McpCallGate,
+    McpCapabilitySource, ServerAvailability, ToolSummary,
 };
 pub use runtime::{ExecutionSummary, RuntimeLimits, execute};
 pub use source::{BridgeEntry, PolicyGate, ToolSource};

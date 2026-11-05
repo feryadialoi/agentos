@@ -22,14 +22,24 @@
 //! initialize) is captured and echoed on every subsequent request; a
 //! `202 Accepted` / empty body is treated as notification-only.
 //!
-//! Requests carry the [`crate::REQUEST_TIMEOUT_MS`] deadline, overridable
+//! Requests carry the [`crate::REQUEST_TIMEOUT_MS`] deadline
+//! ([`crate::TOOL_CALL_TIMEOUT_MS`] for `tools/call`), overridable
 //! per client via [`Client::with_request_timeout`]. HTTP requests reuse
 //! the same deadline (applied per request). A deadline expiry is an
-//! explicit ambiguous-outcome signal — the server may or may not have
-//! acted on the request — so the child process is killed (stdio) / the
-//! connection is flagged closed (HTTP) and any late reply is dropped.
-//! This is **not** an at-least-once (or at-most-once) contract; callers
-//! needing stronger delivery semantics must deduplicate upstream.
+//! explicit ambiguous-outcome signal (the server may or may not have
+//! acted on the request), and any late reply is dropped. On stdio the
+//! child is killed, because a wedged process cannot be told apart from a
+//! slow one. On HTTP only that one POST is abandoned: the session stays
+//! usable for every other call.
+//!
+//! **Recovery.** A dead connection (exited child, lost HTTP transport,
+//! expired session) is rebuilt on the next request, under a bounded
+//! exponential backoff between failed attempts. A request is re-sent
+//! automatically only when the failure proves it never reached the server
+//! ([`McpError::NotDelivered`]); read methods and tools declared read-only
+//! additionally retry once after a lost connection. A timeout is never
+//! retried. This is **not** an at-least-once (or at-most-once) contract;
+//! callers needing stronger delivery semantics must deduplicate upstream.
 
 use std::collections::HashMap;
 use std::sync::RwLock as StdRwLock;
@@ -50,6 +60,41 @@ use crate::McpError;
 /// this size per connection; exceeding it is a protocol error and tears
 /// the connection down.
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// First reconnect delay after a failed revive; doubles per failure.
+const REVIVE_BACKOFF_BASE: Duration = Duration::from_secs(1);
+/// Upper bound on the delay between reconnect attempts.
+const REVIVE_BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// TCP connect bound for the HTTP transport, so an unroutable host fails
+/// as "not delivered" instead of consuming the whole request deadline.
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Leading text of a 401 [`McpError::Protocol`] detail.
+pub(crate) const HTTP_401_PREFIX: &str = "http status 401";
+/// Leading text of a JSON-RPC error reply's [`McpError::Protocol`] detail.
+pub(crate) const SERVER_ERROR_PREFIX: &str = "server error:";
+
+/// Delay before the next reconnect attempt after `failures` failed ones.
+pub(crate) fn backoff_delay(failures: u32) -> Duration {
+    let doubled =
+        REVIVE_BACKOFF_BASE.saturating_mul(2u32.saturating_pow(failures.saturating_sub(1)));
+    doubled.min(REVIVE_BACKOFF_MAX)
+}
+
+/// Whether one JSON-RPC method only reads server state.
+fn is_read_method(method: &str) -> bool {
+    matches!(
+        method,
+        "tools/list" | "resources/list" | "resources/read" | "prompts/list" | "prompts/get"
+    )
+}
+
+/// A failed revive: when the next attempt is allowed and why the last failed.
+struct ReviveBackoff {
+    failures: u32,
+    next_attempt: Instant,
+    last_error: McpError,
+}
 
 /// Requests awaiting their response, keyed by JSON-RPC id.
 type Pending = HashMap<u64, oneshot::Sender<Result<Value, McpError>>>;
@@ -215,10 +260,25 @@ pub struct Client {
     /// stdio-only state; empty on HTTP connections.
     child: Arc<StdMutex<Option<Child>>>,
     stdin: Mutex<Option<ChildStdin>>,
-    pending: PendingMap,
+    /// Pending map of the current child. Each spawn gets its own, so a
+    /// dying reader can only ever drain the requests sent to its own
+    /// process, never ones already written to the replacement.
+    pending: StdMutex<PendingMap>,
     reader: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Monotonic across restarts: a late reply from a previous process can
+    /// never resolve a request sent to the current one.
     next_id: AtomicU64,
     closed: Arc<AtomicBool>,
+    /// Current stdio spawn; a reader from an older spawn must not touch
+    /// the connection state.
+    spawn_generation: Arc<AtomicU64>,
+    /// Successful handshakes so far; lets holders notice that the server
+    /// was restarted and its tool catalog may have changed.
+    epoch: AtomicU64,
+    /// Set by [`Client::shutdown`]: an explicit close is never revived.
+    shut_down: AtomicBool,
+    /// Present while the most recent revive attempt failed.
+    backoff: StdMutex<Option<ReviveBackoff>>,
     timeout_override_ms: AtomicU64,
     server_name: String,
     /// HTTP-only state; `None` on stdio connections. Interior-mutable:
@@ -248,14 +308,27 @@ impl Client {
     /// Spawns the server process and performs the MCP initialize handshake
     /// plus a `tools/list` discovery, making the client immediately usable.
     pub async fn connect(config: &McpServerConfig) -> Result<(Arc<Client>, Vec<Value>), McpError> {
+        Self::connect_stdio(config, None).await
+    }
+
+    /// [`Client::connect`] with a request deadline that already applies to
+    /// the initialize handshake.
+    async fn connect_stdio(
+        config: &McpServerConfig,
+        request_timeout: Option<Duration>,
+    ) -> Result<(Arc<Client>, Vec<Value>), McpError> {
         let client = Arc::new(Self {
             child: Arc::new(StdMutex::new(None)),
             stdin: Mutex::new(None),
-            pending: Arc::new(Mutex::new(Pending::new())),
+            pending: StdMutex::new(Arc::new(Mutex::new(Pending::new()))),
             reader: StdMutex::new(None),
             next_id: AtomicU64::new(1),
-            closed: Arc::new(AtomicBool::new(false)),
-            timeout_override_ms: AtomicU64::new(0),
+            closed: Arc::new(AtomicBool::new(true)),
+            spawn_generation: Arc::new(AtomicU64::new(0)),
+            epoch: AtomicU64::new(0),
+            shut_down: AtomicBool::new(false),
+            backoff: StdMutex::new(None),
+            timeout_override_ms: AtomicU64::new(timeout_millis(request_timeout)),
             server_name: config.name.clone(),
             http: StdRwLock::new(None),
             session_id: StdMutex::new(None),
@@ -300,12 +373,24 @@ impl Client {
             .ok_or_else(|| McpError::Spawn("stdout not captured".into()))?;
 
         // A restart replaces a dead reader task; abort the stale one so
-        // it never parks on the old (dropped) stdout handle.
+        // it never parks on the old (dropped) stdout handle. Its generation
+        // goes stale first, and it keeps its own pending map, so a reader
+        // caught mid-shutdown cannot disturb the new connection.
+        let generation = self.spawn_generation.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(stale) = self.reader.lock().expect("reader lock poisoned").take() {
             stale.abort();
         }
-        *self.child.lock().expect("child lock poisoned") = Some(child);
+        let replaced = self
+            .child
+            .lock()
+            .expect("child lock poisoned")
+            .replace(child);
+        if let Some(mut replaced) = replaced {
+            let _ = replaced.start_kill();
+        }
         *self.stdin.lock().await = Some(stdin);
+        let pending: PendingMap = Arc::new(Mutex::new(Pending::new()));
+        *self.pending.lock().expect("pending lock poisoned") = pending.clone();
 
         // The dedicated reader task owns the child's stdout for the whole
         // connection: it demultiplexes responses and shuts down when the
@@ -313,15 +398,14 @@ impl Client {
         // explicit shutdown) can reap it — never detached.
         let reader = tokio::spawn(reader_task(
             stdout,
-            self.pending.clone(),
+            pending,
             self.child.clone(),
             self.closed.clone(),
+            self.spawn_generation.clone(),
+            generation,
         ));
         *self.reader.lock().expect("reader lock poisoned") = Some(reader);
 
-        // Revive: only flip this before the handshake so the handshake's
-        // own `request` calls are not bounced by the closed check.
-        self.closed.store(false, Ordering::SeqCst);
         if let Err(e) = self.handshake().await {
             // A failed handshake leaves a half-connected client; flame it
             // out so no later caller sees a "connected" client without
@@ -351,14 +435,15 @@ impl Client {
         let client = Arc::new(Self {
             child: Arc::new(StdMutex::new(None)),
             stdin: Mutex::new(None),
-            pending: Arc::new(Mutex::new(Pending::new())),
+            pending: StdMutex::new(Arc::new(Mutex::new(Pending::new()))),
             reader: StdMutex::new(None),
             next_id: AtomicU64::new(1),
-            closed: Arc::new(AtomicBool::new(false)),
-            timeout_override_ms: AtomicU64::new(match options.request_timeout {
-                Some(d) => u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
-                None => 0,
-            }),
+            closed: Arc::new(AtomicBool::new(true)),
+            spawn_generation: Arc::new(AtomicU64::new(0)),
+            epoch: AtomicU64::new(0),
+            shut_down: AtomicBool::new(false),
+            backoff: StdMutex::new(None),
+            timeout_override_ms: AtomicU64::new(timeout_millis(options.request_timeout)),
             server_name: options
                 .name
                 .clone()
@@ -384,6 +469,7 @@ impl Client {
     /// path for a dead session.
     async fn spawn_http(&self, config: &HttpConfig) -> Result<(), McpError> {
         let http = reqwest::Client::builder()
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .build()
             .map_err(|e| McpError::Protocol(format!("http client: {e}")))?;
         let headers: Vec<(String, String)> = config
@@ -396,9 +482,9 @@ impl Client {
             url: config.url.clone(),
             headers,
         });
-        // Revive: only flip this before the handshake so the handshake's
-        // own `request` calls are not bounced by the closed check.
-        self.closed.store(false, Ordering::SeqCst);
+        // A new handshake opens a new session: echoing the dead session's
+        // id on initialize would make the server refuse it.
+        *self.session_id.lock().expect("session lock poisoned") = None;
         if let Err(e) = self.handshake().await {
             self.kill();
             return Err(e);
@@ -420,13 +506,25 @@ impl Client {
         transport: &Transport,
         oauth: Option<Arc<crate::oauth::OAuthRuntime>>,
     ) -> Result<(Arc<Client>, Vec<Value>), McpError> {
+        Self::connect_transport_configured(transport, oauth, None).await
+    }
+
+    /// [`Client::connect_transport_with`] plus the server's configured
+    /// per-request deadline, applied from the handshake onward (and kept
+    /// across reconnects). `None` keeps [`crate::REQUEST_TIMEOUT_MS`].
+    pub async fn connect_transport_configured(
+        transport: &Transport,
+        oauth: Option<Arc<crate::oauth::OAuthRuntime>>,
+        request_timeout: Option<Duration>,
+    ) -> Result<(Arc<Client>, Vec<Value>), McpError> {
         match transport {
-            Transport::Stdio(config) => Self::connect(config).await,
+            Transport::Stdio(config) => Self::connect_stdio(config, request_timeout).await,
             Transport::Http(config) => {
                 Self::connect_http(
                     config,
                     HttpOptions {
                         oauth,
+                        request_timeout,
                         ..HttpOptions::default()
                     },
                 )
@@ -436,10 +534,13 @@ impl Client {
     }
 
     /// The MCP initialize handshake: captures the server's capability
-    /// snapshot, then sends `notifications/initialized`.
+    /// snapshot, then sends `notifications/initialized`. The connection
+    /// opens for ordinary requests only once this has succeeded, so a
+    /// concurrent caller waits on the restart lock instead of reaching a
+    /// server that was never initialized.
     async fn handshake(&self) -> Result<(), McpError> {
         let result = self
-            .request(
+            .dispatch(
                 "initialize",
                 json!({
                     "protocolVersion": "2025-03-26",
@@ -484,7 +585,15 @@ impl Client {
             .expect("capabilities lock poisoned") = Some(caps);
 
         self.notify("notifications/initialized", json!({})).await?;
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.closed.store(false, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// Successful handshakes on this client so far. A change means the
+    /// server was reconnected and its catalog should be listed again.
+    pub fn connection_epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
     }
 
     /// Server name this client was configured with.
@@ -521,13 +630,20 @@ impl Client {
         self
     }
 
-    fn request_timeout(&self) -> Duration {
+    fn request_timeout(&self, method: &str) -> Duration {
         let override_ms = self.timeout_override_ms.load(Ordering::Relaxed);
         if override_ms > 0 {
             Duration::from_millis(override_ms)
+        } else if method == "tools/call" {
+            Duration::from_millis(crate::TOOL_CALL_TIMEOUT_MS)
         } else {
             Duration::from_millis(crate::REQUEST_TIMEOUT_MS)
         }
+    }
+
+    /// The deadline a `tools/call` runs under on this connection.
+    pub fn tool_call_timeout(&self) -> Duration {
+        self.request_timeout("tools/call")
     }
 
     /// `tools/list` returning the raw tool descriptors.
@@ -601,17 +717,50 @@ impl Client {
     }
 
     /// Sends a request and awaits the matching response id, over either
-    /// transport. See the type docs for the timeout contract.
+    /// transport. See the module docs for the timeout and retry contract.
     ///
-    /// A stdio connection whose server process died is restarted lazily
-    /// here, before the request runs: the next caller revives the server,
-    /// matching the reference host behavior of restarting dead stdio
-    /// servers on the next tool call. A webhook-style in-flight timeout
-    /// that already killed the process is not retried inside this call.
+    /// A dead connection is rebuilt lazily here, before the request runs:
+    /// the next caller revives the server, matching the reference host
+    /// behavior of restarting dead servers on the next tool call. A timeout
+    /// that already killed a stdio process is not retried inside this call.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, McpError> {
-        if self.closed.load(Ordering::SeqCst) {
-            self.revive().await?;
+        self.request_with_retry(method, params, is_read_method(method))
+            .await
+    }
+
+    /// One request plus at most one automatic re-send: always when the
+    /// failure proves non-delivery, and after a lost connection only when
+    /// the caller knows the request has no side effects.
+    async fn request_with_retry(
+        &self,
+        method: &str,
+        params: Value,
+        read_only: bool,
+    ) -> Result<Value, McpError> {
+        self.ensure_alive().await?;
+        match self.dispatch(method, params.clone()).await {
+            Err(error)
+                if matches!(error, McpError::NotDelivered(_))
+                    || (read_only && matches!(error, McpError::Http(_) | McpError::Closed)) =>
+            {
+                tracing::info!(
+                    target: "agentos_mcp",
+                    server = %self.server_name,
+                    method,
+                    %error,
+                    "reconnecting and re-sending the request once"
+                );
+                self.ensure_alive().await?;
+                self.dispatch(method, params).await
+            }
+            other => other,
         }
+    }
+
+    /// Routes one request to the active transport, with no revive and no
+    /// retry: the handshake calls this directly, because the connection is
+    /// not open for ordinary requests until the handshake has finished.
+    async fn dispatch(&self, method: &str, params: Value) -> Result<Value, McpError> {
         // Mode check without holding a cross-await guard: HttpConn is
         // cloned cheaply (reqwest clients are Arc-backed internally).
         let http = self
@@ -630,23 +779,81 @@ impl Client {
     /// the child process, HTTP rebuilds the session (the OAuth token
     /// cache rides along). Under the restart lock another caller's
     /// in-flight restart may finish first; its success makes this a
-    /// no-op. Restart failure marks the client closed again, so the
-    /// failure repeats per call until the configuration or the endpoint
-    /// is fixed.
-    async fn revive(&self) -> Result<(), McpError> {
+    /// no-op. A failed restart arms a bounded backoff: calls inside the
+    /// window fail fast with the last error instead of hammering the
+    /// endpoint or stalling on it. A missing sign-in is exempt, so a token
+    /// that has just arrived works on the very next call.
+    async fn ensure_alive(&self) -> Result<(), McpError> {
+        if !self.closed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let _guard = self.restart.lock().await;
         if !self.closed.load(Ordering::SeqCst) {
             return Ok(()); // another caller's restart just succeeded
         }
+        if self.shut_down.load(Ordering::SeqCst) {
+            return Err(McpError::Closed);
+        }
+        if let Some(wait) = self.backing_off() {
+            return Err(wait);
+        }
+        match self.revive().await {
+            Ok(()) => {
+                *self.backoff.lock().expect("backoff lock poisoned") = None;
+                Ok(())
+            }
+            Err(error) => {
+                self.record_revive_failure(&error);
+                Err(error)
+            }
+        }
+    }
+
+    /// The fail-fast error while the backoff window is open.
+    fn backing_off(&self) -> Option<McpError> {
+        let backoff = self.backoff.lock().expect("backoff lock poisoned");
+        let backoff = backoff.as_ref()?;
+        let remaining = backoff
+            .next_attempt
+            .checked_duration_since(Instant::now())?;
+        Some(McpError::NotDelivered(format!(
+            "reconnect paused for {}s after {} failed attempt(s); last error: {}",
+            remaining.as_secs() + 1,
+            backoff.failures,
+            backoff.last_error
+        )))
+    }
+
+    fn record_revive_failure(&self, error: &McpError) {
+        if error.kind() == "needs_auth" {
+            return;
+        }
+        let mut backoff = self.backoff.lock().expect("backoff lock poisoned");
+        let failures = backoff.as_ref().map_or(0, |b| b.failures) + 1;
+        let delay = backoff_delay(failures);
+        tracing::warn!(
+            target: "agentos_mcp",
+            server = %self.server_name,
+            failures,
+            retry_in_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            %error,
+            "mcp reconnect failed"
+        );
+        *backoff = Some(ReviveBackoff {
+            failures,
+            next_attempt: Instant::now() + delay,
+            last_error: error.clone(),
+        });
+    }
+
+    async fn revive(&self) -> Result<(), McpError> {
         if let Some(spec) = self.spawn_spec.clone() {
             tracing::info!(
                 target: "agentos_mcp",
                 server = %self.server_name,
                 "stdio server not alive; restarting lazily before the next request"
             );
-            // Boxed: spawn_stdio → handshake → request → revive is a
-            // struct-level cycle the compiler requires splitting.
-            return Box::pin(self.spawn_stdio(&spec)).await;
+            return self.spawn_stdio(&spec).await;
         }
         if let Some(spec) = self.http_spec.clone() {
             tracing::info!(
@@ -654,7 +861,7 @@ impl Client {
                 server = %self.server_name,
                 "http session not alive; restarting lazily before the next request"
             );
-            return Box::pin(self.spawn_http(&spec)).await;
+            return self.spawn_http(&spec).await;
         }
         Err(McpError::Closed)
     }
@@ -669,12 +876,13 @@ impl Client {
             "method": method,
             "params": params,
         });
-        let deadline = Instant::now() + self.request_timeout();
+        let deadline = Instant::now() + self.request_timeout(method);
 
         // Register before writing: an instant reply must never race the
         // insert and be dropped by the reader.
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
+        let pending = self.pending.lock().expect("pending lock poisoned").clone();
+        pending.lock().await.insert(id, tx);
 
         let write = async {
             let mut stdin = self.stdin.lock().await;
@@ -694,17 +902,17 @@ impl Client {
         let wrote = tokio::select! {
             result = write => result,
             _ = &mut write_sleep => {
-                self.abandon(id).await;
+                pending.lock().await.remove(&id);
                 self.kill();
                 return Err(McpError::Timeout);
             }
         };
         if let Err(e) = wrote {
-            self.abandon(id).await;
-            // A write failure means the pipe is broken; tear the connection
-            // down so later requests fail fast instead of hanging.
+            pending.lock().await.remove(&id);
+            // A write failure means the pipe is broken and the child gone:
+            // no complete line reached it, so the request was not delivered.
             self.kill();
-            return Err(McpError::Protocol(format!("write failed: {e}")));
+            return Err(McpError::NotDelivered(format!("write failed: {e}")));
         }
 
         let reply_sleep = tokio::time::sleep_until(deadline);
@@ -721,7 +929,7 @@ impl Client {
                 // Ambiguous outcome — the server may have acted already. No
                 // at-least-once claim is made; killing the child is the
                 // conservative, recoverable choice.
-                self.abandon(id).await;
+                pending.lock().await.remove(&id);
                 self.kill();
                 Err(McpError::Timeout)
             }
@@ -748,53 +956,53 @@ impl Client {
         });
 
         // The whole send+decode is bounded by the same per-request deadline
-        // as stdio; expiry is an ambiguous outcome → flag closed.
+        // as stdio. Expiry abandons this POST only (dropping the future
+        // closes just its own stream): one slow call says nothing about the
+        // session, so calls in flight and later calls keep using it.
         let work = self.exchange_http_with_retry(conn, id, message);
-        match tokio::time::timeout(self.request_timeout(), work).await {
+        match tokio::time::timeout(self.request_timeout(method), work).await {
             Ok(Ok(value)) => Ok(value),
-            Ok(Err(e @ McpError::Http(_))) => {
-                // A transport-level failure: the socket/session state is
-                // untrustworthy; fail fast on later requests, as stdio does.
-                self.abandon(id).await;
+            Ok(Err(e @ (McpError::Http(_) | McpError::NotDelivered(_)))) => {
+                // The transport or the session is gone: the next request
+                // opens a fresh session through the backoff-guarded revive.
                 self.mark_closed();
                 Err(e)
             }
-            Ok(Err(e)) => {
-                self.abandon(id).await;
-                Err(e)
-            }
-            Err(_elapsed) => {
-                self.abandon(id).await;
-                self.mark_closed();
-                Err(McpError::Timeout)
-            }
+            Ok(Err(e)) => Err(e),
+            Err(_elapsed) => Err(McpError::Timeout),
         }
     }
 
     /// POST with the OAuth renewal rule attached: one transparent
     /// refresh-and-retry on 401 (the reference host's bearer begets a
     /// refresh, never a second interactive prompt); NeedsAuth when the
-    /// renewal itself is refused.
+    /// renewal is refused or the fresh token is rejected too. A 401 means
+    /// the server refused the request before acting on it, so re-sending
+    /// is safe for any method.
     async fn exchange_http_with_retry(
         &self,
         conn: &HttpConn,
         id: u64,
         message: Value,
     ) -> Result<Value, McpError> {
+        let token_generation = self.oauth.as_ref().map(|oauth| oauth.generation());
         let first = self.exchange_http(conn, id, message.clone()).await;
         match first {
-            Err(McpError::Protocol(detail)) if detail.starts_with("http status 401") => {
-                let Some(oauth) = &self.oauth else {
-                    return Err(McpError::Protocol(
-                        "http status 401 from MCP endpoint; the server requires \
+            Err(McpError::Protocol(detail)) if detail.starts_with(HTTP_401_PREFIX) => {
+                let (Some(oauth), Some(seen)) = (&self.oauth, token_generation) else {
+                    return Err(McpError::Protocol(format!(
+                        "{HTTP_401_PREFIX} from MCP endpoint; the server requires \
                          authentication (configure `auth` or headers)"
-                            .to_owned(),
-                    ));
+                    )));
                 };
-                oauth.refresh().await?;
-                // Once, with the fresh token; a second 401 is answered
-                // by NeedsAuth from the refreshed bearer() call.
-                self.exchange_http(conn, id, message).await
+                oauth.refresh_after(seen).await.map_err(not_delivered)?;
+                // Once, with the fresh token.
+                match self.exchange_http(conn, id, message).await {
+                    Err(McpError::Protocol(detail)) if detail.starts_with(HTTP_401_PREFIX) => {
+                        Err(McpError::NeedsAuth)
+                    }
+                    other => other,
+                }
             }
             other => other,
         }
@@ -802,21 +1010,39 @@ impl Client {
 
     /// Performs the POST and decodes the reply body for `id`.
     ///
-    /// Transport-level failures (connect, send, body read) map to
-    /// [`McpError::Http`]; protocol-level findings (bad status, bad
+    /// Transport-level failures map to [`McpError::NotDelivered`] when the
+    /// connection was never established and to [`McpError::Http`] once the
+    /// request may have gone out; protocol-level findings (bad status, bad
     /// envelope, server error) map to [`McpError::Protocol`] /
-    /// [`McpError::Json`] and do not tear down the connection.
+    /// [`McpError::Json`] and do not tear down the connection. A 404 on an
+    /// established session is the spec's "session expired" signal.
     async fn exchange_http(
         &self,
         conn: &HttpConn,
         id: u64,
         message: Value,
     ) -> Result<Value, McpError> {
-        let request = self.build_http_post(conn, &message).await?;
-        let mut response = request
-            .send()
+        let request = self
+            .build_http_post(conn, &message)
             .await
-            .map_err(|e| McpError::Http(format!("http request failed: {e}")))?;
+            .map_err(not_delivered)?;
+        let had_session = self
+            .session_id
+            .lock()
+            .expect("session lock poisoned")
+            .is_some();
+        let mut response = request.send().await.map_err(|e| {
+            if e.is_connect() {
+                McpError::NotDelivered(format!("http connect failed: {e}"))
+            } else {
+                McpError::Http(format!("http request failed: {e}"))
+            }
+        })?;
+        if had_session && response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(McpError::NotDelivered(
+                "the server no longer recognizes this session (http status 404)".to_owned(),
+            ));
+        }
         if let Some(session) = response
             .headers()
             .get("Mcp-Session-Id")
@@ -835,10 +1061,8 @@ impl Client {
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if status == reqwest::StatusCode::ACCEPTED || content_type.is_empty() {
-            // Notification-only turn: no response body is available.
-            return Ok(Value::Null);
-        }
+        // Status first: an error reply with an empty body must never read
+        // as a successful call with an empty result.
         if !status.is_success() {
             return Err(McpError::Protocol(format!(
                 "http status {status} from MCP endpoint"
@@ -850,6 +1074,11 @@ impl Client {
         }
 
         let bytes = read_bounded_body(&mut response, MAX_LINE_BYTES).await?;
+        if bytes.is_empty() {
+            return Err(McpError::Protocol(format!(
+                "http status {status} carried no JSON-RPC response for id {id}"
+            )));
+        }
         let value: Value = serde_json::from_slice(&bytes)
             .map_err(|e| McpError::Json(format!("top-level decode: {e}")))?;
         resolve_jsonrpc(value, id).unwrap_or_else(|| {
@@ -1000,14 +1229,6 @@ impl Client {
         Ok(request.json(body))
     }
 
-    /// Removes a pending id, dropping its (unused) reply channel.
-    ///
-    /// A late response to the abandoned id is then dropped by the reader
-    /// with a trace, keeping cancellation safe at the protocol level.
-    async fn abandon(&self, id: u64) {
-        self.pending.lock().await.remove(&id);
-    }
-
     /// Best-effort SIGKILL of the server child, safe to call repeatedly.
     ///
     /// Also marks the connection closed so later requests fail fast with
@@ -1021,28 +1242,49 @@ impl Client {
         }
     }
 
-    /// Marks an HTTP connection unusable (timeout / transport error).
+    /// Marks an HTTP connection unusable (transport error, dead session).
     /// There is no child to kill; liveness reporting flips off immediately.
     fn mark_closed(&self) {
         self.closed.store(true, Ordering::SeqCst);
     }
 
-    /// Invokes one tool on the server, returning the `result` object.
+    /// Invokes one tool on the server, returning the `result` object. A
+    /// tool may have side effects, so it is re-sent only on proof that the
+    /// first attempt never reached the server.
     pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, McpError> {
-        self.request(
+        self.request_with_retry(
             "tools/call",
             json!({ "name": name, "arguments": arguments }),
+            false,
         )
         .await
     }
 
-    /// Shuts the connection down (best effort).
+    /// [`Client::call_tool`] for a tool the server declares read-only
+    /// (`annotations.readOnlyHint`): also re-sent once after a lost
+    /// connection. Timeouts are still not retried.
+    pub async fn call_read_only_tool(
+        &self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<Value, McpError> {
+        self.request_with_retry(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+            true,
+        )
+        .await
+    }
+
+    /// Shuts the connection down (best effort); later requests fail with
+    /// [`McpError::Closed`] instead of reviving it.
     ///
     /// stdio: kill the child first, then await the reader so its stdout EOF
     /// path drains and retires any still-pending replies; never hold a lock
     /// across an await point. HTTP: everything is already request-scoped;
     /// only the closed flag flips.
     pub async fn shutdown(self: Arc<Self>) {
+        self.shut_down.store(true, Ordering::SeqCst);
         self.mark_closed();
         let child = self.child.lock().expect("child lock poisoned").take();
         if let Some(mut child) = child {
@@ -1069,6 +1311,20 @@ impl Drop for Client {
         if let Some(handle) = self.reader.lock().expect("reader lock poisoned").take() {
             handle.abort();
         }
+    }
+}
+
+/// The stored deadline for an optional override (`0` = the default).
+fn timeout_millis(timeout: Option<Duration>) -> u64 {
+    timeout.map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// A failure that happened before the request was sent. Authentication
+/// outcomes stay typed; anything else proves non-delivery.
+fn not_delivered(error: McpError) -> McpError {
+    match error {
+        McpError::Http(detail) => McpError::NotDelivered(detail),
+        other => other,
     }
 }
 
@@ -1106,9 +1362,14 @@ fn resolve_jsonrpc(value: Value, id: u64) -> Option<Result<Value, McpError>> {
         return None;
     }
     if let Some(error) = value.get("error") {
-        return Some(Err(McpError::Protocol(format!("server error: {error}"))));
+        return Some(Err(server_error(error)));
     }
     Some(Ok(value.get("result").cloned().unwrap_or(Value::Null)))
+}
+
+/// A JSON-RPC error reply: the server answered and refused.
+fn server_error(error: &Value) -> McpError {
+    McpError::Protocol(format!("{SERVER_ERROR_PREFIX} {error}"))
 }
 
 /// Index just past an SSE event separator (`\n\n` or `\r\n\r\n`), if one
@@ -1168,7 +1429,7 @@ fn sse_event_reply(event_bytes: &[u8], id: u64) -> Option<Result<Value, McpError
     let event_id = value.get("id").and_then(Value::as_u64);
     match event_id {
         Some(matched_id) if matched_id == id => Some(if let Some(error) = value.get("error") {
-            Err(McpError::Protocol(format!("server error: {error}")))
+            Err(server_error(error))
         } else {
             Ok(value.get("result").cloned().unwrap_or(Value::Null))
         }),
@@ -1207,7 +1468,7 @@ async fn demux(line: &[u8], pending: &PendingMap) {
     match sender {
         Some(sender) => {
             let reply = if let Some(error) = value.get("error") {
-                Err(McpError::Protocol(format!("server error: {error}")))
+                Err(server_error(error))
             } else {
                 Ok(value.get("result").cloned().unwrap_or(Value::Null))
             };
@@ -1277,14 +1538,21 @@ async fn read_limited_line(
 /// closed pipe) or an unrecoverable protocol failure it kills the child,
 /// flags the connection closed, and drains every still-pending request so
 /// their callers fail promptly instead of waiting out their deadlines.
+///
+/// `generation` identifies the spawn this reader belongs to: once a newer
+/// spawn exists, this reader leaves the shared connection state alone and
+/// only retires the requests of its own (already replaced) process.
 async fn reader_task(
     stdout: ChildStdout,
     pending: PendingMap,
     child: Arc<StdMutex<Option<Child>>>,
     closed: Arc<AtomicBool>,
+    current_generation: Arc<AtomicU64>,
+    generation: u64,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
+    let is_current = || current_generation.load(Ordering::SeqCst) == generation;
     let failure;
     loop {
         match read_limited_line(&mut reader, &mut line).await {
@@ -1296,13 +1564,17 @@ async fn reader_task(
             Err(e) => {
                 // Cap exceeded or read failed — the stream is untrusted or
                 // broken; the connection cannot continue meaningfully.
-                kill_child(&child, &closed);
+                if is_current() {
+                    kill_child(&child, &closed);
+                }
                 failure = Some(e);
                 break;
             }
         }
     }
-    closed.store(true, Ordering::SeqCst);
+    if is_current() {
+        closed.store(true, Ordering::SeqCst);
+    }
     let drain_error = failure.unwrap_or(McpError::Closed);
     let mut pending = pending.lock().await;
     for (_, sender) in pending.drain() {

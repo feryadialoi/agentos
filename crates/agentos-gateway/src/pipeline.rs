@@ -13,7 +13,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::actions::{McpActions, WorkflowActions};
+use crate::actions::{McpActions, SkillActions, WorkflowActions};
 use crate::audit::{GatewayAudit, GatewayAuditRecord, now_ms};
 use crate::authorize::{AuthorizationDecision, AuthorizationService};
 use crate::domain::{InboundCommand, MessageKind, OutboundMessage, Severity};
@@ -92,6 +92,7 @@ pub struct GatewayCore {
     pub identity: Arc<dyn IdentitySource>,
     pub actions: Arc<dyn WorkflowActions>,
     pub mcp: Arc<dyn McpActions>,
+    pub skills: Arc<dyn SkillActions>,
     pub audit: Arc<dyn GatewayAudit>,
     pub dedup: InboundDedup,
 }
@@ -103,6 +104,7 @@ impl Default for GatewayCore {
             identity: Arc::new(crate::identity::NeutralIdentitySource),
             actions: Arc::new(actions_stub::DenyAllActions),
             mcp: Arc::new(actions_stub::DenyAllMcp),
+            skills: Arc::new(actions_stub::NoSkills),
             audit: Arc::new(crate::audit::NullAudit),
             dedup: InboundDedup::default(),
         }
@@ -117,6 +119,7 @@ pub struct GatewayCoreBuilder {
     identity: Option<Arc<dyn IdentitySource>>,
     actions: Option<Arc<dyn WorkflowActions>>,
     mcp: Option<Arc<dyn McpActions>>,
+    skills: Option<Arc<dyn SkillActions>>,
     audit: Option<Arc<dyn GatewayAudit>>,
     dedup: Option<InboundDedup>,
 }
@@ -142,6 +145,10 @@ impl GatewayCoreBuilder {
         self.mcp = Some(value);
         self
     }
+    pub fn skill_actions(mut self, value: Arc<dyn SkillActions>) -> Self {
+        self.skills = Some(value);
+        self
+    }
     pub fn audit(mut self, value: Arc<dyn GatewayAudit>) -> Self {
         self.audit = Some(value);
         self
@@ -165,6 +172,9 @@ impl GatewayCoreBuilder {
             mcp: self
                 .mcp
                 .unwrap_or_else(|| Arc::new(actions_stub::DenyAllMcp)),
+            skills: self
+                .skills
+                .unwrap_or_else(|| Arc::new(actions_stub::NoSkills)),
             audit: self
                 .audit
                 .ok_or_else(|| GatewayError::Invalid("audit port missing".into()))?,
@@ -352,6 +362,16 @@ impl GatewayCore {
                     &summary,
                 ))
             }
+            crate::domain::GatewayCommand::ListSkills { filter, page } => {
+                let catalog = self.skills.list_skills().await?;
+                Ok(render::render_skills(
+                    &conversation,
+                    &self.identity.snapshot(),
+                    &catalog,
+                    filter.as_deref(),
+                    *page,
+                ))
+            }
         }
     }
 }
@@ -380,8 +400,8 @@ mod actions_stub {
     use async_trait::async_trait;
 
     use crate::actions::{
-        ApprovalSummary, LinkKind, McpActions, McpServerSummary, McpToolSummary, StatusReport,
-        WorkflowActions, WorkflowDetail, WorkflowSummary,
+        ApprovalSummary, LinkKind, McpActions, McpServerSummary, McpToolSummary, SkillActions,
+        SkillCatalog, StatusReport, WorkflowActions, WorkflowDetail, WorkflowSummary,
     };
     use crate::domain::MessageAction;
     use crate::error::GatewayError;
@@ -420,6 +440,17 @@ mod actions_stub {
         }
         async fn studio_link(&self, _kind: LinkKind, _target: &str) -> Option<String> {
             None
+        }
+    }
+
+    /// Deployments without a skills port have an empty catalog.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct NoSkills;
+
+    #[async_trait]
+    impl SkillActions for NoSkills {
+        async fn list_skills(&self) -> Result<SkillCatalog, GatewayError> {
+            Ok(SkillCatalog::default())
         }
     }
 
@@ -552,6 +583,7 @@ mod tests {
             identity: Arc::new(crate::identity::NeutralIdentitySource),
             actions: Arc::new(StaticActions),
             mcp: Arc::new(actions_stub::DenyAllMcp),
+            skills: Arc::new(actions_stub::NoSkills),
             audit: Arc::new(NullAudit),
             dedup: InboundDedup::default(),
         }
@@ -641,6 +673,7 @@ mod tests {
             identity: Arc::new(DegradedSource),
             actions: Arc::new(StaticActions),
             mcp: Arc::new(actions_stub::DenyAllMcp),
+            skills: Arc::new(actions_stub::NoSkills),
             audit: Arc::new(NullAudit),
             dedup: InboundDedup::default(),
         };
@@ -752,6 +785,7 @@ mod tests {
             identity: Arc::new(crate::identity::NeutralIdentitySource),
             actions: Arc::new(StaticActions),
             mcp: Arc::new(FakeMcp),
+            skills: Arc::new(actions_stub::NoSkills),
             audit: Arc::new(NullAudit),
             dedup: InboundDedup::default(),
         }

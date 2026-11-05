@@ -98,6 +98,73 @@ fn mcp_permissions_parse_planes_from_config() {
     );
 }
 
+/// Docs promise `permissions.tools` applies to Code Mode ids; a deny written
+/// there must bind the gate, also with no `permissions.mcp` section at all.
+#[test]
+fn flat_tool_rules_naming_mcp_ids_bind_the_gate() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("agentos.jsonc"),
+        r#"{ "permissions": { "tools": { "github.delete_repo": "deny", "shell": "allow" } } }"#,
+    )
+    .expect("write config");
+    let rules = Config::load(dir.path())
+        .expect("load")
+        .mcp_permissions()
+        .expect("mcp rules");
+    assert_eq!(rules.decide("github.delete_repo"), Some(Decision::Deny));
+    assert_eq!(
+        rules.decide("shell"),
+        None,
+        "built-ins stay in the flat map"
+    );
+
+    std::fs::write(
+        dir.path().join("agentos.jsonc"),
+        r#"{ "permissions": {
+            "tools": { "github.search": "deny" },
+            "mcp": { "tools": { "github.search": "allow" } }
+        } }"#,
+    )
+    .expect("write config");
+    let rules = Config::load(dir.path())
+        .expect("load")
+        .mcp_permissions()
+        .expect("mcp rules");
+    assert_eq!(
+        rules.decide("github.search"),
+        Some(Decision::Allow),
+        "the dedicated MCP plane wins"
+    );
+}
+
+/// Subagents are built with no approval handler (agentos-multi factory): an
+/// ask must end at once as a denial the child sees, not hang.
+#[tokio::test]
+async fn an_agent_without_an_approval_path_is_denied_at_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let agent = agentos::Agent::builder()
+        .name("child")
+        .workspace(dir.path())
+        .model("mock/child")
+        .with_default_tools()
+        .with_mock_provider(vec![
+            agentos::MockTurn::ToolUses(vec![(
+                "write_file".into(),
+                serde_json::json!({ "path": "child.txt", "content": "x" }),
+            )]),
+            agentos::MockTurn::Text("could not write".into()),
+        ])
+        .build()
+        .expect("agent");
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), agent.run("write"))
+        .await
+        .expect("no hang")
+        .expect("run finishes");
+    assert_eq!(result.text, "could not write");
+    assert!(!dir.path().join("child.txt").exists());
+}
+
 #[test]
 fn mcp_permissions_default_absent_means_no_catch_all() {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -20,6 +20,7 @@ fn tool_ctx() -> ToolContext {
     ToolContext {
         workspace: std::env::temp_dir(),
         cancellation: CancellationToken::new(),
+        approval: None,
     }
 }
 

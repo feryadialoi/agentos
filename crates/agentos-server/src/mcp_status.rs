@@ -8,6 +8,10 @@
 //! values are never returned — key names only. Verify errors strip URL
 //! paths and query strings (`scheme://host` only), because expanded
 //! values can carry secrets.
+//!
+//! The operator actions (reconnect, toggle, logout, OAuth callback) act on
+//! the running agent's [`agentos::mcp_hub::McpHub`] when it has one, so they
+//! take effect without a restart; status reads prefer the hub's live view.
 
 use std::sync::Arc;
 
@@ -18,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use agentos::config::McpServerEntry;
+use agentos::mcp_hub::{ConnectOutcome, ServerHealth};
 use agentos::mcp_registration::transport_for;
 use agentos_gateway::domain::{ConversationAddress, MessageProvider};
 use agentos_mcp::client::Transport;
@@ -27,9 +32,9 @@ use crate::state::ServerState;
 
 /// Runtime state for one configured MCP server: the Claude-Code health
 /// model (`Connected / Failed / Needs authentication / Pending
-/// approval`) plus the toggle. Connections themselves stay
-/// per-run-going (each agent build connects fresh); this manager is the
-/// control + status surface a run consults at build time.
+/// approval`) plus the toggle. The server agent's live connections sit in
+/// its hub; this manager is the control + status surface shared with
+/// agents built per run (workflow roles consult it at build time).
 pub struct McpEntryState {
     enabled: std::sync::atomic::AtomicBool,
     status: std::sync::RwLock<String>,
@@ -120,6 +125,24 @@ impl McpManager {
     }
 }
 
+/// The status shown to operators: the running agent's live view when it
+/// has one, because a probe result ages but the hub tracks real calls.
+fn live_snapshot(state: &Arc<ServerState>, name: &str) -> Option<McpEntrySnapshot> {
+    let mut snapshot = state.mcp.entry(name);
+    let health = state.agent.mcp_hub().and_then(|hub| hub.health(name));
+    if let (Some(snapshot), Some(health)) = (snapshot.as_mut(), health) {
+        let (status, error) = match health {
+            ServerHealth::Connected { .. } => (VERIFY_CONNECTED, None),
+            ServerHealth::NeedsAuth(detail) => (STATUS_NEEDS_AUTH, Some(detail)),
+            ServerHealth::Disconnected(detail) => (VERIFY_FAILED, Some(detail)),
+            ServerHealth::Disabled => (STATUS_DISABLED, Some("disabled at runtime".to_owned())),
+        };
+        snapshot.status = status.to_owned();
+        snapshot.error = error.map(|detail| redact_url_paths(&detail));
+    }
+    snapshot
+}
+
 /// Control adapter over manager state (weak ref: not a state leak).
 struct ManagerControl(std::sync::Weak<McpManager>);
 
@@ -194,12 +217,11 @@ pub async fn list_servers(State(state): State<Arc<ServerState>>) -> Response {
         Ok(servers) => servers,
         Err(e) => return e.into_response(),
     };
-    let manager = &state.mcp;
     Json(
         servers
             .into_iter()
             .map(|(name, entry)| {
-                let runtime = manager.entry(&name);
+                let runtime = live_snapshot(&state, &name);
                 McpServerView {
                     transport: entry.transport.clone().unwrap_or_else(|| "stdio".into()),
                     name,
@@ -249,7 +271,7 @@ pub struct ServerRuntime {
 }
 
 pub fn runtime_view(state: &Arc<ServerState>, name: &str, entry: &McpServerEntry) -> ServerRuntime {
-    let runtime = state.mcp.entry(name);
+    let runtime = live_snapshot(state, name);
     ServerRuntime {
         name: name.to_owned(),
         transport: entry.transport.clone().unwrap_or_else(|| "stdio".into()),
@@ -277,12 +299,25 @@ pub fn list_configured(state: &Arc<ServerState>) -> Result<Vec<(String, McpServe
     load_servers(state).map_err(|e| e.to_string())
 }
 
+/// Reconnect semantics for the shared action layer (`/mcp reconnect`, the
+/// post-login probe): a success puts the server's tools in front of the
+/// running agent. A disabled server stays off and is not contacted.
 pub async fn probe_and_record(
     state: &Arc<ServerState>,
     name: &str,
 ) -> Result<(ServerRuntime, Option<usize>), String> {
     let (_, entry) = configured(state, name)?;
-    let result = probe_server(state, name, &entry).await;
+    if state
+        .mcp
+        .entry(name)
+        .is_some_and(|snapshot| !snapshot.enabled)
+    {
+        state
+            .mcp
+            .record(name, STATUS_DISABLED, Some("disabled at runtime".into()));
+        return Ok((runtime_view(state, name, &entry), None));
+    }
+    let result = reconnect_live(state, name, &entry).await;
     record_probe(state.mcp.as_ref(), name, &result);
     let mut view = runtime_view(state, name, &entry);
     if result.detail.is_some() {
@@ -316,29 +351,35 @@ pub async fn tools(state: &Arc<ServerState>, name: &str) -> Result<Vec<(String, 
     Ok(tools)
 }
 
-pub fn apply_toggle(
-    state: &Arc<ServerState>,
-    name: &str,
-    enabled: bool,
-) -> Result<ServerRuntime, String> {
-    let (name_of, entry) = configured(state, name)?;
+/// Applies a toggle everywhere it matters: the status surface, agents built
+/// from now on, and the running agent's catalog.
+fn set_enabled(state: &Arc<ServerState>, name: &str, enabled: bool) {
+    let manager = state.mcp.as_ref();
     if !enabled {
-        state.mcp.record(
-            name,
-            STATUS_DISABLED.to_owned().as_str(),
-            Some("disabled at runtime".into()),
-        );
+        manager.record(name, STATUS_DISABLED, Some("disabled at runtime".into()));
     } else {
         // Re-enabled: back to pending until a probe (or run) says more.
-        state.mcp.record(name, STATUS_PENDING, None);
+        manager.record(name, STATUS_PENDING, None);
     }
-    if let Ok(mut guard) = state.mcp.entries.write() {
-        if let Some(entry_state) = guard.get_mut(&name_of) {
+    if let Ok(mut guard) = manager.entries.write() {
+        if let Some(entry_state) = guard.get_mut(name) {
             entry_state
                 .enabled
                 .store(enabled, std::sync::atomic::Ordering::SeqCst);
         }
     }
+    if let Some(hub) = state.agent.mcp_hub() {
+        hub.set_enabled(name, enabled);
+    }
+}
+
+pub fn apply_toggle(
+    state: &Arc<ServerState>,
+    name: &str,
+    enabled: bool,
+) -> Result<ServerRuntime, String> {
+    let (_, entry) = configured(state, name)?;
+    set_enabled(state, name, enabled);
     Ok(runtime_view(state, name, &entry))
 }
 
@@ -354,11 +395,50 @@ pub fn logout(state: &Arc<ServerState>, name: &str) -> Result<ServerRuntime, Str
     let (name_of, entry) = configured(state, name)?;
     let params = oauth_params(state, name, &entry).map_err(|e| e.to_string())?;
     agentos_mcp::oauth::clear_credentials(&params);
+    if let Some(hub) = state.agent.mcp_hub() {
+        hub.signed_out(name);
+    }
     // A deliberately cleared OAuth server is not "never checked": it
     // needs a fresh sign-in before any run can use it again.
     state.mcp.record(&name_of, STATUS_NEEDS_AUTH, None);
     Ok(runtime_view(state, name, &entry))
 }
+
+/// Connects through the running agent's hub when it has one, so the result
+/// is what the agent itself now uses; a host without a hub gets a plain
+/// throwaway probe.
+async fn reconnect_live(
+    state: &Arc<ServerState>,
+    name: &str,
+    entry: &McpServerEntry,
+) -> McpVerifyResult {
+    let Some(hub) = state.agent.mcp_hub() else {
+        return probe_server(state, name, entry).await;
+    };
+    let outcome = tokio::time::timeout(PROBE_TIMEOUT, hub.reconnect(name, entry)).await;
+    match outcome {
+        Err(_elapsed) => failed_result(name, PROBE_TIMEOUT_DETAIL, VERIFY_FAILED),
+        Ok(ConnectOutcome::Connected { tools, protocol }) => McpVerifyResult {
+            name: name.to_owned(),
+            status: VERIFY_CONNECTED.to_owned(),
+            checked_at_ms: agentos_team::now_ms(),
+            detail: Some(format!(
+                "{tools} tool(s); protocol {}",
+                protocol.as_deref().unwrap_or("unknown")
+            )),
+            tool_count: Some(tools),
+        },
+        Ok(ConnectOutcome::NeedsAuth(_)) => {
+            failed_result(name, NEEDS_AUTH_DETAIL, STATUS_NEEDS_AUTH)
+        }
+        Ok(ConnectOutcome::Failed(detail)) => failed_result(name, &detail, VERIFY_FAILED),
+    }
+}
+
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const PROBE_TIMEOUT_DETAIL: &str =
+    "verify timed out after 60s; the server never finished connecting";
+const NEEDS_AUTH_DETAIL: &str = "authentication required; run the oauth login for this server";
 
 /// Shared probe body for verify and reconnect.
 async fn probe_server(
@@ -370,16 +450,12 @@ async fn probe_server(
         Err(result) => result,
         Ok(transport) => {
             let probe = tokio::time::timeout(
-                std::time::Duration::from_secs(60),
+                PROBE_TIMEOUT,
                 probe_transport(name, entry, state.agent.workspace(), &transport),
             )
             .await;
             match probe {
-                Err(_elapsed) => failed_result(
-                    name,
-                    "verify timed out after 60s; the server never finished connecting",
-                    VERIFY_FAILED,
-                ),
+                Err(_elapsed) => failed_result(name, PROBE_TIMEOUT_DETAIL, VERIFY_FAILED),
                 Ok(Probe::Connected(tools, protocol)) => {
                     let tool_count = tools.as_ref().map(Vec::len);
                     McpVerifyResult {
@@ -399,11 +475,7 @@ async fn probe_server(
                     }
                 }
                 Ok(Probe::Failed(detail)) => failed_result(name, &detail, VERIFY_FAILED),
-                Ok(Probe::NeedsAuth) => failed_result(
-                    name,
-                    "authentication required; run the oauth login for this server",
-                    STATUS_NEEDS_AUTH,
-                ),
+                Ok(Probe::NeedsAuth) => failed_result(name, NEEDS_AUTH_DETAIL, STATUS_NEEDS_AUTH),
             }
         }
     }
@@ -437,9 +509,7 @@ pub async fn verify_server(
 }
 
 /// `POST /api/v1/mcp/servers/{name}/reconnect`: force a fresh connection
-/// probe and record it. Connections themselves stay per-run; this
-/// proves the current config connects and updates the status shown to
-/// operators (the run engine rebuilds its connections next run).
+/// and record it. A success takes effect in the running agent at once.
 pub async fn reconnect_server(
     State(state): State<Arc<ServerState>>,
     Path(name): Path<String>,
@@ -458,7 +528,7 @@ pub async fn reconnect_server(
             .into_response();
         }
     }
-    let result = probe_server(&state, &name, &entry).await;
+    let result = reconnect_live(&state, &name, &entry).await;
     record_probe(manager, &name, &result);
     Json(result).into_response()
 }
@@ -469,9 +539,9 @@ pub struct ToggleRequest {
     pub enabled: bool,
 }
 
-/// `POST /api/v1/mcp/servers/{name}/toggle`: enable or disable a server
-/// for future agent builds (running agents keep their tools; the next
-/// builder honors the new state).
+/// `POST /api/v1/mcp/servers/{name}/toggle`: enable or disable a server for
+/// the running agent and for agents built from now on. Disabling removes
+/// its tools at once; enabling reconnects on the next catalog read.
 pub async fn toggle_server(
     State(state): State<Arc<ServerState>>,
     Path(name): Path<String>,
@@ -480,20 +550,7 @@ pub async fn toggle_server(
     if configured_server(&state, &name).is_err() {
         return ApiError::not_found("mcp server", &name).into_response();
     }
-    let manager = state.mcp.as_ref();
-    if !request.enabled {
-        manager.record(&name, STATUS_DISABLED, Some("disabled at runtime".into()));
-    } else {
-        // Re-enabled: back to pending until a probe (or run) says more.
-        manager.record(&name, STATUS_PENDING, None);
-    }
-    if let Ok(mut guard) = manager.entries.write() {
-        if let Some(entry) = guard.get_mut(&name) {
-            entry
-                .enabled
-                .store(request.enabled, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
+    set_enabled(&state, &name, request.enabled);
     Json(serde_json::json!({ "name": name, "enabled": request.enabled })).into_response()
 }
 

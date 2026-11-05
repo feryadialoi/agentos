@@ -32,6 +32,7 @@
 pub mod builder;
 pub mod config;
 pub mod knowledge_registration;
+pub mod mcp_hub;
 pub mod mcp_policy;
 pub mod mcp_registration;
 pub mod policies;
@@ -67,6 +68,7 @@ pub struct Agent {
     model: String,
     workspace: std::path::PathBuf,
     tool_registry: Arc<ToolRegistry>,
+    mcp_hub: Option<Arc<mcp_hub::McpHub>>,
 }
 
 impl Agent {
@@ -88,6 +90,12 @@ impl Agent {
     /// Canonical workspace root.
     pub fn workspace(&self) -> &std::path::Path {
         &self.workspace
+    }
+
+    /// The live MCP connections behind this agent's tools, when it was
+    /// assembled through `mcp_registration::register_configured`.
+    pub fn mcp_hub(&self) -> Option<&Arc<mcp_hub::McpHub>> {
+        self.mcp_hub.as_ref()
     }
 
     /// LLM-facing definitions of the agent's registered tools.

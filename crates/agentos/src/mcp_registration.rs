@@ -11,14 +11,11 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use agentos_codemode::tools::{McpDiscoverTool, McpExecuteTool};
-use serde_json::Value;
 
 use crate::builder::AgentBuilder;
 use crate::config::{Config, McpServerEntry};
-use agentos_core::Tool as _;
 
 /// What the registration function left behind: clients to keep alive and
 /// any non-fatal warnings (one broken server never blocks the agent).
@@ -30,6 +27,12 @@ pub struct LoadedMcp {
     /// `name (N tools)` per successfully connected server, for the
     /// system prompt's capability sheet.
     pub connected: Vec<String>,
+    /// Enabled servers that did not connect at startup. They stay
+    /// reachable through the live catalog once they come up.
+    pub unavailable: Vec<String>,
+    /// The live connections behind the Code Mode catalog; operator
+    /// surfaces reach it through [`crate::Agent::mcp_hub`].
+    pub hub: Option<Arc<crate::mcp_hub::McpHub>>,
 }
 
 /// Transport construction shared by agent assembly and the MCP CLI.
@@ -161,13 +164,13 @@ pub async fn register_configured(
         .unwrap_or_else(|| "code".into());
     let code_mode = config.code_mode.clone();
 
-    let mut clients = Vec::new();
-    let mut entries: Vec<agentos_codemode::BridgeEntry> = Vec::new();
+    let hub = crate::mcp_hub::McpHub::new(workspace, servers.clone());
     let mut warnings = Vec::new();
     let mut connected = Vec::new();
+    let mut unavailable = Vec::new();
 
-    for (name, entry) in &servers {
-        if let Some(control) = &control {
+    if let Some(control) = &control {
+        for name in servers.keys() {
             if !control.enabled(name) {
                 tracing::info!(
                     target: "agentos_mcp",
@@ -175,69 +178,33 @@ pub async fn register_configured(
                     "mcp server disabled at runtime; skipping"
                 );
                 warnings.push(format!("mcp server {name}: disabled at runtime"));
-                continue;
+                hub.set_enabled(name, false);
             }
         }
-        let transport = transport_for(name, entry);
-        match transport {
-            Ok(transport) => {
-                let oauth = oauth_runtime_for(name, entry, workspace)?;
-                match agentos_mcp::Client::connect_transport_with(&transport, oauth).await {
-                    Ok((client, descriptors)) => {
-                        // Optional per-server tool-call deadline (config
-                        // `timeout`, milliseconds); unset keeps the default.
-                        let client = match entry.timeout_ms {
-                            Some(ms) => client.with_request_timeout(Duration::from_millis(ms)),
-                            None => client,
-                        };
-                        for descriptor in &descriptors {
-                            match agentos_mcp::tool::McpToolAdapter::from_descriptor(
-                                client.clone(),
-                                descriptor,
-                            ) {
-                                Ok(adapter) => {
-                                    let raw_tool_name = descriptor
-                                        .get("name")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default()
-                                        .to_owned();
-                                    let summary = agentos_codemode::ToolSummary {
-                                        id: format!("{name}.{raw_tool_name}"),
-                                        server: name.clone(),
-                                        name: raw_tool_name,
-                                        description: adapter.description().to_owned(),
-                                        side_effect: adapter.side_effect(),
-                                        input_schema: adapter.input_schema().clone(),
-                                    };
-                                    entries.push(agentos_codemode::BridgeEntry {
-                                        summary,
-                                        tool: Arc::new(adapter),
-                                    });
-                                }
-                                Err(e) => {
-                                    warnings.push(format!("mcp server {name}: bad descriptor: {e}"))
-                                }
-                            }
-                        }
-                        tracing::info!(target: "agentos_mcp", server = %name, tools = descriptors.len(), "mcp server connected");
-                        clients.push(client);
-                        connected.push(format!("{name} ({} tools)", descriptors.len()));
-                    }
-                    Err(e) => warnings.push(format!("mcp server {name}: connect failed: {e}")),
+    }
+    for (name, outcome) in hub.connect_all().await {
+        match outcome {
+            crate::mcp_hub::ConnectOutcome::Connected { tools, .. } => {
+                connected.push(format!("{name} ({tools} tools)"));
+            }
+            crate::mcp_hub::ConnectOutcome::NeedsAuth(detail)
+            | crate::mcp_hub::ConnectOutcome::Failed(detail) => {
+                if hub.is_enabled(&name) {
+                    warnings.push(format!("mcp server {name}: connect failed: {detail}"));
+                    unavailable.push(name);
                 }
             }
-            Err(e) => warnings.push(format!("mcp server {name}: {e}")),
         }
     }
 
     match execution_mode.as_str() {
         "direct" => {
-            for entry in entries {
-                builder = builder.with_tool(entry.tool);
+            for tool in hub.snapshot_tools() {
+                builder = builder.with_tool(tool);
             }
         }
         _ => {
-            let source = Arc::new(agentos_codemode::ToolSource::new(entries));
+            let source = Arc::new(crate::mcp_hub::HubSource(hub.clone()));
             let limits = agentos_codemode::RuntimeLimits {
                 timeout_ms: code_mode
                     .as_ref()
@@ -268,12 +235,14 @@ pub async fn register_configured(
     }
 
     Ok((
-        builder,
+        builder.with_mcp_hub(hub.clone()),
         LoadedMcp {
-            clients,
+            clients: hub.clients(),
             warnings,
             execution_mode,
             connected,
+            unavailable,
+            hub: Some(hub),
         },
     ))
 }

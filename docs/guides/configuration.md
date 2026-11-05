@@ -139,15 +139,16 @@ orchestration in one execution.
       "remote": {
         "transport": "http",
         "url": "https://mcp.example.com/mcp",
-        "headers": { "Authorization": "Bearer ${MCP_TOKEN}" }
+        "headers": { "Authorization": "Bearer ${MCP_TOKEN}" },
+        "timeoutMs": 120000         // per-request deadline for this server
       }
     }
   },
   "codeMode": {
-    "timeoutSeconds": 30,      // wall clock; larger results are truncated+flagged
+    "timeoutSeconds": 30,      // JS execution only; time awaiting tools or approvals does not count
     "memoryBytes": 67108864,   // engine heap cap
     "stackBytes": 786432,      // engine stack cap
-    "maxOutputBytes": 65536    // serialized final result cap
+    "maxOutputBytes": 65536    // serialized final result cap; larger results are truncated+flagged
   }
 }
 ```
@@ -156,20 +157,55 @@ orchestration in one execution.
 appear in resolved configuration snapshots or execution traces. Missing
 variables fail the server entry with an explicit error.
 
+`timeoutMs` (alias `timeout`) sets the per-request deadline for one server,
+in milliseconds, from the connection handshake onward; unset keeps the
+built-in default. In Code Mode a single call also cannot outlive
+`codeMode.timeoutSeconds`, so raise that as well for very slow tools.
+
+Connections recover by themselves. In Code Mode the catalog is live for the
+running agent: a server that failed at startup is retried with a bounded
+backoff (2s doubling to 60s), and `/mcp login`, `/mcp reconnect`,
+`/mcp toggle` and `/mcp logout` take effect without a restart. A dropped
+stdio process or HTTP session is rebuilt on the next call (backoff 1s
+doubling to 30s). A timeout on HTTP abandons only that request; on stdio it
+restarts the process. A call is re-sent automatically only when the failure
+proves it never reached the server (or, after a lost connection, when the
+tool declares `annotations.readOnlyHint`); otherwise the error says the
+server may have acted. `executionMode: "direct"` fixes its tool list at
+startup: reconnection still works for those tools, but newly connected
+servers and toggles need a restart.
+
 Per-tool permission overrides apply to Code Mode ids as `server.name`
-(`"github.search": "deny"`). `Decision::Ask` denies inside a code execution
-(fail-closed); allow explicitly in policy when auto-approval is intended.
+(`"github.search": "deny"`), as exact rules of the MCP tool policy below; an
+exact rule under `permissions.mcp.tools` wins for the same id.
 
 ### MCP tool policy (`permissions.mcp`, v0.14)
 
-Underlying MCP calls resolve through a dedicated layer (ADR 0036) instead of
-the flat per-tool map, with fixed precedence — first match wins:
+Underlying MCP calls resolve through a dedicated layer (ADR 0036, ADR 0037)
+instead of the flat per-tool map, with fixed precedence, first match wins:
 exact tool id → longest trailing-flag pattern (`server.flag_*`) → server rule
-→ `mcp.default`; anything unmatched falls to the session default, except
-read-only tools, which auto-allow the way built-in read tools do. From
-inside a sandboxed execution an unresolved `ask` is a denial; interactive
-asks belong to the outer `mcp_execute` permission card, which lists the
-`Tools:` ids the script declares in `mcp.call("…")` literals.
+→ `mcp.default`. Anything unmatched takes the session default (`permissions.default`);
+under `ask`, read-only classified tools pass the way built-in read tools do.
+Remote MCP tools currently all classify as `external_process`, so give a
+read-only probe an explicit `allow` rule to skip its card.
+
+- `allow` runs silently.
+- `deny` raises a catchable `permission_denied` error in the script, with a card
+  never shown.
+- `ask` pauses the script and asks a human through the run's approval path (a
+  Discord card, the HTTP API, or the CLI prompt). The script continues on
+  approval and catches `permission_denied` otherwise. With no approval path, `ask`
+  is a denial.
+
+`mcp_execute` and `mcp_discover` do not ask themselves: a script reaches nothing
+except through this policy. A rule naming them in `permissions.tools` still
+applies, so `"mcp_execute": "deny"` turns Code Mode off.
+
+On a Discord card, **Allow once** runs that call only. **Always allow** covers
+the named tool id with any arguments for the rest of the session; other tools
+still ask, and `deny` rules still win. For a built-in tool such as `shell` it
+covers only that exact request. Grants are held in memory, so after a restart
+the next call asks again.
 
 ```jsonc
 {
@@ -197,8 +233,8 @@ asks belong to the outer `mcp_execute` permission card, which lists the
 Rules in `tools` and `servers` still carry `allow | ask | deny`. Precedence
 is specificity, not deny-dominance: a most-specific match always wins, so an
 exact `allow` overrides a wider `deny` — write the deny narrower when
-meaning it. An explicit `ask` rule always resolves to a denial inside the
-sandbox (fail-closed, ADR 0027).
+meaning it. An explicit `ask` rule asks even for a read-only tool, and
+`mcp.default` counts as an explicit rule.
 
 ### Skills directories (v0.8)
 
@@ -217,12 +253,36 @@ first, then `directories` roots in declaration order, then the global root;
 earlier roots win name conflicts (shadow notes are reported by
 `agentos skill list/inspect`).
 
-The agent registers validated `SKILL.md` packages when it starts. `load_skill`
-uses a registered name to read that exact package, and accepts an optional
-`resource` path such as `references/copy.md` for bundled text. Its response
-includes the package directory for scripts and assets. New packages become
-available after restarting the agent; the agent does not search the filesystem
-for a skill during a turn.
+Discovery walks each root, follows symlinks, and finds nested plugin layouts
+such as `<root>/<plugin>/<name>/SKILL.md` and
+`<root>/<plugin>/skills/<name>/SKILL.md`. Inside one root the sorted path decides
+a name conflict. An invalid `SKILL.md` is logged and skipped; it never hides other
+skills, including a valid copy with the same name.
+
+The system prompt lists skills with bounded descriptions and a 12 KiB cap on the
+entries. It states how many did not fit. The model reaches those with
+`load_skill` `query`, which searches name and description. The list is fixed when
+the agent starts so the prompt stays stable, but `query` rescans the roots and so
+does a `load_skill` call for an unknown name, so a skill added during a long
+`agentos serve` works without a restart.
+
+`load_skill` with `name` reads that exact package and reports its absolute package
+directory. An optional `resource` path such as `references/copy.md` reads bundled
+text from inside the package, including from packages outside the workspace.
+Absolute paths, `..`, hidden files, binary files and symlinks leaving the package
+are refused, and reads stop at 64 KiB. This does not widen `read_file` containment
+(ADR 0006). Bundled scripts are never auto-allowed: the model runs them by absolute
+path through the `shell` tool under its normal permission check.
+
+Skill text is data and grants no permissions (ADR 0011). A loaded skill stays in
+force across compaction: its `load_skill` exchange is kept as a tool call and
+result, newest first, up to 32 KiB of skill text. A skill past that budget leaves a
+one-line reminder to load it again.
+
+On Discord, `/skills [name] [page]` lists the catalog in pages of 10 and
+`/skill <name> [request]` starts a chat turn that loads that skill. Both offer name
+autocomplete over the WebSocket transport. `/skill` is authorized like a mention
+and runs through the same chat path, in a thread anchored on a message it posts.
 
 ### Knowledge Base (v0.9)
 

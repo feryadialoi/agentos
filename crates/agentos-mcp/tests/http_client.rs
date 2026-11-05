@@ -511,12 +511,10 @@ async fn missing_capabilities_fail_with_typed_error() {
 }
 
 /// A hanging tool call exceeds the per-request deadline; the timeout is
-/// the ambiguous-outcome signal, so the connection is flagged closed.
-/// The next request revives the HTTP session lazily (a fresh handshake
-/// against the same endpoint) and completes, matching the reference
-/// host's lazy-restart lifecycle for dead sessions.
+/// the ambiguous-outcome signal for that call alone, so the next request
+/// completes on the same session.
 #[tokio::test]
-async fn timeout_kills_session_and_next_call_revives() {
+async fn timeout_fails_one_call_and_the_next_call_still_works() {
     let addr = spawn_puppet(&["tools", "resources", "prompts"]).await;
     let (client, _) = Client::connect_http(
         &connect_config(addr, "hang"),
@@ -541,7 +539,7 @@ async fn timeout_kills_session_and_next_call_revives() {
     let out = client
         .call_tool("echo", json!({"text": "again"}))
         .await
-        .expect("the next call revives the http session");
+        .expect("the next call uses the same http session");
     assert_eq!(
         out.pointer("/content/0/text").and_then(Value::as_str),
         Some("echo: again")

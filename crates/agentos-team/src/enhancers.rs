@@ -227,8 +227,13 @@ impl SubsystemEnhancer {
             let Ok(transport) = bind else { continue };
             let oauth = agentos::mcp_registration::oauth_runtime_for(&name, entry, &self.workspace);
             let Ok(oauth) = oauth else { continue };
-            if let Ok((client, descriptors)) =
-                agentos_mcp::Client::connect_transport_with(&transport, oauth).await
+            let request_timeout = entry.timeout_ms.map(std::time::Duration::from_millis);
+            if let Ok((client, descriptors)) = agentos_mcp::Client::connect_transport_configured(
+                &transport,
+                oauth,
+                request_timeout,
+            )
+            .await
             {
                 for descriptor in &descriptors {
                     if let Ok(adapter) = agentos_mcp::tool::McpToolAdapter::from_descriptor(

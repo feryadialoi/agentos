@@ -382,6 +382,7 @@ mod tests {
         ToolContext {
             workspace: std::path::PathBuf::default(),
             cancellation: CancellationToken::new(),
+            approval: None,
         }
     }
 

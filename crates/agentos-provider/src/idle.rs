@@ -8,6 +8,7 @@
 use std::pin::Pin;
 use std::time::Duration;
 
+use agentos_core::provider::ProviderError;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 
@@ -52,11 +53,37 @@ impl ByteStream {
     }
 }
 
+/// Bounds the wait for response headers by the same liveness window as the
+/// stream body: a provider that accepts a request and never answers becomes a
+/// retryable `Network` error instead of a hang. Zero disables the deadline.
+pub async fn send_within(
+    idle: Duration,
+    send: impl std::future::Future<Output = Result<reqwest::Response, ProviderError>>,
+) -> Result<reqwest::Response, ProviderError> {
+    if idle.is_zero() {
+        return send.await;
+    }
+    tokio::time::timeout(idle, send).await.unwrap_or_else(|_| {
+        Err(ProviderError::Network(format!(
+            "no response within {idle:?}; the provider accepted the request but never answered"
+        )))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use futures::StreamExt;
     use std::time::Instant;
+
+    #[tokio::test]
+    async fn unanswered_request_becomes_a_retryable_network_error() {
+        let silent = futures::future::pending::<Result<reqwest::Response, ProviderError>>();
+        let error = send_within(Duration::from_millis(50), silent)
+            .await
+            .expect_err("a silent provider must not hang");
+        assert!(error.is_retryable(), "got {error:?}");
+    }
 
     #[tokio::test]
     async fn idle_deadline_fires_on_silent_stream() {

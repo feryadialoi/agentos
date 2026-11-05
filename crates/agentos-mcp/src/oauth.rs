@@ -12,7 +12,8 @@
 //! errors, or traces.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -136,6 +137,8 @@ impl Store {
             .unwrap_or_default()
     }
 
+    /// Atomic replace: live sessions re-read this file on every request,
+    /// and a reader seeing a half-written store would read as signed out.
     fn save(&self, path: &Path) -> Result<(), McpError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| McpError::Protocol(e.to_string()))?;
@@ -143,20 +146,32 @@ impl Store {
         let json =
             serde_json::to_vec_pretty(self).map_err(|e| McpError::Protocol(e.to_string()))?;
         use std::io::Write as _;
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
-            .open(path)
+            .open(&temp)
             .map_err(|e| McpError::Protocol(e.to_string()))?;
         // Local secrets domain: 0600 where the platform represents it.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600));
         }
         file.write_all(&json)
-            .map_err(|e| McpError::Protocol(e.to_string()))
+            .map_err(|e| McpError::Protocol(e.to_string()))?;
+        std::fs::rename(&temp, path).map_err(|e| McpError::Protocol(e.to_string()))
+    }
+
+    /// Load-modify-save under one process-wide lock, so a login completing
+    /// beside a token refresh cannot lose either write.
+    fn update(path: &Path, change: impl FnOnce(&mut Store)) -> Result<(), McpError> {
+        static STORE_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = Store::load(path);
+        change(&mut store);
+        store.save(path)
     }
 }
 
@@ -196,6 +211,11 @@ fn oauth_client() -> reqwest::Client {
 pub struct OAuthRuntime {
     params: OAuthParams,
     tokens: RwLock<Option<TokenSet>>,
+    /// Single-flights renewals: with rotating refresh tokens, a second
+    /// concurrent refresh would present an already-spent token.
+    refresh_lock: tokio::sync::Mutex<()>,
+    /// Bumped whenever the access token changes.
+    generation: AtomicU64,
 }
 
 impl std::fmt::Debug for OAuthRuntime {
@@ -217,6 +237,8 @@ impl OAuthRuntime {
         Arc::new(Self {
             params,
             tokens: RwLock::new(tokens),
+            refresh_lock: tokio::sync::Mutex::new(()),
+            generation: AtomicU64::new(0),
         })
     }
 
@@ -226,6 +248,33 @@ impl OAuthRuntime {
 
     pub fn has_token(&self) -> bool {
         self.tokens.read().expect("oauth token lock").is_some()
+    }
+
+    /// Identifies the current access token (store changes included); pass
+    /// it to [`OAuthRuntime::refresh_after`] to renew at most once per
+    /// rejection.
+    pub fn generation(&self) -> u64 {
+        self.sync_from_store();
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Adopts the store's current tokens. The store is the shared truth
+    /// between this long-lived session and everything else touching the
+    /// same server: a login completing, a sign-out, or a probe client that
+    /// rotated the refresh token. Without this a running agent would keep
+    /// presenting spent tokens until restart.
+    fn sync_from_store(&self) -> Option<TokenSet> {
+        let stored = Store::load(&self.params.store_path)
+            .tokens
+            .remove(&self.params.server);
+        let mut tokens = self.tokens.write().expect("oauth token lock");
+        let changed = tokens.as_ref().map(|set| &set.access_token)
+            != stored.as_ref().map(|set| &set.access_token);
+        if changed {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
+        tokens.clone_from(&stored);
+        stored
     }
 
     /// Walks resource metadata → issuer → endpoints. Only the first
@@ -310,13 +359,14 @@ impl OAuthRuntime {
     /// is past its expiry. No token or a dead refresh path yields
     /// [`McpError::NeedsAuth`]: interactive sign-in is required.
     pub async fn bearer(&self) -> Result<String, McpError> {
-        let current = self.tokens.read().expect("oauth token lock").clone();
+        let current = self.sync_from_store();
+        let seen = self.generation.load(Ordering::SeqCst);
         match current {
             Some(set) if set.expires_at_ms.map(|at| now_ms() < at).unwrap_or(true) => {
                 Ok(set.access_token)
             }
             Some(set) if set.refresh_token.is_some() => {
-                self.refresh().await?;
+                self.refresh_after(seen).await?;
                 let fresh = self.tokens.read().expect("oauth token lock").clone();
                 fresh.map(|s| s.access_token).ok_or(McpError::NeedsAuth)
             }
@@ -327,6 +377,17 @@ impl OAuthRuntime {
     /// Silent renewal with the refresh token; a rejected refresh is the
     /// canonical `NeedsAuth` situation (the user signs in again).
     pub async fn refresh(&self) -> Result<(), McpError> {
+        self.refresh_after(self.generation()).await
+    }
+
+    /// [`OAuthRuntime::refresh`] unless the token has already changed since
+    /// `seen`: concurrent calls rejected with the same expired token share
+    /// one renewal.
+    pub async fn refresh_after(&self, seen: u64) -> Result<(), McpError> {
+        let _flight = self.refresh_lock.lock().await;
+        if self.generation() != seen {
+            return Ok(());
+        }
         let refresh_token = self
             .tokens
             .read()
@@ -345,15 +406,26 @@ impl OAuthRuntime {
             ("refresh_token", refresh_token.as_str()),
             ("client_id", client_id.as_str()),
         ];
-        let issued: TokenResponse = oauth_client()
+        let response = oauth_client()
             .post(&metadata.token_endpoint)
             .timeout(HTTP_TIMEOUT)
             .form(&form)
             .send()
             .await
-            .map_err(|e| McpError::Http(format!("token refresh failed: {e}")))?
-            .error_for_status()
-            .map_err(|_| McpError::NeedsAuth)? // dead refresh => sign in
+            .map_err(|e| McpError::Http(format!("token refresh failed: {e}")))?;
+        let status = response.status();
+        // Only an authoritative refusal means "sign in again"; a token
+        // endpoint outage must not read as a lost login.
+        if status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::UNAUTHORIZED
+        {
+            return Err(McpError::NeedsAuth);
+        }
+        if !status.is_success() {
+            return Err(McpError::Http(format!(
+                "token refresh failed: http status {status}"
+            )));
+        }
+        let issued: TokenResponse = response
             .json()
             .await
             .map_err(|e| McpError::Protocol(format!("token refresh decode: {e}")))?;
@@ -365,16 +437,35 @@ impl OAuthRuntime {
         let expires_at_ms = issued
             .expires_in
             .map(|secs| now_ms().saturating_add(secs.saturating_mul(1_000)));
+        // RFC 6749 section 6: a refresh response may omit the refresh token,
+        // in which case the old one stays valid. Dropping it would end the
+        // session at the next expiry.
+        let previous_refresh = self
+            .tokens
+            .read()
+            .expect("oauth token lock")
+            .as_ref()
+            .and_then(|set| set.refresh_token.clone());
         let set = TokenSet {
             access_token: issued.access_token,
-            refresh_token: issued.refresh_token,
+            refresh_token: issued.refresh_token.or(previous_refresh),
             expires_at_ms,
             client_id,
         };
-        let mut store = Store::load(&self.params.store_path);
-        store.tokens.insert(self.params.server.clone(), set.clone());
-        store.pending.remove(&self.params.server);
-        let _ = store.save(&self.params.store_path);
+        let server = self.params.server.clone();
+        let stored = set.clone();
+        if let Err(error) = Store::update(&self.params.store_path, |store| {
+            store.tokens.insert(server.clone(), stored);
+            store.pending.remove(&server);
+        }) {
+            tracing::warn!(
+                target: "agentos_mcp",
+                server = %self.params.server,
+                %error,
+                "mcp token store write failed; the new token lasts only until the next read"
+            );
+        }
+        self.generation.fetch_add(1, Ordering::SeqCst);
         *self.tokens.write().expect("oauth token lock") = Some(set);
     }
 }
@@ -410,9 +501,9 @@ pub async fn start_login(params: &OAuthParams) -> Result<String, McpError> {
         code_verifier,
         client_id: registration,
     };
-    let mut store = Store::load(&params.store_path);
-    store.pending.insert(params.server.clone(), pending);
-    store.save(&params.store_path)?;
+    Store::update(&params.store_path, |store| {
+        store.pending.insert(params.server.clone(), pending);
+    })?;
     let authorize_url = authorize.to_string();
     Ok(authorize_url)
 }
@@ -464,9 +555,9 @@ pub async fn complete_login(params: &OAuthParams, code: &str, state: &str) -> Re
 /// Removes any stored tokens for one server (the `/mcp`-panel "clear
 /// authentication" semantic).
 pub fn clear_credentials(params: &OAuthParams) {
-    let mut store = Store::load(&params.store_path);
-    store.tokens.remove(&params.server);
-    let _ = store.save(&params.store_path);
+    let _ = Store::update(&params.store_path, |store| {
+        store.tokens.remove(&params.server);
+    });
 }
 
 /// OAuth params for one configured HTTP server: the store lives under

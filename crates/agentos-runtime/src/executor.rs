@@ -23,7 +23,9 @@ use agentos_session::SessionStore;
 
 use agentos_tools::ToolRegistry;
 
-use crate::compaction::{ContextCompactor, pairing_is_intact};
+use crate::compaction::{
+    ContextCompactor, pairing_is_intact, retain_loaded_skills, successful_skill_loads,
+};
 use crate::error::AgentError;
 
 /// Per-run tool exposure and execution policy. This mirrors the Agent SDK's
@@ -96,7 +98,7 @@ impl Default for ExecutionConfig {
             max_context_tokens: None,
             compaction_threshold: None,
             compact_keep_last: 8,
-            midstream_retry_attempts: 2,
+            midstream_retry_attempts: 4,
         }
     }
 }
@@ -126,6 +128,14 @@ fn midstream_backoff(attempt: u32) -> Duration {
         .checked_mul(1 << (attempt.saturating_sub(1)).min(4))
         .unwrap_or(Duration::from_secs(8))
         .min(Duration::from_secs(8))
+}
+
+/// Waits out one retry backoff; cancellation ends the wait and the run at once.
+async fn midstream_wait(cancel: &CancellationToken, attempt: u32) -> Result<(), AgentError> {
+    tokio::select! {
+        _ = cancel.cancelled() => Err(AgentError::Cancelled),
+        _ = tokio::time::sleep(midstream_backoff(attempt)) => Ok(()),
+    }
 }
 
 fn warn_midstream_retry(provider: &dyn Provider, attempt: u32, error: impl std::fmt::Display) {
@@ -728,6 +738,7 @@ impl Executor {
                             .compact(messages, self.config.compact_keep_last)
                             .await
                             .map_err(|e| AgentError::Internal(e.to_string()))?;
+                        let compacted = retain_loaded_skills(messages, compacted);
                         if !pairing_is_intact(&compacted) {
                             return Err(AgentError::Internal(format!(
                                 "compactor broke tool-use/result pairing: before={} messages, \
@@ -758,6 +769,14 @@ impl Executor {
                         )
                         .await;
                         *messages = compacted;
+                        // A skill or bundled file that left the context may
+                        // be loaded again; the once-per-run guard covers
+                        // only what the model can still see.
+                        let in_context: HashSet<String> = successful_skill_loads(messages)
+                            .into_iter()
+                            .filter_map(|(_, _, input)| skill_request_key(input))
+                            .collect();
+                        loaded_skills.retain(|key| in_context.contains(key));
                         // Re-measure post-compaction for the hard guard.
                         let estimate = estimate_conversation(messages, self.system.as_deref());
                         if estimate > limit {
@@ -800,13 +819,20 @@ impl Executor {
             let response: ModelResponse = 'request: loop {
                 attempt += 1;
                 metrics.provider_request();
-                let mut stream = match self.provider.complete_stream(request.clone()).await {
+                // Raced against cancellation: establishment (including the
+                // provider's own retries) can take a while, and a stop must
+                // not wait for it.
+                let established = tokio::select! {
+                    _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+                    established = self.provider.complete_stream(request.clone()) => established,
+                };
+                let mut stream = match established {
                     Ok(stream) => stream,
                     Err(e) => {
                         metrics.provider_error();
                         if e.is_retryable() && attempt <= self.config.midstream_retry_attempts {
                             warn_midstream_retry(self.provider.as_ref(), attempt, &e);
-                            tokio::time::sleep(midstream_backoff(attempt)).await;
+                            midstream_wait(&cancel, attempt).await?;
                             // Retry means a NEW stream: continue the outer
                             // attempt loop, never poll the dead stream.
                             continue;
@@ -837,7 +863,7 @@ impl Executor {
                                 ));
                                 if attempt <= self.config.midstream_retry_attempts {
                                     warn_midstream_retry(self.provider.as_ref(), attempt, &err);
-                                    tokio::time::sleep(midstream_backoff(attempt)).await;
+                                    midstream_wait(&cancel, attempt).await?;
                                     continue 'request;
                                 }
                                 return Err(err);
@@ -848,7 +874,7 @@ impl Executor {
                                     && attempt <= self.config.midstream_retry_attempts
                                 {
                                     warn_midstream_retry(self.provider.as_ref(), attempt, &e);
-                                    tokio::time::sleep(midstream_backoff(attempt)).await;
+                                    midstream_wait(&cancel, attempt).await?;
                                     continue 'request;
                                 }
                                 return Err(AgentError::from(e));
@@ -1124,9 +1150,14 @@ impl Executor {
             .collect();
 
         let workspace = tool_policy.workspace.as_deref().unwrap_or(&self.workspace);
+        let approval = &approval;
         let mut executed = futures::stream::iter(runnable)
             .map(|(i, call)| async move {
-                (i, self.execute_one(&call, cancel, events, workspace).await)
+                (
+                    i,
+                    self.execute_one(&call, cancel, events, workspace, approval)
+                        .await,
+                )
             })
             .buffer_unordered(self.config.tool_concurrency.max(1));
 
@@ -1171,6 +1202,7 @@ impl Executor {
         cancel: &CancellationToken,
         events: &EventSink,
         workspace: &std::path::Path,
+        approval: &Arc<dyn ApprovalHandler>,
     ) -> ContentBlock {
         let (id, name, input) = call;
         let started = Instant::now();
@@ -1192,6 +1224,7 @@ impl Executor {
                     let ctx = ToolContext {
                         workspace: workspace.to_path_buf(),
                         cancellation: cancel.child_token(),
+                        approval: Some(approval.clone()),
                     };
                     let fut = tool.execute(input, &ctx);
                     tokio::select! {

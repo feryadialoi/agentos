@@ -29,6 +29,11 @@ pub enum McpError {
     Protocol(String),
     #[error("http transport: {0}")]
     Http(String),
+    /// The request provably never reached the server (connect refused,
+    /// broken pipe before the write, session already gone), so retrying
+    /// it cannot duplicate a side effect.
+    #[error("server unreachable, request not delivered: {0}")]
+    NotDelivered(String),
     #[error("request timed out")]
     Timeout,
     #[error("connection closed")]
@@ -39,6 +44,32 @@ pub enum McpError {
     CapabilityMissing(String),
     #[error("json mapping: {0}")]
     Json(String),
+}
+
+impl McpError {
+    /// Stable failure class surfaced to callers and generated code:
+    /// `needs_auth`, `not_delivered` (safe to retry), `disconnected` and
+    /// `timeout` (the server may have acted), `server_error` (JSON-RPC
+    /// error reply), or `protocol`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::NeedsAuth => "needs_auth",
+            Self::Protocol(detail) if detail.starts_with(client::HTTP_401_PREFIX) => "needs_auth",
+            Self::Protocol(detail) if detail.starts_with(client::SERVER_ERROR_PREFIX) => {
+                "server_error"
+            }
+            Self::Spawn(_) | Self::NotDelivered(_) => "not_delivered",
+            Self::Http(_) | Self::Closed => "disconnected",
+            Self::Timeout => "timeout",
+            Self::Protocol(_) | Self::CapabilityMissing(_) | Self::Json(_) => "protocol",
+        }
+    }
+
+    /// True when the request may have reached the server before the
+    /// failure, so a tool with side effects must not be blindly re-run.
+    pub fn outcome_unknown(&self) -> bool {
+        matches!(self, Self::Http(_) | Self::Closed | Self::Timeout)
+    }
 }
 
 impl From<std::io::Error> for McpError {
@@ -53,5 +84,9 @@ impl From<serde_json::Error> for McpError {
     }
 }
 
-/// Per-request timeout for RPC exchanges.
+/// Per-request timeout for control-plane exchanges (`initialize`, `tools/list`
+/// and the like), so an unreachable server cannot stall startup.
 pub const REQUEST_TIMEOUT_MS: u64 = 30_000;
+
+/// Default deadline for a `tools/call`: real tools legitimately take minutes.
+pub const TOOL_CALL_TIMEOUT_MS: u64 = 600_000;

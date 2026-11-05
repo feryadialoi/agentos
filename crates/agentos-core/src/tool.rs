@@ -26,8 +26,14 @@ impl SideEffect {
     }
 }
 
+/// [`Tool::timeout`] for tools that enforce their own liveness limits and
+/// may legitimately wait on a human or a long-running child (one year, not
+/// `Duration::MAX`, so the runtime's timer arithmetic stays well defined).
+/// Cancellation still ends such a tool immediately.
+pub const NO_TOOL_DEADLINE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
 /// Execution context handed to a tool.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ToolContext {
     /// Canonical workspace root; tools must not escape it.
     pub workspace: std::path::PathBuf,
@@ -37,6 +43,20 @@ pub struct ToolContext {
     /// token. Dropping the returned future also aborts execution, so tools
     /// must be cancellation-safe at await points.
     pub cancellation: CancellationToken,
+    /// The run's approval path, for tools that gate their own inner
+    /// operations (Code Mode asks per underlying MCP call, ADR 0037).
+    /// `None` means no human can be reached: such a tool must fail closed.
+    pub approval: Option<std::sync::Arc<dyn crate::permission::ApprovalHandler>>,
+}
+
+impl std::fmt::Debug for ToolContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolContext")
+            .field("workspace", &self.workspace)
+            .field("cancellation", &self.cancellation)
+            .field("approval", &self.approval.is_some())
+            .finish()
+    }
 }
 
 /// Successful tool output delivered back to the model.

@@ -17,7 +17,7 @@ Phase coverage note: ✅ = landed and tested; ☐ = still an open tracker item
 |---|---|---|---|
 | Provider stream drop mid-turn | Stream error maps to a typed failure; the run fails with a classified error, terminal event stamped | `provider_error_stream_item_maps_to_typed_error` (executor.rs tests) | No executor-level auto-resume of the turn; caller retries |
 | Stream ends without terminal frame | Classified `internal` failure, run still terminates with exactly one terminal event | `stream_ending_without_terminal_event_is_internal_and_fails_run` | — |
-| Establishment failure (conn refused, 429, overload) | Established-only retry (bounded, backoff+jitter, `Retry-After` honored); non-retryable passes through | `provider_establishment_failure_maps_to_typed_error`; `retrying_provider_retries_rate_limits_then_succeeds`; `retrying_provider_gives_up_after_max_attempts`; `retrying_provider_does_not_retry_invalid_requests` | `retry_after` clamped to `max_delay` (8 s) |
+| Establishment failure (conn refused, 429, overload) | Established-only retry (bounded, backoff+jitter, `Retry-After` honored); non-retryable passes through | `provider_establishment_failure_maps_to_typed_error`; `retrying_provider_retries_rate_limits_then_succeeds`; `retrying_provider_gives_up_after_max_attempts`; `retrying_provider_does_not_retry_invalid_requests` | `retry_after` clamped to `max_delay` (60 s) |
 | OpenAI delta conflation (content + tool_calls in one delta) | Tool calls no longer dropped; conflation handled | `content_and_tool_calls_in_one_delta_both_survive` (`tests/openai_mapping.rs`) | proptest `tool_argument_assembly_is_split_point_invariant` covers fragment assembly |
 | OpenAI missing/late `index`/`id` | Missing index no longer collapses parallel calls; late ids adopted over fabricated fallback | `unindexed_single_opening_entries_get_their_own_slots`, `late_provider_id_replaces_fallback_call_id` (`tests/openai_mapping.rs`); `unindexed_argument_fragment_keeps_default_slot_zero` | — |
 | Anthropic unknown block type | Ignored with warning; stream continues | `thinking_block_start_ignores_and_stream_continues`, `delta_on_mismatched_or_unknown_block_drops_consumer_event` | New kinds still error until classified |
@@ -66,7 +66,7 @@ Phase coverage note: ✅ = landed and tested; ☐ = still an open tracker item
 
 | Scenario | Behavior | Proof | Residual risk |
 |---|---|---|---|
-| Approval never answered | Auto-**deny** after `permissions.timeoutSeconds` (300 s default); run released | `permission_timeout_denies_and_releases_the_run`, `headless_permission_allows_after_decision`, `approval_denied_produces_error_tool_result` | — |
+| Approval never answered | Auto-**deny** after `permissions.timeoutSeconds` (24 h default); run released | `permission_timeout_denies_and_releases_the_run`, `headless_permission_allows_after_decision`, `approval_denied_produces_error_tool_result` | None |
 | Decision after expiry / cancel / already-resolved | `409 permission_expired` | `permission_decision_is_atomic_and_expired_requests_fail` | Crash between event emission and row determination labels never-decided rows "expired" on replay (known mislabel, audit) |
 | Duplicate/conflicting decision | Atomic replay: same decision → same outcome; different → `409 decision_conflict` | `permission_decision_is_atomic_and_expired_requests_fail` | — |
 | Decision against unknown permission | `404 permission_not_found` | broker.rs/api.rs contract | — |

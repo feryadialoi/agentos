@@ -27,9 +27,10 @@ pub struct ToolSummary {
 /// Enforced by the host on every underlying MCP invocation.
 ///
 /// The isolate can never reach MCP directly; every call funnels through this
-/// gate. `Decision::Ask` resolves to **deny** (fail closed) because generated
-/// code cannot take an interactive approval in-flight; sessions that want
-/// auto-approval must configure policy accordingly.
+/// gate. `Decision::Ask` parks the script on the run's approval path
+/// (`ToolContext::approval`) and continues or raises a catchable
+/// `permission_denied` once answered; with no approval path it denies, fail
+/// closed (ADR 0037). The gate itself only decides, so it stays pure.
 #[async_trait::async_trait]
 pub trait McpCallGate: Send + Sync {
     /// Authorize one invocation.
@@ -73,6 +74,50 @@ impl McpCallGate for DenyAllGate {
     }
 }
 
+/// A failed underlying tool call, as generated code sees it: a machine
+/// `code` to branch on plus the readable cause.
+///
+/// Codes: `tool_error` (the tool ran and reported `isError`), `needs_auth`,
+/// `not_delivered` (never reached the server, safe to retry), `disconnected`
+/// and `timeout` (the server may have acted), `server_error` (JSON-RPC
+/// error reply), `protocol`, `cancelled`, `invalid_input`, or the generic
+/// `mcp_call_failed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallFailure {
+    pub code: String,
+    pub message: String,
+}
+
+impl CallFailure {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl From<String> for CallFailure {
+    fn from(message: String) -> Self {
+        Self::new("mcp_call_failed", message)
+    }
+}
+
+impl From<&str> for CallFailure {
+    fn from(message: &str) -> Self {
+        Self::new("mcp_call_failed", message)
+    }
+}
+
+/// One server that is configured but has no usable tools right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerAvailability {
+    pub server: String,
+    /// `needs_auth`, `disconnected`, or `disabled`.
+    pub status: String,
+    pub detail: String,
+}
+
 /// Host-handled entry point to the capability catalog.
 #[async_trait::async_trait]
 pub trait McpCapabilitySource: Send + Sync {
@@ -84,7 +129,13 @@ pub trait McpCapabilitySource: Send + Sync {
         global_tool_id: &str,
         arguments: serde_json::Value,
         ctx: &agentos_core::ToolContext,
-    ) -> Result<serde_json::Value, String>;
+    ) -> Result<serde_json::Value, CallFailure>;
+    /// Configured servers missing from [`McpCapabilitySource::list`] and
+    /// why. Lets a call to one of their tools report the real cause instead
+    /// of "unknown tool". Sources with a fixed catalog have none.
+    async fn unavailable(&self) -> Vec<ServerAvailability> {
+        Vec::new()
+    }
 }
 
 #[derive(Error, Debug)]

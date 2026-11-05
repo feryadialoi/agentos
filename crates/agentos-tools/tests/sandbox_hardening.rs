@@ -158,5 +158,6 @@ fn ctx(path: &std::path::Path) -> agentos_core::tool::ToolContext {
     agentos_core::tool::ToolContext {
         workspace: path.to_path_buf(),
         cancellation: tokio_util::sync::CancellationToken::new(),
+        approval: None,
     }
 }

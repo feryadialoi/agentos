@@ -59,19 +59,32 @@ impl ConfirmationRegistry {
         payload: impl Into<String>,
         owner_key: impl Into<String>,
     ) -> ExpiringConfirmation {
+        self.mint_with_ttl(payload, owner_key, self.ttl)
+    }
+
+    /// [`Self::mint`] with its own lifetime: permission cards live as long
+    /// as the broker waits, other tokens keep the registry default. Expired
+    /// tokens are dropped here because unclicked sibling buttons are never
+    /// consumed.
+    pub fn mint_with_ttl(
+        &self,
+        payload: impl Into<String>,
+        owner_key: impl Into<String>,
+        ttl: Duration,
+    ) -> ExpiringConfirmation {
         let mut raw = [0u8; 24];
         rand::thread_rng().fill_bytes(&mut raw);
         let token = hex_encode(&raw);
+        let now = SystemTime::now();
         let entry = ExpiringConfirmation {
             token,
             payload: payload.into(),
             owner_key: owner_key.into(),
-            expires_at: SystemTime::now() + self.ttl,
+            expires_at: now + ttl,
         };
-        self.entries
-            .lock()
-            .expect("confirmation registry")
-            .insert(entry.token.clone(), entry.clone());
+        let mut entries = self.entries.lock().expect("confirmation registry");
+        entries.retain(|_, held| held.expires_at > now);
+        entries.insert(entry.token.clone(), entry.clone());
         entry
     }
 
@@ -159,5 +172,21 @@ mod tests {
         let confirm = registry.mint("payload", "owner");
         let later = now() + Duration::from_secs(5);
         assert!(registry.consume(&confirm.token, "owner", later).is_none());
+    }
+
+    #[test]
+    fn minted_ttl_overrides_the_registry_default() {
+        let registry = ConfirmationRegistry::with_ttl(Duration::from_secs(1));
+        let long = registry.mint_with_ttl("payload", "owner", Duration::from_secs(86_400));
+        let later = now() + Duration::from_secs(3_600);
+        assert!(registry.consume(&long.token, "owner", later).is_some());
+    }
+
+    #[test]
+    fn minting_prunes_expired_tokens() {
+        let registry = ConfirmationRegistry::with_ttl(Duration::ZERO);
+        registry.mint("stale", "owner");
+        registry.mint_with_ttl("fresh", "owner", Duration::from_secs(60));
+        assert_eq!(registry.len(), 1);
     }
 }

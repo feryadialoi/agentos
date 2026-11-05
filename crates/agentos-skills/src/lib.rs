@@ -158,7 +158,36 @@ fn parse_frontmatter(text: &str) -> Result<(Vec<(String, String)>, String), Skil
 
 /// Spec-normative keys; anything else becomes a warning, not an error.
 fn recognized_key(key: &str) -> bool {
-    matches!(key, "name" | "description" | "license" | "allowed-tools")
+    matches!(
+        key,
+        "name" | "description" | "license" | "allowed-tools" | "compatibility" | "metadata"
+    )
+}
+
+/// Frontmatter keys that legitimately open an indented block: the spec's
+/// free-form `metadata` map (ignored here), the common YAML list form of
+/// `allowed-tools`, and a `description` scalar starting on the next line.
+/// Any other nested key stays a hard error.
+fn nested_block_value(key: &str, block: &[&str]) -> Option<String> {
+    match key {
+        "metadata" => Some(String::new()),
+        "description" => Some(unquote(
+            &block
+                .iter()
+                .map(|line| line.trim())
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+        )),
+        "allowed-tools" => Some(
+            block
+                .iter()
+                .map(|line| line.trim().trim_start_matches('-').trim())
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
+        _ => None,
+    }
 }
 
 /// Reads the frontmatter block as flat logical entries, folding supported
@@ -198,6 +227,27 @@ fn logical_entries(front: &[&str]) -> Result<Vec<(String, String)>, SkillError> 
                 .get(idx + 1)
                 .is_some_and(|deeper| !deeper.trim().is_empty() && indent_of(deeper) > indent);
             if nested {
+                let mut next = idx + 1;
+                while next < front.len()
+                    && (front[next].trim().is_empty() || indent_of(front[next]) > indent)
+                {
+                    next += 1;
+                }
+                // A key that already has a value continues as a YAML plain
+                // multi-line scalar, folded with spaces.
+                let block_value = if value.is_empty() {
+                    nested_block_value(&key, &front[idx + 1..next])
+                } else {
+                    let mut folded = vec![value.as_str()];
+                    folded.extend(front[idx + 1..next].iter().map(|line| line.trim()));
+                    folded.retain(|line| !line.is_empty());
+                    Some(unquote(&folded.join(" ")))
+                };
+                if let Some(value) = block_value {
+                    out.push((key, value));
+                    idx = next;
+                    continue;
+                }
                 return Err(SkillError::MalformedFrontmatter(format!(
                     "key `{key}` opens a nested mapping; only flat `key: value` frontmatter is supported"
                 )));
@@ -451,21 +501,72 @@ fn skill_dir_name(skill_md: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Deepest directory level searched below a root. The real layouts are
+/// `<root>/<name>`, `<root>/<plugin>/<name>` and
+/// `<root>/<plugin>/skills/<name>`; the margin covers deeper catalogs.
+const MAX_WALK_DEPTH: usize = 8;
+/// Entries visited per root before the walk stops with a warning, because
+/// following symlinks means a root can point at a very large tree.
+const MAX_WALK_ENTRIES: usize = 50_000;
+
+/// `SKILL.md` files under one root, sorted by path.
+///
+/// Symlinks are followed since plugin installs commonly link a whole plugin
+/// directory into the root. walkdir detects link cycles; those, dangling
+/// links and unreadable entries are logged and skipped so one bad entry
+/// never hides the remaining skills. An absent root is normal and silent.
+fn skill_files(root: &Path) -> Vec<PathBuf> {
+    let walk = walkdir::WalkDir::new(root)
+        .follow_links(true)
+        .max_depth(MAX_WALK_DEPTH)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || !matches!(
+                    entry.file_name().to_str(),
+                    Some(".git" | "node_modules" | "target")
+                )
+        });
+    let mut files = Vec::new();
+    for (visited, entry) in walk.enumerate() {
+        if visited >= MAX_WALK_ENTRIES {
+            tracing::warn!(
+                root = %root.display(),
+                limit = MAX_WALK_ENTRIES,
+                "skill scan stopped at the entry limit; later skills under this root are not discovered"
+            );
+            break;
+        }
+        match entry {
+            Ok(entry) => {
+                if entry.file_type().is_file() && entry.file_name() == SKILL_FILE {
+                    files.push(entry.into_path());
+                }
+            }
+            Err(error) if error.depth() > 0 => {
+                tracing::warn!(root = %root.display(), %error, "skipping unreadable skill path");
+            }
+            Err(_) => {}
+        }
+    }
+    files.sort();
+    files
+}
+
 /// Scans every root for `SKILL.md` packages, nested directories included.
 /// Deterministic: within a root sorted by `SKILL.md` path; roots are read
-/// in the list order given by the caller.
+/// in the list order given by the caller. A package reached twice through
+/// symlinks counts once.
 fn scan_all(roots: &[(SkillSource, &Path)]) -> Vec<SkillScan> {
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for (source, root) in roots {
-        let mut files: Vec<PathBuf> = walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_file())
-            .map(walkdir::DirEntry::into_path)
-            .filter(|path| path.file_name().is_some_and(|name| name == SKILL_FILE))
-            .collect();
-        files.sort();
-        for skill_md in files {
+        for skill_md in skill_files(root) {
+            let identity = std::fs::canonicalize(&skill_md).unwrap_or_else(|_| skill_md.clone());
+            if !seen.insert(identity) {
+                continue;
+            }
             let scan = match std::fs::read_to_string(&skill_md) {
                 Ok(text) => match parse_skill_md(&skill_md, *source, &text) {
                     Ok(skill) => SkillScan::Valid(skill.metadata),
@@ -505,11 +606,16 @@ impl Failure {
 
 /// Applies first-root-wins name conflict handling: nothing is dropped.
 /// The winner accumulates a `shadows` list of the copies it displaced;
-/// each loser notes the winner through `shadowed_by`.
+/// each loser notes the winner through `shadowed_by`. An invalid candidate
+/// never wins, so a broken copy cannot hide a valid skill of the same name.
 fn resolve_shadows(candidates: Vec<SkillScan>) -> Vec<SkillScan> {
     let mut resolved: Vec<SkillScan> = Vec::new();
     let mut first_seen: Vec<(String, usize)> = Vec::new();
     for candidate in candidates {
+        if matches!(candidate, SkillScan::Invalid { .. }) {
+            resolved.push(candidate);
+            continue;
+        }
         let identity = candidate.identity();
         match first_seen.iter().find(|(name, _)| *name == identity) {
             Some((_, winner)) => {
@@ -555,9 +661,10 @@ pub fn discover_with_errors(roots: &[(SkillSource, &std::path::Path)]) -> Vec<Sk
 /// Loads the full body of a discovered skill by name.
 ///
 /// Returns the first match following the same precedence as [`discover`]
-/// (earlier roots win). A skill that exists but does not validate returns
+/// (earlier roots win). A skill that exists only in invalid form returns
 /// the validation error so callers surface a real message instead of a
-/// silent fallback; a missing skill is `Ok(None)`.
+/// silent fallback; a valid copy elsewhere still loads, matching
+/// [`discover`]. A missing skill is `Ok(None)`.
 pub fn load(
     roots: &[(SkillSource, &std::path::Path)],
     name: &str,
@@ -565,21 +672,9 @@ pub fn load(
     if !name_is_valid(name) {
         return Ok(None);
     }
+    let mut invalid = None;
     for (source, root) in roots {
-        // An unreadable root (e.g. no workspace-local `.agents/skills`)
-        // must not abort the search: skip it and keep looking.
-        if !root.is_dir() {
-            continue;
-        }
-        let mut files: Vec<PathBuf> = walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_file())
-            .map(walkdir::DirEntry::into_path)
-            .filter(|path| path.file_name().is_some_and(|n| n == SKILL_FILE))
-            .collect();
-        files.sort();
-        for skill_md in files {
+        for skill_md in skill_files(root) {
             let text = match std::fs::read_to_string(&skill_md) {
                 Ok(text) => text,
                 Err(e) => {
@@ -587,7 +682,7 @@ pub fn load(
                     // lookup when the directory name matches the request;
                     // otherwise skip it and keep scanning.
                     if skill_dir_name(&skill_md) == name {
-                        return Err(SkillError::Io(skill_md, e.to_string()));
+                        invalid.get_or_insert(SkillError::Io(skill_md, e.to_string()));
                     }
                     continue;
                 }
@@ -598,16 +693,16 @@ pub fn load(
                 Err(e) => {
                     // A package's own frontmatter name is unknown when it
                     // cannot parse; if its directory name matches the
-                    // request, that package IS the requested skill and
+                    // request, that package may be the requested skill and
                     // the reason is worth surfacing verbatim.
                     if skill_dir_name(&skill_md) == name {
-                        return Err(e);
+                        invalid.get_or_insert(e);
                     }
                 }
             }
         }
     }
-    Ok(None)
+    invalid.map_or(Ok(None), Err)
 }
 
 #[cfg(test)]
@@ -961,6 +1056,105 @@ mod tests {
         assert_eq!(skill.metadata.source, SkillSource::Global);
         assert!(skill.body.contains("GLOBAL BODY"));
         assert_eq!(skill.root, global.join("auth"));
+    }
+
+    #[test]
+    fn spec_metadata_map_and_tool_lists_do_not_reject_a_skill() {
+        let metadata = validate_skill(
+            "---\nname: ok-name\ndescription: x\nmetadata:\n  author: someone\n  version: \"1.0\"\ncompatibility: any\nallowed-tools:\n  - read_file\n  - shell\nlicense: MIT\n---\nbody",
+        )
+        .expect("spec fields parse");
+        assert!(metadata.warnings.is_empty(), "{:?}", metadata.warnings);
+        assert_eq!(metadata.allowed_tools, vec!["read_file", "shell"]);
+        assert_eq!(metadata.license.as_deref(), Some("MIT"));
+    }
+
+    #[test]
+    fn plain_multiline_description_folds() {
+        let metadata = validate_skill(
+            "---\nname: ok-name\ndescription: first line\n  second line\n\n  third line\nlicense: MIT\n---\nbody",
+        )
+        .expect("plain scalar continuation");
+        assert_eq!(metadata.description, "first line second line third line");
+        assert_eq!(metadata.license.as_deref(), Some("MIT"));
+    }
+
+    #[test]
+    fn plugin_layouts_and_symlinks_are_discovered_deterministically() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let write = |path: PathBuf, name: &str, description: &str| {
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join(SKILL_FILE), skill_text(name, description)).unwrap();
+        };
+        write(root.join("flat"), "flat", "flat");
+        write(root.join("plugin-a/skills/shared"), "shared", "from a");
+        write(root.join("plugin-b/direct"), "direct", "direct");
+        write(root.join("plugin-b/shared"), "shared", "from b");
+        // A plugin linked from elsewhere, an alias, a cycle and a dangling
+        // link: the shapes a real ~/.agents/skills holds.
+        write(
+            dir.path().join("elsewhere/skills/linked"),
+            "linked",
+            "linked",
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(dir.path().join("elsewhere/skills"), root.join("plugin-c")).unwrap();
+            symlink(root.join("flat"), root.join("alias")).unwrap();
+            symlink(&root, root.join("plugin-b/cycle")).unwrap();
+            symlink(dir.path().join("gone"), root.join("dangling")).unwrap();
+        }
+        let roots = [(SkillSource::Global, root.as_path())];
+        let found = discover(&roots);
+        let active: Vec<&SkillMetadata> =
+            found.iter().filter(|m| m.shadowed_by.is_none()).collect();
+        let mut names: Vec<&str> = active.iter().map(|m| m.name.as_str()).collect();
+        names.sort_unstable();
+        #[cfg(unix)]
+        assert_eq!(names, ["direct", "flat", "linked", "shared"]);
+        let shared = active.iter().find(|m| m.name == "shared").unwrap();
+        assert_eq!(
+            shared.description, "from a",
+            "sorted path wins inside a root"
+        );
+        assert_eq!(found.iter().filter(|m| m.name == "flat").count(), 1);
+        assert_eq!(
+            load(&roots, "shared")
+                .unwrap()
+                .unwrap()
+                .metadata
+                .description,
+            "from a",
+            "load picks the same winner as discovery"
+        );
+    }
+
+    #[test]
+    fn invalid_copy_warns_without_hiding_a_valid_skill() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(root.join("a-plugin/same")).unwrap();
+        std::fs::write(
+            root.join("a-plugin/same").join(SKILL_FILE),
+            "no frontmatter",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("b-plugin/same")).unwrap();
+        std::fs::write(
+            root.join("b-plugin/same").join(SKILL_FILE),
+            skill_text("same", "valid copy"),
+        )
+        .unwrap();
+        let roots = [(SkillSource::Global, root.as_path())];
+        let found = discover(&roots);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].shadowed_by, None);
+        assert_eq!(
+            load(&roots, "same").unwrap().unwrap().metadata.description,
+            "valid copy"
+        );
     }
 
     #[test]

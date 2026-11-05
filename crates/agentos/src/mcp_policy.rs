@@ -3,10 +3,10 @@
 //! session policy built for flat built-in tool names.
 //!
 //! Precedence is fixed: exact tool id → longest `flag_*` pattern → server
-//! rule → `mcp.default`. An unmatched `ReadOnly` tool auto-allows (symmetric
-//! with built-in read tools); everything else falls to the session default.
-//! The sandbox can never answer an ask in-flight, so generated code sees any
-//! `Ask` as a denial — unchanged from ADR 0027's fail-closed rule.
+//! rule → `mcp.default`. An unmatched tool takes the session default, and an
+//! `ask` default lets `ReadOnly` tools through, exactly like built-in read
+//! tools. This resolver only decides: the Code Mode runtime parks the script
+//! on `Ask` and asks a human through the run's approval path (ADR 0037).
 
 use agentos_codemode::McpCallGate;
 use agentos_core::SideEffect;
@@ -76,8 +76,8 @@ impl McpToolRules {
 }
 
 /// The Code Mode gate: one decision per underlying invocation, straight
-/// from the rule planes. Deterministic over (id, class, rules) — the
-/// approval handoff stays at the outer `mcp_execute`/direct-tool layer.
+/// from the rule planes. Deterministic over (id, class, rules); the approval
+/// handoff for `Ask` belongs to the runtime that holds the run's context.
 #[derive(Debug, Clone)]
 pub struct McpToolPolicy {
     rules: McpToolRules,
@@ -92,17 +92,16 @@ impl McpToolPolicy {
         }
     }
 
-    /// Decision for one underlying call before the sandbox ask-clamp.
-    /// Visible for tests: the trait method is the same decision, and the
-    /// runtime turns `Ask` into the documented in-flight denial.
+    /// Decision for one underlying call. The read-only pass exists only
+    /// under an `ask` default: a `deny` default still denies read-only tools,
+    /// as it does for built-ins.
     fn decision(&self, tool: &str, side_effect: SideEffect) -> Decision {
-        self.rules.decide(tool).unwrap_or({
-            if side_effect == SideEffect::ReadOnly {
-                Decision::Allow
-            } else {
-                self.session_default
-            }
-        })
+        self.rules
+            .decide(tool)
+            .unwrap_or(match (self.session_default, side_effect) {
+                (Decision::Ask, SideEffect::ReadOnly) => Decision::Allow,
+                (default, _) => default,
+            })
     }
 }
 
@@ -217,6 +216,67 @@ mod tests {
         assert_eq!(
             policy.decision("gateos.jev__secrets_read", SideEffect::ReadOnly),
             Decision::Deny
+        );
+    }
+
+    #[test]
+    fn explicit_ask_asks_even_for_read_only_tools() {
+        let policy = McpToolPolicy::new(
+            rules(None, &[], &[("gateos.jev__jev_health", Decision::Ask)]),
+            Decision::Allow,
+        );
+        assert_eq!(
+            policy.decision("gateos.jev__jev_health", SideEffect::ReadOnly),
+            Decision::Ask
+        );
+        let policy = McpToolPolicy::new(rules(Some(Decision::Ask), &[], &[]), Decision::Allow);
+        assert_eq!(
+            policy.decision("gateos.jev__jev_health", SideEffect::ReadOnly),
+            Decision::Ask,
+            "mcp.default is an explicit rule"
+        );
+    }
+
+    #[test]
+    fn unmatched_tools_follow_the_session_default() {
+        for side_effect in [SideEffect::ReadOnly, SideEffect::ExternalProcess] {
+            let deny = McpToolPolicy::new(rules(None, &[], &[]), Decision::Deny);
+            assert_eq!(
+                deny.decision("a.b", side_effect),
+                Decision::Deny,
+                "a deny default has no read-only hole"
+            );
+            let allow = McpToolPolicy::new(rules(None, &[], &[]), Decision::Allow);
+            assert_eq!(allow.decision("a.b", side_effect), Decision::Allow);
+        }
+    }
+
+    #[test]
+    fn tool_deny_beats_a_server_allow_and_rules_beat_the_session_default() {
+        let policy = McpToolPolicy::new(
+            rules(
+                None,
+                &[("gateos", Decision::Allow)],
+                &[
+                    ("gateos.crm_delete", Decision::Deny),
+                    ("gateos.billing_*", Decision::Ask),
+                ],
+            ),
+            Decision::Deny,
+        );
+        let side_effect = SideEffect::ExternalProcess;
+        assert_eq!(
+            policy.decision("gateos.crm_delete", side_effect),
+            Decision::Deny
+        );
+        assert_eq!(
+            policy.decision("gateos.billing_refund", side_effect),
+            Decision::Ask
+        );
+        assert_eq!(
+            policy.decision("gateos.crm_read", side_effect),
+            Decision::Allow,
+            "the server rule beats a deny session default"
         );
     }
 }

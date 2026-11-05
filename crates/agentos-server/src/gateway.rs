@@ -52,6 +52,9 @@ pub struct GatewayApp {
     /// Active identity port (snapshot source, shared with the core).
     pub identity: Arc<ServerIdentitySource>,
     pub settings: crate::config::DiscordGatewaySettings,
+    /// Permission card token lifetime: the broker's permission timeout, so
+    /// a button stays usable for as long as the broker is waiting on it.
+    permission_card_ttl: std::time::Duration,
     recent_mentions: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
 
@@ -118,6 +121,9 @@ impl GatewayApp {
             .identity(identity.clone() as Arc<dyn IdentitySource>)
             .actions(actions)
             .mcp_actions(mcp)
+            .skill_actions(Arc::new(ServerSkillActions {
+                state: state.clone(),
+            }))
             .audit(audit)
             .build()
         {
@@ -158,6 +164,7 @@ impl GatewayApp {
             identity,
             confirmations,
             settings: config,
+            permission_card_ttl: state.settings.permissions.timeout,
             recent_mentions: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
@@ -228,6 +235,29 @@ impl IdentitySource for ServerIdentitySource {
 /// Provider-neutral commands execute against the team workflow store.
 struct ServerWorkflowActions {
     state: Arc<ServerState>,
+}
+
+/// `/skills` over the same discovery the agent and the HTTP surface use.
+struct ServerSkillActions {
+    state: Arc<ServerState>,
+}
+
+#[async_trait::async_trait]
+impl gw::actions::SkillActions for ServerSkillActions {
+    async fn list_skills(&self) -> Result<gw::actions::SkillCatalog, gw::GatewayError> {
+        let (skills, invalid) = crate::skills::active_skills(self.state.clone()).await;
+        Ok(gw::actions::SkillCatalog {
+            skills: skills
+                .into_iter()
+                .map(|skill| gw::actions::SkillSummary {
+                    source: skill.source.as_str().to_owned(),
+                    name: skill.name,
+                    description: skill.description,
+                })
+                .collect(),
+            invalid,
+        })
+    }
 }
 
 /// MCP management surface over the shared [`crate::mcp_status`] action
@@ -636,6 +666,9 @@ pub async fn discord_interactions(
     match &interaction.request {
         // Health handshake answers immediately; commands do the work.
         discord::ParsedRequest::Ping => axum::Json(json!({ "type": 1 })).into_response(),
+        discord::ParsedRequest::SlashCommand { command, options } if command == "skill" => {
+            axum::Json(start_skill_turn(&app, &state, &interaction, options).await).into_response()
+        }
         discord::ParsedRequest::SlashCommand { command, options } => {
             slash_command(&app, &interaction, command, options.clone(), !state.ready()).await
         }
@@ -671,6 +704,12 @@ fn parse_command(command: &str, options: &[(String, String)]) -> Result<GatewayC
             workflow_id: find("workflow"),
         }),
         "help" => Err(help_text()),
+        "skills" => Ok(GatewayCommand::ListSkills {
+            filter: find("name"),
+            page: find("page")
+                .and_then(|page| page.trim().parse().ok())
+                .unwrap_or(1),
+        }),
         // `/mcp` (bare group) answers with the list; subcommands route
         // through `mcp <sub>`.
         "mcp" => Ok(GatewayCommand::McpList),
@@ -707,6 +746,17 @@ async fn autocomplete_choices(
 ) -> Vec<Value> {
     let _ = (app, interaction); // user-scoped filtering widens with permission phases
     let needle = value.to_lowercase();
+    if matches!((command, option), ("skill" | "skills", "name")) {
+        let (skills, _) = crate::skills::active_skills(state.clone()).await;
+        return skills
+            .into_iter()
+            .filter(|skill| {
+                skill.name.contains(&needle) || skill.description.to_lowercase().contains(&needle)
+            })
+            .take(25)
+            .map(|skill| json!({ "name": skill.name, "value": skill.name }))
+            .collect();
+    }
     if matches!((command, option), ("mcp", "name")) {
         // Server-name candidates come from the configured set; prefix
         // filter on the name (the manager view is not queried: names
@@ -756,9 +806,12 @@ async fn autocomplete_choices(
 
 fn help_text() -> String {
     "Commands: /status, /workflows, /workflow <id>, /approvals [workflow], \
-     /mcp [list], /mcp show|tools|reconnect|toggle|login|logout <name>, /help. \
+     /mcp [list], /mcp show|tools|reconnect|toggle|login|logout <name>, \
+     /skills [name] [page], /skill <name> [request], /help. \
      MCP state changes (reconnect, toggle, login, logout) need the operator \
-     principal; toggles confirm through a button."
+     principal; toggles confirm through a button. Turns have no time limit: \
+     send /stop or `stop` in the task's thread (mention me in a channel) to \
+     cancel one."
         .into()
 }
 
@@ -884,6 +937,14 @@ async fn component_click_reply(
         let Some(permission) = payload.get("permission").and_then(Value::as_str) else {
             return sticky_response("That action's context is unreadable.");
         };
+        // A card decides only from its own conversation: the turn passed
+        // that surface's allowlists, a click elsewhere did not.
+        let Some(surface) = payload.get("surface").and_then(Value::as_str) else {
+            return sticky_response("That action's context is unreadable.");
+        };
+        if surface != interaction.channel_id && interaction.thread_id.as_deref() != Some(surface) {
+            return sticky_response("Not authorized for approval actions.");
+        }
         let decision = if kind == "pmallow" {
             crate::broker::Decision::AllowOnce
         } else if kind == "pmsession" {
@@ -896,12 +957,22 @@ async fn component_click_reply(
             .get("request")
             .and_then(Value::as_str)
             .unwrap_or("Request details unavailable");
+        let tool = payload
+            .get("tool")
+            .and_then(Value::as_str)
+            .unwrap_or("this tool");
+        tracing::info!(
+            user = %interaction.user_id,
+            %execution,
+            %permission,
+            %tool,
+            decision = decision.as_text(),
+            recorded = outcome.is_ok(),
+            "permission decision via gateway"
+        );
         return match outcome {
-            Ok(_) => permission_update(app, &kind, request),
-            Err(_) => sticky_response(
-                "That permission decision did not record — it may have \
-                 timed out; ask again and I'll re-request.",
-            ),
+            Ok(_) => permission_update(app, &kind, tool, request),
+            Err(error) => sticky_response(permission_click_refusal(error.code)),
         };
     }
 
@@ -963,39 +1034,24 @@ async fn send_permission_notices(
     }
     let mut delivered = Vec::new();
     for notice in pending {
-        let allow_payload = json!({
-            "execution": execution_id,
-            "permission": notice.id,
-            "decision": "allow_once",
-            "tool": notice.tool,
-            "request": notice.request,
-            "access": notice.side_effect,
-        })
-        .to_string();
-        let allow_session_payload = json!({
-            "execution": execution_id,
-            "permission": notice.id,
-            "decision": "allow_session",
-            "tool": notice.tool,
-            "request": notice.request,
-            "access": notice.side_effect,
-        })
-        .to_string();
-        let deny_payload = json!({
-            "execution": execution_id,
-            "permission": notice.id,
-            "decision": "deny",
-            "tool": notice.tool,
-            "request": notice.request,
-            "access": notice.side_effect,
-        })
-        .to_string();
-        let allow = app.confirmations.mint(allow_payload, APPROVALS_OWNER).token;
-        let allow_session = app
-            .confirmations
-            .mint(allow_session_payload, APPROVALS_OWNER)
-            .token;
-        let deny = app.confirmations.mint(deny_payload, APPROVALS_OWNER).token;
+        let mint = |decision: &str| {
+            let payload = json!({
+                "execution": execution_id,
+                "permission": notice.id,
+                "surface": surface,
+                "decision": decision,
+                "tool": notice.tool,
+                "request": notice.request,
+                "access": notice.side_effect,
+            })
+            .to_string();
+            app.confirmations
+                .mint_with_ttl(payload, APPROVALS_OWNER, app.permission_card_ttl)
+                .token
+        };
+        let allow = mint("allow_once");
+        let allow_session = mint("allow_session");
+        let deny = mint("deny");
         let message = gw::domain::OutboundMessage {
             conversation: gw::domain::ConversationAddress {
                 provider: MessageProvider::Discord,
@@ -1006,10 +1062,14 @@ async fn send_permission_notices(
             },
             kind: gw::domain::MessageKind::Notice,
             severity: Severity::Attention,
-            title: Some(format!("Permission needed: {}", notice.tool)),
-            body: "Allow once runs it in this turn. Always allow for the rest \
-                   of the session. An expired ask stops this turn."
-                .into(),
+            title: Some(truncate_permission_detail(
+                &format!(
+                    "Permission needed: {}",
+                    sanitize_permission_detail(&notice.tool)
+                ),
+                DISCORD_EMBED_TITLE_LIMIT,
+            )),
+            body: permission_card_body(&notice.tool),
             fields: {
                 let mut fields = vec![
                     gw::domain::MessageField {
@@ -1022,8 +1082,8 @@ async fn send_permission_notices(
                     },
                 ];
                 if !notice.tools.is_empty() {
-                    // What one approval actually covers (ADR 0036): the
-                    // ids the sandboxed script declares up front.
+                    // An operator's explicit `ask` on the runner: the ids
+                    // the sandboxed script declares up front (ADR 0037).
                     fields.push(gw::domain::MessageField {
                         label: "Tools".into(),
                         value: notice.tools.join(", "),
@@ -1060,6 +1120,40 @@ async fn send_permission_notices(
     delivered
 }
 
+/// Discord rejects a message whose embed title is longer than this.
+const DISCORD_EMBED_TITLE_LIMIT: usize = 256;
+
+/// Card copy stating exactly what each button covers.
+fn permission_card_body(tool: &str) -> String {
+    let always = if crate::broker::grant_covers_whole_tool(tool) {
+        let tool = truncate_permission_detail(&sanitize_permission_detail(tool), 200);
+        format!(
+            "Always allow covers `{tool}` with any arguments for the rest of this \
+             session; other tools still ask."
+        )
+    } else {
+        "Always allow covers this exact request for the rest of this session.".to_owned()
+    };
+    format!("Allow once runs this call only. {always} An expired ask stops this turn.")
+}
+
+/// Plain answer for a click the broker refused, by its error code.
+fn permission_click_refusal(code: &str) -> &'static str {
+    match code {
+        "decision_conflict" => {
+            "This request was already decided differently, so your click changed nothing."
+        }
+        "permission_expired" => {
+            "This request already ended (it timed out or the turn stopped), so nothing ran. \
+             Ask again and I'll re-request."
+        }
+        "permission_not_found" => {
+            "This request is no longer pending, so your click changed nothing."
+        }
+        _ => "That permission decision did not record, so nothing changed. Please try again.",
+    }
+}
+
 /// Ephemeral (only-clicker-visible) type-4 response.
 fn sticky_response(text: &str) -> Value {
     json!({ "type": 4, "data": { "content": text, "flags": 64 } })
@@ -1085,13 +1179,16 @@ fn decision_update(app: &GatewayApp, approved: bool, workflow_id: &str) -> Value
 }
 
 /// Tool-gate resolution card (Allow once / Always allow / Deny).
-fn permission_update(app: &GatewayApp, kind: &str, request: &str) -> Value {
+fn permission_update(app: &GatewayApp, kind: &str, tool: &str, request: &str) -> Value {
     let renderer = discord::DiscordRenderer::from_snapshot(app.identity.snapshot());
     let (title, body) = if kind == "pmsession" {
-        (
-            "Allowed for this session".to_owned(),
-            "Prompts for this tool are off until the session ends.".to_owned(),
-        )
+        let scope = if crate::broker::grant_covers_whole_tool(tool) {
+            let tool = truncate_permission_detail(&sanitize_permission_detail(tool), 200);
+            format!("`{tool}` runs without asking until the session ends; other tools still ask.")
+        } else {
+            "This exact request runs without asking until the session ends.".to_owned()
+        };
+        ("Allowed for this session".to_owned(), scope)
     } else if kind == "pmallow" {
         ("Granted, continuing".to_owned(), String::new())
     } else {
@@ -1198,6 +1295,145 @@ pub(crate) async fn slash_reply(
         }
     };
     renderer.interaction_reply(&message)
+}
+
+/// Start of the chat text a `/skill` turn runs with. Plain-text messages
+/// starting with a slash never become chat turns, so only `/skill` produces
+/// text with this prefix.
+const SKILL_TURN_PREFIX: &str = "/skill ";
+
+/// The chat turn text for `/skill`. `name` is a registered skill name; the
+/// request is the invoking user's own words.
+fn skill_turn_text(name: &str, request: Option<&str>) -> String {
+    let request = request
+        .map(str::trim)
+        .filter(|request| !request.is_empty())
+        .unwrap_or("(no extra request; follow the skill's own instructions)");
+    format!(
+        "{SKILL_TURN_PREFIX}{name}: {request}\n\n\
+         Load the `{name}` skill with load_skill now and follow it for this request."
+    )
+}
+
+/// `/skill <name> [request]`: authorizes exactly as chat does, then runs the
+/// turn through [`run_discord_chat`], the path mentions take. An interaction
+/// has no message to reply to or start a thread from, so the turn anchors on
+/// a message posted for it. Returns the immediate interaction reply; the
+/// answer arrives through normal chat delivery.
+async fn start_skill_turn(
+    app: &Arc<GatewayApp>,
+    state: &Arc<ServerState>,
+    interaction: &discord::DiscordInteraction,
+    options: &[(String, String)],
+) -> Value {
+    let reply = |text: String| json!({ "type": 4, "data": { "content": text, "flags": 64 } });
+    let option = |wanted: &str| {
+        options
+            .iter()
+            .find(|(key, _)| key == wanted)
+            .map(|(_, value)| value.clone())
+    };
+    let Some(name) = option("name") else {
+        return reply("Pass `name: <skill name>`; /skills lists them.".into());
+    };
+    let (parent_channel, _) = resolve_surface(app, &interaction.channel_id).await;
+    if !chat_channel_allowed(
+        app,
+        interaction.guild_id.as_deref(),
+        &parent_channel,
+        &interaction.channel_id,
+    ) {
+        tracing::info!(user = %interaction.user_id, %parent_channel, "discord skill turn rejected outside allowlist");
+        return reply("Chat is not enabled in this channel.".into());
+    }
+    let installation_id = app
+        .settings
+        .application_id
+        .clone()
+        .unwrap_or_else(|| "-".into());
+    match app
+        .core
+        .authorizer
+        .resolve_principal(&ExternalPrincipal {
+            provider: MessageProvider::Discord,
+            installation_id: installation_id.clone(),
+            external_user_id: interaction.user_id.clone(),
+        })
+        .await
+    {
+        Ok(gw::authorize::AuthorizationDecision::Allowed(_)) => {}
+        Ok(gw::authorize::AuthorizationDecision::Denied(reason)) => return reply(reason),
+        Err(error) => {
+            tracing::warn!(%error, "discord skill turn identity resolution failed");
+            return reply("I couldn't verify your AgentOS identity".into());
+        }
+    }
+    let (skills, _) = crate::skills::active_skills(state.clone()).await;
+    if !skills.iter().any(|skill| skill.name == name) {
+        return reply(format!(
+            "Unknown skill `{}`; /skills lists them.",
+            name.chars().take(64).collect::<String>()
+        ));
+    }
+    match state
+        .executions
+        .claim_gateway_ingress("discord", &installation_id, &interaction.interaction_id)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return reply(format!("Skill `{name}` was already started.")),
+        Err(error) => {
+            tracing::warn!(%error, "discord skill turn claim failed closed");
+            return reply("I couldn't safely start that skill. Please try again.".into());
+        }
+    }
+
+    let request = option("request");
+    let text = skill_turn_text(&name, request.as_deref());
+    let notice = match &request {
+        Some(request) => format!(
+            "<@{}> started skill `{name}`: {}",
+            interaction.user_id,
+            request.chars().take(1500).collect::<String>()
+        ),
+        None => format!("<@{}> started skill `{name}`", interaction.user_id),
+    };
+    let channel = interaction.channel_id.clone();
+    let user = interaction.user_id.clone();
+    let guild = interaction.guild_id.clone();
+    let interaction_id = interaction.interaction_id.clone();
+    let (app, state) = (app.clone(), state.clone());
+    tokio::spawn(async move {
+        let anchor = app
+            .api
+            .create_message(
+                &channel,
+                &json!({ "content": notice, "allowed_mentions": { "parse": [] } }),
+            )
+            .await;
+        let anchor_id = anchor
+            .ok()
+            .and_then(|message| message.get("id").and_then(Value::as_str).map(str::to_owned));
+        if let Some(anchor_id) = anchor_id {
+            let mut payload = json!({
+                "id": anchor_id,
+                "channel_id": channel,
+                "author": { "id": user },
+                "content": text,
+            });
+            if let Some(guild) = guild {
+                payload["guild_id"] = json!(guild);
+            }
+            Box::pin(run_discord_chat(app.clone(), state.clone(), payload, text)).await;
+        } else {
+            tracing::warn!(%channel, "discord skill turn could not post its anchor message");
+        }
+        let _ = state
+            .executions
+            .complete_gateway_ingress("discord", &installation_id, &interaction_id)
+            .await;
+    });
+    reply(format!("Starting skill `{name}`."))
 }
 
 async fn inbound_command(
@@ -1491,7 +1727,11 @@ async fn handle_socket_interaction(app: Arc<GatewayApp>, state: Arc<ServerState>
                 _ => unreachable!("matched above"),
             };
             let degraded = !state.ready();
-            let reply = slash_reply(&app, &interaction, &command, options, degraded).await;
+            let reply = if command == "skill" {
+                start_skill_turn(&app, &state, &interaction, &options).await
+            } else {
+                slash_reply(&app, &interaction, &command, options, degraded).await
+            };
             if let Err(error) = app
                 .api
                 .interaction_callback(&interaction.interaction_id, &interaction.token, &reply)
@@ -2081,6 +2321,26 @@ fn chat_sessions()
 /// session bound to the Discord surface; typing stays alive while the
 /// run executes; the answer is delivered as chat text in Discord-sized
 /// chunks, the first chunk quoting the source message.
+/// The configured guild and channel boundary for chat turns.
+fn chat_channel_allowed(
+    app: &GatewayApp,
+    guild_id: Option<&str>,
+    parent_channel: &str,
+    raw_channel: &str,
+) -> bool {
+    let Some(guild_id) = guild_id else {
+        return true;
+    };
+    let settings = &app.settings;
+    (settings.guild_allowlist.is_empty() || settings.guild_allowlist.iter().any(|g| g == guild_id))
+        && (settings.channel_allowlist.is_empty()
+            || settings
+                .channel_allowlist
+                .iter()
+                .any(|c| c == parent_channel)
+            || settings.chat_channels.iter().any(|c| c == raw_channel))
+}
+
 async fn run_discord_chat(
     app: Arc<GatewayApp>,
     state: Arc<ServerState>,
@@ -2113,14 +2373,7 @@ async fn run_discord_chat(
         .get("guild_id")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let channel_allowed = guild_id.is_none()
-        || app.settings.channel_allowlist.is_empty()
-        || app.settings.channel_allowlist.contains(&parent_channel)
-        || app.settings.chat_channels.contains(&raw_channel);
-    if guild_id.as_ref().is_some_and(|guild| {
-        !app.settings.guild_allowlist.is_empty() && !app.settings.guild_allowlist.contains(guild)
-    }) || !channel_allowed
-    {
+    if !chat_channel_allowed(&app, guild_id.as_deref(), &parent_channel, &raw_channel) {
         tracing::info!(%author_id, %parent_channel, "discord chat rejected outside allowlist");
         return;
     }
@@ -2155,7 +2408,12 @@ async fn run_discord_chat(
             return;
         }
     };
-    if guild_id.is_some() && thread_id.is_none() && app.identity.snapshot().discord.use_threads {
+    // A stop request acts on this surface's turn; it never opens a task thread.
+    if guild_id.is_some()
+        && thread_id.is_none()
+        && app.identity.snapshot().discord.use_threads
+        && !is_stop_request(&text)
+    {
         let created = app
             .api
             .start_thread_from_message(
@@ -2258,7 +2516,8 @@ async fn run_discord_chat(
 
     if is_stop_request(&text) {
         let active = state.runtime.active_for_session(&session.to_string()).await;
-        if let Err(error) = state.runtime.interrupt_session(&session.to_string()).await {
+        let interrupted = state.runtime.interrupt_session(&session.to_string()).await;
+        if let Err(error) = &interrupted {
             tracing::warn!(%error, "discord stop request failed");
         }
         let cancelled_queued = match state.executions.cancel_gateway_queue(&session_key).await {
@@ -2269,11 +2528,10 @@ async fn run_discord_chat(
             }
         };
         react(&app, &raw_channel, &message_id, false, ACK).await;
-        let reply = if active.is_empty() && cancelled_queued == 0 {
-            "Nothing is running in this conversation right now."
-        } else {
-            "Stopped the current task and cleared its queued follow-ups. Any pending permission request for it is no longer valid."
-        };
+        let reply = stop_reply(
+            !active.is_empty() || cancelled_queued != 0,
+            interrupted.is_err(),
+        );
         let _ = deliver_chat_chunks(&app, &surface, &message_id, &raw_channel, reply).await;
         let _ = state
             .executions
@@ -2308,7 +2566,12 @@ async fn run_discord_chat(
     } else {
         format!("{text}\n\n{media_note}")
     };
-    let expected_artifact = simple_index_artifact(&text);
+    // That contract forbids loading skills, which a `/skill` turn exists to do.
+    let expected_artifact = if text.starts_with(SKILL_TURN_PREFIX) {
+        None
+    } else {
+        simple_index_artifact(&text)
+    };
     if let Some(parent) = expected_artifact
         .as_ref()
         .and_then(|artifact| artifact.parent())
@@ -2690,6 +2953,17 @@ fn existing_message_thread(info: &Value, parent_channel: &str, message_id: &str)
     })
 }
 
+/// The honest answer to a stop request: a failed cancel never reads as stopped.
+fn stop_reply(had_work: bool, interrupt_failed: bool) -> &'static str {
+    if interrupt_failed {
+        "I couldn't stop the current task; it may still be running. Send `/stop` again to retry."
+    } else if had_work {
+        "Stopped the current task and cleared its queued follow-ups. Any pending permission request for it is no longer valid."
+    } else {
+        "Nothing is running in this conversation right now."
+    }
+}
+
 fn is_stop_request(text: &str) -> bool {
     let normalized = text.to_lowercase();
     let words = normalized
@@ -2824,11 +3098,12 @@ fn gateway_now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// Waits (bounded) for the execution entry to reach terminal state and
-/// returns its final text. Every permission id is surfaced once, permission
-/// expiry stops the Discord turn instead of inviting a silent retry loop,
-/// and one editable status message provides bounded progress feedback.
-const CHAT_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(570);
+/// Follows the execution entry until it reaches terminal state and returns
+/// its final text. There is no wall-clock limit: a turn ends when it finishes,
+/// fails, or the user stops it (`/stop`, see `is_stop_request`). Every
+/// permission id is surfaced once, permission expiry stops the Discord turn
+/// instead of inviting a silent retry loop, and one editable status message
+/// provides bounded progress feedback.
 const CHAT_PROGRESS_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 const CHAT_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 const CHAT_PROGRESS_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -2839,7 +3114,6 @@ async fn chat_terminal(
     surface: &str,
     entry: &Arc<crate::registry::ExecutionEntry>,
 ) -> Result<String, String> {
-    let deadline = std::time::Instant::now() + CHAT_WAIT_LIMIT;
     let started = std::time::Instant::now();
     let mut next_progress = started + CHAT_PROGRESS_DELAY;
     let mut next_heartbeat = started + CHAT_PROGRESS_HEARTBEAT;
@@ -2891,16 +3165,6 @@ async fn chat_terminal(
             progress_changed = false;
             next_progress = now + CHAT_PROGRESS_INTERVAL;
             next_heartbeat = now + CHAT_PROGRESS_HEARTBEAT;
-        }
-        if std::time::Instant::now() >= deadline {
-            clear_chat_progress(app, surface, progress_message.as_deref()).await;
-            entry.cancel.cancel();
-            return Err(if matches!(live.status, crate::api::RunStatus::WaitingPermission) {
-                "the approval window expired, so I stopped this turn safely — send the request again when you're ready to approve it"
-            } else {
-                "this took longer than the chat window, so I stopped it instead of leaving you waiting"
-            }
-            .to_owned());
         }
         match tokio::time::timeout(std::time::Duration::from_millis(400), events.recv()).await {
             Ok(Ok(envelope)) => match &envelope.data.event {
@@ -3048,7 +3312,7 @@ async fn pending_permission_notices(
 fn permission_notice(id: &str, tool: &str, input: &Value, side_effect: &str) -> PermissionNotice {
     let tools = if tool == agentos_codemode::tools::EXECUTE_TOOL_NAME {
         input
-            .get("script")
+            .get("code")
             .and_then(Value::as_str)
             .map(agentos_codemode::declared_tool_ids)
             .unwrap_or_default()
@@ -3103,12 +3367,54 @@ fn permission_request_summary(tool: &str, input: &Value) -> String {
             .unwrap_or_else(|| permission_path_summary("List", path)),
         "git_status" => "Inspect Git status".into(),
         "git_diff" => "Inspect Git changes".into(),
+        _ if input.as_object().is_some_and(|map| map.is_empty()) => {
+            format!(
+                "Call `{}` with no arguments",
+                sanitize_permission_detail(tool)
+            )
+        }
         _ => {
-            let detail = sanitize_permission_detail(&input.to_string());
-            format!("Call `{tool}` with: `{detail}`")
+            let detail = sanitize_permission_detail(&redact_secret_values(input).to_string());
+            format!(
+                "Call `{}` with: `{detail}`",
+                sanitize_permission_detail(tool)
+            )
         }
     };
     truncate_permission_detail(&summary, 900)
+}
+
+/// Card copy never echoes values under credential-looking keys: these
+/// arguments come from generated code and land in a shared channel.
+fn redact_secret_values(input: &Value) -> Value {
+    const SECRET_KEY_PARTS: [&str; 9] = [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "api_key",
+        "apikey",
+        "authorization",
+        "credential",
+        "cookie",
+    ];
+    match input {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| {
+                    let lowered = key.to_lowercase();
+                    let value = if SECRET_KEY_PARTS.iter().any(|part| lowered.contains(part)) {
+                        json!("[redacted]")
+                    } else {
+                        redact_secret_values(value)
+                    };
+                    (key.clone(), value)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(redact_secret_values).collect()),
+        other => other.clone(),
+    }
 }
 
 fn permission_path_summary(action: &str, path: Option<String>) -> String {
@@ -3706,6 +4012,74 @@ mod tests {
     }
 
     #[test]
+    fn mcp_card_names_the_id_bounds_the_arguments_and_hides_secrets() {
+        let notice = permission_notice(
+            "permission-1",
+            "gateos.crm_update",
+            &json!({
+                "id": 7,
+                "note": "ping @everyone `now`",
+                "auth": { "api_key": "do-not-echo", "accessToken": "do-not-echo" },
+                "body": "x".repeat(5_000),
+            }),
+            "external_process",
+        );
+        assert!(
+            notice
+                .request
+                .starts_with("Call `gateos.crm_update` with: `"),
+            "{}",
+            notice.request
+        );
+        assert!(
+            !notice.request.contains("do-not-echo"),
+            "{}",
+            notice.request
+        );
+        assert!(notice.request.contains("[redacted]"));
+        assert!(!notice.request.contains("@everyone"), "no pings in a card");
+        assert_eq!(
+            notice.request.chars().count(),
+            900,
+            "fits a Discord field (1024)"
+        );
+        assert_eq!(
+            permission_request_summary("a.b", &json!({})),
+            "Call `a.b` with no arguments"
+        );
+    }
+
+    #[test]
+    fn card_copy_states_what_always_allow_covers() {
+        let mcp = permission_card_body("gateos.crm_update");
+        assert!(
+            mcp.contains("`gateos.crm_update` with any arguments"),
+            "{mcp}"
+        );
+        assert!(mcp.contains("other tools still ask"), "{mcp}");
+        let shell = permission_card_body("shell");
+        assert!(shell.contains("this exact request"), "{shell}");
+        // A tool id is server data: both the title and the body stay bounded.
+        assert!(
+            permission_card_body(&format!("a.{}", "b".repeat(9_000)))
+                .chars()
+                .count()
+                < 4_096
+        );
+    }
+
+    #[test]
+    fn runner_card_lists_the_ids_the_script_declares() {
+        let notice = permission_notice(
+            "permission-1",
+            "mcp_execute",
+            &json!({ "code": "await mcp.call('a.one', {}); await mcp.call(\"b.two\", {});" }),
+            "external_process",
+        );
+        assert_eq!(notice.tools, vec!["a.one", "b.two"]);
+    }
+
+    #[test]
     fn permission_wait_status_names_the_blocked_action() {
         let notice = PermissionNotice {
             id: "permission-1".into(),
@@ -3719,6 +4093,13 @@ mod tests {
             permission_wait_activity(&notice),
             "Waiting for approval: Edit `src/main.rs`…"
         );
+    }
+
+    #[test]
+    fn stop_reply_never_claims_a_stop_that_failed() {
+        assert!(stop_reply(true, true).starts_with("I couldn't stop"));
+        assert!(stop_reply(true, false).starts_with("Stopped"));
+        assert!(stop_reply(false, false).starts_with("Nothing is running"));
     }
 
     #[test]

@@ -37,6 +37,7 @@ fn ctx_at(root: &std::path::Path) -> ToolContext {
     ToolContext {
         workspace: root.to_path_buf(),
         cancellation: CancellationToken::new(),
+        approval: None,
     }
 }
 

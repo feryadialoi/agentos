@@ -1947,6 +1947,99 @@ async fn midstream_retry_attempts_are_bounded() {
     // (not mid-stream) and failed the run without another retry.
     assert_eq!(provider.requests.load(Ordering::SeqCst), 2);
 }
+
+/// A provider failing establishment on every attempt, counting them.
+struct AlwaysFailingProvider {
+    error: fn() -> ProviderError,
+    requests: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Provider for AlwaysFailingProvider {
+    fn name(&self) -> &str {
+        "always-failing"
+    }
+    async fn complete_stream(&self, _request: ModelRequest) -> Result<ModelStream, ProviderError> {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        Err((self.error)())
+    }
+}
+
+fn bare_executor(provider: Arc<dyn Provider>) -> Executor {
+    Executor::new(
+        provider,
+        Arc::new(ToolRegistry::new()),
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        empty_workspace_root(),
+        None,
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig::default(),
+        None,
+        None,
+    )
+}
+
+/// Transient failures get the whole default budget (1 + 4 re-requests).
+#[tokio::test(start_paused = true)]
+async fn transient_failures_use_the_full_retry_budget() {
+    let provider = Arc::new(AlwaysFailingProvider {
+        error: || ProviderError::Overloaded,
+        requests: AtomicUsize::new(0),
+    });
+    bare_executor(provider.clone())
+        .run("go", CancellationToken::new(), None)
+        .await
+        .expect_err("exhausted retries fail the run");
+    assert_eq!(provider.requests.load(Ordering::SeqCst), 5);
+}
+
+/// A request the provider rejects can never succeed: it is not retried.
+#[tokio::test(start_paused = true)]
+async fn non_retriable_failures_are_not_retried() {
+    let provider = Arc::new(AlwaysFailingProvider {
+        error: || ProviderError::InvalidRequest("bad".into()),
+        requests: AtomicUsize::new(0),
+    });
+    bare_executor(provider.clone())
+        .run("go", CancellationToken::new(), None)
+        .await
+        .expect_err("fails at once");
+    assert_eq!(provider.requests.load(Ordering::SeqCst), 1);
+}
+
+/// A stop must not wait for a provider that never answers.
+#[tokio::test]
+async fn cancel_ends_a_hung_model_request() {
+    struct HungProvider;
+    #[async_trait::async_trait]
+    impl Provider for HungProvider {
+        fn name(&self) -> &str {
+            "hung"
+        }
+        async fn complete_stream(
+            &self,
+            _request: ModelRequest,
+        ) -> Result<ModelStream, ProviderError> {
+            std::future::pending().await
+        }
+    }
+    let cancel = CancellationToken::new();
+    let stopper = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        stopper.cancel();
+    });
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        bare_executor(Arc::new(HungProvider)).run("go", cancel, None),
+    )
+    .await
+    .expect("cancellation must not hang")
+    .expect_err("run was cancelled");
+    assert!(matches!(err, AgentError::Cancelled), "got {err:?}");
+}
+
 #[tokio::test]
 async fn provider_establishment_failure_maps_to_typed_error() {
     use agentos_session::SessionStore;

@@ -375,6 +375,71 @@ pub fn render_mcp_tools(
     message
 }
 
+/// Skills on one `/skills` page. Each field stays short, so a page fits a
+/// single Discord embed.
+const SKILLS_PER_PAGE: usize = 10;
+
+/// `/skills [name] [page]`: one bounded page of the active catalog, with the
+/// way to reach the next page stated.
+pub fn render_skills(
+    conversation: &ConversationAddress,
+    persona: &IdentitySnapshot,
+    catalog: &crate::actions::SkillCatalog,
+    filter: Option<&str>,
+    page: usize,
+) -> OutboundMessage {
+    let needle = filter.unwrap_or_default().to_lowercase();
+    let matching: Vec<_> = catalog
+        .skills
+        .iter()
+        .filter(|skill| {
+            skill.name.to_lowercase().contains(&needle)
+                || skill.description.to_lowercase().contains(&needle)
+        })
+        .collect();
+    let pages = matching.len().div_ceil(SKILLS_PER_PAGE).max(1);
+    let page = page.clamp(1, pages);
+    let mut message = base(
+        conversation,
+        persona,
+        format!("Skills ({})", matching.len()),
+        MessageKind::Status,
+        Severity::Information,
+    );
+    for skill in matching
+        .iter()
+        .skip((page - 1) * SKILLS_PER_PAGE)
+        .take(SKILLS_PER_PAGE)
+    {
+        message.fields.push(crate::domain::MessageField {
+            label: format!("{} ({})", skill.name, skill.source),
+            value: truncate(&skill.description, 150),
+        });
+    }
+    let mut notes = Vec::new();
+    if matching.is_empty() {
+        notes.push(match filter {
+            Some(filter) => format!("No skill matches `{}`.", truncate(filter, 60)),
+            None => "No skills are installed.".to_owned(),
+        });
+    } else {
+        notes.push("Run one with /skill <name> [request].".to_owned());
+    }
+    if pages > 1 {
+        notes.push(format!(
+            "Page {page} of {pages}; pass `page` for the others."
+        ));
+    }
+    if catalog.invalid > 0 {
+        notes.push(format!(
+            "{} invalid skill packages were skipped; see the server log.",
+            catalog.invalid
+        ));
+    }
+    message.body = notes.join(" ");
+    message
+}
+
 /// `/mcp toggle <name>`: the confirm prompt. The flip itself happens
 /// only through the single-use confirmation button.
 pub fn render_mcp_toggle_confirm(
@@ -471,6 +536,35 @@ mod tests {
             channel_id: "chan".into(),
             thread_id: None,
         }
+    }
+
+    #[test]
+    fn skills_render_as_bounded_pages_with_a_way_forward() {
+        let catalog = crate::actions::SkillCatalog {
+            skills: (0..23)
+                .map(|index| crate::actions::SkillSummary {
+                    name: format!("skill-{index:02}"),
+                    description: "d".repeat(500),
+                    source: "global".into(),
+                })
+                .collect(),
+            invalid: 2,
+        };
+        let persona = neutral_snapshot();
+        let first = render_skills(&conversation(), &persona, &catalog, None, 1);
+        assert_eq!(first.fields.len(), 10);
+        assert_eq!(first.fields[0].label, "skill-00 (global)");
+        assert!(first.fields[0].value.chars().count() <= 151);
+        assert!(first.body.contains("Page 1 of 3"));
+        assert!(first.body.contains("2 invalid skill packages"));
+
+        let last = render_skills(&conversation(), &persona, &catalog, None, 99);
+        assert_eq!(last.fields.len(), 3, "an overlarge page clamps to the last");
+        let filtered = render_skills(&conversation(), &persona, &catalog, Some("SKILL-07"), 1);
+        assert_eq!(filtered.fields.len(), 1);
+        assert!(!filtered.body.contains("Page"));
+        let none = render_skills(&conversation(), &persona, &catalog, Some("nope"), 1);
+        assert!(none.body.contains("No skill matches `nope`"));
     }
 
     fn summary() -> WorkflowSummary {

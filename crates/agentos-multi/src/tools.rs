@@ -89,6 +89,12 @@ impl Tool for DelegateTool {
         SideEffect::ExternalProcess
     }
 
+    fn timeout(&self) -> std::time::Duration {
+        // A waited delegation runs a whole subagent, bounded by its own turn
+        // budget and tool limits; the default 120 s would kill most of them.
+        agentos_core::tool::NO_TOOL_DEADLINE
+    }
+
     async fn execute(
         &self,
         input: &serde_json::Value,

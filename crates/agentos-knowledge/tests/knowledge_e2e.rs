@@ -265,6 +265,7 @@ fn tools_execute_against_engine() {
     let ctx = agentos_core::tool::ToolContext {
         workspace: fixture.repo_root(),
         cancellation: tokio_util::sync::CancellationToken::new(),
+        approval: None,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

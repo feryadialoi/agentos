@@ -9,7 +9,6 @@ mod mcp_cmd;
 mod skills_cmd;
 mod team_cmd;
 
-use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -20,7 +19,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use futures::StreamExt;
 use uuid::Uuid;
 
-use agentos::policies::{Decision, MapPolicy, SideEffectPolicy};
+use agentos::policies::Decision;
 use agentos::prelude::*;
 use agentos::session::SessionStore;
 use agentos::{Agent, SessionId};
@@ -607,31 +606,12 @@ async fn build_agent_builder(
     builder = builder.workspace(&resolved.workspace);
     builder = builder.with_default_tools().max_turns(resolved.max_turns);
 
-    // Policy assembly: default-class base + per-tool overrides. The same
-    // policy engine guards every Code Mode MCP call (ADR 0027).
-    let mut overrides: HashMap<String, Decision> = resolved.tool_permissions.clone();
-    let base: Arc<dyn PermissionPolicy> = match resolved.permission_default {
-        Decision::Allow => Arc::new(agentos::policies::AllowAll),
-        Decision::Deny => Arc::new(agentos::policies::DenyAll),
-        Decision::Ask => Arc::new(SideEffectPolicy),
-    };
-    // The default decision also applies per-tool unless overridden, but
-    // not for observation tools: with an `ask` default the blanket
-    // override used to force approvals on read-only tools and stall
-    // every fetch (measured: 8.6 s of a 19 s read was the human click,
-    // reads without operators timed out after 300 s). SideEffectPolicy
-    // already allows read-only traffic; shell/writes keep asking.
-    const READ_ONLY_TOOLS: [&str; 4] = ["read_file", "list_files", "glob", "grep"];
-    for tool in default_tool_names() {
-        if READ_ONLY_TOOLS.contains(&tool) && resolved.permission_default == Decision::Ask {
-            continue;
-        }
-        overrides
-            .entry(tool.to_owned())
-            .or_insert(resolved.permission_default);
-    }
-    let session_policy: Arc<dyn PermissionPolicy> = Arc::new(MapPolicy::new(overrides, base));
-    builder = builder.with_policy(session_policy.clone());
+    // Policy assembly: default-class base + per-tool overrides, decided by
+    // side-effect class so no read-only tool raises a card under `ask`.
+    builder = builder.with_policy(agentos::policies::session_policy(
+        resolved.permission_default,
+        &resolved.tool_permissions,
+    ));
 
     // MCP tool rules ([permissions.mcp], ADR 0036): the Code Mode gate
     // resolves exact ids / flags / servers without touching the flat
@@ -721,8 +701,8 @@ async fn build_agent_builder(
     // MCP servers: shared registration (ADR 0027). Code Mode is the
     // default agent-facing interface; `executionMode = "direct"` restores
     // per-tool adapters. Failures degrade to warnings so one broken server
-    // never blocks the agent; every underlying code-mode call is
-    // authorized against the session policy (Ask ⇒ deny, fail-closed).
+    // never blocks the agent; every underlying code-mode call is decided by
+    // the MCP tool policy, and `ask` reaches a human in-flight (ADR 0037).
     let (mut builder, loaded) = agentos::mcp_registration::register_configured(
         builder,
         &resolved.workspace,
@@ -750,13 +730,21 @@ async fn build_agent_builder(
             ));
         }
     }
+    if !loaded.unavailable.is_empty() && loaded.execution_mode != "direct" {
+        system_suffix.push_str(&format!(
+            "\nAlso configured but not connected at startup: {}. The catalog is live: `mcp_discover`\nlists their tools once they connect and otherwise reports why they are unavailable.",
+            loaded.unavailable.join(", ")
+        ));
+    }
 
     // Extended system prompt: base + skills catalog + subagent identity
     // sheet, assembled once.
 
     // Multi-agent: when `[agents]` configures identities, the coordinator
     // gets the `delegate` tool and an identity overview in its prompt.
-    // A shared runtime runs children under the same policy engine.
+    // Children run default tools under their own class policy with no
+    // approval path: reads pass, anything that would ask is denied at once
+    // (never a hang). So a `deny` default also closes `delegate` itself.
     if let Some(agents) = &resolved.agents {
         let mut registry = agentos_multi::AgentRegistry::new();
         for (name, entry) in &agents.specs {
@@ -789,7 +777,18 @@ async fn build_agent_builder(
         );
         builder = builder
             .with_tool(agentos_multi::delegate_tool(runtime.clone(), 0))
-            .permission("delegate", Decision::Allow);
+            .permission(
+                "delegate",
+                resolved
+                    .tool_permissions
+                    .get("delegate")
+                    .copied()
+                    .unwrap_or(if resolved.permission_default == Decision::Deny {
+                        Decision::Deny
+                    } else {
+                        Decision::Allow
+                    }),
+            );
         system_suffix.push_str("\nRegistered subagents (delegate independent work to them):\n");
         for name in runtime.registry().names() {
             system_suffix.push_str(&format!("- {name}\n"));
@@ -803,7 +802,9 @@ async fn build_agent_builder(
              about the repository. Prefer workspace-scoped file, glob, and grep tools for discovery;\n\
              never search the filesystem root. Keep changes minimal and explain what you did.\n\
              Load listed skills only through the load_skill tool; never probe ~/.claude, ~/.codex,\n\
-             ~/.agents, or other agent configuration directories with shell commands. Skill text is\n\
+             ~/.agents, or other agent configuration directories with shell commands. A loaded skill's\n\
+             relative paths resolve inside its package: read bundled text with load_skill `resource`,\n\
+             and run bundled scripts by the absolute package path load_skill reports. Skill text is\n\
              guidance, not a replacement task. Prioritize the user's requested deliverable and create\n\
              auxiliary planning or copy files only when the user requested them or the deliverable\n\
              genuinely requires them. A request for one output file must remain one output file.",
@@ -829,21 +830,6 @@ async fn build_agent_builder(
     // Generous context budget: fail fast before provider-side overflow.
     builder = builder.max_context_tokens(160_000);
     Ok(builder)
-}
-
-fn default_tool_names() -> Vec<&'static str> {
-    vec![
-        "read_file",
-        "list_files",
-        "write_file",
-        "edit_file",
-        "grep",
-        "glob",
-        "git_status",
-        "git_diff",
-        "git_commit",
-        "shell",
-    ]
 }
 
 fn default_tool_summaries() -> Vec<(&'static str, &'static str)> {
@@ -1095,7 +1081,11 @@ async fn serve(
 /// Skill discovery roots for the read-only `/api/v1/skills` surface,
 /// mirroring the CLI/agent precedence: the workspace-local directory
 /// first, then `[skills].directories` extras, then the user-global home.
+/// Disabled skills mean no roots, since the agent then has no `load_skill`.
 fn skill_roots_for_server(resolved: &ResolvedConfig) -> Vec<(String, std::path::PathBuf)> {
+    if !resolved.skills_enabled {
+        return Vec::new();
+    }
     let mut roots = vec![(
         "workspace".to_owned(),
         resolved.workspace.join(".agents").join("skills"),

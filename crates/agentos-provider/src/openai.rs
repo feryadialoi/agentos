@@ -60,7 +60,7 @@ impl Default for OpenAiConfig {
             api_key: String::new(),
             base_url: DEFAULT_BASE_URL.to_owned(),
             connect_timeout: Duration::from_secs(10),
-            stream_idle_timeout: Duration::from_secs(120),
+            stream_idle_timeout: Duration::from_secs(600),
             capabilities: None,
             extra_headers: Vec::new(),
         }
@@ -181,7 +181,10 @@ impl Provider for OpenAiProvider {
         for (name, value) in &self.config.extra_headers {
             call = call.header(name, value);
         }
-        let response = call.send().await.map_err(map_request_error)?;
+        let response = idle::send_within(self.config.stream_idle_timeout, async {
+            call.send().await.map_err(map_request_error)
+        })
+        .await?;
 
         let status = response.status();
         if !status.is_success() {

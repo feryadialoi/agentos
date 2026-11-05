@@ -360,6 +360,127 @@ async fn approval_button_records_the_decision_once() {
     assert!(format!("{second}").contains("expired or was already used"));
 }
 
+/// Tool-gate clicks re-check authorization at click time: an unbound user and
+/// a click outside the card's conversation cannot decide a live ask, the bound
+/// user in that conversation can, and a stale sibling button then gets a plain
+/// answer instead of a second decision.
+#[tokio::test]
+async fn permission_clicks_are_authorized_then_decide_once() {
+    let signer = signing();
+    let (server, state) = spawn_with_state(
+        gateway_settings(&hex::encode(signer.verifying_key().as_bytes())),
+        None,
+    )
+    .await;
+
+    let handler = state.broker.scoped(
+        "exec-1".into(),
+        "session-1".into(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let ask = tokio::spawn(async move {
+        handler
+            .request_approval(&agentos_core::permission::PermissionRequest {
+                tool: "gateos.crm_update".into(),
+                input: json!({"id": 7}),
+                side_effect: agentos_core::SideEffect::ExternalProcess,
+            })
+            .await
+    });
+    let permission = loop {
+        let pending = state.broker.pending_permission_ids("exec-1").await;
+        if let Some(id) = pending.into_iter().next() {
+            break id;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    };
+
+    let app = state.gateway.get().expect("gateway");
+    let mint = |surface: &str, decision: &str| {
+        let payload = json!({
+            "execution": "exec-1",
+            "permission": permission,
+            "surface": surface,
+            "decision": decision,
+            "tool": "gateos.crm_update",
+            "request": "Call `gateos.crm_update`",
+        })
+        .to_string();
+        app.confirmations.mint(payload, "gw:approvals").token
+    };
+
+    // Unbound user: refused before the token is touched.
+    let token = mint("chan-1", "allow_session");
+    let (_, reply) = signed_post(
+        &server,
+        Some(&signer),
+        &interaction(
+            3,
+            "9999",
+            json!({ "custom_id": format!("gw:pmsession:{token}") }),
+        ),
+    )
+    .await;
+    assert!(format!("{reply}").contains("Not authorized"), "{reply}");
+
+    // Bound user, but the card belongs to another conversation.
+    let elsewhere = mint("chan-other", "allow_once");
+    let (_, reply) = signed_post(
+        &server,
+        Some(&signer),
+        &interaction(
+            3,
+            "4242",
+            json!({ "custom_id": format!("gw:pmallow:{elsewhere}") }),
+        ),
+    )
+    .await;
+    assert!(format!("{reply}").contains("Not authorized"), "{reply}");
+    assert_eq!(
+        state.broker.pending_permission_ids("exec-1").await.len(),
+        1,
+        "no refused click decided anything"
+    );
+
+    // The bound user in the card's conversation decides; the token the
+    // unbound click left alone is still good.
+    let (_, reply) = signed_post(
+        &server,
+        Some(&signer),
+        &interaction(
+            3,
+            "4242",
+            json!({ "custom_id": format!("gw:pmsession:{token}") }),
+        ),
+    )
+    .await;
+    assert_eq!(reply["type"], 7, "{reply}");
+    let text = format!("{reply}");
+    assert!(
+        text.contains("gateos.crm_update") && text.contains("other tools still ask"),
+        "{text}"
+    );
+    assert!(ask.await.expect("ask joined"), "the ask was approved");
+
+    // A stale Deny from the same card: clear, and no second decision.
+    let stale = mint("chan-1", "deny");
+    let (_, reply) = signed_post(
+        &server,
+        Some(&signer),
+        &interaction(
+            3,
+            "4242",
+            json!({ "custom_id": format!("gw:pmdeny:{stale}") }),
+        ),
+    )
+    .await;
+    assert_eq!(reply["type"], 4, "{reply}");
+    assert!(
+        format!("{reply}").contains("already decided differently"),
+        "{reply}"
+    );
+}
+
 /// The active identity subsystem drives Orbi's presentation: with the
 /// real `identities/orbi` package loaded, the reply uses the identity
 /// display name (not fallback), and identity state cannot weaken

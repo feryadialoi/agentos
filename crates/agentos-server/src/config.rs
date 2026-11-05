@@ -62,7 +62,7 @@ pub struct PermissionSettings {
 impl Default for PermissionSettings {
     fn default() -> Self {
         Self {
-            timeout: std::time::Duration::from_secs(300),
+            timeout: std::time::Duration::from_secs(24 * 60 * 60),
         }
     }
 }

@@ -11,6 +11,15 @@
 //! - `flood`: emits a single stdout line larger than the client's 4 MiB
 //!   line cap (for bounded-read tests).
 //!
+//! - `die`: the process exits without answering (connection-drop tests).
+//! - `rich`: returns image, audio, resource and link blocks beside text.
+//!
+//! Environment switches:
+//! - `FAKE_MCP_LIST_ALL=1`: `tools/list` also announces `die`, `rich`.
+//! - `FAKE_MCP_REQUIRE_FILE=<path>`: exits at startup unless the file
+//!   exists, standing in for a server that is down until an operator fixes
+//!   something.
+//!
 //! Builds as a binary so tests can spawn it via `CARGO_BIN_EXE_fake-mcp-server`.
 
 use std::io::{BufRead, Write};
@@ -21,6 +30,11 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 fn main() {
+    if let Ok(required) = std::env::var("FAKE_MCP_REQUIRE_FILE") {
+        if !std::path::Path::new(&required).exists() {
+            exit(3);
+        }
+    }
     let stdin = std::io::stdin();
     let out: Arc<Mutex<std::io::Stdout>> = Arc::new(Mutex::new(std::io::stdout()));
 
@@ -51,8 +65,8 @@ fn main() {
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "fake", "version": "0.1.0"},
             }),
-            "tools/list" => json!({
-                "tools": [{
+            "tools/list" => {
+                let mut tools = vec![json!({
                     "name": "echo",
                     "description": "Echoes its text argument.",
                     "inputSchema": {
@@ -60,8 +74,21 @@ fn main() {
                         "properties": {"text": {"type": "string"}},
                         "required": ["text"],
                     },
-                }],
-            }),
+                })];
+                if std::env::var_os("FAKE_MCP_LIST_ALL").is_some() {
+                    for (name, description) in [
+                        ("die", "Exits the server without answering."),
+                        ("rich", "Returns non-text content blocks."),
+                    ] {
+                        tools.push(json!({
+                            "name": name,
+                            "description": description,
+                            "inputSchema": {"type": "object"},
+                        }));
+                    }
+                }
+                json!({ "tools": tools })
+            }
             _ => {
                 if method.starts_with("notifications/") {
                     continue;
@@ -93,6 +120,29 @@ fn handle_tool_call(value: Value, id: Option<Value>, out: Arc<Mutex<std::io::Std
         .and_then(Value::as_str)
         .unwrap_or("");
     match name {
+        "die" => exit(9),
+        "rich" => {
+            if let Some(id) = id {
+                say(
+                    &out,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [
+                                {"type": "text", "text": "caption"},
+                                {"type": "image", "mimeType": "image/png", "data": "QUJDRA=="},
+                                {"type": "audio", "mimeType": "audio/wav", "data": "QUJDRA=="},
+                                {"type": "resource", "resource": {"uri": "file:///a.txt", "text": "inline body"}},
+                                {"type": "resource", "resource": {"uri": "file:///b.bin", "mimeType": "application/zip", "blob": "QUJDRA=="}},
+                                {"type": "resource_link", "uri": "file:///c.txt", "name": "c"},
+                                {"type": "mystery"},
+                            ],
+                        },
+                    }),
+                );
+            }
+        }
         "hang" => {
             // Never responds: callers must time out and kill the child.
             loop {

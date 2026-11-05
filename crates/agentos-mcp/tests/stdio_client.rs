@@ -30,6 +30,7 @@ fn ctx() -> ToolContext {
     ToolContext {
         workspace: std::path::PathBuf::default(),
         cancellation: CancellationToken::new(),
+        approval: None,
     }
 }
 
@@ -171,6 +172,23 @@ async fn oversized_line_fails_as_protocol_error_within_deadline() {
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
 }
 
+/// Tool calls get the long default; an operator override still wins.
+#[tokio::test]
+async fn tool_calls_default_to_ten_minutes_and_honor_the_override() {
+    let (client, adapters) = connect_prefix("deadline").await;
+    assert_eq!(
+        client.tool_call_timeout(),
+        std::time::Duration::from_secs(600)
+    );
+    assert!(adapters[0].timeout() > client.tool_call_timeout());
+    let client = client.with_request_timeout(std::time::Duration::from_secs(1200));
+    assert_eq!(
+        client.tool_call_timeout(),
+        std::time::Duration::from_secs(1200)
+    );
+    assert!(adapters[0].timeout() > client.tool_call_timeout());
+}
+
 /// A server that ignores a call: the request times out, the child is killed
 /// (timeout is an explicitly ambiguous outcome — no at-least-once claim),
 /// and the next call revives a fresh server lazily instead of leaving the
@@ -261,6 +279,7 @@ async fn cancellation_maps_to_cancelled_error() {
     let slow = echo_adapter(client, "echo");
     let ctx = ToolContext {
         workspace: std::path::PathBuf::default(),
+        approval: None,
         cancellation: {
             let token = CancellationToken::new();
             let trigger = token.clone();

@@ -16,9 +16,10 @@
 //! is no implicit auto-approval when no client is connected. Policy
 //! evaluation stays in the runtime; the broker only resolves `ask`.
 //!
-//! All emission happens from the run's own task (the approval pass is
-//! sequential), so per-execution sequence numbers stay monotonic without
-//! cross-task coordination.
+//! Asks arrive from the executor's approval pass and, for Code Mode, from the
+//! sandbox router mid-execution, so several can be pending at once; each one
+//! gets its own id, event and card. Sequence numbers come from the entry's
+//! locked counter, so they stay unique whichever task stamps.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -89,8 +90,9 @@ pub struct PermissionBroker {
     /// Pending requests keyed by permission id; a resolved channel is
     /// removed by the resolving task, so clients can never decide twice.
     pending: tokio::sync::Mutex<HashMap<String, Arc<PendingGrip>>>,
-    /// Session-scoped approvals (tool + canonical args) serving
-    /// `allow_session`; consulted before a request becomes pending.
+    /// Session-scoped approvals serving `allow_session` (see [`grant_key`]);
+    /// consulted before a request becomes pending. In-memory: a restart
+    /// clears them, so the next call asks again.
     session_cache: tokio::sync::Mutex<HashMap<String, ()>>,
 }
 
@@ -98,19 +100,14 @@ struct PendingGrip {
     execution_id: String,
     session_id: String,
     tool: String,
-    input_json: String,
+    grant_key: String,
     response: StdMutex<Option<oneshot::Sender<PermissionOutcome>>>,
 }
 
 impl PendingGrip {
-    /// Attempts the (single-use) decision delivery.
-    fn deliver(&self, outcome: PermissionOutcome) -> bool {
-        self.response
-            .lock()
-            .expect("pending channel lock")
-            .take()
-            .map(|sender| sender.send(outcome).is_ok())
-            .unwrap_or(false)
+    /// Takes the single-use decision channel; only the taker may decide.
+    fn claim(&self) -> Option<oneshot::Sender<PermissionOutcome>> {
+        self.response.lock().expect("pending channel lock").take()
     }
 }
 
@@ -168,8 +165,8 @@ impl PermissionBroker {
             .map(|(id, _)| id.clone())
             .collect();
         for id in doomed {
-            if let Some(grip) = pending.remove(&id) {
-                let _ = grip.deliver(PermissionOutcome::Cancelled);
+            if let Some(sender) = pending.remove(&id).and_then(|grip| grip.claim()) {
+                let _ = sender.send(PermissionOutcome::Cancelled);
             }
         }
     }
@@ -205,9 +202,22 @@ impl PermissionBroker {
             Decision::AllowOnce | Decision::AllowSession => PermissionOutcome::Allowed,
             Decision::Deny => PermissionOutcome::Denied,
         };
-        if !grip.deliver(outcome) {
+        let Some(sender) = grip.claim() else {
             // Lost the single-use channel: someone decided (or the run
             // resolved) meanwhile; fall back to the durable record.
+            return self
+                .replay_decision(execution_id, permission_id, decision)
+                .await;
+        };
+        // The grant lands before the run wakes: the script's very next call
+        // to this tool must find it instead of raising a second card.
+        if decision == Decision::AllowSession {
+            self.seed_session_cache(&grip.grant_key).await;
+        }
+        if sender.send(outcome).is_err() {
+            // The waiter resolved (timeout) as we claimed: nothing was
+            // decided, so nothing may stay granted.
+            self.session_cache.lock().await.remove(&grip.grant_key);
             return self
                 .replay_decision(execution_id, permission_id, decision)
                 .await;
@@ -217,10 +227,6 @@ impl PermissionBroker {
             .resolve_permission_request(permission_id, decision.state_text(), now_ms(), Some("api"))
             .await;
         self.pending.lock().await.remove(permission_id);
-        if decision == Decision::AllowSession {
-            let key = format!("{}|{}|{}", grip.session_id, grip.tool, grip.input_json);
-            self.seed_session_cache(&key).await;
-        }
         self.audit_decision(
             execution_id,
             &grip.session_id,
@@ -242,22 +248,20 @@ impl PermissionBroker {
         decision: Decision,
     ) -> Result<PermissionOutcome, ApiError> {
         match self.store.get_permission(execution_id, permission_id).await {
-            Ok(Some(row)) => {
-                let recorded = match row.state.as_str() {
-                    "allowed_once" | "allowed_session" => Some(true),
-                    "denied" => Some(false),
-                    // timeout/canceled/pending rows are decided history.
-                    _ => None,
-                };
-                match (recorded, decision) {
-                    (Some(true), Decision::AllowOnce | Decision::AllowSession) => {
-                        Ok(PermissionOutcome::Allowed)
-                    }
-                    (Some(false), Decision::Deny) => Ok(PermissionOutcome::Denied),
-                    (None, _) => Err(ApiError::permission_expired(permission_id, &row.state)),
-                    _ => Err(ApiError::decision_conflict(permission_id)),
+            Ok(Some(row)) => match (row.state.as_str(), decision) {
+                // A once-approval replayed as "always" minted no grant, so
+                // it must not report one: that falls through to conflict.
+                ("allowed_once", Decision::AllowOnce)
+                | ("allowed_session", Decision::AllowOnce | Decision::AllowSession) => {
+                    Ok(PermissionOutcome::Allowed)
                 }
-            }
+                ("denied", Decision::Deny) => Ok(PermissionOutcome::Denied),
+                ("allowed_once" | "allowed_session" | "denied", _) => {
+                    Err(ApiError::decision_conflict(permission_id))
+                }
+                // timeout/cancelled/pending rows are decided history.
+                (state, _) => Err(ApiError::permission_expired(permission_id, state)),
+            },
             Ok(None) => Err(ApiError::permission_unknown(permission_id)),
             Err(message) => Err(ApiError::internal(message)),
         }
@@ -308,7 +312,7 @@ impl PermissionBroker {
             execution_id: execution_id.to_owned(),
             session_id: session_id.to_owned(),
             tool: request.tool.clone(),
-            input_json: input_json.clone(),
+            grant_key: grant_key(session_id, &request.tool, &input_json),
             response: StdMutex::new(Some(tx)),
         };
         self.pending
@@ -403,17 +407,26 @@ impl PermissionBroker {
         tool: &str,
         outcome: PermissionOutcome,
     ) {
-        let state_text = match outcome {
-            PermissionOutcome::Allowed => "allowed_once",
-            PermissionOutcome::Denied => "denied",
-            PermissionOutcome::Timeout => "timeout",
-            PermissionOutcome::Cancelled => "cancelled",
+        // `decide` records client decisions itself, with the exact state
+        // (`allowed_session` included); writing here could race it to the row.
+        let auto_resolved = match outcome {
+            PermissionOutcome::Allowed | PermissionOutcome::Denied => None,
+            PermissionOutcome::Timeout => Some("timeout"),
+            PermissionOutcome::Cancelled => Some("cancelled"),
         };
-        let _ = self
-            .store
-            .resolve_permission_request(permission_id, state_text, now_ms(), None)
-            .await;
-        self.pending.lock().await.remove(permission_id);
+        if let Some(state_text) = auto_resolved {
+            let _ = self
+                .store
+                .resolve_permission_request(permission_id, state_text, now_ms(), None)
+                .await;
+        }
+        let others_pending = {
+            let mut pending = self.pending.lock().await;
+            pending.remove(permission_id);
+            pending
+                .values()
+                .any(|grip| grip.execution_id == execution_id)
+        };
         if outcome != PermissionOutcome::Cancelled {
             self.store
                 .audit(
@@ -436,6 +449,7 @@ impl PermissionBroker {
         if let Some(entry) = self.registry.get(execution_id).await {
             let live = entry.status_async().await;
             if live.status == RunStatus::WaitingPermission
+                && !others_pending
                 && entry.transition_to(RunStatus::Running).await.is_ok()
             {
                 let _ = self.store.mark_running_again(execution_id).await;
@@ -487,7 +501,7 @@ impl ApprovalHandler for ScopedApproval {
     async fn request_approval(&self, request: &PermissionRequest) -> bool {
         // Session-scoped approvals apply before a request becomes pending.
         let input_json = serde_json::to_string(&request.input).unwrap_or_else(|_| "{}".into());
-        let key = format!("{}|{}|{}", self.session_id, request.tool, input_json);
+        let key = grant_key(&self.session_id, &request.tool, &input_json);
         if self.broker.session_cache.lock().await.contains_key(&key) {
             self.broker
                 .store
@@ -504,15 +518,22 @@ impl ApprovalHandler for ScopedApproval {
             return true;
         }
 
-        let outcome = self
-            .broker
-            .request(
-                &self.execution_id,
-                &self.session_id,
-                request,
-                self.cancel.clone(),
-            )
-            .await;
+        // The ask runs on its own task: when a waiter is dropped (run
+        // cancelled, tool timed out), the guard cancels the ask, which still
+        // records its row and event and restores the status overlay.
+        let ask_token = self.cancel.child_token();
+        let _cancel_ask_on_drop = ask_token.clone().drop_guard();
+        let broker = self.broker.clone();
+        let execution_id = self.execution_id.clone();
+        let session_id = self.session_id.clone();
+        let request = request.clone();
+        let outcome = tokio::spawn(async move {
+            broker
+                .request(&execution_id, &session_id, &request, ask_token)
+                .await
+        })
+        .await
+        .unwrap_or(PermissionOutcome::Cancelled);
         matches!(outcome, PermissionOutcome::Allowed)
     }
 }
@@ -527,7 +548,19 @@ pub fn side_effect_text(side_effect: SideEffect) -> &'static str {
     }
 }
 
-/// Deterministic cache key: session + tool + canonical args text.
-pub fn cache_key(session_id: &str, tool: &str, input_json: &str) -> String {
-    format!("{session_id}|{tool}|{input_json}")
+/// Whether "Always allow" covers the whole tool. MCP ids (`server.tool`, the
+/// only names with a dot) grant the id with any arguments, since their rules
+/// are per id too. A built-in like `shell` spans every command, so its grant
+/// stays on the exact request the card showed.
+pub fn grant_covers_whole_tool(tool: &str) -> bool {
+    tool.contains('.')
+}
+
+/// Session grant key, per [`grant_covers_whole_tool`].
+fn grant_key(session_id: &str, tool: &str, input_json: &str) -> String {
+    if grant_covers_whole_tool(tool) {
+        format!("{session_id}|{tool}")
+    } else {
+        format!("{session_id}|{tool}|{input_json}")
+    }
 }

@@ -115,6 +115,22 @@ async fn fake_rest(deliveries: DeliveryLog, aux: AuxLog) -> String {
         },
     );
 
+    let callback_route = {
+        let aux = aux.clone();
+        axum::routing::post(
+            async move |axum::extract::Path((id, _token)): axum::extract::Path<(
+                String,
+                String,
+            )>,
+                        axum::Json(payload): axum::Json<Value>| {
+                aux.lock()
+                    .expect("aux")
+                    .push(format!("callback:{id}:{payload}"));
+                axum::Json(json!({}))
+            },
+        )
+    };
+
     let router = axum::Router::new()
         .route("/channels/{channel_id}/messages", messages_route)
         .route(
@@ -129,6 +145,7 @@ async fn fake_rest(deliveries: DeliveryLog, aux: AuxLog) -> String {
         )
         .route("/channels/{channel_id}/typing", typing_route)
         .route("/channels/{channel_id}", info_route)
+        .route("/interactions/{id}/{token}/callback", callback_route)
         .with_state((deliveries.clone(), counter));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -337,6 +354,185 @@ async fn socket_chat_ux_thread_typing_and_replies() {
     assert!(
         aux_seen.iter().any(|c| c.starts_with("typing:")),
         "typing indicator fired: {aux_seen:?}"
+    );
+}
+
+fn slash_event(id: &str, user: &str, channel: &str, name: &str, options: Value) -> (String, Value) {
+    (
+        "INTERACTION_CREATE".into(),
+        json!({
+            "id": id,
+            "type": 2,
+            "token": "tok",
+            "channel_id": channel,
+            "guild_id": "guild-1",
+            "member": { "user": { "id": user, "username": "u" } },
+            "data": { "name": name, "options": options },
+        }),
+    )
+}
+
+/// `/skills` lists and `/skill` runs a chat turn on the mention path: the
+/// bound user's turn loads the skill and its answer is delivered, while the
+/// allowlist and identity binding refuse exactly as they refuse chat.
+#[allow(clippy::await_holding_lock)] // the guard serializes process-wide env vars
+#[tokio::test]
+async fn slash_skill_runs_through_the_chat_path_and_is_authorized_like_chat() {
+    init_tracing();
+    let _guard = transport_lock();
+    let deliveries: DeliveryLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let aux: AuxLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rest_base = fake_rest(deliveries.clone(), aux.clone()).await;
+    let gateway_port = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind")
+        .local_addr()
+        .expect("addr")
+        .port();
+    unsafe { std::env::set_var("AGENTOS_DISCORD_API_URL", &rest_base) };
+    unsafe {
+        std::env::set_var(
+            "AGENTOS_DISCORD_GATEWAY_URL",
+            format!("ws://127.0.0.1:{gateway_port}"),
+        )
+    };
+
+    let settings = ServerSettings {
+        gateway: GatewaySettings {
+            discord: Some(agentos_server::DiscordGatewaySettings {
+                application_id: Some("app-1".into()),
+                public_key: None,
+                bot_token: Some("bot-token".into()),
+                guild_allowlist: Vec::new(),
+                channel_allowlist: vec!["chan-1".to_owned()],
+                user_bindings: vec![
+                    ("".to_owned(), "4242".to_owned(), "operator-A".to_owned()),
+                    ("".to_owned(), "7777".to_owned(), "operator-B".to_owned()),
+                ],
+                studio_base_url: None,
+                notify_channel: None,
+                transport: Some("ws".into()),
+                chat_channels: Vec::new(),
+                busy_input_mode: None,
+            }),
+        },
+        ..Default::default()
+    };
+
+    let root = tempfile::tempdir().expect("workspace");
+    let skills = root.path().join("skills");
+    let package = skills.join("plugin").join("skills").join("kit");
+    std::fs::create_dir_all(&package).expect("package");
+    std::fs::write(
+        package.join("SKILL.md"),
+        "---\nname: kit\ndescription: Kit description\n---\nKit body",
+    )
+    .expect("skill");
+    let skill_tool = agentos_skills::LoadSkillTool::new(vec![(
+        agentos_skills::SkillSource::Global,
+        skills.clone(),
+    )]);
+    let store: Arc<MemoryStore> = Arc::new(MemoryStore::new());
+    let agent = agentos::Agent::builder()
+        .name("server")
+        .workspace(root.path())
+        .model("mock/text")
+        .with_tool(Arc::new(skill_tool))
+        .with_mock_provider(vec![
+            MockTurn::ToolUses(vec![("load_skill".into(), json!({ "name": "kit" }))]),
+            MockTurn::Text("skill turn answer".into()),
+        ])
+        .with_session_store(store.clone())
+        .build()
+        .expect("agent");
+    let db_path = root.path().join(".agentos").join("executions.sqlite3");
+    let _server_state = ServerState::start(
+        ServerConfig::new(agent, store.clone(), db_path, settings, Vec::new())
+            .with_skill_roots(vec![("global".to_owned(), skills)]),
+    )
+    .await
+    .expect("state");
+
+    let kit = || json!([{ "name": "name", "value": "kit" }]);
+    tokio::spawn(fake_gateway_socket(
+        gateway_port,
+        vec![
+            slash_event("i-list", "4242", "chan-1", "skills", json!([])),
+            slash_event("i-unbound", "9999", "chan-1", "skill", kit()),
+            slash_event("i-offlist", "4242", "chan-9", "skill", kit()),
+            slash_event(
+                "i-unknown",
+                "4242",
+                "chan-1",
+                "skill",
+                json!([{ "name": "name", "value": "missing" }]),
+            ),
+            slash_event(
+                "i-run",
+                // Chat sessions are cached process-wide by user and channel;
+                // this user keeps the turn out of the other tests' stores.
+                "7777",
+                "chan-1",
+                "skill",
+                json!([
+                    { "name": "name", "value": "kit" },
+                    { "name": "request", "value": "ship it" },
+                ]),
+            ),
+            (
+                "INTERACTION_CREATE".into(),
+                json!({
+                    "id": "i-complete",
+                    "type": 4,
+                    "token": "tok",
+                    "channel_id": "chan-1",
+                    "guild_id": "guild-1",
+                    "member": { "user": { "id": "4242", "username": "u" } },
+                    "data": {
+                        "name": "skill",
+                        "options": [{ "name": "name", "value": "ki", "focused": true }],
+                    },
+                }),
+            ),
+        ],
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
+
+    let aux_seen = aux.lock().expect("aux").clone();
+    let callback = |id: &str| -> String {
+        aux_seen
+            .iter()
+            .find(|entry| entry.starts_with(&format!("callback:{id}:")))
+            .cloned()
+            .unwrap_or_else(|| panic!("no callback for {id}: {aux_seen:?}"))
+    };
+    assert!(callback("i-list").contains("kit (global)"));
+    assert!(callback("i-list").contains("Kit description"));
+    assert!(callback("i-unbound").contains("not bound"));
+    assert!(callback("i-offlist").contains("not enabled in this channel"));
+    assert!(callback("i-unknown").contains("Unknown skill"));
+    assert!(callback("i-run").contains("Starting skill"));
+    assert!(callback("i-complete").contains("\"value\":\"kit\""));
+
+    let answered = deliveries.lock().expect("deliveries");
+    let anchors = answered
+        .iter()
+        .filter(|d| {
+            d["payload"]["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("started skill `kit`"))
+        })
+        .count();
+    assert_eq!(anchors, 1, "refused invocations post nothing: {answered:?}");
+    let reply = answered
+        .iter()
+        .find(|d| format!("{}", d["payload"]).contains("skill turn answer"))
+        .unwrap_or_else(|| panic!("the turn answered: {answered:?}"));
+    assert!(
+        reply["payload"]["message_reference"]["message_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("m-")),
+        "the answer quotes the anchor: {reply}"
     );
 }
 

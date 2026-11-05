@@ -152,16 +152,40 @@ pub struct DeliveryReceipt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GatewayCommand {
     Status,
-    ListWorkflows { limit: usize },
-    GetWorkflow { workflow_id: String },
-    ListApprovals { workflow_id: Option<String> },
+    ListWorkflows {
+        limit: usize,
+    },
+    GetWorkflow {
+        workflow_id: String,
+    },
+    ListApprovals {
+        workflow_id: Option<String>,
+    },
     McpList,
-    McpStatus { server: String },
-    McpTools { server: String },
-    McpReconnect { server: String },
-    McpToggle { server: String },
-    McpLogin { server: String },
-    McpLogout { server: String },
+    McpStatus {
+        server: String,
+    },
+    McpTools {
+        server: String,
+    },
+    McpReconnect {
+        server: String,
+    },
+    McpToggle {
+        server: String,
+    },
+    McpLogin {
+        server: String,
+    },
+    McpLogout {
+        server: String,
+    },
+    /// `/skills [name] [page]`: read-only; `filter` matches name or
+    /// description, `page` is 1-based.
+    ListSkills {
+        filter: Option<String>,
+        page: usize,
+    },
 }
 
 impl GatewayCommand {
@@ -179,6 +203,7 @@ impl GatewayCommand {
             Self::McpToggle { .. } => "mcp_toggle",
             Self::McpLogin { .. } => "mcp_login",
             Self::McpLogout { .. } => "mcp_logout",
+            Self::ListSkills { .. } => "list_skills",
         }
     }
 

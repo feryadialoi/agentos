@@ -22,7 +22,7 @@ Agent Runtime (executor)
               │  script sees only: mcp.{list,search,inspect,call}, JSON, ES2023
               ▼
         Bridge router (tokio task)
-              ├─ McpCallGate  ← session PermissionPolicy; Ask ⇒ deny
+              ├─ McpCallGate  ← MCP tool policy; Ask ⇒ park, ask a human
               ├─ catalog memo (first discovery cached per execution)
               ▼
         agentos-mcp::Client (stdio | streamable HTTP)   ← the only MCP client
@@ -34,9 +34,10 @@ Agent Runtime (executor)
    a host-side router, not a client.
 2. **No prompt expansion.** Nothing registers per-tool adapters with the
    model unless `mcp.executionMode = "direct"` is set (compatibility path).
-3. **Fail-closed approvals.** `Decision::Ask` inside an execution denies the
-   call with `permission_denied`; the model may then surface the request to
-   the user. Denial is data (thrown `McpError`), not a crash.
+3. **In-flight approvals (ADR 0037).** `Decision::Ask` parks the script on the
+   run's approval path until a human answers. A refusal, or no approval path
+   at all, throws `permission_denied`. Denial is data (thrown `McpError`), not
+   a crash.
 4. **No credential visibility.** Server env values interpolate `${VAR}` at
    spawn time; nothing secret is present in a resolved configuration snapshot
    or in the JS realm.
@@ -51,7 +52,7 @@ Agent Runtime (executor)
 
 | Limit | Default |
 |---|---|
-| Wall clock (`timeoutSeconds`) | 30 s (tool abort adds a 2 s unblock grace) |
+| JS execution (`timeoutSeconds`) | 30 s, excluding time parked in host calls such as gate authorization and MCP calls (watchdog adds a 2 s unblock grace) |
 | Heap (`memoryBytes`) | 64 MiB (engine-enforced) |
 | Stack (`stackBytes`) | 768 KiB (engine-enforced) |
 | Serialized result (`maxOutputBytes`) | 64 KiB (truncating) |

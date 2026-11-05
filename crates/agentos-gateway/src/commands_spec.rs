@@ -104,6 +104,40 @@ pub fn command_set() -> Vec<TopCommandSpec> {
         },
         mcp_command(),
         TopCommandSpec {
+            name: "skills",
+            description: "List the skills an agent turn can load",
+            options: vec![
+                CommandOption {
+                    name: "name",
+                    description: "Filter by skill name or description",
+                    autocomplete: true,
+                },
+                CommandOption {
+                    name: "page",
+                    description: "Page number",
+                    autocomplete: false,
+                },
+            ],
+            subcommands: vec![],
+        },
+        TopCommandSpec {
+            name: "skill",
+            description: "Start a chat turn that follows one skill",
+            options: vec![
+                CommandOption {
+                    name: "name",
+                    description: "The skill to use",
+                    autocomplete: true,
+                },
+                CommandOption {
+                    name: "request",
+                    description: "What to do with it",
+                    autocomplete: false,
+                },
+            ],
+            subcommands: vec![],
+        },
+        TopCommandSpec {
             name: "help",
             description: "List gateway commands",
             options: vec![],
@@ -178,6 +212,8 @@ mod tests {
                 "workflow",
                 "approvals",
                 "mcp",
+                "skills",
+                "skill",
                 "help"
             ]
         );

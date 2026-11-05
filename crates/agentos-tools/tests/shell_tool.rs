@@ -11,6 +11,7 @@ fn ctx() -> ToolContext {
     ToolContext {
         workspace: PathBuf::default(),
         cancellation: CancellationToken::new(),
+        approval: None,
     }
 }
 
@@ -125,6 +126,7 @@ async fn shell_respects_cancellation() {
     let ctx = ToolContext {
         workspace: PathBuf::default(),
         cancellation: token.clone(),
+        approval: None,
     };
     let handle = tokio::spawn(async move {
         tool.execute(&serde_json::json!({"command": "sleep 30"}), &ctx)

@@ -1037,6 +1037,278 @@ async fn summarization_keeps_pairing_and_summary() {
     assert!(compacted[1].text().contains("Bullets:"), "summary injected");
 }
 
+/// Records every summary request; each answer is the next scripted one, and
+/// an exhausted script answers with a provider error.
+struct RecordingSummarizer {
+    answers: Mutex<VecDeque<String>>,
+    inputs: Mutex<Vec<String>>,
+}
+
+impl RecordingSummarizer {
+    fn new(answers: &[&str]) -> Arc<Self> {
+        Arc::new(Self {
+            answers: Mutex::new(answers.iter().map(|a| (*a).to_owned()).collect()),
+            inputs: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn inputs(&self) -> Vec<String> {
+        self.inputs.lock().expect("inputs").clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl Provider for RecordingSummarizer {
+    fn name(&self) -> &str {
+        "recording"
+    }
+
+    async fn complete_stream(&self, request: ModelRequest) -> Result<ModelStream, ProviderError> {
+        self.inputs
+            .lock()
+            .expect("inputs")
+            .push(request.messages[0].text());
+        let answer = self.answers.lock().expect("answers").pop_front();
+        match answer {
+            Some(text) => Ok(Box::pin(futures::stream::iter(
+                ScriptedProvider::text_response(&text),
+            ))),
+            None => Err(ProviderError::Protocol("provider down".into())),
+        }
+    }
+}
+
+fn summarizer(
+    provider: &Arc<RecordingSummarizer>,
+) -> agentos_runtime::compaction::SummarizingCompactor {
+    agentos_runtime::compaction::SummarizingCompactor::new(provider.clone(), "mock/summary".into())
+}
+
+fn chat(count: usize) -> Vec<Message> {
+    let mut messages = vec![Message::user_text("first request")];
+    for index in 1..count {
+        messages.push(Message::user_text(format!("message {index}")));
+    }
+    messages
+}
+
+#[tokio::test]
+async fn summary_input_carries_tool_output_and_short_facts_past_a_huge_block() {
+    use agentos_runtime::compaction::ContextCompactor;
+
+    let provider = RecordingSummarizer::new(&["summary"]);
+    let mut history = vec![
+        Message::user_text("first request"),
+        Message::user_text("the code word is PERSIMMON-7741"),
+        Message::assistant(vec![ContentBlock::ToolUse {
+            id: "call-1".into(),
+            name: "mcp_execute".into(),
+            input: serde_json::json!({"code": "whoami()"}),
+        }]),
+        Message::tool_results(vec![ContentBlock::ToolResult {
+            tool_use_id: "call-1".into(),
+            content: "zone is feryadi.dev".into(),
+            is_error: false,
+        }]),
+        Message::user_text("x".repeat(500_000)),
+    ];
+    history.extend(chat(3));
+
+    let compacted = summarizer(&provider)
+        .compact(&history, 2)
+        .await
+        .expect("compact");
+
+    let input = provider.inputs().remove(0);
+    assert!(input.contains("PERSIMMON-7741"), "short user fact");
+    assert!(input.contains("mcp_execute"), "tool call");
+    assert!(input.contains("zone is feryadi.dev"), "tool result");
+    assert!(input.chars().count() < 110_000, "huge block is clipped");
+    assert!(compacted[1].text().contains("summary"));
+    assert!(compacted[1].text().contains("not new instructions"));
+}
+
+#[tokio::test]
+async fn a_failed_summary_falls_back_instead_of_failing_the_run() {
+    use agentos_runtime::compaction::{ContextCompactor, pairing_is_intact};
+
+    let provider = RecordingSummarizer::new(&[]);
+    let history = long_history();
+    let compacted = summarizer(&provider)
+        .compact(&history, 3)
+        .await
+        .expect("a provider failure must not surface as a compaction error");
+    assert!(pairing_is_intact(&compacted));
+    assert!(compacted.len() < history.len());
+    assert!(compacted[1].text().contains("compacted"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_summary_times_out_to_the_placeholder() {
+    use agentos_runtime::compaction::ContextCompactor;
+
+    struct Stalled;
+    #[async_trait::async_trait]
+    impl Provider for Stalled {
+        fn name(&self) -> &str {
+            "stalled"
+        }
+        async fn complete_stream(
+            &self,
+            _request: ModelRequest,
+        ) -> Result<ModelStream, ProviderError> {
+            Ok(Box::pin(futures::stream::pending()))
+        }
+    }
+
+    let compactor = agentos_runtime::compaction::SummarizingCompactor::new(
+        Arc::new(Stalled),
+        "mock/summary".into(),
+    );
+    let compacted = compactor.compact(&chat(10), 2).await.expect("compact");
+    assert!(compacted[1].text().contains("compacted"));
+}
+
+#[tokio::test]
+async fn later_turns_summarize_only_the_new_messages() {
+    use agentos_runtime::compaction::ContextCompactor;
+
+    let provider = RecordingSummarizer::new(&["summary one", "summary two"]);
+    let compactor = summarizer(&provider);
+
+    let history = chat(10);
+    let first = compactor.compact(&history, 2).await.expect("compact");
+    assert!(first[1].text().contains("summary one"));
+
+    // The same history, as reloaded by the next run: no new model call.
+    let again = compactor.compact(&history, 2).await.expect("compact");
+    assert!(again[1].text().contains("summary one"));
+    assert_eq!(provider.inputs().len(), 1);
+
+    // A longer history sends the earlier summary plus only the delta.
+    let longer = chat(12);
+    let third = compactor.compact(&longer, 2).await.expect("compact");
+    assert!(third[1].text().contains("summary two"));
+    let inputs = provider.inputs();
+    assert_eq!(inputs.len(), 2);
+    assert!(inputs[1].contains("summary one"));
+    assert!(inputs[1].contains("message 9"));
+    assert!(!inputs[1].contains("message 3"), "{}", inputs[1]);
+}
+
+#[tokio::test]
+async fn a_failed_delta_keeps_the_last_good_summary() {
+    use agentos_runtime::compaction::ContextCompactor;
+
+    let provider = RecordingSummarizer::new(&["summary one"]);
+    let compactor = summarizer(&provider);
+    compactor.compact(&chat(10), 2).await.expect("compact");
+
+    let compacted = compactor.compact(&chat(12), 2).await.expect("compact");
+    assert!(compacted[1].text().contains("summary one"));
+}
+
+#[tokio::test]
+async fn cutting_nothing_leaves_the_conversation_unchanged() {
+    use agentos_runtime::compaction::{ContextCompactor, SlidingWindowCompactor};
+
+    let history = chat(4);
+    let provider = RecordingSummarizer::new(&["unused"]);
+    for compacted in [
+        SlidingWindowCompactor
+            .compact(&history, 3)
+            .await
+            .expect("compact"),
+        summarizer(&provider)
+            .compact(&history, 3)
+            .await
+            .expect("compact"),
+    ] {
+        assert_eq!(compacted.len(), history.len());
+    }
+    assert!(provider.inputs().is_empty());
+}
+
+#[test]
+fn recent_turns_are_kept_by_size_not_only_by_count() {
+    use agentos_runtime::compaction::keep_last_within_budget;
+
+    let size = |message: &Message| message.text().len() as u64;
+    let small = chat(10);
+    assert_eq!(keep_last_within_budget(&small, 1_000, 8, size), 8);
+
+    let huge = vec![
+        Message::user_text("first request"),
+        Message::user_text("x".repeat(500)),
+        Message::user_text("y".repeat(500)),
+        Message::user_text("z".repeat(500)),
+    ];
+    assert_eq!(keep_last_within_budget(&huge, 1_100, 8, size), 2);
+    // The latest message always stays, even alone over the budget.
+    assert_eq!(keep_last_within_budget(&huge, 100, 8, size), 1);
+}
+
+#[tokio::test]
+async fn huge_recent_messages_no_longer_defeat_the_threshold() {
+    use agentos_runtime::compaction::SlidingWindowCompactor;
+
+    let store: Arc<dyn agentos_session::SessionStore> =
+        Arc::new(agentos_session::memory::MemoryStore::new());
+    let session = store.create_session("t").await.expect("session");
+    store
+        .append_message(session, &Message::user_text("first request"))
+        .await
+        .expect("append");
+    for _ in 0..4 {
+        store
+            .append_message(session, &Message::user_text("x".repeat(40_000)))
+            .await
+            .expect("append");
+        store
+            .append_message(
+                session,
+                &Message::assistant(vec![ContentBlock::Text { text: "OK".into() }]),
+            )
+            .await
+            .expect("append");
+    }
+
+    let (_dir, registry, root) = workspace_with_readme();
+    let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(vec![
+        ScriptedProvider::text_response("done"),
+    ]));
+    let executor = Executor::new(
+        provider,
+        registry,
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        std::fs::canonicalize(&root).expect("canonicalize"),
+        None,
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig {
+            max_context_tokens: Some(1_000_000),
+            compaction_threshold: Some(24_000),
+            ..agentos_runtime::ExecutionConfig::default()
+        },
+        Some(store),
+        Some(Arc::new(SlidingWindowCompactor)),
+    );
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentEvent>(64);
+    executor
+        .run_in_session(session, "next", CancellationToken::new(), Some(tx))
+        .await
+        .expect("run completes");
+    let mut after = None;
+    while let Some(event) = rx.recv().await {
+        if let AgentEvent::ContextCompacted { estimate_after, .. } = event {
+            after = Some(estimate_after);
+        }
+    }
+    let after = after.expect("compaction ran");
+    assert!(after <= 24_000, "estimate after compaction: {after}");
+}
+
 #[tokio::test]
 async fn compaction_runs_on_budget_pressure() {
     // History of several tool exchanges; the estimate must trip the soft

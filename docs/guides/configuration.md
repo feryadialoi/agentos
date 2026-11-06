@@ -105,7 +105,10 @@ conversation.
 
 - `"compaction"`: `none | sliding | summarize` (compactor installed for
   soft-threshold compaction; the CLI installs a 100k default threshold
-  and a 160k hard guard via `maxContextTokens`).
+  and a 160k hard guard via `maxContextTokens`). With no explicit value,
+  `agentos serve` uses `summarize` at a 24k threshold: dropped turns become
+  a model-written summary, and a failed summary falls back to a placeholder
+  note. Recent turns are kept up to half the threshold, not by count alone.
 - `"read_file_elide_unchanged"` (default `false`): byte-exact
   unchanged-read elision for `read_file` — a re-read that reads back
   byte-identical content returns a short note instead of duplicating

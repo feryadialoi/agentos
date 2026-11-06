@@ -155,6 +155,14 @@ fn message_from_row(row: (String, String)) -> Result<Message, SessionError> {
 
 #[async_trait]
 impl SessionStore for SqliteSessionStore {
+    async fn check_available(&self) -> Result<(), SessionError> {
+        sqlx::query("SELECT 1")
+            .execute(&self.pool)
+            .await
+            .map_err(|e| SessionError::Backend(e.to_string()))?;
+        Ok(())
+    }
+
     async fn create_session(&self, title: &str) -> Result<SessionId, SessionError> {
         let id = SessionId::new();
         let now = i64::try_from(now_ms()).unwrap_or(0);

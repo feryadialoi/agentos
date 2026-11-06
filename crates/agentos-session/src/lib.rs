@@ -64,6 +64,11 @@ pub struct RunSummary {
 /// connections from its pool).
 #[async_trait::async_trait]
 pub trait SessionStore: Send + Sync {
+    /// Confirms the backend can answer a query right now.
+    async fn check_available(&self) -> Result<(), SessionError> {
+        Ok(())
+    }
+
     /// Creates a session with an initial title.
     async fn create_session(&self, title: &str) -> Result<SessionId, SessionError>;
 

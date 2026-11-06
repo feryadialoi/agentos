@@ -24,7 +24,8 @@ use agentos_session::SessionStore;
 use agentos_tools::ToolRegistry;
 
 use crate::compaction::{
-    ContextCompactor, pairing_is_intact, retain_loaded_skills, successful_skill_loads,
+    ContextCompactor, keep_last_within_budget, pairing_is_intact, reclaimable_tokens,
+    retain_loaded_skills, successful_skill_loads,
 };
 use crate::error::AgentError;
 
@@ -266,24 +267,30 @@ fn estimate_conversation(messages: &[Message], system: Option<&str>) -> u64 {
         .unwrap_or(0)
         .saturating_add(8);
     for message in messages {
-        total = total.saturating_add(4);
-        for block in &message.content {
-            match block {
-                ContentBlock::Text { text } => {
-                    total = total.saturating_add(estimate_tokens_text(text));
-                }
-                ContentBlock::ToolUse { name, input, .. } => {
-                    total = total.saturating_add(estimate_tokens_text(name));
-                    total = total.saturating_add(estimate_tokens_text(&input.to_string()));
-                }
-                ContentBlock::ToolResult { content, .. } => {
-                    total = total.saturating_add(estimate_tokens_text(content));
-                }
-                // Images are billed-outside-context in this estimate;
-                // they ride media paths to the provider directly.
-                ContentBlock::Image { .. } => {
-                    total = total.saturating_add(800); // conservative image estimate
-                }
+        total = total.saturating_add(estimate_message(message));
+    }
+    total
+}
+
+/// Approximate size of one message.
+fn estimate_message(message: &Message) -> u64 {
+    let mut total = 4_u64;
+    for block in &message.content {
+        match block {
+            ContentBlock::Text { text } => {
+                total = total.saturating_add(estimate_tokens_text(text));
+            }
+            ContentBlock::ToolUse { name, input, .. } => {
+                total = total.saturating_add(estimate_tokens_text(name));
+                total = total.saturating_add(estimate_tokens_text(&input.to_string()));
+            }
+            ContentBlock::ToolResult { content, .. } => {
+                total = total.saturating_add(estimate_tokens_text(content));
+            }
+            // Images are billed-outside-context in this estimate;
+            // they ride media paths to the provider directly.
+            ContentBlock::Image { .. } => {
+                total = total.saturating_add(800); // conservative image estimate
             }
         }
     }
@@ -733,19 +740,33 @@ impl Executor {
                 if let (Some(threshold), Some(compactor)) =
                     (self.config.compaction_threshold, self.compactor.as_ref())
                 {
-                    if estimate > threshold.min(limit) {
-                        let compacted = compactor
-                            .compact(messages, self.config.compact_keep_last)
-                            .await
-                            .map_err(|e| AgentError::Internal(e.to_string()))?;
+                    let budget = threshold.min(limit);
+                    // Half the budget for recent turns leaves room for the
+                    // first request, the summary and loaded skills.
+                    let keep_last = keep_last_within_budget(
+                        messages,
+                        budget / 2,
+                        self.config.compact_keep_last,
+                        estimate_message,
+                    );
+                    // A latest message over the budget cannot be cut, so
+                    // without this every later turn would pay for a summary
+                    // that frees almost nothing.
+                    let worthwhile = estimate > limit
+                        || reclaimable_tokens(messages, keep_last, estimate_message) >= budget / 8;
+                    if estimate > budget && worthwhile {
+                        let compacted = tokio::select! {
+                            () = cancel.cancelled() => return Err(AgentError::Cancelled),
+                            compacted = compactor.compact(messages, keep_last) => compacted,
+                        }
+                        .map_err(|e| AgentError::Internal(e.to_string()))?;
                         let compacted = retain_loaded_skills(messages, compacted);
                         if !pairing_is_intact(&compacted) {
                             return Err(AgentError::Internal(format!(
                                 "compactor broke tool-use/result pairing: before={} messages, \
-                                 after={} messages, keep_last={}",
+                                 after={} messages, keep_last={keep_last}",
                                 messages.len(),
                                 compacted.len(),
-                                self.config.compact_keep_last,
                             )));
                         }
                         let after = estimate_conversation(&compacted, self.system.as_deref());

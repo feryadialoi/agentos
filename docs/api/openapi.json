@@ -29,14 +29,14 @@
     },
     "/health/ready": {
       "get": {
-        "summary": "Readiness (no auth); false while shutting down. Provider availability does not affect readiness.",
+        "summary": "Readiness (no auth); false while shutting down or when the session store does not answer. Provider availability does not affect readiness.",
         "security": [],
         "responses": {
           "200": {
             "description": "ready"
           },
           "503": {
-            "description": "shutting down"
+            "description": "shutting down, or session store unavailable"
           }
         }
       }

@@ -955,10 +955,11 @@ async fn serve(
     // unbounded transcript starves the model's attention on the recent
     // turns (measured drift: old tool denials dominating answers). With
     // no explicit `[context] compaction`, server agents default to the
-    // sliding-window compactor over recent turns at a chat-sized
-    // threshold; explicit config wins (including "none").
+    // summarizing compactor over recent turns at a chat-sized threshold, so
+    // facts from dropped turns stay available; explicit config wins
+    // (including "none" and "sliding").
     if resolved_for_agent.compaction.is_none() {
-        resolved_for_agent.compaction = Some("sliding".into());
+        resolved_for_agent.compaction = Some("summarize".into());
         if resolved_for_agent.compaction_soft_tokens.is_none() {
             resolved_for_agent.compaction_soft_tokens = Some(24_000);
         }

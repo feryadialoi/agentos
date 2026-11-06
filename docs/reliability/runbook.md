@@ -39,7 +39,7 @@ otherwise.
 | Endpoint | Auth | Semantics |
 |---|---|---|
 | `GET /health/live` | public | liveness: the process can answer HTTP |
-| `GET /health/ready` | public | readiness = accepting execution work. During shutdown returns **503** with `{"status":"shutting_down"}`. An unreachable model provider does **not** flip readiness (ADR 0017 / brief §8.1) |
+| `GET /health/ready` | public | readiness = accepting execution work. During shutdown returns **503** with `{"status":"shutting_down"}`; returns **503** with `{"status":"session_store_unavailable"}` when the session store does not answer within 2 s. An unreachable model provider does **not** flip readiness (ADR 0017 / brief §8.1) |
 | `GET /health` (legacy `/v1`) | bearer | `{"status":"ok","version":…}` |
 
 Shutdown ready-flip: `Supervisor::shutdown` first sets the `accepting` flag

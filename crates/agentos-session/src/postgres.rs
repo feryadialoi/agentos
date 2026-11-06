@@ -71,6 +71,14 @@ impl PostgresSessionStore {
 
 #[async_trait]
 impl SessionStore for PostgresSessionStore {
+    async fn check_available(&self) -> Result<(), SessionError> {
+        sqlx::query("SELECT 1")
+            .execute(&self.pool)
+            .await
+            .map_err(backend)?;
+        Ok(())
+    }
+
     async fn create_session(&self, title: &str) -> Result<SessionId, SessionError> {
         let id = SessionId::new();
         let now = now_ms();

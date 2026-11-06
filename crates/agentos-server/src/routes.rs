@@ -370,21 +370,36 @@ async fn health_live() -> Json<HealthDto> {
     })
 }
 
-/// Readiness = accepting execution work; an unavailable model provider
-/// does not flip readiness (brief §8.1).
+/// Readiness = accepting execution work. An unavailable model provider does
+/// not flip readiness (brief §8.1), but an unavailable session store does:
+/// no execution can start without it. The wait is bounded because the
+/// store's own pool waits far longer than a health probe should.
 async fn health_ready(State(state): State<Arc<ServerState>>) -> Response {
-    if state.ready() {
-        Json(HealthDto {
+    let unavailable = |status: &str| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "status": status })),
+        )
+            .into_response()
+    };
+    if !state.ready() {
+        return unavailable("shutting_down");
+    }
+    let probe = state.store.check_available();
+    match tokio::time::timeout(std::time::Duration::from_secs(2), probe).await {
+        Ok(Ok(())) => Json(HealthDto {
             status: "ok".into(),
             version: env!("CARGO_PKG_VERSION").into(),
         })
-        .into_response()
-    } else {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "status": "shutting_down" })),
-        )
-            .into_response()
+        .into_response(),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "readiness: session store unavailable");
+            unavailable("session_store_unavailable")
+        }
+        Err(_) => {
+            tracing::warn!("readiness: session store did not answer within 2s");
+            unavailable("session_store_unavailable")
+        }
     }
 }
 

@@ -4,7 +4,8 @@
  * Gateway delivery dashboard (v0.13, ADR 0038): the durable outbound
  * queue behind Discord notifications. Rows come straight from the
  * server's `gateway_outbox` table; dead rows can be retried (back to
- * pending, attempts reset) or deleted. An endpoint error renders an
+ * pending, attempts reset) or deleted. Quiet hours show as `held` rows
+ * that become `digested` once their digest is queued. An endpoint error renders an
  * error state with retry, never an empty queue; loading renders
  * skeletons, never an empty table.
  */
@@ -33,7 +34,9 @@ type Filter = GatewayDeliveryState | "all";
 const STATE_TONE: Record<GatewayDeliveryState, StatusTone> = {
   pending: "pending",
   sending: "running",
+  held: "blocked",
   delivered: "completed",
+  digested: "neutral",
   dead: "failed",
 };
 
@@ -41,7 +44,9 @@ const EMPTY_COPY: Record<Filter, string> = {
   all: "Attention cards, permission cards and MCP sign-in notices appear here once the gateway queues them.",
   pending: "Nothing is waiting to be sent.",
   sending: "Nothing is being sent right now.",
+  held: "Nothing is held. During quiet hours, workflow completions and gate failures wait here for the digest.",
   delivered: "No delivered messages in the retention window.",
+  digested: "No digested messages in the retention window.",
   dead: "No dead letters. Messages that exhaust their retries or are refused by Discord land here.",
 };
 
@@ -187,6 +192,9 @@ function DeliveryRow({ row }: { row: GatewayDelivery }) {
       </td>
       <td className="px-2 py-1.5">
         <Badge status={STATE_TONE[row.state]}>{row.state}</Badge>
+        {row.digestId != null ? (
+          <p className="text-[11px] text-muted-foreground">in digest #{row.digestId}</p>
+        ) : null}
       </td>
       <td className="px-2 py-1.5 font-mono">
         {row.threadId ? `${row.channelId} / ${row.threadId}` : row.channelId}

@@ -44,7 +44,8 @@ pub struct GatewayApp {
     /// through it directly; the outbox worker sends through it too).
     pub delivery: Arc<dyn MessageAdapter>,
     /// Durable outbound queue (ADR 0038): attention, permission and MCP
-    /// notices are enqueued here instead of sent inline.
+    /// notices are enqueued here instead of sent inline (and held for a
+    /// digest during quiet hours).
     pub outbox: Arc<crate::outbox::Outbox>,
     /// Raw Discord REST surface (WS-transport callbacks + command
     /// registration); the delivery adapter shares this client.
@@ -165,10 +166,13 @@ impl GatewayApp {
             core,
             verifier,
             delivery,
-            outbox: Arc::new(crate::outbox::Outbox::new(
-                state.executions.clone(),
-                crate::outbox::OutboxPolicy::default(),
-            )),
+            outbox: Arc::new(
+                crate::outbox::Outbox::new(
+                    state.executions.clone(),
+                    crate::outbox::OutboxPolicy::default(),
+                )
+                .with_quiet_hours(config.quiet_hours),
+            ),
             api,
             identity,
             confirmations,

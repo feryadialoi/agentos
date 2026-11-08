@@ -121,21 +121,24 @@ CREATE TABLE IF NOT EXISTS gateway_outbox (
     next_attempt_ms INTEGER NOT NULL,
     last_error TEXT,
     delivered_ms INTEGER,
-    provider_message_id TEXT
+    provider_message_id TEXT,
+    digest_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS ix_gateway_outbox_due
     ON gateway_outbox(state, next_attempt_ms, id);
 "#;
 
 /// One durable outbound gateway message (ADR 0038). `state` is
-/// `pending | sending | delivered | dead`.
+/// `pending | sending | delivered | dead`, plus `held` (kept back by
+/// quiet hours) and `digested` (a held row folded into the digest row
+/// named by `digest_id`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutboxRow {
     pub id: i64,
     pub created_ms: u64,
     /// Source of the message (`attention`, `permission`, `mcp_auth`,
-    /// `chat_chunk`).
+    /// `chat_chunk`, `digest`).
     pub kind: String,
     pub severity: String,
     pub channel_id: String,
@@ -149,6 +152,8 @@ pub struct OutboxRow {
     pub last_error: Option<String>,
     pub delivered_ms: Option<u64>,
     pub provider_message_id: Option<String>,
+    /// For a `digested` row: the id of the digest row that carries it.
+    pub digest_id: Option<i64>,
 }
 
 /// What a new outbox row carries besides its state.
@@ -175,7 +180,7 @@ pub enum OutboxChange {
 macro_rules! outbox_columns {
     () => {
         "id, created_ms, kind, severity, channel_id, thread_id, payload_json, state, \
-         attempts, next_attempt_ms, last_error, delivered_ms, provider_message_id"
+         attempts, next_attempt_ms, last_error, delivered_ms, provider_message_id, digest_id"
     };
 }
 
@@ -193,6 +198,7 @@ type OutboxTuple = (
     Option<String>,
     Option<i64>,
     Option<String>,
+    Option<i64>,
 );
 
 fn outbox_row(raw: OutboxTuple) -> OutboxRow {
@@ -210,6 +216,7 @@ fn outbox_row(raw: OutboxTuple) -> OutboxRow {
         last_error: raw.10,
         delivered_ms: raw.11.map(|value| value as u64),
         provider_message_id: raw.12,
+        digest_id: raw.13,
     }
 }
 
@@ -328,6 +335,7 @@ impl ExecutionStore {
             .execute(&pool)
             .await
             .map_err(|e| e.to_string())?;
+        migrate_outbox(&pool).await?;
         recover_outbox(&pool).await?;
         Ok(Self { pool })
     }
@@ -350,6 +358,7 @@ impl ExecutionStore {
             .execute(&pool)
             .await
             .map_err(|e| e.to_string())?;
+        migrate_outbox(&pool).await?;
         recover_outbox(&pool).await?;
         Ok(Self { pool })
     }
@@ -370,6 +379,72 @@ impl ExecutionStore {
         error: &str,
     ) -> Result<i64, String> {
         self.insert_outbox(row, "dead", attempts, Some(error)).await
+    }
+
+    /// Keeps a message back during quiet hours as `held`; the worker
+    /// folds held rows into a digest once the window closes.
+    pub async fn hold_outbox(&self, row: &NewOutboxRow<'_>) -> Result<i64, String> {
+        self.insert_outbox(row, "held", 0, None).await
+    }
+
+    /// Every `held` row, oldest first.
+    pub async fn held_outbox(&self) -> Result<Vec<OutboxRow>, String> {
+        let rows = sqlx::query_as::<_, OutboxTuple>(concat!(
+            "SELECT ",
+            outbox_columns!(),
+            " FROM gateway_outbox WHERE state = 'held' ORDER BY id"
+        ))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(rows.into_iter().map(outbox_row).collect())
+    }
+
+    /// In one transaction: queues each digest as a `pending` row and
+    /// marks the held rows it carries `digested`, linked to it. A row
+    /// that is no longer `held` is left alone. Returns the digest ids.
+    pub async fn digest_outbox(
+        &self,
+        digests: &[(NewOutboxRow<'_>, Vec<i64>)],
+    ) -> Result<Vec<i64>, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let now = now_ms() as i64;
+        let mut tx = self.pool.begin().await.map_err(|error| error.to_string())?;
+        let mut ids = Vec::with_capacity(digests.len());
+        for (row, held) in digests {
+            let digest_id = sqlx::query(
+                "INSERT INTO gateway_outbox \
+                 (created_ms, kind, severity, channel_id, thread_id, payload_json, state, \
+                  attempts, next_attempt_ms) \
+                 VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?)",
+            )
+            .bind(now)
+            .bind(row.kind)
+            .bind(row.severity)
+            .bind(row.channel_id)
+            .bind(row.thread_id)
+            .bind(row.payload_json)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| error.to_string())?
+            .last_insert_rowid();
+            for id in held {
+                sqlx::query(
+                    "UPDATE gateway_outbox SET state = 'digested', digest_id = ?, \
+                     delivered_ms = ? WHERE id = ? AND state = 'held'",
+                )
+                .bind(digest_id)
+                .bind(now)
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| error.to_string())?;
+            }
+            ids.push(digest_id);
+        }
+        tx.commit().await.map_err(|error| error.to_string())?;
+        Ok(ids)
     }
 
     async fn insert_outbox(
@@ -575,12 +650,13 @@ impl ExecutionStore {
         })
     }
 
-    /// Retention sweep for delivered outbox rows (dead rows stay until an
-    /// operator deletes them). Returns rows pruned.
+    /// Retention sweep for delivered and digested outbox rows (dead and
+    /// held rows stay). Returns rows pruned.
     pub async fn prune_outbox_delivered(&self, older_than_ms: u64) -> Result<u64, String> {
         let _guard = agentos_session::sqlite::global_write_lock().lock().await;
         let result = sqlx::query(
-            "DELETE FROM gateway_outbox WHERE state = 'delivered' AND delivered_ms < ?",
+            "DELETE FROM gateway_outbox \
+             WHERE state IN ('delivered', 'digested') AND delivered_ms < ?",
         )
         .bind(older_than_ms as i64)
         .execute(&self.pool)
@@ -1518,6 +1594,24 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Adds `gateway_outbox.digest_id` to a table created before quiet
+/// hours existed (`CREATE TABLE IF NOT EXISTS` never alters a table).
+async fn migrate_outbox(pool: &SqlitePool) -> Result<(), String> {
+    let present: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('gateway_outbox') WHERE name = 'digest_id'",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    if present == 0 {
+        sqlx::query("ALTER TABLE gateway_outbox ADD COLUMN digest_id INTEGER")
+            .execute(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// A restarted process cannot still be sending: a `sending` row becomes
 /// `pending` again (the send may have landed, so delivery is at least
 /// once, ADR 0038).
@@ -1915,5 +2009,99 @@ mod tests {
             .expect("with pool");
         let row = shared.get_outbox(id).await.expect("get").expect("row");
         assert_eq!(row.state, "pending");
+    }
+
+    #[tokio::test]
+    async fn held_rows_fold_into_a_digest_and_old_tables_gain_the_link_column() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("outbox-held.sqlite3");
+        // A table created before quiet hours existed (no digest_id).
+        {
+            use std::str::FromStr as _;
+            let options =
+                super::SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))
+                    .expect("options")
+                    .create_if_missing(true);
+            let pool = super::SqlitePool::connect_with(options)
+                .await
+                .expect("pool");
+            sqlx::raw_sql(
+                "CREATE TABLE gateway_outbox (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_ms INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    channel_id TEXT NOT NULL,
+                    thread_id TEXT,
+                    payload_json TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_attempt_ms INTEGER NOT NULL,
+                    last_error TEXT,
+                    delivered_ms INTEGER,
+                    provider_message_id TEXT
+                );",
+            )
+            .execute(&pool)
+            .await
+            .expect("old table");
+            pool.close().await;
+        }
+        let store = ExecutionStore::open(&path).await.expect("store");
+        let first = store
+            .hold_outbox(&outbox_message("c-1"))
+            .await
+            .expect("hold");
+        let second = store
+            .hold_outbox(&outbox_message("c-1"))
+            .await
+            .expect("hold");
+        assert!(
+            store
+                .claim_due_outbox(now_ms() + 1)
+                .await
+                .expect("claim")
+                .is_none(),
+            "held rows are never claimed for sending"
+        );
+        let held = store.held_outbox().await.expect("held");
+        assert_eq!(
+            held.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [first, second]
+        );
+
+        let digest = NewOutboxRow {
+            kind: "digest",
+            ..outbox_message("c-1")
+        };
+        let ids = store
+            .digest_outbox(&[(digest, vec![first, second])])
+            .await
+            .expect("digest");
+        assert_eq!(ids.len(), 1);
+        assert!(store.held_outbox().await.expect("held").is_empty());
+        for id in [first, second] {
+            let row = store.get_outbox(id).await.expect("get").expect("row");
+            assert_eq!(row.state, "digested");
+            assert_eq!(row.digest_id, Some(ids[0]));
+        }
+        let queued = store
+            .claim_due_outbox(now_ms() + 1)
+            .await
+            .expect("claim")
+            .expect("the digest is a normal pending row");
+        assert_eq!((queued.id, queued.kind.as_str()), (ids[0], "digest"));
+        assert_eq!(
+            store.outbox_counts().await.expect("counts"),
+            [("digested".to_owned(), 2), ("sending".to_owned(), 1)]
+        );
+        // Digested rows age out with delivered ones.
+        assert_eq!(
+            store
+                .prune_outbox_delivered(now_ms() + 1)
+                .await
+                .expect("prune"),
+            2
+        );
     }
 }

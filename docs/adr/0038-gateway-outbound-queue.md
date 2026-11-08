@@ -78,3 +78,41 @@ behind bearer auth with the `ApiError` envelope. Agent Studio shows them at
   with the rest of its answer.
 - The Discord REST layer keeps its own short 5xx retry (three tries, 500 ms)
   inside each outbox attempt.
+
+## Quiet hours (addendum, v0.13 Phase 4)
+
+Quiet hours reuse this queue rather than adding a second store, so held
+messages show on the same dashboard and the digest gets the same retries.
+
+- **Config.** `server.gateway.discord.quiet_hours = { start, end, utc_offset }`
+  (`HH:MM`, `HH:MM`, `+HH:MM`/`-HH:MM`, default `+00:00`). A fixed offset, no
+  time zone crate: daylight saving is the operator's job. `start > end` wraps
+  midnight; start is inclusive, end exclusive. Bad values fail the config load.
+- **Classification** (`quiet_hours::routing`, one function with a test table).
+  Immediate: `permission` and `mcp_auth` (they answer a user action), chat
+  chunks, approval requests (`ApprovalNotice`) and workflow failures
+  (severity `Failure`). Held: every other `attention` notice, which today is
+  workflow completions and gate failures.
+- **States.** Two new row states: `held` (stored instead of `pending` while
+  the window is open; never claimed by the worker) and `digested` (folded into
+  a digest). A new nullable column `digest_id` links a digested row to its
+  digest row; existing tables gain it through a guarded `ALTER TABLE` on open.
+  The deliveries API counts and filters both states. Digested rows age out with
+  delivered rows; held rows are never pruned.
+- **Release.** Every worker pass, when the window is closed, all held rows are
+  grouped per channel and turned into "Overnight digest" messages (one line
+  per notice: title with the workflow id, local time, first line of the body),
+  split at 25 fields and a 5000-character budget per message. In one
+  transaction the digests are inserted as `pending` rows (kind `digest`) and
+  the held rows marked `digested`. Because the check runs on every pass and the
+  worker's first pass runs at startup, a server that was down when the window
+  closed sends the digest on its next start. While a window is open the worker
+  sleeps no longer than until it closes. Rows held under a configuration that
+  later drops `quiet_hours` are released the same way.
+- **Clock.** The window is judged through an injectable `Clock`, so tests move
+  time instead of sleeping.
+
+Consequence: a restart inside the following night's window keeps the previous
+backlog held until that window ends, and it then arrives in the same digest.
+The digest names the workflow id (from the notice title), not the workflow
+goal, because the queued notice does not carry the goal.

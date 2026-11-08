@@ -103,6 +103,7 @@ fn gateway_settings(hex_key: &str) -> ServerSettings {
                 notify_channel: None,
                 chat_channels: Vec::new(),
                 busy_input_mode: None,
+                quiet_hours: None,
             }),
         },
         ..Default::default()

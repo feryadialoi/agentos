@@ -101,6 +101,45 @@ call). `/stop` is a deterministic control command: it cancels the active turn,
 invalidates pending approvals, and clears queued follow-ups for that
 conversation.
 
+### Discord quiet hours
+
+`server.gateway.discord.quiet_hours` holds back low-urgency notify-channel
+notices overnight and sends them as one digest when the window ends:
+
+```jsonc
+"quiet_hours": { "start": "22:00", "end": "07:00", "utc_offset": "+07:00" }
+```
+
+| Key | Format | Notes |
+|---|---|---|
+| `start` | `HH:MM`, 24-hour | Local time the window opens (inclusive). |
+| `end` | `HH:MM`, 24-hour | Local time the window closes (exclusive). A `start` later than `end` wraps midnight. Equal values are rejected. |
+| `utc_offset` | `+HH:MM` or `-HH:MM` | Fixed offset of the local clock from UTC, at most 14:00. Default `+00:00`. There is no time zone database, so daylight saving time is not followed: change the offset when your clocks change. |
+
+Absent means off. A malformed value fails the config load with the key and
+value named.
+
+| Notice | During quiet hours |
+|---|---|
+| Approval requested | Sent immediately |
+| Workflow failed | Sent immediately |
+| Tool permission card, MCP sign-in notice, chat answers | Sent immediately (they answer something a user just did) |
+| Workflow completed | Held |
+| Gate failed, other informational notices | Held |
+
+Held notices are stored durably as `held` rows in the gateway outbox (visible
+under the `held` tab of Studio's gateway deliveries page and in
+`GET /api/v1/gateway/deliveries?state=held`). When the window closes the
+outbox worker posts one "Overnight digest" per channel with a line per held
+notice (title with the workflow id, local time, outcome). A digest larger than
+Discord's limits (25 fields per message) is split into several messages. The
+digest is an ordinary queued message, so retries and dead letters apply; the
+held rows become `digested` and link to it. If the server was down when the
+window closed, the digest goes out on its next start outside the window (a
+restart inside the next night's window holds the backlog until that window
+ends). Nothing is sent when nothing was held. Removing `quiet_hours` releases
+any held rows as a digest on the next worker pass.
+
 ### `[context]` keys (v0.7)
 
 - `"compaction"`: `none | sliding | summarize` (compactor installed for

@@ -95,6 +95,45 @@ describe("gateway deliveries page", () => {
     );
   });
 
+  it("shows quiet-hours held and digested rows with their own tabs", async () => {
+    const quietPage = {
+      items: [
+        {
+          ...page.items[0],
+          id: 12,
+          kind: "attention",
+          severity: "information",
+          state: "held",
+          attempts: 0,
+          lastError: null,
+          summary: "Workflow completed wf-2",
+        },
+        {
+          ...page.items[0],
+          id: 11,
+          kind: "attention",
+          severity: "information",
+          state: "digested",
+          attempts: 0,
+          lastError: null,
+          digestId: 13,
+          summary: "Workflow completed wf-1",
+        },
+      ],
+      counts: { pending: 0, sending: 0, held: 1, delivered: 0, digested: 1, dead: 0 },
+    };
+    globalThis.fetch = vi.fn(
+      async () => new Response(JSON.stringify(quietPage), { status: 200 }),
+    ) as unknown as typeof fetch;
+
+    renderPage();
+    expect(await screen.findByText("Workflow completed wf-2")).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /held\s*1/ })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /digested\s*1/ })).toBeInTheDocument();
+    expect(screen.getByText("in digest #13")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Retry/ })).not.toBeInTheDocument();
+  });
+
   it("renders a load failure as an error with retry, not an empty queue", async () => {
     globalThis.fetch = vi.fn(
       async () =>

@@ -388,6 +388,98 @@ pub mod gateway_discord {
         /// to the public endpoint URL) or `"ws"` (bot connects outbound
         /// to Discord's gateway socket — no public URL needed).
         pub transport: Option<String>,
+        /// Quiet hours for notify-channel notifications. While the
+        /// window is open, workflow completions and gate failures are
+        /// held and sent as one digest per channel when it closes;
+        /// approval requests, workflow failures, permission cards and
+        /// MCP sign-in notices still go immediately. Absent = off.
+        #[serde(deserialize_with = "deserialize_quiet_hours")]
+        pub quiet_hours: Option<QuietHoursSection>,
+    }
+
+    /// A daily quiet window on a fixed UTC offset (no DST, no time zone
+    /// database). `start` later than `end` wraps midnight.
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    pub struct QuietHoursSection {
+        /// Local start time, 24-hour `HH:MM` (for example `"22:00"`).
+        #[schemars(pattern(r"^([01][0-9]|2[0-3]):[0-5][0-9]$"))]
+        pub start: String,
+        /// Local end time, 24-hour `HH:MM` (for example `"07:00"`).
+        #[schemars(pattern(r"^([01][0-9]|2[0-3]):[0-5][0-9]$"))]
+        pub end: String,
+        /// Fixed offset of the local clock from UTC, `+HH:MM` or
+        /// `-HH:MM` (default `"+00:00"`).
+        #[schemars(pattern(r"^[+-]((0[0-9]|1[0-3]):[0-5][0-9]|14:00)$"))]
+        pub utc_offset: Option<String>,
+    }
+
+    impl QuietHoursSection {
+        /// `(start, end, offset)` in minutes: start and end since local
+        /// midnight, offset east of UTC. The error names the bad key.
+        pub fn minutes(&self) -> Result<(u16, u16, i32), String> {
+            let start = parse_clock(&self.start).ok_or_else(|| {
+                format!(
+                    "quiet_hours.start {:?} is not a 24-hour HH:MM time",
+                    self.start
+                )
+            })?;
+            let end = parse_clock(&self.end).ok_or_else(|| {
+                format!("quiet_hours.end {:?} is not a 24-hour HH:MM time", self.end)
+            })?;
+            if start == end {
+                return Err(format!(
+                    "quiet_hours.start and quiet_hours.end are both {:?}; the window would be empty",
+                    self.start
+                ));
+            }
+            let offset = match &self.utc_offset {
+                None => 0,
+                Some(raw) => parse_utc_offset(raw).ok_or_else(|| {
+                    format!(
+                        "quiet_hours.utc_offset {raw:?} is not a UTC offset like \"+07:00\" or \"-05:30\""
+                    )
+                })?,
+            };
+            Ok((start, end, offset))
+        }
+    }
+
+    /// `HH:MM` (00:00 to 23:59) as minutes since midnight.
+    fn parse_clock(raw: &str) -> Option<u16> {
+        let (hours, minutes) = raw.split_once(':')?;
+        if hours.len() != 2 || minutes.len() != 2 {
+            return None;
+        }
+        let hours: u16 = hours.parse().ok().filter(|h| *h < 24)?;
+        let minutes: u16 = minutes.parse().ok().filter(|m| *m < 60)?;
+        Some(hours * 60 + minutes)
+    }
+
+    /// `+HH:MM` / `-HH:MM` (at most 14 hours) as signed minutes.
+    fn parse_utc_offset(raw: &str) -> Option<i32> {
+        let sign = match raw.chars().next()? {
+            '+' => 1,
+            '-' => -1,
+            _ => return None,
+        };
+        let minutes = i32::from(parse_clock(&raw[1..])?);
+        (minutes <= 14 * 60).then_some(sign * minutes)
+    }
+
+    /// Validates quiet hours while the config is parsed, so a bad time
+    /// fails the load with the key and value named.
+    fn deserialize_quiet_hours<'de, D>(
+        deserializer: D,
+    ) -> Result<Option<QuietHoursSection>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let section: Option<QuietHoursSection> = serde::Deserialize::deserialize(deserializer)?;
+        if let Some(section) = &section {
+            section.minutes().map_err(serde::de::Error::custom)?;
+        }
+        Ok(section)
     }
 
     /// One binding row. Channel membership is never authorization.
@@ -1077,4 +1169,70 @@ mod header_tests {
     // The auto-injection behavior is covered end-to-end in
     // crates/agentos/tests/provider_headers.rs (local HTTP server
     // capturing request headers).
+
+    fn quiet_hours_from(jsonc: &str) -> Result<Option<(u16, u16, i32)>, String> {
+        let text = format!(
+            r#"{{ "server": {{ "gateway": {{ "discord": {{ "quiet_hours": {jsonc} }} }} }} }}"#
+        );
+        let config: Config = json5::from_str(&text).map_err(|error| error.to_string())?;
+        let discord = config
+            .server
+            .and_then(|server| server.gateway)
+            .and_then(|gateway| gateway.discord)
+            .expect("discord section");
+        Ok(discord
+            .quiet_hours
+            .map(|quiet| quiet.minutes().expect("validated at load")))
+    }
+
+    #[test]
+    fn quiet_hours_parse_and_validate_at_load() {
+        assert_eq!(
+            quiet_hours_from(r#"{ start: "22:00", end: "07:00", utc_offset: "+07:00" }"#),
+            Ok(Some((22 * 60, 7 * 60, 7 * 60)))
+        );
+        assert_eq!(
+            quiet_hours_from(r#"{ start: "09:30", end: "17:45", utc_offset: "-05:30" }"#),
+            Ok(Some((9 * 60 + 30, 17 * 60 + 45, -(5 * 60 + 30))))
+        );
+        assert_eq!(
+            quiet_hours_from(r#"{ start: "00:00", end: "23:59" }"#),
+            Ok(Some((0, 23 * 60 + 59, 0))),
+            "utc_offset defaults to +00:00"
+        );
+        for (bad, needle) in [
+            (
+                r#"{ start: "24:00", end: "07:00" }"#,
+                "quiet_hours.start \"24:00\"",
+            ),
+            (
+                r#"{ start: "7:00", end: "08:00" }"#,
+                "quiet_hours.start \"7:00\"",
+            ),
+            (
+                r#"{ start: "22:00", end: "07:60" }"#,
+                "quiet_hours.end \"07:60\"",
+            ),
+            (
+                r#"{ start: "22:00", end: "22:00" }"#,
+                "window would be empty",
+            ),
+            (
+                r#"{ start: "22:00", end: "07:00", utc_offset: "07:00" }"#,
+                "quiet_hours.utc_offset \"07:00\"",
+            ),
+            (
+                r#"{ start: "22:00", end: "07:00", utc_offset: "+15:00" }"#,
+                "quiet_hours.utc_offset \"+15:00\"",
+            ),
+            (r#"{ start: "22:00" }"#, "missing field `end`"),
+            (
+                r#"{ start: "22:00", end: "07:00", tz: "x" }"#,
+                "unknown field `tz`",
+            ),
+        ] {
+            let error = quiet_hours_from(bad).expect_err(bad);
+            assert!(error.contains(needle), "{bad}: {error}");
+        }
+    }
 }

@@ -520,6 +520,17 @@
           ],
           "default": null
         },
+        "quiet_hours": {
+          "description": "Quiet hours for notify-channel notifications. While the\nwindow is open, workflow completions and gate failures are\nheld and sent as one digest per channel when it closes;\napproval requests, workflow failures, permission cards and\nMCP sign-in notices still go immediately. Absent = off.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuietHoursSection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "studio_base_url": {
           "description": "Agent Studio base URL for deep links in messages.",
           "type": [
@@ -882,6 +893,35 @@
           "type": "string",
           "const": "openai-compatible"
         }
+      ]
+    },
+    "QuietHoursSection": {
+      "description": "A daily quiet window on a fixed UTC offset (no DST, no time zone\ndatabase). `start` later than `end` wraps midnight.",
+      "type": "object",
+      "properties": {
+        "end": {
+          "description": "Local end time, 24-hour `HH:MM` (for example `\"07:00\"`).",
+          "type": "string",
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "start": {
+          "description": "Local start time, 24-hour `HH:MM` (for example `\"22:00\"`).",
+          "type": "string",
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "utc_offset": {
+          "description": "Fixed offset of the local clock from UTC, `+HH:MM` or\n`-HH:MM` (default `\"+00:00\"`).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[+-]((0[0-9]|1[0-3]):[0-5][0-9]|14:00)$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "start",
+        "end"
       ]
     },
     "ServerEventsSection": {

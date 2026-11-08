@@ -1297,7 +1297,9 @@
               "enum": [
                 "pending",
                 "sending",
+                "held",
                 "delivered",
+                "digested",
                 "dead"
               ]
             }
@@ -2048,7 +2050,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "Source: attention, permission, mcp_auth or chat_chunk"
+            "description": "Source: attention, permission, mcp_auth, chat_chunk or digest"
           },
           "severity": {
             "type": "string",
@@ -2069,10 +2071,13 @@
           },
           "state": {
             "type": "string",
+            "description": "held: kept back by quiet hours; digested: folded into the digest row digestId",
             "enum": [
               "pending",
               "sending",
+              "held",
               "delivered",
+              "digested",
               "dead"
             ]
           },
@@ -2100,6 +2105,13 @@
               "null"
             ]
           },
+          "digestId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "For a digested row: id of the digest row that carries it"
+          },
           "summary": {
             "type": [
               "string",
@@ -2124,7 +2136,7 @@
           },
           "counts": {
             "type": "object",
-            "description": "Row count for every state (pending, sending, delivered, dead)",
+            "description": "Row count for every state (pending, sending, held, delivered, digested, dead)",
             "additionalProperties": {
               "type": "integer"
             }

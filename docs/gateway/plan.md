@@ -52,7 +52,7 @@ The conversation routing entries below reflect the later Discord rule update.
 | §12 retry/cancel | partial | `task_retry` cards show the rework budget stored at escalation (rounds and rework tasks used of allowed) and what Approve/Reject do; `/workflow-cancel <id>` answers with an ephemeral preview (goal, phase, running/queued/blocked counts, pending approvals) and Confirm/Keep single-use buttons, audited under `gateway`; a manual retry endpoint is still absent, and a cancel does not interrupt a workflow parked on an approval (the engine only checks cancellation in its run loop) |
 | §13 attachments | ✅ phase-1 | images board agent turns as real content blocks: Discord-CDN-only fetch (SSRF host allowlist at both gateway + adapter), 10 MB cap, magic-byte sniffing (stated types untrusted); non-image media ride as honest metadata notes; voice/PDF transcode open |
 | §14 reactions | missing | |
-| §15 notifications | partial | attention pump only; no subscriptions/quiet hours/digest |
+| §15 notifications | partial | attention pump to one notify channel; quiet hours + digest done (ADR 0038 "Quiet hours": fixed-offset window, completions and gate failures held durably as `held` outbox rows, approvals and failures immediate, one digest per channel at window end, survives restart); no subscriptions |
 | §16 channel config | missing | only global allowlists |
 | §17 multi-user | partial | Binding table and per-user chat sessions exist; broader collaboration rules remain open |
 | §18 response recovery | missing | |

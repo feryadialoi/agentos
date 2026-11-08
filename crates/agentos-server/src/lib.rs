@@ -52,6 +52,7 @@ pub mod mcp_status;
 pub mod outbox;
 pub mod persist;
 pub mod providers;
+pub mod quiet_hours;
 pub mod registry;
 pub mod routes;
 pub mod runtime_control;

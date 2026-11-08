@@ -141,6 +141,8 @@ pub struct DiscordGatewaySettings {
     pub busy_input_mode: Option<String>,
     /// Gateway transport: `interactions` (default) or `ws`.
     pub transport: Option<String>,
+    /// Quiet hours for notify-channel notifications; `None` = off.
+    pub quiet_hours: Option<crate::quiet_hours::QuietHours>,
 }
 
 impl ServerSettings {
@@ -244,6 +246,20 @@ impl ServerSettings {
                             }
                         }
                     },
+                    // Validated when the config file is parsed; a section
+                    // built in code that fails validation turns quiet
+                    // hours off with a loud log, never a boot failure.
+                    quiet_hours: discord.quiet_hours.as_ref().and_then(|section| {
+                        match section.minutes() {
+                            Ok((start, end, offset)) => {
+                                Some(crate::quiet_hours::QuietHours::new(start, end, offset))
+                            }
+                            Err(error) => {
+                                tracing::warn!("{error}; quiet hours disabled");
+                                None
+                            }
+                        }
+                    }),
                 });
             }
         }

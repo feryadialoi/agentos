@@ -30,6 +30,9 @@
 				"busy_input_mode": "queue",
 				// "interactions" (default, needs a public interactions URL) or "ws" (outbound, no tunnel needed)
 				"transport": "ws"
+				// Quiet hours: hold workflow completions and gate failures overnight and send one
+				// digest when the window ends. Approvals and workflow failures still go immediately.
+				// "quiet_hours": { "start": "22:00", "end": "07:00", "utc_offset": "+07:00" }
 			}
 		}
 	}

@@ -10,7 +10,16 @@
 //! through the delivery endpoints below. Delivery is at least once: a
 //! crash between the platform accepting a send and the row being marked
 //! delivered posts that message again after restart.
+//!
+//! Quiet hours (see [`crate::quiet_hours`]): while the configured window
+//! is open, messages that [`routing`] classifies as `Hold` are stored as
+//! `held` rows instead of `pending`. Once the window is closed (checked
+//! on every worker pass, so a server that was down at the end of the
+//! window sends on its next start), the worker folds held rows into one
+//! digest per channel, queued as a normal `pending` row (retries and
+//! dead letters apply), and marks them `digested`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,10 +36,18 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api::ApiError;
 use crate::persist::{ExecutionStore, NewOutboxRow, OutboxChange, OutboxRow, now_ms};
+use crate::quiet_hours::{Clock, HeldItem, QuietHours, Routing, SystemClock, routing};
 use crate::state::ServerState;
 
 /// Outbox row states, in dashboard order.
-pub const OUTBOX_STATES: [&str; 4] = ["pending", "sending", "delivered", "dead"];
+pub const OUTBOX_STATES: [&str; 6] = [
+    "pending",
+    "sending",
+    "held",
+    "delivered",
+    "digested",
+    "dead",
+];
 
 /// Retry schedule. Defaults: base 2 s, factor 2, cap 5 min, 6 attempts.
 /// Tests shrink `base` and `poll` to keep wall time small.
@@ -84,6 +101,8 @@ pub struct Outbox {
     store: Arc<ExecutionStore>,
     wake: Notify,
     policy: OutboxPolicy,
+    quiet: Option<QuietHours>,
+    clock: Arc<dyn Clock>,
 }
 
 fn severity_name(severity: Severity) -> &'static str {
@@ -100,11 +119,31 @@ impl Outbox {
             store,
             wake: Notify::new(),
             policy,
+            quiet: None,
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// Turns quiet hours on (`Some`) or off.
+    pub fn with_quiet_hours(mut self, quiet: Option<QuietHours>) -> Self {
+        self.quiet = quiet;
+        self
+    }
+
+    /// Replaces the clock the quiet-hours window is judged by.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub fn policy(&self) -> &OutboxPolicy {
         &self.policy
+    }
+
+    /// Whether the quiet window is open now.
+    fn quiet_now(&self) -> bool {
+        self.quiet
+            .is_some_and(|quiet| quiet.contains(self.clock.now_ms()))
     }
 
     /// Wakes the worker (a stored permit when it is busy).
@@ -112,22 +151,96 @@ impl Outbox {
         self.wake.notify_one();
     }
 
-    /// Queues `message` for delivery and wakes the worker. `kind` names
-    /// the source (`attention`, `permission`, `mcp_auth`).
+    /// Queues `message` for delivery and wakes the worker, or, while
+    /// quiet hours are open and [`routing`] says `Hold`, stores it as
+    /// `held` for the next digest. `kind` names the source
+    /// (`attention`, `permission`, `mcp_auth`).
     pub async fn enqueue(&self, kind: &str, message: &OutboundMessage) -> Result<i64, String> {
         let payload = serde_json::to_string(message).map_err(|error| error.to_string())?;
-        let id = self
-            .store
-            .enqueue_outbox(&NewOutboxRow {
-                kind,
-                severity: severity_name(message.severity),
-                channel_id: &message.conversation.channel_id,
-                thread_id: message.conversation.thread_id.as_deref(),
-                payload_json: &payload,
-            })
-            .await?;
+        let row = NewOutboxRow {
+            kind,
+            severity: severity_name(message.severity),
+            channel_id: &message.conversation.channel_id,
+            thread_id: message.conversation.thread_id.as_deref(),
+            payload_json: &payload,
+        };
+        if routing(kind, message) == Routing::Hold && self.quiet_now() {
+            let id = self.store.hold_outbox(&row).await?;
+            tracing::debug!(id, kind, "gateway notice held for the quiet-hours digest");
+            return Ok(id);
+        }
+        let id = self.store.enqueue_outbox(&row).await?;
         self.wake();
         Ok(id)
+    }
+
+    /// Outside quiet hours, folds every `held` row into digest messages
+    /// (one per channel, split at Discord's limits), queues them as
+    /// `pending` and marks the held rows `digested`. Returns how many
+    /// digest messages were queued; nothing is queued when nothing is
+    /// held. With quiet hours turned off, rows held under an earlier
+    /// configuration are released the same way.
+    pub async fn release_held(&self) -> Result<usize, String> {
+        if self.quiet_now() {
+            return Ok(0);
+        }
+        let held = self.store.held_outbox().await?;
+        if held.is_empty() {
+            return Ok(0);
+        }
+        let mut channels: BTreeMap<(String, Option<String>), Vec<HeldItem>> = BTreeMap::new();
+        let mut addresses = BTreeMap::new();
+        for row in held {
+            let message: Option<OutboundMessage> = serde_json::from_str(&row.payload_json).ok();
+            let key = (row.channel_id.clone(), row.thread_id.clone());
+            if let Some(message) = &message {
+                addresses
+                    .entry(key.clone())
+                    .or_insert_with(|| message.conversation.clone());
+            }
+            channels.entry(key).or_default().push(HeldItem {
+                id: row.id,
+                created_ms: row.created_ms,
+                message,
+            });
+        }
+        let mut payloads = Vec::new();
+        for (key, items) in &channels {
+            let conversation = addresses.get(key).cloned().unwrap_or_else(|| {
+                agentos_gateway::domain::ConversationAddress {
+                    provider: agentos_gateway::domain::MessageProvider::Discord,
+                    installation_id: String::new(),
+                    scope_id: None,
+                    channel_id: key.0.clone(),
+                    thread_id: key.1.clone(),
+                }
+            });
+            for (message, ids) in
+                crate::quiet_hours::build_digests(self.quiet.as_ref(), &conversation, items)
+            {
+                let payload = serde_json::to_string(&message).map_err(|error| error.to_string())?;
+                payloads.push((key, payload, ids));
+            }
+        }
+        let digests: Vec<(NewOutboxRow<'_>, Vec<i64>)> = payloads
+            .iter()
+            .map(|(key, payload, ids)| {
+                (
+                    NewOutboxRow {
+                        kind: "digest",
+                        severity: severity_name(Severity::Information),
+                        channel_id: &key.0,
+                        thread_id: key.1.as_deref(),
+                        payload_json: payload,
+                    },
+                    ids.clone(),
+                )
+            })
+            .collect();
+        let queued = self.store.digest_outbox(&digests).await?.len();
+        tracing::info!(digests = queued, "quiet hours over; gateway digest queued");
+        self.wake();
+        Ok(queued)
     }
 
     /// Records a message that failed outside the queue as `dead` so it
@@ -230,8 +343,21 @@ impl Outbox {
         Some(now_ms() + wait.as_millis() as u64)
     }
 
-    /// How long the worker may sleep before something is due.
+    /// How long the worker may sleep before something is due, waking
+    /// no later than the end of an open quiet window.
     async fn idle_wait(&self) -> Duration {
+        let wait = self.due_wait().await;
+        let now = self.clock.now_ms();
+        match self.quiet.and_then(|quiet| quiet.ends_at(now)) {
+            Some(end) => wait.min(Duration::from_millis(end.saturating_sub(now)).max(
+                // Never spin: the window check is minute-grained.
+                Duration::from_millis(10),
+            )),
+            None => wait,
+        }
+    }
+
+    async fn due_wait(&self) -> Duration {
         match self.store.next_outbox_due_ms().await {
             Ok(Some(due)) => Duration::from_millis(due.saturating_sub(now_ms()))
                 .clamp(Duration::from_millis(10), self.policy.poll),
@@ -244,8 +370,10 @@ impl Outbox {
     }
 }
 
-/// Starts the delivery worker: drains due rows, then sleeps until the
-/// next row is due, an enqueue wakes it, or the poll interval passes.
+/// Starts the delivery worker: releases held rows as a digest once quiet
+/// hours are over, drains due rows, then sleeps until the next row is
+/// due, the quiet window ends, an enqueue wakes it, or the poll interval
+/// passes.
 pub fn spawn_worker(
     outbox: Arc<Outbox>,
     adapter: Arc<dyn MessageAdapter>,
@@ -253,6 +381,9 @@ pub fn spawn_worker(
 ) {
     tokio::spawn(async move {
         loop {
+            if let Err(error) = outbox.release_held().await {
+                tracing::error!(%error, "gateway quiet-hours digest failed");
+            }
             outbox.drain(adapter.as_ref()).await;
             let wait = outbox.idle_wait().await;
             tokio::select! {
@@ -665,5 +796,236 @@ mod tests {
         }
         shutdown.cancel();
         assert!(delivered, "enqueue wakes the idle worker");
+    }
+
+    // ------------------------------------------------------ quiet hours
+
+    /// 2026-11-08 00:00:00 UTC.
+    const MIDNIGHT_UTC: u64 = 1_794_096_000_000;
+    const HOUR: u64 = 3_600_000;
+
+    /// A clock the test moves by hand.
+    struct FakeClock(std::sync::atomic::AtomicU64);
+
+    impl FakeClock {
+        fn at(ms: u64) -> Arc<Self> {
+            Arc::new(Self(std::sync::atomic::AtomicU64::new(ms)))
+        }
+
+        fn set(&self, ms: u64) {
+            self.0.store(ms, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl crate::quiet_hours::Clock for FakeClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// 22:00 to 07:00 UTC.
+    fn night() -> crate::quiet_hours::QuietHours {
+        crate::quiet_hours::QuietHours::new(22 * 60, 7 * 60, 0)
+    }
+
+    fn notice(kind: MessageKind, severity: Severity, title: &str) -> OutboundMessage {
+        OutboundMessage {
+            kind,
+            severity,
+            title: Some(title.into()),
+            body: format!("{title} detail"),
+            conversation: ConversationAddress {
+                channel_id: "chan-notify".into(),
+                ..message().conversation
+            },
+            ..message()
+        }
+    }
+
+    async fn state_of(outbox: &Outbox, id: i64) -> String {
+        outbox
+            .store
+            .get_outbox(id)
+            .await
+            .expect("get")
+            .expect("row")
+            .state
+    }
+
+    #[tokio::test]
+    async fn held_notices_go_out_as_one_digest_when_quiet_hours_end() {
+        let clock = FakeClock::at(MIDNIGHT_UTC + 23 * HOUR);
+        let (outbox, _dir) = outbox(fast_policy()).await;
+        let outbox = outbox
+            .with_quiet_hours(Some(night()))
+            .with_clock(clock.clone());
+        let adapter = ScriptedAdapter::default();
+
+        let completed = outbox
+            .enqueue(
+                "attention",
+                &notice(
+                    MessageKind::Notice,
+                    Severity::Information,
+                    "Workflow completed: wf-1",
+                ),
+            )
+            .await
+            .expect("enqueue");
+        let gate = outbox
+            .enqueue(
+                "attention",
+                &notice(
+                    MessageKind::Notice,
+                    Severity::Attention,
+                    "Gate failed: wf-2 (tests)",
+                ),
+            )
+            .await
+            .expect("enqueue");
+        let approval = outbox
+            .enqueue(
+                "attention",
+                &notice(
+                    MessageKind::ApprovalNotice,
+                    Severity::Attention,
+                    "Approval requested",
+                ),
+            )
+            .await
+            .expect("enqueue");
+        let failed = outbox
+            .enqueue(
+                "attention",
+                &notice(
+                    MessageKind::Notice,
+                    Severity::Failure,
+                    "Workflow failed: wf-3",
+                ),
+            )
+            .await
+            .expect("enqueue");
+        let permission = outbox
+            .enqueue(
+                "permission",
+                &notice(
+                    MessageKind::Notice,
+                    Severity::Information,
+                    "Permission needed",
+                ),
+            )
+            .await
+            .expect("enqueue");
+
+        assert_eq!(state_of(&outbox, completed).await, "held");
+        assert_eq!(state_of(&outbox, gate).await, "held");
+        assert_eq!(
+            outbox.drain(&adapter).await,
+            3,
+            "bypassing notices send now"
+        );
+        for id in [approval, failed, permission] {
+            assert_eq!(state_of(&outbox, id).await, "delivered");
+        }
+        assert_eq!(
+            outbox.release_held().await.expect("release"),
+            0,
+            "nothing is released while the window is open"
+        );
+        assert_eq!(outbox.drain(&adapter).await, 0);
+
+        // 06:59 is still quiet; 07:00 closes the window.
+        clock.set(MIDNIGHT_UTC + 30 * HOUR + 59 * 60_000);
+        assert_eq!(outbox.release_held().await.expect("release"), 0);
+        clock.set(MIDNIGHT_UTC + 31 * HOUR);
+        assert_eq!(outbox.release_held().await.expect("release"), 1);
+        assert_eq!(
+            outbox.release_held().await.expect("release"),
+            0,
+            "no digest when nothing is held"
+        );
+        assert_eq!(outbox.drain(&adapter).await, 1);
+
+        {
+            let sent = adapter.sent.lock().expect("sent");
+            assert_eq!(sent.len(), 4);
+            let digest = &sent[3];
+            assert_eq!(digest.title.as_deref(), Some("Overnight digest"));
+            assert_eq!(digest.conversation.channel_id, "chan-notify");
+            let labels: Vec<&str> = digest.fields.iter().map(|f| f.label.as_str()).collect();
+            assert_eq!(
+                labels,
+                ["Workflow completed: wf-1", "Gate failed: wf-2 (tests)"]
+            );
+        }
+        let completed_row = outbox
+            .store
+            .get_outbox(completed)
+            .await
+            .expect("get")
+            .expect("row");
+        assert_eq!(completed_row.state, "digested");
+        let digest_id = completed_row.digest_id.expect("linked to the digest");
+        let digest_row = outbox
+            .store
+            .get_outbox(digest_id)
+            .await
+            .expect("get")
+            .expect("digest row");
+        assert_eq!(
+            (digest_row.kind.as_str(), digest_row.state.as_str()),
+            ("digest", "delivered")
+        );
+    }
+
+    #[tokio::test]
+    async fn held_rows_are_digested_on_the_first_start_after_the_window() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("outbox-quiet-restart.sqlite3");
+        let held = {
+            let store = ExecutionStore::open(&path).await.expect("store");
+            let outbox = Outbox::new(Arc::new(store), fast_policy())
+                .with_quiet_hours(Some(night()))
+                .with_clock(FakeClock::at(MIDNIGHT_UTC + 23 * HOUR));
+            outbox
+                .enqueue(
+                    "attention",
+                    &notice(
+                        MessageKind::Notice,
+                        Severity::Information,
+                        "Workflow completed: wf-9",
+                    ),
+                )
+                .await
+                .expect("enqueue")
+        };
+        // The process was down at 07:00; it starts again at 08:00.
+        let store = ExecutionStore::open(&path).await.expect("reopen");
+        let outbox = Arc::new(
+            Outbox::new(Arc::new(store), fast_policy())
+                .with_quiet_hours(Some(night()))
+                .with_clock(FakeClock::at(MIDNIGHT_UTC + 32 * HOUR)),
+        );
+        assert_eq!(
+            state_of(&outbox, held).await,
+            "held",
+            "survived the restart"
+        );
+        let adapter = Arc::new(ScriptedAdapter::default());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        super::spawn_worker(outbox.clone(), adapter.clone(), shutdown.clone());
+        let mut digested = false;
+        for _ in 0..100 {
+            if state_of(&outbox, held).await == "digested" && adapter.sent() == 1 {
+                digested = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        shutdown.cancel();
+        assert!(digested, "the worker's first pass sends the digest");
+        let sent = adapter.sent.lock().expect("sent");
+        assert_eq!(sent[0].title.as_deref(), Some("Overnight digest"));
+        assert_eq!(sent[0].fields[0].label, "Workflow completed: wf-9");
     }
 }

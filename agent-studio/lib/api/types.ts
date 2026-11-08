@@ -441,14 +441,22 @@ export type PendingApproval = z.infer<typeof pendingApprovalSchema>;
 
 // ---------------------------------------------------------------- gateway outbound queue (v0.13)
 
-export const gatewayDeliveryStates = ["pending", "sending", "delivered", "dead"] as const;
+/** `held`: kept back by quiet hours; `digested`: folded into a digest row. */
+export const gatewayDeliveryStates = [
+  "pending",
+  "sending",
+  "held",
+  "delivered",
+  "digested",
+  "dead",
+] as const;
 export const gatewayDeliveryStateSchema = z.enum(gatewayDeliveryStates);
 export type GatewayDeliveryState = z.infer<typeof gatewayDeliveryStateSchema>;
 
 export const gatewayDeliverySchema = z.object({
   id: z.number(),
   createdMs: z.number(),
-  /** attention | permission | mcp_auth | chat_chunk */
+  /** attention | permission | mcp_auth | chat_chunk | digest */
   kind: z.string(),
   severity: z.string(),
   channelId: z.string(),
@@ -459,6 +467,8 @@ export const gatewayDeliverySchema = z.object({
   lastError: z.string().nullable().optional(),
   deliveredMs: z.number().nullable().optional(),
   providerMessageId: z.string().nullable().optional(),
+  /** For a digested row: the digest row that carries it. */
+  digestId: z.number().nullable().optional(),
   summary: z.string().nullable().optional(),
 });
 export type GatewayDelivery = z.infer<typeof gatewayDeliverySchema>;

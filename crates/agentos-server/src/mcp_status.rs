@@ -719,8 +719,8 @@ async fn notify_mcp_linked(
         replaces: None,
         reply_to: None,
     };
-    if let Err(error) = app.delivery.send(message).await {
-        tracing::warn!(%error, "mcp auth notification delivery failed");
+    if let Err(error) = app.outbox.enqueue("mcp_auth", &message).await {
+        tracing::warn!(%error, "mcp auth notification enqueue failed");
     }
 }
 

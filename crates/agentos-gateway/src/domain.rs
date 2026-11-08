@@ -46,7 +46,7 @@ pub struct InteractionId(pub String);
 
 /// Opaque action reference handed back from outbound messages; adapters
 /// mint these (never containing secrets).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct InteractionIdRef(pub String);
 
 /// Severity drives attention-based delivery decisions; the gateway
@@ -61,7 +61,8 @@ pub enum Severity {
 
 /// What a message presents. Presentation may be styled by the active
 /// identity; the operational content is exact.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MessageKind {
     Status,
     WorkflowSummary,
@@ -87,7 +88,7 @@ impl MessageKind {
 }
 
 /// A labeled row of the body (workflow ids, counts, reasons are exact).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MessageField {
     pub label: String,
     pub value: String,
@@ -95,14 +96,15 @@ pub struct MessageField {
 
 /// Inline name of an interactive element. `action` is an opaque,
 /// single-use token minted by the adapter — never a secret.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MessageAction {
     pub label: String,
     pub action: String,
     pub style: ActionStyle,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ActionStyle {
     Primary,
     Secondary,
@@ -110,14 +112,15 @@ pub enum ActionStyle {
 }
 
 /// An external target rendered as a labeled link.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MessageLink {
     pub label: String,
     pub url: String,
 }
 
-/// Channel-agnostic outbound message from the gateway core.
-#[derive(Debug, Clone)]
+/// Channel-agnostic outbound message from the gateway core. Serde makes
+/// it storable as-is in the durable outbound queue.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct OutboundMessage {
     pub conversation: ConversationAddress,
     pub kind: MessageKind,

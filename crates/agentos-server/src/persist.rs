@@ -108,7 +108,110 @@ CREATE TABLE IF NOT EXISTS gateway_deliveries (
     created_ms INTEGER NOT NULL,
     updated_ms INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS gateway_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_ms INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    thread_id TEXT,
+    payload_json TEXT NOT NULL,
+    state TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_ms INTEGER NOT NULL,
+    last_error TEXT,
+    delivered_ms INTEGER,
+    provider_message_id TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_gateway_outbox_due
+    ON gateway_outbox(state, next_attempt_ms, id);
 "#;
+
+/// One durable outbound gateway message (ADR 0038). `state` is
+/// `pending | sending | delivered | dead`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboxRow {
+    pub id: i64,
+    pub created_ms: u64,
+    /// Source of the message (`attention`, `permission`, `mcp_auth`,
+    /// `chat_chunk`).
+    pub kind: String,
+    pub severity: String,
+    pub channel_id: String,
+    pub thread_id: Option<String>,
+    /// The serialized provider-neutral `OutboundMessage`.
+    #[serde(skip)]
+    pub payload_json: String,
+    pub state: String,
+    pub attempts: u32,
+    pub next_attempt_ms: u64,
+    pub last_error: Option<String>,
+    pub delivered_ms: Option<u64>,
+    pub provider_message_id: Option<String>,
+}
+
+/// What a new outbox row carries besides its state.
+#[derive(Debug, Clone)]
+pub struct NewOutboxRow<'a> {
+    pub kind: &'a str,
+    pub severity: &'a str,
+    pub channel_id: &'a str,
+    pub thread_id: Option<&'a str>,
+    pub payload_json: &'a str,
+}
+
+/// Result of an operator action on one outbox row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxChange {
+    Done,
+    NotFound,
+    /// The row exists but is not `dead`.
+    NotDead,
+}
+
+/// Outbox column list, a macro so queries stay `&'static str` (sqlx
+/// refuses dynamic SQL strings).
+macro_rules! outbox_columns {
+    () => {
+        "id, created_ms, kind, severity, channel_id, thread_id, payload_json, state, \
+         attempts, next_attempt_ms, last_error, delivered_ms, provider_message_id"
+    };
+}
+
+type OutboxTuple = (
+    i64,
+    i64,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    i64,
+    i64,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+);
+
+fn outbox_row(raw: OutboxTuple) -> OutboxRow {
+    OutboxRow {
+        id: raw.0,
+        created_ms: raw.1 as u64,
+        kind: raw.2,
+        severity: raw.3,
+        channel_id: raw.4,
+        thread_id: raw.5,
+        payload_json: raw.6,
+        state: raw.7,
+        attempts: raw.8.max(0) as u32,
+        next_attempt_ms: raw.9 as u64,
+        last_error: raw.10,
+        delivered_ms: raw.11.map(|value| value as u64),
+        provider_message_id: raw.12,
+    }
+}
 
 /// A persisted Discord message claimed from a conversation inbox.
 #[derive(Debug, Clone)]
@@ -225,6 +328,7 @@ impl ExecutionStore {
             .execute(&pool)
             .await
             .map_err(|e| e.to_string())?;
+        recover_outbox(&pool).await?;
         Ok(Self { pool })
     }
 
@@ -246,7 +350,243 @@ impl ExecutionStore {
             .execute(&pool)
             .await
             .map_err(|e| e.to_string())?;
+        recover_outbox(&pool).await?;
         Ok(Self { pool })
+    }
+
+    /// Queues one outbound gateway message as `pending`, due now.
+    /// Returns the row id.
+    pub async fn enqueue_outbox(&self, row: &NewOutboxRow<'_>) -> Result<i64, String> {
+        self.insert_outbox(row, "pending", 0, None).await
+    }
+
+    /// Records a message that already failed outside the queue (a chat
+    /// chunk past its inline retries) as `dead`, so operators see it and
+    /// can retry it from the delivery dashboard.
+    pub async fn record_dead_outbox(
+        &self,
+        row: &NewOutboxRow<'_>,
+        attempts: u32,
+        error: &str,
+    ) -> Result<i64, String> {
+        self.insert_outbox(row, "dead", attempts, Some(error)).await
+    }
+
+    async fn insert_outbox(
+        &self,
+        row: &NewOutboxRow<'_>,
+        state: &str,
+        attempts: u32,
+        error: Option<&str>,
+    ) -> Result<i64, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let now = now_ms() as i64;
+        let result = sqlx::query(
+            "INSERT INTO gateway_outbox \
+             (created_ms, kind, severity, channel_id, thread_id, payload_json, state, \
+              attempts, next_attempt_ms, last_error) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(now)
+        .bind(row.kind)
+        .bind(row.severity)
+        .bind(row.channel_id)
+        .bind(row.thread_id)
+        .bind(row.payload_json)
+        .bind(state)
+        .bind(attempts as i64)
+        .bind(now)
+        .bind(error)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(result.last_insert_rowid())
+    }
+
+    /// Claims the oldest due `pending` row (`next_attempt_ms <= now_ms`)
+    /// as `sending` and counts the attempt. `None` = nothing is due.
+    pub async fn claim_due_outbox(&self, now_ms: u64) -> Result<Option<OutboxRow>, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let claimed = sqlx::query_as::<_, OutboxTuple>(concat!(
+            "UPDATE gateway_outbox SET state = 'sending', attempts = attempts + 1 \
+             WHERE id = (SELECT id FROM gateway_outbox \
+                         WHERE state = 'pending' AND next_attempt_ms <= ? \
+                         ORDER BY next_attempt_ms, id LIMIT 1) \
+             RETURNING ",
+            outbox_columns!()
+        ))
+        .bind(now_ms as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(claimed.map(outbox_row))
+    }
+
+    /// The earliest `next_attempt_ms` among `pending` rows.
+    pub async fn next_outbox_due_ms(&self) -> Result<Option<u64>, String> {
+        let next: Option<i64> = sqlx::query_scalar(
+            "SELECT MIN(next_attempt_ms) FROM gateway_outbox WHERE state = 'pending'",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(next.map(|value| value as u64))
+    }
+
+    /// `sending` -> `delivered`, keeping the provider's message id.
+    pub async fn mark_outbox_delivered(
+        &self,
+        id: i64,
+        provider_message_id: Option<&str>,
+    ) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        sqlx::query(
+            "UPDATE gateway_outbox SET state = 'delivered', delivered_ms = ?, \
+             provider_message_id = ?, last_error = NULL \
+             WHERE id = ? AND state = 'sending'",
+        )
+        .bind(now_ms() as i64)
+        .bind(provider_message_id)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    /// `sending` -> `pending` due at `next_attempt_ms`, or -> `dead`
+    /// when `next_attempt_ms` is `None`. The error is kept either way.
+    pub async fn fail_outbox(
+        &self,
+        id: i64,
+        error: &str,
+        next_attempt_ms: Option<u64>,
+    ) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let (state, next) = match next_attempt_ms {
+            Some(next) => ("pending", next as i64),
+            None => ("dead", now_ms() as i64),
+        };
+        sqlx::query(
+            "UPDATE gateway_outbox SET state = ?, next_attempt_ms = ?, last_error = ? \
+             WHERE id = ? AND state = 'sending'",
+        )
+        .bind(state)
+        .bind(next)
+        .bind(error)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    /// Newest-first page of outbox rows, optionally one state only and
+    /// only ids below `before` (the previous page's last id).
+    pub async fn list_outbox(
+        &self,
+        state: Option<&str>,
+        limit: u32,
+        before: Option<i64>,
+    ) -> Result<Vec<OutboxRow>, String> {
+        let rows = sqlx::query_as::<_, OutboxTuple>(concat!(
+            "SELECT ",
+            outbox_columns!(),
+            " FROM gateway_outbox \
+             WHERE (? IS NULL OR state = ?) AND (? IS NULL OR id < ?) \
+             ORDER BY id DESC LIMIT ?"
+        ))
+        .bind(state)
+        .bind(state)
+        .bind(before)
+        .bind(before)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(rows.into_iter().map(outbox_row).collect())
+    }
+
+    /// Row counts per state (states with no rows are absent).
+    pub async fn outbox_counts(&self) -> Result<Vec<(String, u64)>, String> {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT state, COUNT(*) FROM gateway_outbox GROUP BY state ORDER BY state",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|(state, count)| (state, count.max(0) as u64))
+            .collect())
+    }
+
+    pub async fn get_outbox(&self, id: i64) -> Result<Option<OutboxRow>, String> {
+        let row = sqlx::query_as::<_, OutboxTuple>(concat!(
+            "SELECT ",
+            outbox_columns!(),
+            " FROM gateway_outbox WHERE id = ?"
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(row.map(outbox_row))
+    }
+
+    /// Operator retry: `dead` -> `pending`, due now, attempts reset.
+    pub async fn retry_outbox(&self, id: i64) -> Result<OutboxChange, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let result = sqlx::query(
+            "UPDATE gateway_outbox SET state = 'pending', attempts = 0, next_attempt_ms = ? \
+             WHERE id = ? AND state = 'dead'",
+        )
+        .bind(now_ms() as i64)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        self.outbox_change(id, result.rows_affected()).await
+    }
+
+    /// Operator delete: only `dead` rows can be removed.
+    pub async fn delete_outbox(&self, id: i64) -> Result<OutboxChange, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let result = sqlx::query("DELETE FROM gateway_outbox WHERE id = ? AND state = 'dead'")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.outbox_change(id, result.rows_affected()).await
+    }
+
+    async fn outbox_change(&self, id: i64, affected: u64) -> Result<OutboxChange, String> {
+        if affected == 1 {
+            return Ok(OutboxChange::Done);
+        }
+        let exists: Option<i64> = sqlx::query_scalar("SELECT id FROM gateway_outbox WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(match exists {
+            Some(_) => OutboxChange::NotDead,
+            None => OutboxChange::NotFound,
+        })
+    }
+
+    /// Retention sweep for delivered outbox rows (dead rows stay until an
+    /// operator deletes them). Returns rows pruned.
+    pub async fn prune_outbox_delivered(&self, older_than_ms: u64) -> Result<u64, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let result = sqlx::query(
+            "DELETE FROM gateway_outbox WHERE state = 'delivered' AND delivered_ms < ?",
+        )
+        .bind(older_than_ms as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(result.rows_affected())
     }
 
     /// Claims one provider event before any externally visible side effect.
@@ -1178,9 +1518,23 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// A restarted process cannot still be sending: a `sending` row becomes
+/// `pending` again (the send may have landed, so delivery is at least
+/// once, ADR 0038).
+async fn recover_outbox(pool: &SqlitePool) -> Result<(), String> {
+    sqlx::query("UPDATE gateway_outbox SET state = 'pending' WHERE state = 'sending'")
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ExecutionRow, ExecutionStore, RunStatus, TerminalOutcome, now_ms};
+    use super::{
+        ExecutionRow, ExecutionStore, NewOutboxRow, OutboxChange, RunStatus, TerminalOutcome,
+        now_ms,
+    };
     use crate::events::ExecutionEvent;
 
     fn row(id: &str, status: RunStatus) -> ExecutionRow {
@@ -1388,5 +1742,178 @@ mod tests {
             .complete_gateway_delivery("answer:1")
             .await
             .expect("complete delivery");
+    }
+
+    fn outbox_message(channel: &str) -> NewOutboxRow<'_> {
+        NewOutboxRow {
+            kind: "attention",
+            severity: "attention",
+            channel_id: channel,
+            thread_id: None,
+            payload_json: "{}",
+        }
+    }
+
+    #[tokio::test]
+    async fn outbox_rows_move_through_their_states() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExecutionStore::open(&dir.path().join("outbox.sqlite3"))
+            .await
+            .expect("store");
+        let first = store
+            .enqueue_outbox(&outbox_message("c-1"))
+            .await
+            .expect("enqueue");
+        let second = store
+            .enqueue_outbox(&outbox_message("c-2"))
+            .await
+            .expect("enqueue");
+
+        // Oldest due row first; the claim counts the attempt.
+        let claimed = store
+            .claim_due_outbox(now_ms())
+            .await
+            .expect("claim")
+            .expect("due row");
+        assert_eq!((claimed.id, claimed.state.as_str()), (first, "sending"));
+        assert_eq!(claimed.attempts, 1);
+
+        // A failure with a next attempt reschedules; not due before then.
+        let later = now_ms() + 60_000;
+        store
+            .fail_outbox(first, "discord rest status 502", Some(later))
+            .await
+            .expect("reschedule");
+        let next = store
+            .claim_due_outbox(now_ms())
+            .await
+            .expect("claim")
+            .expect("second row due");
+        assert_eq!(next.id, second);
+        assert!(
+            store
+                .claim_due_outbox(now_ms())
+                .await
+                .expect("claim")
+                .is_none(),
+            "the rescheduled row is not due yet"
+        );
+        assert_eq!(store.next_outbox_due_ms().await.expect("due"), Some(later));
+        store
+            .mark_outbox_delivered(second, Some("m-9"))
+            .await
+            .expect("delivered");
+
+        let again = store
+            .claim_due_outbox(later)
+            .await
+            .expect("claim")
+            .expect("rescheduled row due");
+        assert_eq!((again.id, again.attempts), (first, 2));
+        store
+            .fail_outbox(first, "discord rest status 400", None)
+            .await
+            .expect("dead");
+
+        let rows = store.list_outbox(None, 10, None).await.expect("list");
+        assert_eq!(
+            rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [second, first]
+        );
+        assert_eq!(rows[0].provider_message_id.as_deref(), Some("m-9"));
+        assert_eq!(rows[1].state, "dead");
+        assert_eq!(
+            rows[1].last_error.as_deref(),
+            Some("discord rest status 400")
+        );
+        let dead = store
+            .list_outbox(Some("dead"), 10, None)
+            .await
+            .expect("list");
+        assert_eq!(dead.len(), 1);
+        let page = store
+            .list_outbox(None, 10, Some(second))
+            .await
+            .expect("list");
+        assert_eq!(page.iter().map(|row| row.id).collect::<Vec<_>>(), [first]);
+        assert_eq!(
+            store.outbox_counts().await.expect("counts"),
+            [("dead".to_owned(), 1), ("delivered".to_owned(), 1)]
+        );
+
+        // Operator actions only apply to dead rows.
+        assert_eq!(
+            store.retry_outbox(second).await.expect("retry"),
+            OutboxChange::NotDead
+        );
+        assert_eq!(
+            store.delete_outbox(second).await.expect("delete"),
+            OutboxChange::NotDead
+        );
+        assert_eq!(
+            store.retry_outbox(999).await.expect("retry"),
+            OutboxChange::NotFound
+        );
+        assert_eq!(
+            store.retry_outbox(first).await.expect("retry"),
+            OutboxChange::Done
+        );
+        let revived = store.get_outbox(first).await.expect("get").expect("row");
+        assert_eq!((revived.state.as_str(), revived.attempts), ("pending", 0));
+        let dead_id = store
+            .record_dead_outbox(&outbox_message("c-3"), 3, "chunk failed")
+            .await
+            .expect("dead row");
+        assert_eq!(
+            store.delete_outbox(dead_id).await.expect("delete"),
+            OutboxChange::Done
+        );
+        assert!(store.get_outbox(dead_id).await.expect("get").is_none());
+
+        // Retention prunes delivered rows only.
+        assert_eq!(
+            store
+                .prune_outbox_delivered(now_ms() + 1)
+                .await
+                .expect("prune"),
+            1
+        );
+        assert!(store.get_outbox(first).await.expect("get").is_some());
+    }
+
+    #[tokio::test]
+    async fn outbox_sending_rows_return_to_pending_on_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("outbox-restart.sqlite3");
+        let id = {
+            let store = ExecutionStore::open(&path).await.expect("store");
+            let id = store
+                .enqueue_outbox(&outbox_message("c-1"))
+                .await
+                .expect("enqueue");
+            store
+                .claim_due_outbox(now_ms())
+                .await
+                .expect("claim")
+                .expect("due row");
+            id
+        };
+        let reopened = ExecutionStore::open(&path).await.expect("reopen");
+        let row = reopened.get_outbox(id).await.expect("get").expect("row");
+        assert_eq!(row.state, "pending", "an interrupted send is retried");
+        assert_eq!(row.attempts, 1, "the interrupted attempt still counts");
+
+        // The shared-pool open path recovers the same way.
+        let claimed = reopened
+            .claim_due_outbox(now_ms())
+            .await
+            .expect("claim")
+            .expect("due row");
+        assert_eq!(claimed.id, id);
+        let shared = ExecutionStore::with_pool(reopened.pool.clone())
+            .await
+            .expect("with pool");
+        let row = shared.get_outbox(id).await.expect("get").expect("row");
+        assert_eq!(row.state, "pending");
     }
 }

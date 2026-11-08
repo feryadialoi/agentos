@@ -17,6 +17,7 @@ import {
   Plug,
   PlugZap,
   Puzzle,
+  Send,
   Sun,
   Workflow,
 } from "lucide-react";
@@ -38,7 +39,7 @@ import {
 /**
  * Persistent application shell: navigation sections mirror the operating
  * model — run (Mission Control, Teams, Workflows, Agents), control
- * (Approvals, Artifacts), platform (Knowledge, Skills, MCP, Evaluations,
+ * (Approvals, Artifacts, Gateway), platform (Knowledge, Skills, MCP, Evaluations,
  * Settings).
  */
 const NAV_SECTIONS: {
@@ -59,6 +60,7 @@ const NAV_SECTIONS: {
     items: [
       { href: "/approvals", label: "Approvals", icon: CheckCircle2 },
       { href: "/artifacts", label: "Artifacts", icon: FileDiff },
+      { href: "/gateway/deliveries", label: "Gateway", icon: Send },
     ],
   },
   {

@@ -1283,6 +1283,176 @@
           }
         }
       }
+    },
+    "/api/v1/gateway/deliveries": {
+      "get": {
+        "summary": "Gateway outbound queue rows, newest first, with counts by state (ADR 0038)",
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "pending",
+                "sending",
+                "delivered",
+                "dead"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "description": "Only rows with an id below this one (the previous page's last id)",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of deliveries plus row counts for every state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GatewayDeliveryPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unknown state filter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/gateway/deliveries/{id}": {
+      "delete": {
+        "summary": "Delete a dead delivery (only dead rows can be deleted)",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted"
+          },
+          "400": {
+            "description": "Malformed id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown delivery",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The delivery is not dead (code delivery_not_dead)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/gateway/deliveries/{id}/retry": {
+      "post": {
+        "summary": "Move a dead delivery back to pending with attempts reset; the worker sends it next",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The revived delivery",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GatewayDelivery"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown delivery",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The delivery is not dead (code delivery_not_dead)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1855,6 +2025,111 @@
         "type": "object",
         "additionalProperties": true,
         "description": "Draft plan from one planner model call (generation, not execution)."
+      },
+      "GatewayDelivery": {
+        "type": "object",
+        "description": "One durable outbound gateway message (ADR 0038).",
+        "required": [
+          "id",
+          "createdMs",
+          "kind",
+          "severity",
+          "channelId",
+          "state",
+          "attempts",
+          "nextAttemptMs"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "createdMs": {
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string",
+            "description": "Source: attention, permission, mcp_auth or chat_chunk"
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "information",
+              "attention",
+              "failure"
+            ]
+          },
+          "channelId": {
+            "type": "string"
+          },
+          "threadId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "sending",
+              "delivered",
+              "dead"
+            ]
+          },
+          "attempts": {
+            "type": "integer"
+          },
+          "nextAttemptMs": {
+            "type": "integer"
+          },
+          "lastError": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deliveredMs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "providerMessageId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "First line of the message title or body"
+          }
+        }
+      },
+      "GatewayDeliveryPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "counts"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GatewayDelivery"
+            }
+          },
+          "counts": {
+            "type": "object",
+            "description": "Row count for every state (pending, sending, delivered, dead)",
+            "additionalProperties": {
+              "type": "integer"
+            }
+          }
+        }
       },
       "MissionProposal": {
         "type": "object",

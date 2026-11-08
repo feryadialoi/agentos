@@ -40,8 +40,12 @@ pub struct GatewayApp {
     /// Interaction signature verifier; interactions are refused
     /// (`404`, logged) until a public key is configured.
     pub verifier: Option<discord::SignatureVerifier>,
-    /// Outbound deliverer (attention notifications, later phases).
+    /// Outbound deliverer (interaction replies and chat answers send
+    /// through it directly; the outbox worker sends through it too).
     pub delivery: Arc<dyn MessageAdapter>,
+    /// Durable outbound queue (ADR 0038): attention, permission and MCP
+    /// notices are enqueued here instead of sent inline.
+    pub outbox: Arc<crate::outbox::Outbox>,
     /// Raw Discord REST surface (WS-transport callbacks + command
     /// registration); the delivery adapter shares this client.
     pub api: Arc<dyn discord::DiscordApi>,
@@ -161,6 +165,10 @@ impl GatewayApp {
             core,
             verifier,
             delivery,
+            outbox: Arc::new(crate::outbox::Outbox::new(
+                state.executions.clone(),
+                crate::outbox::OutboxPolicy::default(),
+            )),
             api,
             identity,
             confirmations,
@@ -1426,9 +1434,12 @@ async fn send_permission_notices(
             replaces: None,
             reply_to: None,
         };
-        match app.delivery.send(message).await {
-            Ok(_receipt) => delivered.push(notice.id.clone()),
-            Err(error) => tracing::warn!(%error, "permission notice delivery failed"),
+        // Queued, not sent inline: the card is never edited through a
+        // stored message id (clicks update it via the interaction
+        // response), so nothing here needs the provider id back.
+        match app.outbox.enqueue("permission", &message).await {
+            Ok(_id) => delivered.push(notice.id.clone()),
+            Err(error) => tracing::warn!(%error, "permission notice enqueue failed"),
         }
     }
     delivered
@@ -3896,26 +3907,91 @@ async fn deliver_chat_chunks(
     text: &str,
 ) -> Result<(), String> {
     let same_channel = surface == source_channel;
-    for (index, chunk) in chat_chunks(text).iter().enumerate() {
+    let chunks = chat_chunks(text);
+    for (index, chunk) in chunks.iter().enumerate() {
         let mut payload = json!({ "content": chunk });
         if index == 0 && same_channel {
             payload["message_reference"] = json!({ "type": 0, "message_id": source });
         }
-        send_chat_chunk(app, surface, &payload).await?;
+        if let Err(error) = send_chat_chunk(app, surface, &payload).await {
+            record_dead_chunks(app, surface, source, same_channel, &chunks, index, &error).await;
+            return Err(error);
+        }
     }
     Ok(())
 }
 
+/// Chat chunks stay direct sends (the user is waiting, order matters),
+/// but one that exhausts its retries, and every chunk after it, is kept
+/// as a `dead` outbox row so the loss is visible and retryable from the
+/// delivery dashboard (ADR 0038). A retried chunk is sent through the
+/// message adapter, so it renders as a gateway card, not plain text.
+async fn record_dead_chunks(
+    app: &GatewayApp,
+    surface: &str,
+    source: &str,
+    same_channel: bool,
+    chunks: &[String],
+    failed: usize,
+    error: &str,
+) {
+    for (index, chunk) in chunks.iter().enumerate().skip(failed) {
+        let message = gw::domain::OutboundMessage {
+            conversation: ConversationAddress {
+                provider: MessageProvider::Discord,
+                installation_id: app.settings.application_id.clone().unwrap_or_default(),
+                scope_id: None,
+                channel_id: surface.to_owned(),
+                thread_id: None,
+            },
+            kind: gw::domain::MessageKind::Notice,
+            severity: Severity::Information,
+            title: None,
+            body: chunk.clone(),
+            fields: Vec::new(),
+            actions: Vec::new(),
+            link: None,
+            replaces: None,
+            reply_to: (index == 0 && same_channel)
+                .then(|| gw::domain::InteractionIdRef(source.to_owned())),
+        };
+        let (attempts, reason) = if index == failed {
+            (CHAT_CHUNK_ATTEMPTS, error.to_owned())
+        } else {
+            (
+                0,
+                format!(
+                    "not sent: chunk {} of this answer failed: {error}",
+                    failed + 1
+                ),
+            )
+        };
+        if let Err(error) = app
+            .outbox
+            .record_dead("chat_chunk", &message, attempts, &reason)
+            .await
+        {
+            tracing::warn!(%error, "dead chat chunk could not be recorded");
+        }
+    }
+}
+
+/// Inline send attempts per chat chunk before it is recorded dead.
+const CHAT_CHUNK_ATTEMPTS: u32 = 3;
+
 /// One Discord send with its bounded retry budget (200/400 ms back-off).
 async fn send_chat_chunk(app: &GatewayApp, surface: &str, payload: &Value) -> Result<(), String> {
     let mut last_error = None;
-    for attempt in 0..3 {
+    for attempt in 0..CHAT_CHUNK_ATTEMPTS {
         match app.api.create_message(surface, payload).await {
             Ok(_) => return Ok(()),
             Err(error) => {
                 last_error = Some(error.to_string());
-                if attempt < 2 {
-                    tokio::time::sleep(std::time::Duration::from_millis(200 * (attempt + 1))).await;
+                if attempt + 1 < CHAT_CHUNK_ATTEMPTS {
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        200 * u64::from(attempt + 1),
+                    ))
+                    .await;
                 }
             }
         }
@@ -4001,8 +4077,9 @@ pub async fn run_notifier(app: Arc<GatewayApp>, state: Arc<ServerState>) {
         match events.recv().await {
             Ok((_seq, event)) => {
                 if let Some(message) = attention_card(&app, &state, &event, &channel).await {
-                    if let Err(error) = app.delivery.send(message).await {
-                        tracing::warn!(%error, "gateway notification delivery failed");
+                    // Durable: the outbox worker sends and retries it.
+                    if let Err(error) = app.outbox.enqueue("attention", &message).await {
+                        tracing::warn!(%error, "gateway notification enqueue failed");
                     }
                 }
             }

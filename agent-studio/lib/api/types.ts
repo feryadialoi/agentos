@@ -439,6 +439,36 @@ export const pendingApprovalSchema = z.object({
 });
 export type PendingApproval = z.infer<typeof pendingApprovalSchema>;
 
+// ---------------------------------------------------------------- gateway outbound queue (v0.13)
+
+export const gatewayDeliveryStates = ["pending", "sending", "delivered", "dead"] as const;
+export const gatewayDeliveryStateSchema = z.enum(gatewayDeliveryStates);
+export type GatewayDeliveryState = z.infer<typeof gatewayDeliveryStateSchema>;
+
+export const gatewayDeliverySchema = z.object({
+  id: z.number(),
+  createdMs: z.number(),
+  /** attention | permission | mcp_auth | chat_chunk */
+  kind: z.string(),
+  severity: z.string(),
+  channelId: z.string(),
+  threadId: z.string().nullable().optional(),
+  state: gatewayDeliveryStateSchema,
+  attempts: z.number(),
+  nextAttemptMs: z.number(),
+  lastError: z.string().nullable().optional(),
+  deliveredMs: z.number().nullable().optional(),
+  providerMessageId: z.string().nullable().optional(),
+  summary: z.string().nullable().optional(),
+});
+export type GatewayDelivery = z.infer<typeof gatewayDeliverySchema>;
+
+export const gatewayDeliveryPageSchema = z.object({
+  items: z.array(gatewayDeliverySchema),
+  counts: z.record(z.string(), z.number()),
+});
+export type GatewayDeliveryPage = z.infer<typeof gatewayDeliveryPageSchema>;
+
 // ---------------------------------------------------------------- validation (v0.12)
 
 export const validationIssueSchema = z.object({

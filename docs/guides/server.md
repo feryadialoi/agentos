@@ -158,6 +158,17 @@ cancelled with reason `shutdown`.
 - Restart semantics: in-flight executions become `failed` with error class
   `interrupted_by_restart`; completed history, events and messages survive.
   Executions are NOT resumed (no durable tool checkpoints).
+- Gateway outbound queue (ADR 0038): Discord attention, permission and MCP
+  sign-in notices are queued in the `gateway_outbox` table and sent by a
+  worker that retries with backoff (2 s doubling, 5 min cap, 6 attempts;
+  Discord's `retry_after` on 429; any other 4xx is dead at once). A row
+  interrupted mid-send is sent again after restart, so a message can post
+  twice. `GET /api/v1/gateway/deliveries?state=&limit=&before=` lists rows
+  newest first with counts per state; `POST /api/v1/gateway/deliveries/{id}/retry`
+  revives a dead row; `DELETE /api/v1/gateway/deliveries/{id}` removes one
+  (both answer 409 for rows that are not dead). Delivered rows age out on
+  the event retention window; dead rows stay until deleted. Agent Studio
+  shows the queue at `/gateway/deliveries`.
 - Legacy `/v1` endpoints live for compatibility (old JSON field names); prefer
   `/api/v1`.
 

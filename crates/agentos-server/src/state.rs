@@ -287,6 +287,13 @@ impl ServerState {
         if let Some(app) = gateway_app {
             let app: Arc<crate::gateway::GatewayApp> = Arc::new(app);
             let _ = state.gateway.set(app.clone());
+            // Outbound queue worker (ADR 0038): rows left `pending` by a
+            // previous process are sent on its first pass.
+            crate::outbox::spawn_worker(
+                app.outbox.clone(),
+                app.delivery.clone(),
+                state.shutdown.clone(),
+            );
             if app.settings.notify_channel.is_some() {
                 tokio::spawn(crate::gateway::run_notifier(app.clone(), state.clone()));
             }
@@ -334,6 +341,15 @@ impl ServerState {
             }
             Ok(_) => {}
             Err(message) => tracing::error!(%message, "permission retention sweep failed"),
+        }
+        // Delivered gateway outbox rows age out on the same window; dead
+        // rows stay until an operator retries or deletes them.
+        match self.executions.prune_outbox_delivered(older_than).await {
+            Ok(count) if count > 0 => {
+                tracing::debug!(count, "gateway outbox retention sweep pruned rows");
+            }
+            Ok(_) => {}
+            Err(message) => tracing::error!(%message, "gateway outbox retention sweep failed"),
         }
     }
 

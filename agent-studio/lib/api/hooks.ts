@@ -11,6 +11,8 @@ import { api } from "@/lib/api/client";
 import {
   approvalDecisionResponseSchema,
   executionSchema,
+  gatewayDeliveryPageSchema,
+  gatewayDeliverySchema,
   identitySchema,
   messageSchema,
   modelRegistrySchema,
@@ -34,6 +36,7 @@ import {
   workflowSummarySchema,
   workspaceInfoSchema,
   type Execution,
+  type GatewayDeliveryState,
   type SequencedEvent,
   type WorkflowSnapshot,
   type WorkflowSummary,
@@ -55,6 +58,8 @@ export const queryKeys = {
   skills: ["skills"] as const,
   skill: (name: string) => ["skills", name] as const,
   identity: ["identity"] as const,
+  gatewayDeliveries: (state: GatewayDeliveryState | "all") =>
+    ["gateway", "deliveries", state] as const,
 };
 
 function isTerminalPhase(phase: WorkflowSummary["phase"]): boolean {
@@ -383,6 +388,48 @@ export function usePendingApprovals() {
     queryFn: async () =>
       z.array(pendingApprovalSchema).parse(await api("/api/v1/approvals")),
     refetchInterval: 3000,
+  });
+}
+
+// ---------------------------------------------------------------- gateway outbound queue (v0.13)
+
+/** One page of outbox rows (newest first) plus counts for every state. */
+export function useGatewayDeliveries(state: GatewayDeliveryState | "all", limit = 100) {
+  const query = new URLSearchParams({ limit: String(limit) });
+  if (state !== "all") query.set("state", state);
+  return useQuery({
+    queryKey: queryKeys.gatewayDeliveries(state),
+    queryFn: async () =>
+      gatewayDeliveryPageSchema.parse(await api(`/api/v1/gateway/deliveries?${query.toString()}`)),
+    refetchInterval: 5000,
+  });
+}
+
+/** Dead -> pending with attempts reset; the worker sends it next. */
+export function useRetryGatewayDelivery() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (id: number) =>
+      gatewayDeliverySchema.parse(
+        await api(`/api/v1/gateway/deliveries/${id}/retry`, { method: "POST" }),
+      ),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: ["gateway", "deliveries"] });
+    },
+  });
+}
+
+/** Removes a dead row (the server refuses any other state with 409). */
+export function useDeleteGatewayDelivery() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (id: number) => {
+      await api(`/api/v1/gateway/deliveries/${id}`, { method: "DELETE" });
+      return id;
+    },
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: ["gateway", "deliveries"] });
+    },
   });
 }
 

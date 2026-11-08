@@ -162,6 +162,18 @@ pub fn router(state: Arc<ServerState>) -> Router {
             post(crate::workflows::validate_workspace),
         )
         .route("/api/v1/tools", get(tools))
+        .route(
+            "/api/v1/gateway/deliveries",
+            get(crate::outbox::list_deliveries),
+        )
+        .route(
+            "/api/v1/gateway/deliveries/{id}",
+            axum::routing::delete(crate::outbox::delete_delivery),
+        )
+        .route(
+            "/api/v1/gateway/deliveries/{id}/retry",
+            post(crate::outbox::retry_delivery),
+        )
         .route("/api/v1/identity", get(crate::identity::get_identity))
         .route("/api/v1/identity/avatar", get(crate::identity::get_avatar))
         .route("/api/v1/openapi.json", get(openapi))

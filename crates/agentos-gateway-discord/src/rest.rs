@@ -283,18 +283,28 @@ impl HttpDiscordApi {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 continue;
             }
-            // Rate limitation: surface for adapter-level retry budgeting
-            // (seconds); the durable retry loop lives in the platform phase.
+            // Rate limitation: surfaced as a structured wait so the
+            // durable outbound queue reschedules on exactly what Discord
+            // asked for (body `retry_after`, else the `Retry-After`
+            // header, both in seconds).
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                let retry_after = response
+                let header = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.trim().parse::<f64>().ok());
+                let body = response
                     .json::<Value>()
                     .await
                     .ok()
-                    .and_then(|body| body.get("retry_after").and_then(Value::as_f64))
+                    .and_then(|body| body.get("retry_after").and_then(Value::as_f64));
+                let seconds = body
+                    .or(header)
+                    .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
                     .unwrap_or(1.0);
-                return Err(GatewayError::Delivery(format!(
-                    "discord rate limited; retry after {retry_after}s"
-                )));
+                return Err(GatewayError::RateLimited {
+                    retry_after: std::time::Duration::from_secs_f64(seconds),
+                });
             }
             if !status.is_success() {
                 // Method+route+status is logged; for 4xx the body names
@@ -312,6 +322,12 @@ impl HttpDiscordApi {
                     String::new()
                 };
                 tracing::warn!(%status, url = %redact_url(&url), "discord rest failed{detail}");
+                if status.is_client_error() {
+                    return Err(GatewayError::Rejected {
+                        status: status.as_u16(),
+                        detail: format!("discord rest status {status}"),
+                    });
+                }
                 return Err(GatewayError::Delivery(format!(
                     "discord rest status {status}"
                 )));
@@ -607,4 +623,85 @@ pub fn envelope(conversation: &ConversationAddress, content: Value) -> Value {
         "channel_id": conversation.channel_id,
         "payload": content,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DiscordApi, HttpDiscordApi};
+    use agentos_gateway::error::GatewayError;
+    use axum::http::{HeaderMap, HeaderValue, StatusCode};
+    use axum::response::IntoResponse;
+    use serde_json::json;
+
+    /// One-route Discord stand-in answering every create with `reply`.
+    async fn stand_in(reply: fn() -> axum::response::Response) -> String {
+        let router = axum::Router::new().route(
+            "/channels/{channel_id}/messages",
+            axum::routing::post(move || async move { reply() }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("serve");
+        });
+        format!("http://{addr}")
+    }
+
+    async fn create(base: String) -> Result<serde_json::Value, GatewayError> {
+        HttpDiscordApi::new(None)
+            .with_base_url(base)
+            .create_message("c-1", &json!({ "content": "hi" }))
+            .await
+    }
+
+    #[tokio::test]
+    async fn rate_limit_carries_the_body_retry_after() {
+        let base = stand_in(|| {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                axum::Json(json!({ "retry_after": 0.25, "global": false })),
+            )
+                .into_response()
+        })
+        .await;
+        match create(base).await {
+            Err(GatewayError::RateLimited { retry_after }) => {
+                assert_eq!(retry_after, std::time::Duration::from_millis(250));
+            }
+            other => panic!("expected a structured rate limit, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_limit_falls_back_to_the_retry_after_header() {
+        let base = stand_in(|| {
+            let mut headers = HeaderMap::new();
+            headers.insert("retry-after", HeaderValue::from_static("3"));
+            (StatusCode::TOO_MANY_REQUESTS, headers, "slow down").into_response()
+        })
+        .await;
+        match create(base).await {
+            Err(GatewayError::RateLimited { retry_after }) => {
+                assert_eq!(retry_after, std::time::Duration::from_secs(3));
+            }
+            other => panic!("expected a structured rate limit, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn client_errors_are_permanent_rejections() {
+        let base = stand_in(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({ "message": "Invalid Form Body" })),
+            )
+                .into_response()
+        })
+        .await;
+        let error = create(base).await.expect_err("400 fails");
+        assert!(error.is_permanent(), "400 is permanent: {error:?}");
+        assert!(matches!(error, GatewayError::Rejected { status: 400, .. }));
+    }
 }

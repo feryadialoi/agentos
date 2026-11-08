@@ -234,6 +234,9 @@ fn openapi_document_is_well_formed() {
         "/api/v1/identity",
         "/api/v1/identity/avatar",
         "/api/v1/ws",
+        "/api/v1/gateway/deliveries",
+        "/api/v1/gateway/deliveries/{id}",
+        "/api/v1/gateway/deliveries/{id}/retry",
     ] {
         assert!(
             parsed["paths"].get(path).is_some(),

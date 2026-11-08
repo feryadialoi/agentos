@@ -88,3 +88,6 @@ rand = "0.8"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[profile.release.build-override]
+strip = "none"   # macOS strip breaks proc-macro dylibs (rquickjs_macro)

@@ -314,6 +314,34 @@ fn validate_shell_command(command: &str) -> Result<(), ToolError> {
     Ok(())
 }
 
+/// Reads at most `cap + 1` bytes so overflow is detectable in one read.
+async fn read_capped<R: AsyncRead + Unpin>(reader: R, cap: usize) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    reader.take((cap + 1) as u64).read_to_end(&mut buf).await?;
+    Ok(buf)
+}
+
+/// Kills the entire process group spawned by the tool.
+#[cfg(unix)]
+fn kill_group(pid: u32) {
+    let pgid = pid as libc::pid_t;
+    // ESRCH/SRCH if the group is already gone; nothing to do then.
+    let _ = unsafe { libc::killpg(pgid, libc::SIGKILL) };
+}
+
+/// Environment variables inherited by shell commands: a safe baseline plus
+/// the configured passthrough list. Secrets in other variables are filtered.
+fn filtered_env(passthrough: &[String]) -> Vec<(String, String)> {
+    let baseline = ["PATH", "HOME", "TMPDIR", "LANG", "SHELL", "TERM"];
+    let mut keys: Vec<String> = baseline.iter().map(|s| (*s).to_owned()).collect();
+    keys.extend(passthrough.iter().cloned());
+    keys.sort();
+    keys.dedup();
+    keys.into_iter()
+        .filter_map(|key| std::env::var(&key).ok().map(|value| (key, value)))
+        .collect()
+}
+
 #[cfg(test)]
 mod command_validation_tests {
     use super::validate_shell_command;
@@ -344,32 +372,4 @@ mod command_validation_tests {
         )
         .expect("a script in a registered package can run after its path is loaded");
     }
-}
-
-/// Reads at most `cap + 1` bytes so overflow is detectable in one read.
-async fn read_capped<R: AsyncRead + Unpin>(reader: R, cap: usize) -> std::io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    reader.take((cap + 1) as u64).read_to_end(&mut buf).await?;
-    Ok(buf)
-}
-
-/// Kills the entire process group spawned by the tool.
-#[cfg(unix)]
-fn kill_group(pid: u32) {
-    let pgid = pid as libc::pid_t;
-    // ESRCH/SRCH if the group is already gone; nothing to do then.
-    let _ = unsafe { libc::killpg(pgid, libc::SIGKILL) };
-}
-
-/// Environment variables inherited by shell commands: a safe baseline plus
-/// the configured passthrough list. Secrets in other variables are filtered.
-fn filtered_env(passthrough: &[String]) -> Vec<(String, String)> {
-    let baseline = ["PATH", "HOME", "TMPDIR", "LANG", "SHELL", "TERM"];
-    let mut keys: Vec<String> = baseline.iter().map(|s| (*s).to_owned()).collect();
-    keys.extend(passthrough.iter().cloned());
-    keys.sort();
-    keys.dedup();
-    keys.into_iter()
-        .filter_map(|key| std::env::var(&key).ok().map(|value| (key, value)))
-        .collect()
 }

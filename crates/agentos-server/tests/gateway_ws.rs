@@ -241,6 +241,7 @@ fn reply_without_ping_event(author: &str, id: &str, channel: &str) -> (String, V
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)] // the guard serializes process-wide env vars
 async fn socket_chat_ux_thread_typing_and_replies() {
     init_tracing();
     let _guard = transport_lock();
@@ -540,6 +541,7 @@ async fn slash_skill_runs_through_the_chat_path_and_is_authorized_like_chat() {
 /// mention, all server channels ignore unmentioned chatter (including
 /// replies to Orbi), and shared-channel sessions stay isolated per user.
 #[tokio::test]
+#[allow(clippy::await_holding_lock)] // the guard serializes process-wide env vars
 async fn socket_chat_requires_channel_mention_and_joins_threads() {
     init_tracing();
     let _guard = transport_lock();

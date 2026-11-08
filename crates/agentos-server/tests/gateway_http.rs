@@ -347,7 +347,7 @@ async fn approval_button_records_the_decision_once() {
         .await
         .expect("approval")
         .expect("present");
-    assert_eq!(approval.decision.as_ref().expect("decided").approved, true);
+    assert!(approval.decision.as_ref().expect("decided").approved);
 
     // Second click on the same token: single-use enforced.
     let (_, second) = signed_post(

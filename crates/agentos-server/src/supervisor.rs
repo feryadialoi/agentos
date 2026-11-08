@@ -796,7 +796,13 @@ async fn terminal_stamp(
     // raced terminal stamp must not emit a duplicate terminal event —
     // note a self-transition (terminal → same state) is legal in the
     // state machine, so the guard is an explicit current-state check.
-    let live = entry.status_async().await;
+    //
+    // The status write lock is held until the durable stamp commits, so
+    // no reader (HTTP status, SSE close check, cancel) observes a
+    // terminal live status while the row is still in flight. Publishing
+    // first let a client see `completed` and then read a `running` row,
+    // or a restart recover that row as `interrupted_by_restart`.
+    let mut live = entry.status.write().await;
     if live.status.is_terminal() {
         tracing::warn!(
             execution = %entry.spec.id,
@@ -805,11 +811,6 @@ async fn terminal_stamp(
         );
         return;
     }
-    // Non-terminal conflicts (e.g. queued → failed on the queue-full
-    // rollback path) proceed despite the rejected transition.
-    let _ = entry.transition_to(snapshot.status).await;
-    *entry.terminal_snapshot.lock().await = Some(snapshot.clone());
-    supervisor.broker.finish_execution(&entry.spec.id).await;
     let status = snapshot.status;
     match status {
         RunStatus::Completed => agentos_core::metrics::global().execution_completed(),
@@ -818,45 +819,64 @@ async fn terminal_stamp(
         _ => {}
     }
     let event = match status {
-        RunStatus::Completed => ExecutionEvent::ExecutionCompleted {
+        RunStatus::Completed => Some(ExecutionEvent::ExecutionCompleted {
             usage: Usage {
                 input_tokens: snapshot.input_tokens,
                 output_tokens: snapshot.output_tokens,
             },
             turns: snapshot.turns,
-        },
-        RunStatus::Failed => ExecutionEvent::ExecutionFailed {
+        }),
+        RunStatus::Failed => Some(ExecutionEvent::ExecutionFailed {
             error_class: snapshot
                 .error_class
                 .clone()
                 .unwrap_or_else(|| "unknown".into()),
             error: snapshot.error_message.clone().unwrap_or_default(),
-        },
-        RunStatus::Cancelled => ExecutionEvent::ExecutionCancelled {
+        }),
+        RunStatus::Cancelled => Some(ExecutionEvent::ExecutionCancelled {
             reason: snapshot
                 .cancel_reason
                 .clone()
                 .unwrap_or_else(|| "cancelled".into()),
-        },
-        _ => return,
+        }),
+        _ => None,
     };
     // Row update + terminal event append happen in one transaction so the
     // durable log always ends terminally with its row.
-    let outcome = crate::persist::TerminalOutcome {
-        status,
-        finished_ms: snapshot.finished_ms,
-        turns: snapshot.turns,
-        tool_calls: snapshot.tool_calls,
-        input_tokens: snapshot.input_tokens,
-        output_tokens: snapshot.output_tokens,
-        error_class: snapshot.error_class.clone(),
-        error_message: snapshot.error_message.clone(),
-        cancel_reason: snapshot.cancel_reason.clone(),
+    let appended = match &event {
+        Some(event) => {
+            let outcome = crate::persist::TerminalOutcome {
+                status,
+                finished_ms: snapshot.finished_ms,
+                turns: snapshot.turns,
+                tool_calls: snapshot.tool_calls,
+                input_tokens: snapshot.input_tokens,
+                output_tokens: snapshot.output_tokens,
+                error_class: snapshot.error_class.clone(),
+                error_message: snapshot.error_message.clone(),
+                cancel_reason: snapshot.cancel_reason.clone(),
+            };
+            Some(
+                supervisor
+                    .store
+                    .finish_and_emit(&entry.spec.id, &outcome, event)
+                    .await,
+            )
+        }
+        None => None,
     };
-    let appended = supervisor
-        .store
-        .finish_and_emit(&entry.spec.id, &outcome, &event)
-        .await;
+    // Publish the terminal state now that it is durable. Non-terminal
+    // conflicts (e.g. queued → failed on the queue-full rollback path)
+    // proceed despite the rejected transition.
+    if live.status.can_transition_to(status) {
+        live.status = status;
+    }
+    *entry.terminal_snapshot.lock().await = Some(snapshot.clone());
+    drop(live);
+    supervisor.broker.finish_execution(&entry.spec.id).await;
+    let (Some(event), Some(appended)) = (event, appended) else {
+        return;
+    };
     match appended {
         Ok(seq) => {
             // Fan out the same terminal event the durable log recorded.

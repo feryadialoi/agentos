@@ -91,7 +91,13 @@ POST   /api/v1/workflows/{id}/cancel                cancel live engine
 ```
 
 Approvals over HTTP are durable and fingerprinted; the engine parks and
-polls until an operator decides.
+polls until an operator decides. Every approval wait (delivery, task
+retry) races the workflow's cancellation token: a cancel ends the wait
+at once, closes the parked request durably as cancelled
+(`ApprovalDecision.cancelled = true`, authority `workflow-cancelled`,
+neither approved nor rejected), and the workflow ends `Cancelled` with
+its usual terminal event. A later decision on that request, over HTTP
+or a gateway button, is refused with 409 `approval_cancelled`.
 
 ## What this layer deliberately does NOT do
 

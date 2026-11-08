@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::JoinMap;
 
 use crate::WorkflowId;
-use crate::approvals::{ApprovalHandler, ApprovalRequest};
+use crate::approvals::{ApprovalDecision, ApprovalHandler, ApprovalRequest};
 use crate::comm::{AgentMessage, MessageKind, MessagePayload};
 use crate::error::WorkflowError;
 use crate::events::{GateVerdict, WorkflowEvent, WorkflowEventBus};
@@ -576,7 +576,12 @@ impl Engine {
             self.promote_ready(&mut supervisor).await?;
 
             // -- supervision rework & escalations ----------------------
-            self.apply_rework_decisions(&mut supervisor).await?;
+            // A cancel that interrupts a task-retry approval wait loops
+            // back to the cancellation check above (unwind + Cancelled).
+            match self.apply_rework_decisions(&mut supervisor).await {
+                Err(error) if self.cancelled_by(&error) => continue,
+                other => other?,
+            }
 
             // -- integrate completed isolated tasks --------------------
             let completed = self.tasks().await?;
@@ -644,6 +649,8 @@ impl Engine {
                                     )
                                     .await;
                             }
+                            // Cancel interrupted the delivery approval wait.
+                            Err(error) if self.cancelled_by(&error) => continue,
                             Err(error) => {
                                 return self
                                     .finish(
@@ -1580,7 +1587,22 @@ impl Engine {
         if let Some(decision) = &record.decision {
             return Ok(decision.approved);
         }
-        let decision = self.config.approvals.decide(&record).await?;
+        // Every approval wait (delivery, task retry) parks here, so this
+        // is where a cancel must land: the wait races the workflow's
+        // cancellation token instead of blocking until someone decides.
+        let approvals = self.config.approvals.clone();
+        let cancellation = self.config.cancellation.clone();
+        let decision = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => None,
+            decided = approvals.decide(&record) => Some(decided?),
+        };
+        let Some(decision) = decision else {
+            self.close_cancelled_approval(fingerprint).await?;
+            return Err(WorkflowError::Cancelled(format!(
+                "approval {fingerprint} closed by workflow cancel"
+            )));
+        };
         self.store
             .decide_approval(&self.id, fingerprint, &decision)
             .await?;
@@ -1598,6 +1620,44 @@ impl Engine {
             .await?;
         }
         Ok(decision.approved)
+    }
+
+    /// True when `error` is an approval wait that the workflow's own
+    /// cancel interrupted (the run loop then unwinds to Cancelled).
+    fn cancelled_by(&self, error: &WorkflowError) -> bool {
+        error.is_cancellation() && self.config.cancellation.is_cancelled()
+    }
+
+    /// Durably closes a parked approval as cancelled (neither approved
+    /// nor rejected) after a workflow cancel interrupted its wait. A
+    /// decision that landed first is kept. The check and the write run
+    /// under the same write lock the HTTP decide path holds, so a late
+    /// operator decision and the close cannot both win.
+    async fn close_cancelled_approval(&mut self, fingerprint: &str) -> Result<(), WorkflowError> {
+        let closed = {
+            let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+            let pending = self
+                .store
+                .get_approval(&self.id, fingerprint)
+                .await?
+                .is_some_and(|record| record.decision.is_none());
+            if pending {
+                self.store
+                    .decide_approval(&self.id, fingerprint, &ApprovalDecision::cancelled())
+                    .await?;
+            }
+            pending
+        };
+        if closed {
+            self.emit_event(WorkflowEvent::ApprovalDecided {
+                workflow_id: self.id.clone(),
+                fingerprint: fingerprint.to_owned(),
+                approved: false,
+                authority: ApprovalDecision::CANCELLED_AUTHORITY.into(),
+            })
+            .await?;
+        }
+        Ok(())
     }
 
     /// Bounded rework after gate failure: grant one more round to

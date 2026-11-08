@@ -261,6 +261,143 @@ async fn workflow_approval_and_events_over_http() {
     );
 }
 
+#[tokio::test]
+async fn cancel_over_http_ends_a_workflow_parked_on_an_approval() {
+    init_tracing();
+    let dir = tempfile::tempdir().expect("tmp");
+    let repo_root = dir.path().join("repo");
+    std::fs::create_dir_all(&repo_root).expect("repo dir");
+    git(&repo_root, &["init", "-qb", "main"]);
+    std::fs::write(repo_root.join("README.md"), "base\n").expect("readme");
+    git(&repo_root, &["add", "."]);
+    git(&repo_root, &["commit", "-qm", "init"]);
+
+    let (url, state) = spawn(dir.path(), true).await;
+    let scripts = std::collections::HashMap::from([
+        ("dev".to_owned(), dev_script()),
+        ("rev".to_owned(), reviewer_script()),
+    ]);
+    let plan: WorkflowPlan = serde_json::from_str(PLAN).expect("plan");
+    let mut config = EngineConfig::new(repo_root.to_path_buf());
+    config.mock_scripts = Some(Arc::new(scripts));
+    // A long poll: only the cancel can end the wait promptly.
+    config.approvals = Arc::new(PollingApprovals {
+        store: state.workflows.store.clone(),
+        poll: std::time::Duration::from_secs(30),
+    });
+    let id = state
+        .workflows
+        .start_with_config(&serde_json::json!(TEAM), plan, config)
+        .await
+        .expect("workflow starts");
+    let id_text = id.to_string();
+
+    // Wait for the parked delivery approval.
+    let events_url = format!("{url}/api/v1/workflows/{id_text}/events");
+    let mut fingerprint = None;
+    for _ in 0..300 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let events: serde_json::Value = reqwest::get(&events_url)
+            .await
+            .expect("events")
+            .json()
+            .await
+            .expect("json");
+        fingerprint = events
+            .as_array()
+            .expect("array")
+            .iter()
+            .find(|event| event["event"]["type"] == "approval_requested")
+            .and_then(|event| event["event"]["fingerprint"].as_str())
+            .map(str::to_owned);
+        if fingerprint.is_some() {
+            break;
+        }
+    }
+    let fingerprint = fingerprint.expect("delivery approval requested");
+
+    let client = reqwest::Client::new();
+    let cancel = client
+        .post(format!("{url}/api/v1/workflows/{id_text}/cancel"))
+        .send()
+        .await
+        .expect("cancel");
+    assert_eq!(cancel.status(), 202);
+
+    // Terminal Cancelled well inside the 30 s approval poll.
+    let detail_url = format!("{url}/api/v1/workflows/{id_text}");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let snapshot = loop {
+        let snapshot: serde_json::Value = reqwest::get(&detail_url)
+            .await
+            .expect("detail")
+            .json()
+            .await
+            .expect("json");
+        if snapshot["phase"] == "cancelled" {
+            break snapshot;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cancel did not end the approval wait: {snapshot}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    assert_eq!(snapshot["phase"], "cancelled");
+
+    // Durably closed as cancelled, and gone from the pending inbox.
+    let closed = state
+        .workflows
+        .store
+        .get_approval(&id, &fingerprint)
+        .await
+        .expect("read")
+        .expect("row")
+        .decision
+        .expect("closed");
+    assert!(closed.cancelled && !closed.approved, "{closed:?}");
+    let pending: serde_json::Value = reqwest::get(format!("{url}/api/v1/approvals"))
+        .await
+        .expect("approvals")
+        .json()
+        .await
+        .expect("json");
+    assert!(
+        !pending.to_string().contains(&fingerprint),
+        "closed approval left the inbox: {pending}"
+    );
+
+    // A late decision (either way) is refused.
+    for approved in [true, false] {
+        let late = client
+            .post(format!(
+                "{url}/api/v1/workflows/{id_text}/approvals/{fingerprint}"
+            ))
+            .json(&serde_json::json!({ "approved": approved }))
+            .send()
+            .await
+            .expect("late decide");
+        assert_eq!(late.status(), 409);
+        let body: serde_json::Value = late.json().await.expect("json");
+        assert_eq!(body["error"]["code"], "approval_cancelled", "{body}");
+    }
+
+    let events: serde_json::Value = reqwest::get(&events_url)
+        .await
+        .expect("events")
+        .json()
+        .await
+        .expect("json");
+    let terminal = events
+        .as_array()
+        .expect("array")
+        .iter()
+        .rev()
+        .find(|event| event["event"]["type"] == "workflow_terminal")
+        .expect("terminal event");
+    assert_eq!(terminal["event"]["phase"], "cancelled", "{terminal}");
+}
+
 /// Collects SSE frames from the workflow event stream until the server
 /// closes it. Returns `(seq, event)` pairs in delivery order.
 async fn drain_sse(url: String, last_event_id: Option<u64>) -> Vec<(u64, serde_json::Value)> {

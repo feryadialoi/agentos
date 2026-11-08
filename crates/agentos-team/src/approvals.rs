@@ -72,6 +72,30 @@ pub struct ApprovalDecision {
     /// Absent on rows written before reasons existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// True when nobody decided: the workflow was cancelled while the
+    /// request was parked, and the engine closed it (`approved` is then
+    /// `false`). Absent on rows written before cancel outcomes existed,
+    /// which read as `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancelled: bool,
+}
+
+impl ApprovalDecision {
+    /// Authority recorded on a request the engine closed because its
+    /// workflow was cancelled.
+    pub const CANCELLED_AUTHORITY: &'static str = "workflow-cancelled";
+
+    /// The outcome of a parked request whose workflow was cancelled:
+    /// neither approved nor rejected by anyone.
+    pub fn cancelled() -> Self {
+        Self {
+            approved: false,
+            authority: Self::CANCELLED_AUTHORITY.into(),
+            at_ms: crate::now_ms(),
+            reason: Some("workflow cancelled while the approval was pending".into()),
+            cancelled: true,
+        }
+    }
 }
 
 /// Where approval decisions come from: a server endpoint, a CLI prompt,
@@ -106,6 +130,7 @@ impl ApprovalHandler for DenyAllApprovals {
             authority: self.authority.clone(),
             at_ms: crate::now_ms(),
             reason: None,
+            cancelled: false,
         })
     }
 }
@@ -143,6 +168,7 @@ impl ApprovalHandler for StaticApprovalStore {
             authority: self.authority.clone(),
             at_ms: crate::now_ms(),
             reason: None,
+            cancelled: false,
         })
     }
 }
@@ -226,6 +252,28 @@ mod tests {
         assert!(json.contains(r#""reason":"wrong branch""#), "{json}");
     }
 
+    #[test]
+    fn cancelled_outcome_round_trips_and_old_rows_read_as_decided() {
+        // Rows written before cancel outcomes existed carry no
+        // `cancelled` key and stay ordinary decisions.
+        let old: ApprovalDecision =
+            serde_json::from_str(r#"{"approved":true,"authority":"operator","atMs":7}"#)
+                .expect("old row");
+        assert!(!old.cancelled);
+        assert!(
+            !serde_json::to_string(&old)
+                .expect("json")
+                .contains("cancelled")
+        );
+        let closed = ApprovalDecision::cancelled();
+        assert!(closed.cancelled && !closed.approved);
+        assert_eq!(closed.authority, ApprovalDecision::CANCELLED_AUTHORITY);
+        let json = serde_json::to_string(&closed).expect("json");
+        assert!(json.contains(r#""cancelled":true"#), "{json}");
+        let back: ApprovalDecision = serde_json::from_str(&json).expect("read back");
+        assert_eq!(back, closed);
+    }
+
     #[tokio::test]
     async fn default_is_deny() {
         let wf = WorkflowId("wf-2".into());
@@ -292,6 +340,7 @@ mod tests {
                     authority: "operator".into(),
                     at_ms: crate::now_ms(),
                     reason: None,
+                    cancelled: false,
                 },
             )
             .await

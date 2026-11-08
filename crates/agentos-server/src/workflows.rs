@@ -220,6 +220,13 @@ impl WorkflowApi {
         // audit trail): the same decision replays the same answer without
         // recording a second event; a *different* decision is a conflict.
         if let Some(existing) = &request.decision {
+            // The workflow was cancelled while this request was parked:
+            // nobody decided it and no decision can land any more.
+            if existing.cancelled {
+                return Err(approval_cancelled(format!(
+                    "approval {fingerprint} was closed because its workflow was cancelled"
+                )));
+            }
             if existing.approved == approved {
                 return Ok(serde_json::json!({
                     "fingerprint": request.id,
@@ -240,11 +247,25 @@ impl WorkflowApi {
             }
             .into_response());
         }
+        // Cancel was requested and the engine is closing this request:
+        // refuse now rather than record a decision nothing will act on.
+        let cancelling = self
+            .active
+            .lock()
+            .expect("active registry")
+            .get(id)
+            .is_some_and(|token| token.is_cancelled());
+        if cancelling {
+            return Err(approval_cancelled(format!(
+                "approval {fingerprint} belongs to a workflow being cancelled"
+            )));
+        }
         let decision = ApprovalDecision {
             approved,
             authority: "operator-over-http".into(),
             at_ms: agentos_team::now_ms(),
             reason,
+            cancelled: false,
         };
         self.store
             .decide_approval(id, fingerprint, &decision)
@@ -305,6 +326,17 @@ fn not_found(id: &WorkflowId) -> Response {
 
 fn internal(message: &str) -> Response {
     crate::api::ApiError::internal(message.to_owned()).into_response()
+}
+
+/// 409 for a decision on an approval its workflow's cancel closed.
+fn approval_cancelled(message: String) -> Response {
+    crate::api::ApiError {
+        status: StatusCode::CONFLICT,
+        code: "approval_cancelled",
+        message,
+        retry_after: None,
+    }
+    .into_response()
 }
 
 // ------------------------------------------------------------------ routes

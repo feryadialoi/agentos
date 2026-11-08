@@ -425,6 +425,129 @@ async fn approved_delivery_fully_lands_the_deliverable() {
 }
 
 #[tokio::test]
+async fn cancel_ends_a_workflow_parked_on_an_approval() {
+    let (_dir, root) = repo();
+    let base_main = head(&root, "main");
+    let mut team = team();
+    team.workflow.approvals = vec!["deliver".into()];
+    let map = scripts(&[
+        (
+            "dev-a",
+            vec![dev_script(
+                "artifacts/a.md",
+                "work a\n",
+                "agentos/task-x1",
+                &[],
+            )],
+        ),
+        (
+            "dev-b",
+            vec![dev_script(
+                "artifacts/b.md",
+                "work b\n",
+                "agentos/task-x2",
+                &[],
+            )],
+        ),
+        ("rev", vec![reviewer_pass_script()]),
+    ]);
+    let store: Arc<MemoryWorkflowStore> = Arc::new(MemoryWorkflowStore::new());
+    let mut config = EngineConfig::new(root.to_path_buf());
+    config.mock_scripts = map;
+    // An operator who never answers: the wait only ends by cancel.
+    config.approvals = Arc::new(agentos_team::PollingApprovals {
+        store: store.clone(),
+        poll: std::time::Duration::from_millis(20),
+    });
+    let cancel = config.cancellation.clone();
+    let engine = Engine::start(team, plan_two_tasks(), config, store.clone())
+        .await
+        .expect("engine");
+    let id = engine.id.clone();
+    let run = tokio::spawn(engine.run());
+
+    // Wait until the delivery approval is parked.
+    let parked = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let pending = store.pending_approvals(&id).await.expect("pending");
+            if let Some(request) = pending.into_iter().next() {
+                return request;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("delivery approval parks");
+    assert_eq!(parked.action_kind, "deliver");
+
+    cancel.cancel();
+    let report = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .expect("cancel ends the approval wait promptly")
+        .expect("join")
+        .expect("workflow ends without an engine error");
+    assert_eq!(
+        report.phase,
+        agentos_team::WorkflowPhase::Cancelled,
+        "{report:?}"
+    );
+    assert_eq!(head(&root, "main"), base_main, "nothing delivered");
+    assert!(
+        !report
+            .unresolved
+            .iter()
+            .any(|u| u.contains("pending approval")),
+        "the approval is closed, not left pending: {:?}",
+        report.unresolved
+    );
+
+    // Durably closed as cancelled: neither approved nor rejected by anyone.
+    let closed = store
+        .get_approval(&id, &parked.id)
+        .await
+        .expect("read")
+        .expect("row");
+    let decision = closed.decision.expect("closed");
+    assert!(decision.cancelled, "{decision:?}");
+    assert!(!decision.approved);
+    assert_eq!(
+        decision.authority,
+        agentos_team::ApprovalDecision::CANCELLED_AUTHORITY
+    );
+    assert!(
+        store
+            .pending_approvals(&id)
+            .await
+            .expect("pending")
+            .is_empty()
+    );
+
+    // The usual terminal event, after the approval's closing event.
+    let events = store.list_events(&id).await.expect("events");
+    let closed_at = events
+        .iter()
+        .position(|(_, e)| {
+            matches!(e, agentos_team::events::WorkflowEvent::ApprovalDecided {
+                fingerprint, approved: false, authority, ..
+            } if *fingerprint == parked.id && authority == "workflow-cancelled")
+        })
+        .expect("approval closing event");
+    let terminal_at = events
+        .iter()
+        .position(|(_, e)| {
+            matches!(
+                e,
+                agentos_team::events::WorkflowEvent::WorkflowTerminal {
+                    phase: agentos_team::WorkflowPhase::Cancelled,
+                    ..
+                }
+            )
+        })
+        .expect("cancelled terminal event");
+    assert!(closed_at < terminal_at);
+}
+
+#[tokio::test]
 async fn conflict_resolves_via_bounded_occurrence() {
     let (_dir, root) = repo();
     // Conflicting edit: both agents rewrite the tracked README from the

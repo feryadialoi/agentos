@@ -102,15 +102,16 @@ pub struct GatewayCore {
 
 impl Default for GatewayCore {
     fn default() -> Self {
+        let catalog: Arc<Catalog> = Arc::default();
         Self {
             authorizer: Arc::new(crate::authorize::DenyAll),
             identity: Arc::new(crate::identity::NeutralIdentitySource),
-            actions: Arc::new(actions_stub::DenyAllActions),
-            mcp: Arc::new(actions_stub::DenyAllMcp),
+            actions: Arc::new(actions_stub::DenyAllActions::new(catalog.clone())),
+            mcp: Arc::new(actions_stub::DenyAllMcp::new(catalog.clone())),
             skills: Arc::new(actions_stub::NoSkills),
             audit: Arc::new(crate::audit::NullAudit),
             dedup: InboundDedup::default(),
-            catalog: Arc::default(),
+            catalog,
         }
     }
 }
@@ -169,6 +170,7 @@ impl GatewayCoreBuilder {
     }
 
     pub fn build(self) -> Result<GatewayCore, GatewayError> {
+        let catalog = self.catalog.unwrap_or_default();
         Ok(GatewayCore {
             authorizer: self
                 .authorizer
@@ -181,7 +183,7 @@ impl GatewayCoreBuilder {
                 .ok_or_else(|| GatewayError::Invalid("workflow actions port missing".into()))?,
             mcp: self
                 .mcp
-                .unwrap_or_else(|| Arc::new(actions_stub::DenyAllMcp)),
+                .unwrap_or_else(|| Arc::new(actions_stub::DenyAllMcp::new(catalog.clone()))),
             skills: self
                 .skills
                 .unwrap_or_else(|| Arc::new(actions_stub::NoSkills)),
@@ -189,7 +191,7 @@ impl GatewayCoreBuilder {
                 .audit
                 .ok_or_else(|| GatewayError::Invalid("audit port missing".into()))?,
             dedup: self.dedup.unwrap_or_default(),
-            catalog: self.catalog.unwrap_or_default(),
+            catalog,
         })
     }
 }
@@ -433,6 +435,8 @@ pub fn duplicate_notice(
 }
 
 mod actions_stub {
+    use std::sync::Arc;
+
     use async_trait::async_trait;
 
     use crate::actions::{
@@ -441,38 +445,44 @@ mod actions_stub {
     };
     use crate::domain::MessageAction;
     use crate::error::GatewayError;
+    use crate::i18n::Catalog;
 
-    /// Actions for the deny-all default core; never actually called.
-    #[derive(Debug, Clone, Copy, Default)]
-    pub struct DenyAllActions;
+    /// Actions for the deny-all default core; never actually called. The
+    /// refusal text comes from the core's catalog like every other reply.
+    #[derive(Debug, Clone, Default)]
+    pub struct DenyAllActions {
+        catalog: Arc<Catalog>,
+    }
+
+    impl DenyAllActions {
+        pub fn new(catalog: Arc<Catalog>) -> Self {
+            Self { catalog }
+        }
+
+        fn unconfigured(&self) -> GatewayError {
+            GatewayError::Unauthorized(self.catalog.text("port.workflow.unconfigured"))
+        }
+    }
 
     #[async_trait]
     impl WorkflowActions for DenyAllActions {
         async fn status(&self) -> Result<StatusReport, GatewayError> {
-            Err(GatewayError::Unauthorized(
-                "no workflow port configured".into(),
-            ))
+            Err(self.unconfigured())
         }
         async fn list_workflows(
             &self,
             _limit: usize,
         ) -> Result<Vec<WorkflowSummary>, GatewayError> {
-            Err(GatewayError::Unauthorized(
-                "no workflow port configured".into(),
-            ))
+            Err(self.unconfigured())
         }
         async fn get_workflow(&self, _workflow_id: &str) -> Result<WorkflowDetail, GatewayError> {
-            Err(GatewayError::Unauthorized(
-                "no workflow port configured".into(),
-            ))
+            Err(self.unconfigured())
         }
         async fn list_approvals(
             &self,
             _workflow_id: Option<&str>,
         ) -> Result<Vec<ApprovalSummary>, GatewayError> {
-            Err(GatewayError::Unauthorized(
-                "no workflow port configured".into(),
-            ))
+            Err(self.unconfigured())
         }
         async fn studio_link(&self, _kind: LinkKind, _target: &str) -> Option<String> {
             None
@@ -491,38 +501,46 @@ mod actions_stub {
     }
 
     /// MCP actions for the deny-all default core; never actually called.
-    #[derive(Debug, Clone, Copy, Default)]
-    pub struct DenyAllMcp;
+    #[derive(Debug, Clone, Default)]
+    pub struct DenyAllMcp {
+        catalog: Arc<Catalog>,
+    }
 
-    fn unconfigured() -> GatewayError {
-        GatewayError::Unauthorized("no MCP port configured".into())
+    impl DenyAllMcp {
+        pub fn new(catalog: Arc<Catalog>) -> Self {
+            Self { catalog }
+        }
+
+        fn unconfigured(&self) -> GatewayError {
+            GatewayError::Unauthorized(self.catalog.text("port.mcp.unconfigured"))
+        }
     }
 
     #[async_trait]
     impl McpActions for DenyAllMcp {
         async fn list_servers(&self) -> Result<Vec<McpServerSummary>, GatewayError> {
-            Err(unconfigured())
+            Err(self.unconfigured())
         }
         async fn server_status(&self, _name: &str) -> Result<McpServerSummary, GatewayError> {
-            Err(unconfigured())
+            Err(self.unconfigured())
         }
         async fn server_tools(&self, _name: &str) -> Result<Vec<McpToolSummary>, GatewayError> {
-            Err(unconfigured())
+            Err(self.unconfigured())
         }
         async fn reconnect(&self, _name: &str) -> Result<McpServerSummary, GatewayError> {
-            Err(unconfigured())
+            Err(self.unconfigured())
         }
         async fn toggle_confirm(
             &self,
             _name: &str,
         ) -> Result<(McpServerSummary, Vec<MessageAction>), GatewayError> {
-            Err(unconfigured())
+            Err(self.unconfigured())
         }
         async fn logout(&self, _name: &str) -> Result<McpServerSummary, GatewayError> {
-            Err(unconfigured())
+            Err(self.unconfigured())
         }
         async fn login_url(&self, _name: &str) -> Result<String, GatewayError> {
-            Err(unconfigured())
+            Err(self.unconfigured())
         }
     }
 }
@@ -618,7 +636,7 @@ mod tests {
             authorizer: Arc::new(table),
             identity: Arc::new(crate::identity::NeutralIdentitySource),
             actions: Arc::new(StaticActions),
-            mcp: Arc::new(actions_stub::DenyAllMcp),
+            mcp: Arc::new(actions_stub::DenyAllMcp::default()),
             skills: Arc::new(actions_stub::NoSkills),
             audit: Arc::new(NullAudit),
             dedup: InboundDedup::default(),
@@ -709,7 +727,7 @@ mod tests {
             authorizer: Arc::new(table),
             identity: Arc::new(DegradedSource),
             actions: Arc::new(StaticActions),
-            mcp: Arc::new(actions_stub::DenyAllMcp),
+            mcp: Arc::new(actions_stub::DenyAllMcp::default()),
             skills: Arc::new(actions_stub::NoSkills),
             audit: Arc::new(NullAudit),
             dedup: InboundDedup::default(),
@@ -738,7 +756,7 @@ mod tests {
         let gateway = GatewayCoreBuilder::new()
             .authorizer(Arc::new(DenyAll))
             .identity(Arc::new(crate::identity::NeutralIdentitySource))
-            .actions(Arc::new(actions_stub::DenyAllActions))
+            .actions(Arc::new(actions_stub::DenyAllActions::default()))
             .audit(Arc::new(NullAudit))
             .build()
             .expect("built");

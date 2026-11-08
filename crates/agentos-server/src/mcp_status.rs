@@ -24,11 +24,99 @@ use serde_json::Value;
 use agentos::config::McpServerEntry;
 use agentos::mcp_hub::{ConnectOutcome, ServerHealth};
 use agentos::mcp_registration::transport_for;
+use agentos_gateway::Catalog;
 use agentos_gateway::domain::{ConversationAddress, MessageProvider};
 use agentos_mcp::client::Transport;
 
 use crate::api::ApiError;
 use crate::state::ServerState;
+
+/// What the action layer knows about a server's health, as data. The words
+/// live in the gateway message catalog (ADR 0039): chat replies render with
+/// the deployment's catalog (locale and `templates` apply) and the HTTP API
+/// renders with [`Catalog::english()`], so its text does not change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpDetail {
+    /// Switched off with the runtime toggle.
+    Disabled,
+    /// A probe connected and listed `tools` tools.
+    Connected {
+        tools: usize,
+        protocol: Option<String>,
+    },
+    /// A probe connected without a tool list.
+    ConnectedNoTools,
+    /// A probe gave up after `seconds`.
+    Timeout { seconds: u64 },
+    /// The server wants an OAuth sign-in.
+    NeedsAuth,
+    /// Failure text from the MCP client or hub, URL paths already
+    /// redacted. Not ours to reword, so it is shown as is.
+    Upstream(String),
+}
+
+impl McpDetail {
+    /// Upstream failure text with URL paths and query strings stripped.
+    fn upstream(text: &str) -> Self {
+        Self::Upstream(redact_url_paths(text))
+    }
+
+    pub fn render(&self, catalog: &Catalog) -> String {
+        match self {
+            Self::Disabled => catalog.text("mcp.detail.disabled"),
+            Self::Connected { tools, protocol } => {
+                let protocol = protocol
+                    .clone()
+                    .unwrap_or_else(|| catalog.text("mcp.detail.protocol_unknown"));
+                catalog.render(
+                    "mcp.detail.connected",
+                    &[("count", tools), ("protocol", &protocol)],
+                )
+            }
+            Self::ConnectedNoTools => catalog.text("mcp.detail.connected_no_tools"),
+            Self::Timeout { seconds } => {
+                catalog.render("mcp.detail.timeout", &[("seconds", seconds)])
+            }
+            Self::NeedsAuth => catalog.text("mcp.detail.needs_auth"),
+            Self::Upstream(text) => text.clone(),
+        }
+    }
+}
+
+/// Why an action-layer call failed, as data (rendered like [`McpDetail`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpActionError {
+    /// No server by that name in the config file.
+    NotConfigured { server: String },
+    /// OAuth was asked of a server without a `url`.
+    OAuthNeedsUrl { server: String },
+    /// The config file did not load; the cause is in the server log.
+    Internal,
+    /// Failure text from the MCP client or OAuth flow, shown as is.
+    Upstream(String),
+}
+
+impl McpActionError {
+    pub fn render(&self, catalog: &Catalog) -> String {
+        match self {
+            Self::NotConfigured { server } => {
+                catalog.render("mcp.error.not_configured", &[("server", server)])
+            }
+            Self::OAuthNeedsUrl { server } => {
+                catalog.render("mcp.error.oauth_needs_url", &[("server", server)])
+            }
+            Self::Internal => catalog.text("mcp.error.internal"),
+            Self::Upstream(text) => text.clone(),
+        }
+    }
+}
+
+/// English text, for logs and the HTTP API.
+impl std::fmt::Display for McpActionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.render(&Catalog::english()))
+    }
+}
 
 /// Runtime state for one configured MCP server: the Claude-Code health
 /// model (`Connected / Failed / Needs authentication / Pending
@@ -38,7 +126,7 @@ use crate::state::ServerState;
 pub struct McpEntryState {
     enabled: std::sync::atomic::AtomicBool,
     status: std::sync::RwLock<String>,
-    error: std::sync::RwLock<Option<String>>,
+    error: std::sync::RwLock<Option<McpDetail>>,
     checked_at_ms: std::sync::RwLock<u64>,
 }
 
@@ -59,7 +147,7 @@ const STATUS_DISABLED: &str = "disabled";
 struct McpEntrySnapshot {
     enabled: bool,
     status: String,
-    error: Option<String>,
+    error: Option<McpDetail>,
     checked_at_ms: u64,
 }
 
@@ -114,7 +202,7 @@ impl McpManager {
             .map(McpEntrySnapshot::of)
     }
 
-    fn record(&self, name: &str, status: &str, error: Option<String>) {
+    fn record(&self, name: &str, status: &str, error: Option<McpDetail>) {
         let entries = self.entries.read().expect("mcp manager lock");
         let Some(entry) = entries.get(name) else {
             return;
@@ -133,12 +221,16 @@ fn live_snapshot(state: &Arc<ServerState>, name: &str) -> Option<McpEntrySnapsho
     if let (Some(snapshot), Some(health)) = (snapshot.as_mut(), health) {
         let (status, error) = match health {
             ServerHealth::Connected { .. } => (VERIFY_CONNECTED, None),
-            ServerHealth::NeedsAuth(detail) => (STATUS_NEEDS_AUTH, Some(detail)),
-            ServerHealth::Disconnected(detail) => (VERIFY_FAILED, Some(detail)),
-            ServerHealth::Disabled => (STATUS_DISABLED, Some("disabled at runtime".to_owned())),
+            ServerHealth::NeedsAuth(detail) => {
+                (STATUS_NEEDS_AUTH, Some(McpDetail::upstream(&detail)))
+            }
+            ServerHealth::Disconnected(detail) => {
+                (VERIFY_FAILED, Some(McpDetail::upstream(&detail)))
+            }
+            ServerHealth::Disabled => (STATUS_DISABLED, Some(McpDetail::Disabled)),
         };
         snapshot.status = status.to_owned();
-        snapshot.error = error.map(|detail| redact_url_paths(&detail));
+        snapshot.error = error;
     }
     snapshot
 }
@@ -185,15 +277,37 @@ struct McpServerView {
 
 /// One server's health check outcome (also the recording surface for
 /// the manager).
+#[derive(Debug)]
+struct ProbeResult {
+    name: String,
+    status: String,
+    checked_at_ms: u64,
+    /// Tool summary on success; failure detail (redacted) on failure.
+    detail: McpDetail,
+    tool_count: Option<usize>,
+}
+
+/// The HTTP body of a probe: [`ProbeResult`] with its detail in English.
 #[derive(Debug, Serialize)]
 struct McpVerifyResult {
     name: String,
     status: String,
     checked_at_ms: u64,
-    /// Tool summary on success; failure detail (redacted) on failure.
     detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_count: Option<usize>,
+}
+
+impl ProbeResult {
+    fn http_body(self) -> McpVerifyResult {
+        McpVerifyResult {
+            detail: Some(self.detail.render(&Catalog::english())),
+            name: self.name,
+            status: self.status,
+            checked_at_ms: self.checked_at_ms,
+            tool_count: self.tool_count,
+        }
+    }
 }
 
 // Probe paths report the same reference statuses.
@@ -217,6 +331,7 @@ pub async fn list_servers(State(state): State<Arc<ServerState>>) -> Response {
         Ok(servers) => servers,
         Err(e) => return e.into_response(),
     };
+    let english = Catalog::english();
     Json(
         servers
             .into_iter()
@@ -236,7 +351,10 @@ pub async fn list_servers(State(state): State<Arc<ServerState>>) -> Response {
                         .as_ref()
                         .map(|r| r.status.clone())
                         .unwrap_or_else(|| STATUS_PENDING.to_owned()),
-                    error: runtime.as_ref().and_then(|r| r.error.clone()),
+                    error: runtime
+                        .as_ref()
+                        .and_then(|r| r.error.as_ref())
+                        .map(|detail| detail.render(&english)),
                     checked_at_ms: runtime.map(|r| r.checked_at_ms).unwrap_or(0),
                 }
             })
@@ -247,9 +365,8 @@ pub async fn list_servers(State(state): State<Arc<ServerState>>) -> Response {
 
 /// Records one probe outcome into the manager so status surfaces before
 /// anyone runs a workflow.
-fn record_probe(manager: &McpManager, name: &str, result: &McpVerifyResult) {
-    let error =
-        (result.status != VERIFY_CONNECTED).then(|| result.detail.clone().unwrap_or_default());
+fn record_probe(manager: &McpManager, name: &str, result: &ProbeResult) {
+    let error = (result.status != VERIFY_CONNECTED).then(|| result.detail.clone());
     manager.record(name, &result.status, error);
 }
 
@@ -257,8 +374,8 @@ fn record_probe(manager: &McpManager, name: &str, result: &McpVerifyResult) {
 //
 // The gateway chat surface (`/mcp ...`) drives the same operations the
 // HTTP endpoints do; these functions are that shared layer, so the two
-// surfaces cannot fork behavior. Transport-relevant errors carry what a
-// user can act on (the binding layer maps them to chat replies).
+// surfaces cannot fork behavior. Outcomes and errors are data
+// ([`McpDetail`], [`McpActionError`]); each surface renders the words.
 
 /// One configured server's runtime view (gateway-facing summary).
 #[derive(Debug, Clone)]
@@ -267,7 +384,7 @@ pub struct ServerRuntime {
     pub transport: String,
     pub status: String,
     pub enabled: bool,
-    pub detail: Option<String>,
+    pub detail: Option<McpDetail>,
 }
 
 pub fn runtime_view(state: &Arc<ServerState>, name: &str, entry: &McpServerEntry) -> ServerRuntime {
@@ -287,16 +404,21 @@ pub fn runtime_view(state: &Arc<ServerState>, name: &str, entry: &McpServerEntry
 pub fn configured(
     state: &Arc<ServerState>,
     name: &str,
-) -> Result<(String, McpServerEntry), String> {
-    load_servers(state)
-        .map_err(|e| e.to_string())?
+) -> Result<(String, McpServerEntry), McpActionError> {
+    list_configured(state)?
         .into_iter()
         .find(|(n, _)| n == name)
-        .ok_or_else(|| format!("mcp server `{name}` is not configured"))
+        .ok_or_else(|| McpActionError::NotConfigured {
+            server: name.to_owned(),
+        })
 }
 
-pub fn list_configured(state: &Arc<ServerState>) -> Result<Vec<(String, McpServerEntry)>, String> {
-    load_servers(state).map_err(|e| e.to_string())
+/// Every configured server. A config file that does not load is logged by
+/// [`load_servers`] and reported as [`McpActionError::Internal`].
+pub fn list_configured(
+    state: &Arc<ServerState>,
+) -> Result<Vec<(String, McpServerEntry)>, McpActionError> {
+    load_servers(state).map_err(|_| McpActionError::Internal)
 }
 
 /// Reconnect semantics for the shared action layer (`/mcp reconnect`, the
@@ -305,7 +427,7 @@ pub fn list_configured(state: &Arc<ServerState>) -> Result<Vec<(String, McpServe
 pub async fn probe_and_record(
     state: &Arc<ServerState>,
     name: &str,
-) -> Result<(ServerRuntime, Option<usize>), String> {
+) -> Result<(ServerRuntime, Option<usize>), McpActionError> {
     let (_, entry) = configured(state, name)?;
     if state
         .mcp
@@ -314,28 +436,30 @@ pub async fn probe_and_record(
     {
         state
             .mcp
-            .record(name, STATUS_DISABLED, Some("disabled at runtime".into()));
+            .record(name, STATUS_DISABLED, Some(McpDetail::Disabled));
         return Ok((runtime_view(state, name, &entry), None));
     }
     let result = reconnect_live(state, name, &entry).await;
     record_probe(state.mcp.as_ref(), name, &result);
     let mut view = runtime_view(state, name, &entry);
-    if result.detail.is_some() {
-        view.detail = result.detail.clone();
-    }
+    view.detail = Some(result.detail);
     Ok((view, result.tool_count))
 }
 
 /// Tool catalog of a connected server (a live connection that is not
 /// cached: the run engine makes its own connections).
-pub async fn tools(state: &Arc<ServerState>, name: &str) -> Result<Vec<(String, String)>, String> {
+pub async fn tools(
+    state: &Arc<ServerState>,
+    name: &str,
+) -> Result<Vec<(String, String)>, McpActionError> {
     let (_, entry) = configured(state, name)?;
-    let transport = transport_for(name, &entry)?;
+    let transport = transport_for(name, &entry).map_err(McpActionError::Upstream)?;
     let workspace = state.agent.workspace();
-    let oauth = agentos::mcp_registration::oauth_runtime_for(name, &entry, workspace)?;
+    let oauth = agentos::mcp_registration::oauth_runtime_for(name, &entry, workspace)
+        .map_err(McpActionError::Upstream)?;
     let (_client, descriptors) = agentos_mcp::Client::connect_transport_with(&transport, oauth)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| McpActionError::Upstream(e.to_string()))?;
     let tools = descriptors
         .iter()
         .filter_map(|d| {
@@ -356,7 +480,7 @@ pub async fn tools(state: &Arc<ServerState>, name: &str) -> Result<Vec<(String, 
 fn set_enabled(state: &Arc<ServerState>, name: &str, enabled: bool) {
     let manager = state.mcp.as_ref();
     if !enabled {
-        manager.record(name, STATUS_DISABLED, Some("disabled at runtime".into()));
+        manager.record(name, STATUS_DISABLED, Some(McpDetail::Disabled));
     } else {
         // Re-enabled: back to pending until a probe (or run) says more.
         manager.record(name, STATUS_PENDING, None);
@@ -377,23 +501,23 @@ pub fn apply_toggle(
     state: &Arc<ServerState>,
     name: &str,
     enabled: bool,
-) -> Result<ServerRuntime, String> {
+) -> Result<ServerRuntime, McpActionError> {
     let (_, entry) = configured(state, name)?;
     set_enabled(state, name, enabled);
     Ok(runtime_view(state, name, &entry))
 }
 
-pub async fn login_url(state: &Arc<ServerState>, name: &str) -> Result<String, String> {
+pub async fn login_url(state: &Arc<ServerState>, name: &str) -> Result<String, McpActionError> {
     let (_, entry) = configured(state, name)?;
-    let params = oauth_params(state, name, &entry).map_err(|e| e.to_string())?;
+    let params = oauth_params(state, name, &entry)?;
     agentos_mcp::oauth::start_login(&params)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| McpActionError::Upstream(e.to_string()))
 }
 
-pub fn logout(state: &Arc<ServerState>, name: &str) -> Result<ServerRuntime, String> {
+pub fn logout(state: &Arc<ServerState>, name: &str) -> Result<ServerRuntime, McpActionError> {
     let (name_of, entry) = configured(state, name)?;
-    let params = oauth_params(state, name, &entry).map_err(|e| e.to_string())?;
+    let params = oauth_params(state, name, &entry)?;
     agentos_mcp::oauth::clear_credentials(&params);
     if let Some(hub) = state.agent.mcp_hub() {
         hub.signed_out(name);
@@ -411,42 +535,42 @@ async fn reconnect_live(
     state: &Arc<ServerState>,
     name: &str,
     entry: &McpServerEntry,
-) -> McpVerifyResult {
+) -> ProbeResult {
     let Some(hub) = state.agent.mcp_hub() else {
         return probe_server(state, name, entry).await;
     };
     let outcome = tokio::time::timeout(PROBE_TIMEOUT, hub.reconnect(name, entry)).await;
     match outcome {
-        Err(_elapsed) => failed_result(name, PROBE_TIMEOUT_DETAIL, VERIFY_FAILED),
-        Ok(ConnectOutcome::Connected { tools, protocol }) => McpVerifyResult {
+        Err(_elapsed) => failed_result(name, probe_timeout(), VERIFY_FAILED),
+        Ok(ConnectOutcome::Connected { tools, protocol }) => ProbeResult {
             name: name.to_owned(),
             status: VERIFY_CONNECTED.to_owned(),
             checked_at_ms: agentos_team::now_ms(),
-            detail: Some(format!(
-                "{tools} tool(s); protocol {}",
-                protocol.as_deref().unwrap_or("unknown")
-            )),
+            detail: McpDetail::Connected { tools, protocol },
             tool_count: Some(tools),
         },
         Ok(ConnectOutcome::NeedsAuth(_)) => {
-            failed_result(name, NEEDS_AUTH_DETAIL, STATUS_NEEDS_AUTH)
+            failed_result(name, McpDetail::NeedsAuth, STATUS_NEEDS_AUTH)
         }
-        Ok(ConnectOutcome::Failed(detail)) => failed_result(name, &detail, VERIFY_FAILED),
+        Ok(ConnectOutcome::Failed(detail)) => {
+            failed_result(name, McpDetail::upstream(&detail), VERIFY_FAILED)
+        }
     }
 }
 
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-const PROBE_TIMEOUT_DETAIL: &str =
-    "verify timed out after 60s; the server never finished connecting";
-const NEEDS_AUTH_DETAIL: &str = "authentication required; run the oauth login for this server";
+
+fn probe_timeout() -> McpDetail {
+    McpDetail::Timeout {
+        seconds: PROBE_TIMEOUT.as_secs(),
+    }
+}
 
 /// Shared probe body for verify and reconnect.
-async fn probe_server(
-    state: &Arc<ServerState>,
-    name: &str,
-    entry: &McpServerEntry,
-) -> McpVerifyResult {
-    match transport_for(name, entry).map_err(|e| failed_result(name, &e, VERIFY_FAILED)) {
+async fn probe_server(state: &Arc<ServerState>, name: &str, entry: &McpServerEntry) -> ProbeResult {
+    match transport_for(name, entry)
+        .map_err(|e| failed_result(name, McpDetail::upstream(&e), VERIFY_FAILED))
+    {
         Err(result) => result,
         Ok(transport) => {
             let probe = tokio::time::timeout(
@@ -455,27 +579,26 @@ async fn probe_server(
             )
             .await;
             match probe {
-                Err(_elapsed) => failed_result(name, PROBE_TIMEOUT_DETAIL, VERIFY_FAILED),
+                Err(_elapsed) => failed_result(name, probe_timeout(), VERIFY_FAILED),
                 Ok(Probe::Connected(tools, protocol)) => {
                     let tool_count = tools.as_ref().map(Vec::len);
-                    McpVerifyResult {
+                    ProbeResult {
                         name: name.to_owned(),
                         status: VERIFY_CONNECTED.to_owned(),
                         checked_at_ms: agentos_team::now_ms(),
-                        detail: tools
-                            .map(|tools| {
-                                format!(
-                                    "{} tool(s); protocol {}",
-                                    tools.len(),
-                                    protocol.as_deref().unwrap_or("unknown")
-                                )
-                            })
-                            .or_else(|| Some("connected; no tools listed".into())),
+                        detail: match tool_count {
+                            Some(tools) => McpDetail::Connected { tools, protocol },
+                            None => McpDetail::ConnectedNoTools,
+                        },
                         tool_count,
                     }
                 }
-                Ok(Probe::Failed(detail)) => failed_result(name, &detail, VERIFY_FAILED),
-                Ok(Probe::NeedsAuth) => failed_result(name, NEEDS_AUTH_DETAIL, STATUS_NEEDS_AUTH),
+                Ok(Probe::Failed(detail)) => {
+                    failed_result(name, McpDetail::upstream(&detail), VERIFY_FAILED)
+                }
+                Ok(Probe::NeedsAuth) => {
+                    failed_result(name, McpDetail::NeedsAuth, STATUS_NEEDS_AUTH)
+                }
             }
         }
     }
@@ -505,7 +628,7 @@ pub async fn verify_server(
     };
     let result = probe_server(&state, &name, &entry).await;
     record_probe(state.mcp.as_ref(), &name, &result);
-    Json(result).into_response()
+    Json(result.http_body()).into_response()
 }
 
 /// `POST /api/v1/mcp/servers/{name}/reconnect`: force a fresh connection
@@ -521,7 +644,7 @@ pub async fn reconnect_server(
     let manager = state.mcp.as_ref();
     if let Some(snapshot) = manager.entry(&name) {
         if !snapshot.enabled {
-            manager.record(&name, STATUS_DISABLED, Some("disabled at runtime".into()));
+            manager.record(&name, STATUS_DISABLED, Some(McpDetail::Disabled));
             return ApiError::conflict(format!(
                 "mcp server {name} is disabled; enable it before reconnecting"
             ))
@@ -530,7 +653,7 @@ pub async fn reconnect_server(
     }
     let result = reconnect_live(&state, &name, &entry).await;
     record_probe(manager, &name, &result);
-    Json(result).into_response()
+    Json(result.http_body()).into_response()
 }
 
 /// `POST /api/v1/mcp/servers/{name}/toggle` body.
@@ -559,12 +682,13 @@ fn oauth_params(
     state: &Arc<ServerState>,
     name: &str,
     entry: &McpServerEntry,
-) -> Result<agentos_mcp::oauth::OAuthParams, ApiError> {
-    let url = entry.url.clone().ok_or_else(|| {
-        ApiError::conflict(format!(
-            "mcp server {name}: oauth applies to transport \"http\" servers with a url"
-        ))
-    })?;
+) -> Result<agentos_mcp::oauth::OAuthParams, McpActionError> {
+    let url = entry
+        .url
+        .clone()
+        .ok_or_else(|| McpActionError::OAuthNeedsUrl {
+            server: name.to_owned(),
+        })?;
     let public_base = state
         .settings
         .public_base_url
@@ -577,6 +701,11 @@ fn oauth_params(
         state.agent.workspace(),
         &public_base,
     ))
+}
+
+/// HTTP form of an [`oauth_params`] refusal: 409 with the English text.
+fn oauth_http_error(error: &McpActionError) -> ApiError {
+    ApiError::conflict(error.render(&Catalog::english()))
 }
 
 /// `POST /api/v1/mcp/servers/{name}/login`: walk metadata + dynamic
@@ -592,7 +721,7 @@ pub async fn login_server(
     };
     let params = match oauth_params(&state, &name, &entry) {
         Ok(params) => params,
-        Err(e) => return e.into_response(),
+        Err(e) => return oauth_http_error(&e).into_response(),
     };
     match agentos_mcp::oauth::start_login(&params).await {
         Ok(authorize_url) => Json(serde_json::json!({
@@ -619,7 +748,7 @@ pub async fn oauth_callback(
     };
     let params = match oauth_params(&state, &name, &entry) {
         Ok(params) => params,
-        Err(e) => return e.into_response(),
+        Err(e) => return oauth_http_error(&e).into_response(),
     };
     let (code, callback_state) = match (query.get("code"), query.get("state")) {
         (Some(code), Some(state_value)) => (code.clone(), state_value.clone()),
@@ -642,7 +771,7 @@ pub async fn oauth_callback(
                             &notify_state,
                             &notify_name,
                             &view.status,
-                            view.detail.clone(),
+                            |catalog| view.detail.as_ref().map(|d| d.render(catalog)),
                             tool_count,
                         )
                         .await;
@@ -653,7 +782,7 @@ pub async fn oauth_callback(
                             &notify_state,
                             &notify_name,
                             VERIFY_FAILED,
-                            Some(error),
+                            |catalog| Some(error.render(catalog)),
                             None,
                         )
                         .await;
@@ -669,12 +798,13 @@ pub async fn oauth_callback(
 
 /// Posts the chat-side verdict of an OAuth round trip to the notify
 /// channel (best-effort: the browser page already confirmed the
-/// sign-in itself; this reports what the tokens achieved).
+/// sign-in itself; this reports what the tokens achieved). `detail`
+/// renders the probe's detail with the gateway's catalog.
 async fn notify_mcp_linked(
     state: &Arc<ServerState>,
     name: &str,
     status: &str,
-    detail: Option<String>,
+    detail: impl FnOnce(&Catalog) -> Option<String>,
     tool_count: Option<usize>,
 ) {
     let Some(app) = state.gateway.get() else {
@@ -702,7 +832,7 @@ async fn notify_mcp_linked(
         Some(count) => catalog.render("mcp.auth.body.tools", &[("count", &count)]),
         None => catalog.text("mcp.auth.body"),
     };
-    if let Some(detail) = detail {
+    if let Some(detail) = detail(catalog) {
         body = format!("{body} {detail}");
     }
     let message = agentos_gateway::domain::OutboundMessage {
@@ -766,14 +896,15 @@ async fn probe_transport(
     Probe::Connected(Some(tools), protocol)
 }
 
-/// `/verify` failure outcome with URL paths and query strings stripped:
+/// `/verify` failure outcome. Upstream text arrives through
+/// [`McpDetail::upstream`], which strips URL paths and query strings:
 /// expanded URLs may embed credentials, so only scheme and host survive.
-fn failed_result(name: &str, detail: &str, status: &str) -> McpVerifyResult {
-    McpVerifyResult {
+fn failed_result(name: &str, detail: McpDetail, status: &str) -> ProbeResult {
+    ProbeResult {
         name: name.to_owned(),
         status: status.to_owned(),
         checked_at_ms: agentos_team::now_ms(),
-        detail: Some(redact_url_paths(detail).to_owned()),
+        detail,
         tool_count: None,
     }
 }

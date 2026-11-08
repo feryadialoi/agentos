@@ -320,20 +320,35 @@ struct ServerMcpActions {
     catalog: Arc<gw::Catalog>,
 }
 
+/// The chat form of an action-layer runtime view: its detail rendered
+/// with the deployment's catalog (the HTTP API renders it in English).
+fn mcp_summary(
+    catalog: &gw::Catalog,
+    view: crate::mcp_status::ServerRuntime,
+    tool_count: Option<usize>,
+) -> gw::actions::McpServerSummary {
+    gw::actions::McpServerSummary {
+        detail: view.detail.map(|detail| detail.render(catalog)),
+        name: view.name,
+        transport: view.transport,
+        status: view.status,
+        enabled: view.enabled,
+        tool_count,
+    }
+}
+
 impl ServerMcpActions {
     fn summary(
         &self,
         view: crate::mcp_status::ServerRuntime,
         tool_count: Option<usize>,
     ) -> gw::actions::McpServerSummary {
-        gw::actions::McpServerSummary {
-            name: view.name,
-            transport: view.transport,
-            status: view.status,
-            enabled: view.enabled,
-            detail: view.detail,
-            tool_count,
-        }
+        mcp_summary(&self.catalog, view, tool_count)
+    }
+
+    /// An action-layer refusal as a gateway error, in the catalog's words.
+    fn invalid(&self, error: crate::mcp_status::McpActionError) -> gw::GatewayError {
+        gw::GatewayError::Invalid(error.render(&self.catalog))
     }
 }
 
@@ -341,7 +356,7 @@ impl ServerMcpActions {
 impl gw::actions::McpActions for ServerMcpActions {
     async fn list_servers(&self) -> Result<Vec<gw::actions::McpServerSummary>, gw::GatewayError> {
         let entries =
-            crate::mcp_status::list_configured(&self.state).map_err(gw::GatewayError::Invalid)?;
+            crate::mcp_status::list_configured(&self.state).map_err(|e| self.invalid(e))?;
         Ok(entries
             .into_iter()
             .map(|(name, entry)| {
@@ -358,7 +373,7 @@ impl gw::actions::McpActions for ServerMcpActions {
         name: &str,
     ) -> Result<gw::actions::McpServerSummary, gw::GatewayError> {
         let (_, entry) =
-            crate::mcp_status::configured(&self.state, name).map_err(gw::GatewayError::Invalid)?;
+            crate::mcp_status::configured(&self.state, name).map_err(|e| self.invalid(e))?;
         Ok(self.summary(
             crate::mcp_status::runtime_view(&self.state, name, &entry),
             None,
@@ -371,7 +386,7 @@ impl gw::actions::McpActions for ServerMcpActions {
     ) -> Result<Vec<gw::actions::McpToolSummary>, gw::GatewayError> {
         crate::mcp_status::tools(&self.state, name)
             .await
-            .map_err(gw::GatewayError::Invalid)
+            .map_err(|e| self.invalid(e))
             .map(|tools| {
                 tools
                     .into_iter()
@@ -386,7 +401,7 @@ impl gw::actions::McpActions for ServerMcpActions {
     ) -> Result<gw::actions::McpServerSummary, gw::GatewayError> {
         let (view, tool_count) = crate::mcp_status::probe_and_record(&self.state, name)
             .await
-            .map_err(gw::GatewayError::Invalid)?;
+            .map_err(|e| self.invalid(e))?;
         Ok(self.summary(view, tool_count))
     }
 
@@ -401,7 +416,7 @@ impl gw::actions::McpActions for ServerMcpActions {
         gw::GatewayError,
     > {
         let (_, entry) =
-            crate::mcp_status::configured(&self.state, name).map_err(gw::GatewayError::Invalid)?;
+            crate::mcp_status::configured(&self.state, name).map_err(|e| self.invalid(e))?;
         let view = crate::mcp_status::runtime_view(&self.state, name, &entry);
         let target_state = !view.enabled;
         let payload = json!({
@@ -432,22 +447,23 @@ impl gw::actions::McpActions for ServerMcpActions {
 
     async fn logout(&self, name: &str) -> Result<gw::actions::McpServerSummary, gw::GatewayError> {
         crate::mcp_status::logout(&self.state, name)
-            .map_err(gw::GatewayError::Invalid)
-            .map(|mut view| {
+            .map_err(|e| self.invalid(e))
+            .map(|view| {
+                let mut summary = self.summary(view, None);
                 // A deliberate user action, not a failure: the reply
                 // should say what changed and how to go back.
-                view.detail = Some(
+                summary.detail = Some(
                     self.catalog
                         .render("mcp.logout.detail", &[("server", &name)]),
                 );
-                self.summary(view, None)
+                summary
             })
     }
 
     async fn login_url(&self, name: &str) -> Result<String, gw::GatewayError> {
         crate::mcp_status::login_url(&self.state, name)
             .await
-            .map_err(gw::GatewayError::Invalid)
+            .map_err(|e| self.invalid(e))
     }
 }
 
@@ -1019,7 +1035,7 @@ async fn component_click_reply(
             .unwrap_or(false);
         let view = match crate::mcp_status::apply_toggle(state, server, enabled) {
             Ok(view) => view,
-            Err(error) => return sticky_response(&error),
+            Err(error) => return sticky_response(&error.render(&app.catalog)),
         };
         tracing::info!(
             server = %server,
@@ -1028,14 +1044,7 @@ async fn component_click_reply(
             "mcp toggle via gateway"
         );
         let renderer = discord::DiscordRenderer::from_snapshot(app.identity.snapshot());
-        let summary = gw::actions::McpServerSummary {
-            name: view.name.clone(),
-            transport: view.transport.clone(),
-            status: view.status.clone(),
-            enabled: view.enabled,
-            detail: view.detail.clone(),
-            tool_count: None,
-        };
+        let summary = mcp_summary(&app.catalog, view, None);
         return decision_card(
             app,
             &renderer,

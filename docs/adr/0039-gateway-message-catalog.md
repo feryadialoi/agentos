@@ -45,9 +45,18 @@ crate; the schema documents the two keys.
 **Scope.** In: everything a Discord user reads from the gateway. Out: log and
 audit text, errors returned only to HTTP API callers, the Studio UI, identity
 persona text, agent input and output (skill turn text, attachment notes,
-recalled memory, task contracts), and status or error detail produced by other
-subsystems (for example the MCP action layer, whose strings the HTTP API
-returns verbatim).
+recalled memory, task contracts), and failure detail produced by other
+subsystems (an MCP server's own error text is shown as it is).
+
+**MCP action layer.** The functions behind both `/mcp` and the
+`/api/v1/mcp` routes return data, not prose: `McpDetail` (disabled, connected
+with a tool count, timeout, needs auth, upstream text) and `McpActionError`
+(not configured, OAuth needs a url, internal, upstream text). Each enum has one
+`render(&Catalog)` function. Chat replies render with the deployment's
+catalog; the HTTP routes render with `Catalog::english()`, so HTTP bodies stay
+the same whatever the operator's `templates` say. Text that only the HTTP
+routes produce (the OAuth callback page, the reconnect-while-disabled 409,
+missing callback parameters) stays in the route handlers.
 
 **Guards.** Unit tests render every id with sample values, reject bad
 overrides, keep the id list in `docs/guides/configuration.md` equal to the
@@ -59,6 +68,10 @@ catalog id is used.
 - Rendered English is byte-identical to the literals it replaced, except one
   fix: `mcp.tools.empty` said `/mcp reconnect gateos-style` and now says
   `/mcp reconnect <name>`.
+- MCP action-layer refusals in chat lost the HTTP error code suffix they used
+  to carry (`... with a url (conflict)` is now `... with a url`, and a config
+  file that fails to load reads `internal server error`). HTTP bodies are
+  unchanged; `tests/mcp_http_text.rs` pins them.
 - Operators can reword any single message without a code change; a typo in a
   template id fails the start instead of being ignored.
 - A new locale is a second table plus an entry in `LOCALES`; placeholders

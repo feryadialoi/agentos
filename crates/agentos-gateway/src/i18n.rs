@@ -86,6 +86,9 @@ const EN: &[(&str, &str)] = &[
         "the gateway is enabled but no user bindings are provisioned",
     ),
     ("auth.denied.all", "all commands are denied"),
+    // Deny-all default ports (a core built without a workflow or MCP port).
+    ("port.workflow.unconfigured", "no workflow port configured"),
+    ("port.mcp.unconfigured", "no MCP port configured"),
     // Slash command registry (Discord descriptions, at most 100 chars).
     ("command.status.description", "AgentOS gateway status"),
     (
@@ -294,6 +297,35 @@ const EN: &[(&str, &str)] = &[
         "mcp.auth.body.tools",
         "Verify probe after sign-in: {count} tool(s) ready for runs.",
     ),
+    // MCP action layer outcomes (also the HTTP API's text, which renders
+    // them with the English catalog).
+    ("mcp.detail.disabled", "disabled at runtime"),
+    (
+        "mcp.detail.connected",
+        "{count} tool(s); protocol {protocol}",
+    ),
+    ("mcp.detail.protocol_unknown", "unknown"),
+    (
+        "mcp.detail.connected_no_tools",
+        "connected; no tools listed",
+    ),
+    (
+        "mcp.detail.timeout",
+        "verify timed out after {seconds}s; the server never finished connecting",
+    ),
+    (
+        "mcp.detail.needs_auth",
+        "authentication required; run the oauth login for this server",
+    ),
+    (
+        "mcp.error.not_configured",
+        "mcp server `{server}` is not configured",
+    ),
+    (
+        "mcp.error.oauth_needs_url",
+        "mcp server {server}: oauth applies to transport \"http\" servers with a url",
+    ),
+    ("mcp.error.internal", "internal server error"),
     // /skills and /skill.
     ("skills.title", "Skills ({count})"),
     ("skills.item", "{name} ({source})"),

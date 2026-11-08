@@ -171,7 +171,9 @@ Values are inserted as given and never re-read as template text.
 Not covered by the catalog: log lines, error text that only HTTP API callers
 see, the Studio UI, identity persona text, and agent output. Error reasons
 that come from other subsystems (for example an MCP server's failure detail)
-are shown as they are.
+are shown as they are. MCP status and error text in `/mcp` replies
+(`mcp.detail.*`, `mcp.error.*`) follows `templates`; the `/api/v1/mcp` routes
+return the same outcomes in the built-in English.
 
 The id list below is generated from the catalog; a unit test
 (`agentos-gateway` `i18n::tests::docs_list_matches_the_catalog`) fails when
@@ -200,6 +202,8 @@ it is out of date.
 | `auth.denied.operator_only` | none | none |
 | `auth.denied.no_bindings` | none | none |
 | `auth.denied.all` | none | none |
+| `port.workflow.unconfigured` | none | none |
+| `port.mcp.unconfigured` | none | none |
 | `command.status.description` | none | 100 chars |
 | `command.workflows.description` | none | 100 chars |
 | `command.workflow.description` | none | 100 chars |
@@ -288,6 +292,15 @@ it is out of date.
 | `mcp.auth.attention.title` | `{server}`, `{status}` | none |
 | `mcp.auth.body` | none | none |
 | `mcp.auth.body.tools` | `{count}` | none |
+| `mcp.detail.disabled` | none | none |
+| `mcp.detail.connected` | `{count}`, `{protocol}` | none |
+| `mcp.detail.protocol_unknown` | none | none |
+| `mcp.detail.connected_no_tools` | none | none |
+| `mcp.detail.timeout` | `{seconds}` | none |
+| `mcp.detail.needs_auth` | none | none |
+| `mcp.error.not_configured` | `{server}` | none |
+| `mcp.error.oauth_needs_url` | `{server}` | none |
+| `mcp.error.internal` | none | none |
 | `skills.title` | `{count}` | none |
 | `skills.item` | `{name}`, `{source}` | none |
 | `skills.no_match` | `{filter}` | none |

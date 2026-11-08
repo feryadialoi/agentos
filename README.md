@@ -1,103 +1,130 @@
 # AgentOS
 
 A **Rust-native coding agent SDK and runtime**: embed autonomous coding
-agents in your applications, or run them from the terminal.
+agents in your applications, run them from the terminal, or operate them
+as a server with a web UI and a Discord gateway.
 
-AgentOS is an independent implementation (not a wrapper around any existing
-coding agent). The runtime, orchestration, tool execution, providers, SDK,
-and CLI are all Rust; there is no Node.js or Python in the core.
+AgentOS is an independent implementation, not a wrapper around an existing
+coding agent. The runtime, orchestration, tool execution, providers, SDK,
+server and CLI are all Rust. Agent Studio, the optional web UI, is a
+Next.js app that talks to the server over HTTP.
 
-## Status
+## Contents
 
-Phase 1 complete — see [`plans/progress.md`](plans/progress.md) and the
-[roadmap](plans/roadmap.md).
+- [Features](#features)
+- [Install](#install)
+- [Usage](#usage)
+  - [CLI](#cli)
+  - [Configuration](#configuration)
+  - [SDK](#sdk)
+  - [HTTP server](#http-server)
+  - [Agent Studio](#agent-studio)
+  - [Discord gateway](#discord-gateway)
+  - [Subagents](#subagents)
+  - [Autonomous team workflows](#autonomous-team-workflows)
+- [Architecture](#architecture)
+- [Documentation](#documentation)
+- [Development](#development)
+- [License](#license)
 
-| Milestone | State |
+## Features
+
+| Area | What you get |
 |---|---|
-| Phase 0 — architecture & planning | ✅ done |
-| Phase 1 — minimal working agent | ✅ done |
-| Phase 2 — coding agent capabilities | ✅ done |
-| Phase 3 — SDK and server | ✅ done |
-| Phase 4 — extensibility | ✅ done (OTLP export + CLI polish → Phase 6) |
-| Phase 5 — multi-agent runtime | ✅ done ([agents] config + CLI wiring → Phase 6) |
-| Phase 6 — production hardening | ✅ done (interactive TUI removed; non-interactive CLI + HTTP API) |
-| v0.6 — evaluation & benchmarking | ✅ done (eval engine, graders, quality vector, regression gates, CI tier-1; ADR 0018–0025) |
-| v0.6.2 — repository intelligence campaign | ✅ done (2 repo-level live scenarios, offline twin in tier-1, 20-trial live campaign, failure taxonomy; see `docs/eval/repo-intel-results.md`) |
-| v0.7 — efficient execution | ✅ done (trace attribution, token counters, registry memoization, opt-in read elision) |
-| v0.8 — Agent Skills & Code Mode MCP | ✅ done (SKILL.md spec compat, dual-transport MCP, capability discovery, restricted JS runner; ADRs 0027–0028) |
-| v0.9 — hierarchical Knowledge Base | ✅ done (scope-aware ingestion/indexing/retrieval with citations, wiki operations with an approval gate, MCP resources; ADRs 0029–0030) |
-| v0.10 — autonomous team workflows | ✅ core complete (durable planner/scheduler, isolated parallel worktrees with merge/rework, quality gates, deterministic supervision, durable approvals, server surface, live E2E delivery + failure-recovery evidence, 2-arm eval; ADRs 0031–0034 — remaining deferrals itemized in `plans/v0.10-autonomous-team.md`) |
-| v0.11 — Agent Studio | ✅ core complete (Next.js operating UI over the headless server: Mission Control, team library with JSONC config, workflow start/list/detail with a live React Flow dependency graph over SSE, agent workspace, approval inbox, delivery reports with gates + changed files, Skills browser, capability-state pages, typed API client + tests; two small server extensions: workflow SSE stream + read-only skills endpoints — see `agent-studio/README.md` and `plans/v0.11-agent-studio.md`) |
+| Providers | Anthropic and any OpenAI-compatible endpoint (OpenAI, OpenRouter, Ollama, gateways), registered by name and routed by `provider/model` prefix |
+| Tools | `read_file`, `list_files`, `write_file`, `edit_file`, `grep`, `glob`, `git_status`, `git_diff`, `git_commit`, `shell`, with workspace containment |
+| Permissions | Per-tool `allow` / `ask` / `deny`, approval handlers that deny by default, layered MCP tool rules |
+| Sessions | Durable conversations in SQLite (local) or PostgreSQL (server deployments) |
+| MCP and Code Mode | stdio and HTTP MCP servers with OAuth, exposed to the model as a sandboxed JavaScript runner |
+| Skills | `SKILL.md` packages discovered from disk and loaded on demand |
+| Knowledge base | Scoped ingestion, indexing and retrieval with citations |
+| Multi-agent | Named subagents, delegation, mailboxes, git worktree isolation |
+| Team workflows | Planned DAGs of tasks run in parallel worktrees, merged, gated, reviewed and approved |
+| Server | HTTP API with SSE and WebSocket streams, bounded queues, idempotent submits, restart recovery |
+| Operations | Agent Studio web UI, Discord gateway, Prometheus metrics, evaluation engine |
 
-## Quickstart
+## Install
 
 Requires the Rust stable toolchain.
 
 ```bash
-cargo build --release
-cargo install --path crates/agentos-cli   # optional: puts `agentos` on PATH
+make install      # release build into ~/.cargo/bin, then cargo clean
+# or
+cargo install --path crates/agentos-cli --locked
 ```
 
-Run the CLI (any provider: set `model` in `agentos.jsonc` or use
-`--model provider/model`; the `anthropic` example below needs
-`ANTHROPIC_API_KEY`):
+`make install` copies the binary out of `target/`, so later `cargo clean`
+runs never remove it. Other Makefile targets: `make serve`, `make stop`,
+`make restart`.
+
+## Usage
+
+### CLI
+
+Pick a model with `model` in `agentos.jsonc` or `--model provider/model`.
+The Anthropic example needs `ANTHROPIC_API_KEY`.
 
 ```bash
-export ANTHROPIC_API_KEY=sk-ant-...
 agentos run --model anthropic/claude-sonnet-4-5 "Explain this repository"
 agentos run --auto-approve "Fix the failing test"
 agentos run --session <id> "Now also update the docs"   # continue a session
-agentos session list | agentos session show <id>
-agentos tools                    # list registered tools
+agentos session list
+agentos session show <id>
+agentos tools                    # registered tools
 agentos config                   # resolved configuration
-agentos provider list/add/test   # manage and probe provider instances
+agentos provider list|add|test   # provider instances
 agentos models list --provider openrouter
-agentos doctor                   # provider-neutral environment checks
+agentos mcp list                 # MCP servers: list|status|tools|inspect|test
+agentos skill list               # Agent Skills: list|inspect|validate|add|remove
+agentos knowledge --help         # knowledge base
+agentos team --help              # team workflows: run|status|events|approve
+agentos eval --help              # evaluation and benchmarks
+agentos serve                    # HTTP server
+agentos doctor                   # environment checks
 ```
 
-Running `agentos` with no subcommand prints the usage. The CLI is
-non-interactive: each invocation runs one prompt (or one management
-command). Long-form work goes through `run --session <id>`, the HTTP
-control API (`agentos serve`), or the SDK embedding.
+The CLI is non-interactive: each invocation runs one prompt or one
+management command. Longer work continues with `run --session <id>`,
+through the HTTP server, or through the SDK.
 
 ### Configuration
 
-`agentos.jsonc` in the workspace root (JSONC primary: comments and
-trailing commas work; `agentos.toml` remains supported — see
-`docs/guides/configuration.md` and `docs/guides/migration-jsonc.md`).
-Precedence: CLI flags > environment (`AGENTOS_*`) > project file >
-`~/.config/agentos/agentos.jsonc` > defaults.
+AgentOS reads `agentos.jsonc` from the workspace root. Comments and
+trailing commas are allowed, and `agentos.toml` is still supported.
+Precedence: CLI flags, then environment (`AGENTOS_*`), then the project
+file, then `~/.config/agentos/agentos.jsonc`, then defaults.
 
 ```jsonc
-// agentos.jsonc
 {
+  "$schema": "./docs/schema/agentos.schema.json",
   "model": "anthropic/claude-sonnet-4-5",
-
   "providers": {
-    "openai":     { "type": "openai", "apiKeyEnv": "OPENAI_API_KEY" },
     "anthropic":  { "type": "anthropic", "apiKeyEnv": "ANTHROPIC_API_KEY" },
+    "openai":     { "type": "openai", "apiKeyEnv": "OPENAI_API_KEY" },
     "openrouter": { "type": "openai-compatible", "baseURL": "https://openrouter.ai/api/v1", "apiKeyEnv": "OPENROUTER_API_KEY" },
     "ollama":     { "type": "openai-compatible", "baseURL": "http://localhost:11434/v1" },
-    "opencode-go": { "type": "openai-compatible", "baseURL": "https://your-endpoint.example/v1", "apiKeyEnv": "OPENCODE_GO_API_KEY" },
   },
-
   "permissions": {
-    "default": "ask",            // allow | ask | deny  (non-read-only side effects ask)
-    "remember_approvals": true,  // session-scoped approval memory
-    "tools": { "shell": "allow" }
+    "default": "ask",            // allow | ask | deny
+    "remember_approvals": true,  // remember approvals for the session
+    "tools": { "shell": "allow" },
   },
-
   "sessions": {
     "enabled": true,
-    "db": ".agentos/sessions.sqlite3"
+    "db": ".agentos/sessions.sqlite3",
+    // server deployments: PostgreSQL via AGENTOS_DATABASE_URL
   },
 }
 ```
 
+[`agentos.jsonc.example`](agentos.jsonc.example) shows every section, and
+[`docs/guides/configuration.md`](docs/guides/configuration.md) is the full
+reference.
+
 ### SDK
 
-The SDK needs no configuration file. Providers register explicitly and
-route by prefix:
+The SDK needs no configuration file. Providers are registered explicitly
+and routed by prefix.
 
 ```rust
 use agentos::prelude::*;
@@ -105,8 +132,6 @@ use agentos_provider::{OpenAiConfig, OpenAiProvider};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Register any number of provider instances under explicit names;
-    // routes like "openai/gpt-5", "anthropic/…", "ollama/…" follow.
     let ollama = OpenAiProvider::new(OpenAiConfig {
         name: "ollama".into(),
         base_url: "http://localhost:11434/v1".into(),
@@ -116,7 +141,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let agent = Agent::builder()
         .name("coding-agent")
         .with_named_provider("ollama", std::sync::Arc::new(ollama))
-        .model("ollama/qwen3-coder")          // or any other registered prefix
+        .model("ollama/qwen3-coder")
         .workspace("./")
         .with_default_tools()
         .build()?;
@@ -125,7 +150,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = agent.run("Inspect this repository and explain its architecture").await?;
     println!("{}", result.text());
 
-    // Streaming: each event arrives live; dropping the stream cancels the run
+    // Streaming: events arrive live; dropping the stream cancels the run
     let mut events = agent.stream("Find and fix the failing tests").await?;
     while let Some(event) = futures::StreamExt::next(&mut events).await {
         // render AgentEvent
@@ -135,171 +160,188 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Custom tools, providers and permission policies compose with the same
-traits the runtime uses (`Tool`, `Provider`, `PermissionPolicy`,
-`ApprovalHandler` — see [`crates/agentos-core`](crates/agentos-core)); see
-[`examples/custom-tool`](examples/custom-tool) for a full walkthrough.
+Custom tools, providers and permission policies use the same traits as the
+runtime (`Tool`, `Provider`, `PermissionPolicy`, `ApprovalHandler` in
+[`crates/agentos-core`](crates/agentos-core)):
+
+```rust
+builder = builder.with_provider(Arc::new(my_provider));   // then .model("my_provider/my-model")
+builder = builder.with_tool(Arc::new(DeployTool::new()));
+builder = builder.permission("shell", Decision::Deny);
+```
+
+See [`examples/basic-agent`](examples/basic-agent) and
+[`examples/custom-tool`](examples/custom-tool).
 
 ### HTTP server
 
 ```bash
-agentos serve --port 4096 --api-key $SECRET
+agentos serve --port 4096 --api-key $SECRET   # or: make serve
 curl -s localhost:4096/health/ready
-curl -s -X POST localhost:4096/api/v1/sessions -H 'authorization: Bearer '$SECRET -H 'content-type: application/json' -d '{"title":"demo"}'
-curl -s -X POST localhost:4096/api/v1/sessions/{id}/executions -H 'authorization: Bearer '$SECRET -H 'content-type: application/json' -d '{"input":{"type":"text","content":"Explain this repo"}}'
-curl -N localhost:4096/api/v1/executions/{id}/events -H 'authorization: Bearer '$SECRET   # SSE stream
-curl -s localhost:4096/api/v1/metrics -H 'authorization: Bearer '$SECRET                # Prometheus counters
+curl -s -X POST localhost:4096/api/v1/sessions \
+  -H "authorization: Bearer $SECRET" -H 'content-type: application/json' \
+  -d '{"title":"demo"}'
+curl -s -X POST localhost:4096/api/v1/sessions/{id}/executions \
+  -H "authorization: Bearer $SECRET" -H 'content-type: application/json' \
+  -d '{"input":{"type":"text","content":"Explain this repo"}}'
+curl -N localhost:4096/api/v1/executions/{id}/events -H "authorization: Bearer $SECRET"   # SSE
+curl -s localhost:4096/api/v1/metrics -H "authorization: Bearer $SECRET"                  # Prometheus
 ```
 
-Primary API: `/api/v1` (sessions CRUD + executions + SSE/WebSocket + headless
-permission decisions; see `docs/guides/server.md` and the served contract at
-`/api/v1/openapi.json`). Executions are server-owned: they queue under bounded
-limits (`maxConcurrentRuns`/`maxQueuedRuns` → `503` + `Retry-After` on
-saturation), continue after client disconnects, stream with per-execution
-sequence numbers (update from `Last-Event-ID`), and persist durably — restart
-recovery marks interrupted runs rather than silently resuming them. The old
-Phase-3 `/v1` paths remain as a compatibility surface over the same services.
+Executions belong to the server. They queue under bounded limits (`503`
+with `Retry-After` when full), keep running after a client disconnects,
+stream with per-execution sequence numbers (resume with `Last-Event-ID`),
+and persist durably. After a restart, interrupted runs are marked
+`interrupted_by_restart` rather than resumed. The contract is served at
+`/api/v1/openapi.json`; see [`docs/guides/server.md`](docs/guides/server.md).
 
-```rust
-// Register a custom provider and use it by prefix
-builder = builder.with_provider(Arc::new(my_provider));
-builder = builder.model("my_provider/my-model");
+### Agent Studio
 
-// Custom tool
-builder = builder.with_tool(Arc::new(DeployTool::new()));
-
-// Permission override: never ask, never run
-builder = builder.permission("shell", Decision::Deny);
-```
-
-### Subagents and sandboxing
-
-```toml
-# agentos.toml
-[agents]
-max_concurrent = 4
-max_depth = 2
-
-[agents.list.explorer]
-model = "anthropic/claude-haiku-4-5"
-system = "Explore code; report facts tersely."
-
-[agents.list.reviewer]
-isolation = "git_worktree"   # each run gets a throwaway worktree
-```
-
-```shell
-# shell tool under the OS sandbox (network denied, writes bounded to the
-# workspace + temp dirs; macOS seatbelt, Linux bubblewrap)
-curl -s localhost:8089/v1/metrics | grep agentos_runs_completed_total
-```
-
-Delegation, message tools and MCP tools all flow through the same
-permission engine; an unattended agent never delegates or spawns unless
-the operator allows it.
-
-### Autonomous team workflows (v0.10)
-
-`crates/agentos-team` layers full workflows on those primitives:
-a declarative team (JSONC; per-agent model/isolation/permission
-grants), a validated plan (DAG, acceptance criteria), per-task git
-worktrees merged into an integration branch (conflict → bounded
-rework), evidence-backed gates (shell + reviewer), a deterministic
-supervisor (stall/deadline/rework budgets), durable approvals, and a
-recoverable SQLite state store. See
-[`docs/architecture/autonomous-team-workflows.md`](docs/architecture/autonomous-team-workflows.md)
-and ADRs 0031–0034.
+A web UI for supervising the server: mission control, workflows with a live
+dependency graph, approval inbox, skills, MCP servers, and the Discord
+gateway's settings and delivery queue.
 
 ```bash
-cargo run -p agentos-team --example team_e2e -- <clean-git-repo>   # live run
-agentos serve &
+agentos serve --port 4096
+cd agent-studio && pnpm install && pnpm dev   # http://localhost:3000
+```
+
+See [`agent-studio/README.md`](agent-studio/README.md).
+
+### Discord gateway
+
+The server can connect to Discord as a bot. Authorized users get slash
+commands (`/status`, `/workflows`, `/workflow`, `/workflow-cancel`,
+`/approvals`, `/skills`, `/skill`, `/mcp`, `/help`), approval cards with Approve and Reject
+buttons, chat with the agent in allowed channels, and notifications in a
+notify channel. Notifications go through a durable outbound queue with
+retries and dead letters, can be held during quiet hours and sent as one
+digest, and use a message catalog that operators can reword.
+
+```jsonc
+"server": {
+  "gateway": {
+    "discord": {
+      "application_id": "…",
+      "public_key": "…",
+      "bot_token": "…",
+      "transport": "ws",                     // outbound socket, no public URL needed
+      "guild_allowlist": ["…"],
+      "channel_allowlist": ["…"],
+      "user_bindings": [{ "user_id": "…", "principal": "operator" }],
+      "notify_channel": "…",
+      "quiet_hours": { "start": "22:00", "end": "07:00", "utc_offset": "+07:00" },
+    },
+  },
+},
+```
+
+See [`docs/guides/configuration.md`](docs/guides/configuration.md) and
+[ADR 0035](docs/adr/0035-message-gateway.md).
+
+### Subagents
+
+```jsonc
+"agents": {
+  "max_concurrent": 4,
+  "max_depth": 2,
+  "list": {
+    "explorer": { "model": "anthropic/claude-haiku-4-5", "system": "Explore code; report facts tersely." },
+    "reviewer": { "isolation": "git_worktree" },   // each run gets a throwaway worktree
+  },
+},
+```
+
+Delegation, messaging and MCP tools all go through the same permission
+engine. An unattended agent never delegates or spawns unless the operator
+allows it.
+
+### Autonomous team workflows
+
+`crates/agentos-team` runs a declarative team (per-agent model, isolation
+and permission grants) against a validated plan (a task DAG with
+acceptance criteria). Each task works in its own git worktree, results merge
+into an integration branch (conflicts trigger bounded rework), gates check
+the evidence (shell commands and a reviewer), a supervisor enforces stall,
+deadline and rework budgets, and approvals are stored durably.
+
+```bash
+# over HTTP
 curl -s localhost:4096/api/v1/workflows -d '{"team":{...},"plan":{...},"workspace":"/repo"}'
-curl -s localhost:4096/api/v1/workflows/{id}/events                # durable replay
+curl -s localhost:4096/api/v1/workflows/{id}/events
 curl -s -X POST localhost:4096/api/v1/workflows/{id}/approvals/{fingerprint} -d '{"approved":true}'
-```
 
-CLI surface (same durable store, no server required):
-
-```bash
+# from the CLI, same durable store, no server required
 agentos team run --team team.jsonc --plan plan.json --workspace <repo> --approvals deny
 agentos team status --workspace <repo> [--workflow <id>]
-agentos team events --workspace <repo> [--workflow <id>]
-agentos team approve --workspace <repo> --workflow <id> --fingerprint <fp> [--approved false]  # decided while the engine runs
+agentos team approve --workspace <repo> --workflow <id> --fingerprint <fp> [--approved false]
 ```
+
+See [`docs/architecture/autonomous-team-workflows.md`](docs/architecture/autonomous-team-workflows.md).
 
 ## Architecture
 
-```text
-crates/
-  agentos-core       domain contracts: messages, provider/tool/permission traits,
-                     state machine, events (no I/O)
-  agentos-provider   Anthropic + OpenAI-compatible streaming clients, retry,
-                     mock provider
-  agentos-session    durable session persistence (memory + SQLite backends)
-  agentos-skills     SKILL.md discovery + progressive loading (untrusted)
-  agentos-knowledge  hierarchical knowledge base: scopes, ingest, index,
-                     search with citations, wiki flows, MCP resources
-  agentos-mcp        Model Context Protocol client (stdio) under permissions
-  agentos-multi      multi-agent runtime: registry, delegate, mailboxes,
-                     worktree isolation
-  agentos-tools      read/write/edit/list/grep/glob/git/shell with containment
-  agentos-runtime    the model-tool-model loop, compaction, context budgeting
-  agentos            SDK facade (Agent::builder, policies, config)
-  agentos-server     HTTP + SSE control surface (Axum)
-  agentos-cli        the `agentos` binary
-examples/basic-agent    minimal end-to-end example
-examples/custom-tool    custom tool + policy override + streaming
-```
+| Crate | Role |
+|---|---|
+| `agentos-core` | Domain contracts: messages, provider, tool and permission traits, state machine, events. No I/O. |
+| `agentos-provider` | Anthropic and OpenAI-compatible streaming clients, retry, mock provider |
+| `agentos-runtime` | The model-tool-model loop, permission enforcement, compaction, context budgeting, cancellation |
+| `agentos-tools` | Built-in file, search, git and shell tools with workspace containment and an optional OS sandbox |
+| `agentos-session` | Durable sessions: in-memory, SQLite and PostgreSQL backends |
+| `agentos-memory` | Scoped conversational memory with PostgreSQL/pgvector retrieval |
+| `agentos-mcp` | Model Context Protocol client (stdio and HTTP, OAuth) with permission-bound tools |
+| `agentos-codemode` | Code Mode: a sandboxed JavaScript runner over MCP tools |
+| `agentos-skills` | `SKILL.md` discovery and progressive loading |
+| `agentos-knowledge` | Hierarchical knowledge base: scopes, ingestion, search with citations |
+| `agentos-multi` | Multi-agent runtime: registry, delegation, mailboxes, worktree isolation |
+| `agentos-team` | Autonomous team workflows: plans, scheduling, gates, supervision, approvals |
+| `agentos-eval` | Evaluation, benchmarking and quality gates |
+| `agentos-identity` | Operator identity packages (`SOUL.md`) and presentation policy |
+| `agentos-gateway` | Provider-neutral message gateway: commands, authorization, confirmations, message catalog |
+| `agentos-gateway-discord` | Discord adapter: signature verification, gateway socket, slash commands, rendering |
+| `agentos` | SDK facade: `Agent::builder`, policies, configuration |
+| `agentos-server` | HTTP, SSE and WebSocket control surface (Axum) |
+| `agentos-cli` | The `agentos` binary |
 
-Dependency direction: `agentos` → `agentos-runtime`/`agentos-tools`/`agentos-provider`
-→ `agentos-core`. The core crate defines contracts without implementations,
-so every layer can be swapped in tests and by SDK users.
+Dependencies point inward: `agentos` depends on the runtime, tools and
+providers, which depend on `agentos-core`. The core defines contracts
+without implementations, so every layer can be replaced in tests and by SDK
+users.
 
-Key design properties:
+Design properties:
 
-- **Streaming first** — model responses stream as typed events; dropping the
-  event stream cancels the underlying run and request.
-- **Permission-separated by design** — tool execution (mechanism) is distinct
-  from permission policy and human approval (policy). The default approval
-  handler *denies*; nobody will be surprised by an unattended shell command.
-- **Durable sessions** — conversations persist in a SQLite-backed store
-  behind a swap-able `SessionStore` trait; persistence failures never
-  corrupt a model-visible conversation (ADR 0007).
-- **Context budgeting** — approximate token accounting fails a run fast
-  before it silently overflows the provider's context window (ADR 0008).
-- **Workspace containment** — path traversal and symlink escapes are rejected
-  (lexically and via canonicalization); mutating tools write atomically
-  (temp file + fsync + rename); shell and git run with filtered
-  environments, bounded output, timeouts, and process-group termination.
-- **Tool suite** — read_file, list_files, write_file, edit_file, grep, glob,
-  git_status, git_diff, git_commit, shell.
-- **Not a sandbox** — external processes run with host privileges; OS-sandbox
-  backends are planned and documented as a gap (threat model).
+- **Streaming first.** Model responses stream as typed events, and dropping
+  the stream cancels the run and its request.
+- **Permissions separate from execution.** Tools run only after a policy
+  decision, and the default approval handler denies.
+- **Durable state.** Sessions, executions, workflows, approvals and gateway
+  deliveries survive restarts. Persistence failures never corrupt a
+  model-visible conversation.
+- **Workspace containment.** Path traversal and symlink escapes are
+  rejected, writes are atomic, and shell and git run with filtered
+  environments, bounded output, timeouts and process-group termination.
+- **Sandboxing is opt-in.** The shell tool can run under macOS Seatbelt or
+  Linux bubblewrap (`ShellConfig::sandbox`, off by default). Without it,
+  external processes run with the host user's privileges; see the
+  [threat model](docs/security/threat-model.md).
 
-See [`docs/architecture/overview.md`](docs/architecture/overview.md), the
-[ADRs](docs/adr/), and the [threat model](docs/security/threat-model.md).
+## Documentation
 
-## Reliability (v0.5)
-
-The v0.5 reliability release hardens server-mode execution under failure:
-
-- **Supervised executions**: bounded queue + concurrency semaphore, one
-  active execution per session, pump-panic witness, transactional terminal
-  writes — a panic or queue rollback always converges to exactly one terminal
-  event.
-- **Honest restart recovery**: in-flight executions become
-  `failed(interrupted_by_restart)`; no resume, no repeat side effects.
-- **Defined retry & idempotency**: provider retries are establishment-only
-  (bounded, `Retry-After` honored), submissions replay via idempotency keys
-  (SHA-256 fingerprinted), permission decisions are atomic single-use.
-- **subscribe-first event streams**: SSE/WS replay + live tail without window
-  gaps; corrupted event stores surface `event_store_error` instead of
-  masquerading as empty history.
-- Drilled in the operational [runbook](docs/reliability/runbook.md), the
-  [failure-mode map](docs/reliability/failure-modes.md) (each scenario mapped
-  to its proving test), and the [retry matrix](docs/reliability/retry-matrix.md).
-- Security posture (local vs remote deployments, single-token authority)
-  documented in the [threat model](docs/security/threat-model.md).
+| Topic | Where |
+|---|---|
+| Configuration reference | [`docs/guides/configuration.md`](docs/guides/configuration.md) |
+| Providers | [`docs/guides/providers.md`](docs/guides/providers.md) |
+| Server and HTTP API | [`docs/guides/server.md`](docs/guides/server.md), [`docs/api/openapi.json`](docs/api/openapi.json) |
+| Knowledge base | [`docs/guides/knowledge.md`](docs/guides/knowledge.md) |
+| Evaluation | [`docs/guides/evaluation.md`](docs/guides/evaluation.md), [`docs/eval/`](docs/eval/) |
+| Migrating from TOML | [`docs/guides/migration-jsonc.md`](docs/guides/migration-jsonc.md) |
+| Architecture | [`docs/architecture/`](docs/architecture/) |
+| Design decisions | [`docs/adr/`](docs/adr/) |
+| Reliability and operations | [`docs/reliability/`](docs/reliability/) (runbook, failure modes, retry matrix) |
+| Security | [`docs/security/threat-model.md`](docs/security/threat-model.md) |
+| Discord gateway | [`docs/gateway/plan.md`](docs/gateway/plan.md), [ADR 0035](docs/adr/0035-message-gateway.md) |
+| Config schema | [`docs/schema/agentos.schema.json`](docs/schema/agentos.schema.json) |
+| Roadmap and milestone progress | [`plans/`](plans/) |
 
 ## Development
 
@@ -309,9 +351,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-All three gates must pass before any milestone is declared complete (checked
-in CI).
+All three gates must pass before a change is merged. Agent Studio has its
+own checks: `pnpm lint`, `pnpm exec vitest run` and `pnpm build` in
+`agent-studio/`.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).

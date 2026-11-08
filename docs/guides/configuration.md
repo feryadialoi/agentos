@@ -140,6 +140,322 @@ restart inside the next night's window holds the backlog until that window
 ends). Nothing is sent when nothing was held. Removing `quiet_hours` releases
 any held rows as a digest on the next worker pass.
 
+### Discord message wording (`locale`, `templates`)
+
+Every user-visible gateway string (cards, buttons, slash command descriptions,
+refusals, chat notices, progress lines, the overnight digest, the Studio test
+message) comes from one message catalog with stable ids (ADR 0039). Two keys
+under `server.gateway.discord` change it:
+
+```jsonc
+"locale": "en",
+"templates": {
+  "workflow.failed.title": "FAILED: {workflow}",
+  "approval.button.approve": "Ship it"
+}
+```
+
+| Key | Format | Notes |
+|---|---|---|
+| `locale` | string | Base language. Only `"en"` (the default) exists today. |
+| `templates` | object, message id to text | Replaces the text of single messages. `{name}` inserts a value the message provides (see the list below); `{{` and `}}` write literal braces. A template may leave out placeholders. |
+
+The server refuses to start, naming the problem, when the locale is unknown,
+a template id is not in the list, a template uses a placeholder its message
+does not provide, the braces are malformed, or the text breaks a Discord limit
+(slash command and option descriptions 1 to 100 characters, button labels 80,
+the reject modal title and label 45, its placeholder 100). Changing a
+`command.*` description re-registers the slash commands on the next start.
+Values are inserted as given and never re-read as template text.
+
+Not covered by the catalog: log lines, error text that only HTTP API callers
+see, the Studio UI, identity persona text, and agent output. Error reasons
+that come from other subsystems (for example an MCP server's failure detail)
+are shown as they are.
+
+The id list below is generated from the catalog; a unit test
+(`agentos-gateway` `i18n::tests::docs_list_matches_the_catalog`) fails when
+it is out of date.
+
+<!-- gateway-message-ids:start -->
+| Message id | Placeholders | Limit |
+|---|---|---|
+| `card.title` | `{identity}`, `{title}` | none |
+| `error.command_failed` | none | none |
+| `error.not_authorized` | none | none |
+| `error.unauthorized` | `{reason}` | none |
+| `error.invalid` | `{reason}` | none |
+| `error.confirmation_expired` | none | none |
+| `error.duplicate` | none | none |
+| `error.upstream` | `{reason}` | none |
+| `error.delivery` | `{reason}` | none |
+| `error.rate_limited` | `{seconds}` | none |
+| `error.rejected` | `{status}`, `{detail}` | none |
+| `duplicate.title` | none | none |
+| `duplicate.body` | none | none |
+| `auth.denied.installation` | none | none |
+| `auth.denied.unbound` | none | none |
+| `auth.denied.scope` | none | none |
+| `auth.denied.channel` | none | none |
+| `auth.denied.operator_only` | none | none |
+| `auth.denied.no_bindings` | none | none |
+| `auth.denied.all` | none | none |
+| `command.status.description` | none | 100 chars |
+| `command.workflows.description` | none | 100 chars |
+| `command.workflow.description` | none | 100 chars |
+| `command.workflow.option.id` | none | 100 chars |
+| `command.workflow_cancel.description` | none | 100 chars |
+| `command.workflow_cancel.option.id` | none | 100 chars |
+| `command.approvals.description` | none | 100 chars |
+| `command.approvals.option.workflow` | none | 100 chars |
+| `command.mcp.description` | none | 100 chars |
+| `command.mcp.option.name` | none | 100 chars |
+| `command.mcp.list.description` | none | 100 chars |
+| `command.mcp.show.description` | none | 100 chars |
+| `command.mcp.tools.description` | none | 100 chars |
+| `command.mcp.reconnect.description` | none | 100 chars |
+| `command.mcp.toggle.description` | none | 100 chars |
+| `command.mcp.login.description` | none | 100 chars |
+| `command.mcp.logout.description` | none | 100 chars |
+| `command.skills.description` | none | 100 chars |
+| `command.skills.option.name` | none | 100 chars |
+| `command.skills.option.page` | none | 100 chars |
+| `command.skill.description` | none | 100 chars |
+| `command.skill.option.name` | none | 100 chars |
+| `command.skill.option.request` | none | 100 chars |
+| `command.help.description` | none | 100 chars |
+| `usage.workflow_id` | none | none |
+| `usage.mcp_name` | none | none |
+| `usage.unknown_mcp_subcommand` | none | none |
+| `usage.unknown_command` | `{command}` | none |
+| `usage.unknown_message_command` | `{command}` | none |
+| `help.text` | none | none |
+| `autocomplete.workflow` | `{workflow}`, `{goal}` | none |
+| `status.title` | none | none |
+| `status.field.workflows` | none | none |
+| `status.workflows` | `{total}`, `{active}`, `{failed}`, `{blocked}` | none |
+| `status.field.pending_approvals` | none | none |
+| `status.field.providers` | none | none |
+| `status.providers` | `{ready}`, `{total}` | none |
+| `status.field.diagnostics` | none | none |
+| `status.diagnostics.degraded` | none | none |
+| `status.field.identity` | none | none |
+| `identity.degraded` | none | none |
+| `workflows.title` | none | none |
+| `workflows.empty` | none | none |
+| `workflows.row` | `{goal}`, `{completed}`, `{total}`, `{phase}` | none |
+| `workflows.row.with_failed` | `{goal}`, `{completed}`, `{total}`, `{failed}`, `{phase}` | none |
+| `workflow.title` | `{workflow}` | none |
+| `workflow.field.progress` | none | none |
+| `workflow.progress` | `{completed}`, `{total}` | none |
+| `workflow.progress.with_failed` | `{completed}`, `{total}`, `{failed}` | none |
+| `workflow.field.phase` | none | none |
+| `workflow.field.blocked` | none | none |
+| `workflow.task` | `{title}`, `{state}`, `{attempts}` | none |
+| `workflow.task.with_detail` | `{title}`, `{state}`, `{attempts}`, `{detail}` | none |
+| `workflow.not_found` | `{workflow}` | none |
+| `approvals.title` | none | none |
+| `approvals.empty` | none | none |
+| `mcp.list.title` | none | none |
+| `mcp.list.empty` | none | none |
+| `mcp.list.field.server` | none | none |
+| `mcp.list.line.with_detail` | `{line}`, `{detail}` | none |
+| `mcp.list.more` | `{count}` | none |
+| `mcp.state.enabled` | none | none |
+| `mcp.state.disabled` | none | none |
+| `mcp.tool_count` | `{count}` | none |
+| `mcp.server.title` | `{server}` | none |
+| `mcp.server.field.status` | none | none |
+| `mcp.server.field.transport` | none | none |
+| `mcp.server.field.tools` | none | none |
+| `mcp.server.field.detail` | none | none |
+| `mcp.tools.title` | `{server}` | none |
+| `mcp.tools.empty` | none | none |
+| `mcp.tools.more` | `{count}` | none |
+| `mcp.toggle.title` | `{server}` | none |
+| `mcp.toggle.confirm.disable` | none | none |
+| `mcp.toggle.confirm.enable` | none | none |
+| `mcp.toggle.field.current` | none | none |
+| `mcp.toggle.button.enable` | none | 80 chars |
+| `mcp.toggle.button.disable` | none | 80 chars |
+| `mcp.toggle.done.enabled` | none | none |
+| `mcp.toggle.done.disabled` | none | none |
+| `mcp.login.title` | `{server}` | none |
+| `mcp.login.body` | none | none |
+| `mcp.login.link` | none | none |
+| `mcp.logout.detail` | `{server}` | none |
+| `mcp.auth.linked.title` | `{server}` | none |
+| `mcp.auth.attention.title` | `{server}`, `{status}` | none |
+| `mcp.auth.body` | none | none |
+| `mcp.auth.body.tools` | `{count}` | none |
+| `skills.title` | `{count}` | none |
+| `skills.item` | `{name}`, `{source}` | none |
+| `skills.no_match` | `{filter}` | none |
+| `skills.none` | none | none |
+| `skills.hint` | none | none |
+| `skills.page` | `{page}`, `{pages}` | none |
+| `skills.invalid` | `{count}` | none |
+| `skill.usage` | none | none |
+| `skill.channel_disabled` | none | none |
+| `skill.unknown` | `{skill}` | none |
+| `skill.already_started` | `{skill}` | none |
+| `skill.start_failed` | none | none |
+| `skill.started` | `{user}`, `{skill}` | none |
+| `skill.started.with_request` | `{user}`, `{skill}`, `{request}` | none |
+| `skill.starting` | `{skill}` | none |
+| `cancel.title` | `{workflow}` | none |
+| `cancel.field.phase` | none | none |
+| `cancel.finished` | `{goal}` | none |
+| `cancel.confirm` | `{goal}` | none |
+| `cancel.field.tasks` | none | none |
+| `cancel.tasks` | `{running}`, `{queued}`, `{blocked}` | none |
+| `cancel.field.approvals_dropped` | none | none |
+| `cancel.button.confirm` | none | 80 chars |
+| `cancel.button.keep` | none | 80 chars |
+| `cancel.kept.title` | `{workflow}` | none |
+| `cancel.kept.body` | none | none |
+| `cancel.requested.title` | none | none |
+| `cancel.requested.body` | `{workflow}` | none |
+| `cancel.not_running.title` | none | none |
+| `cancel.not_running.body` | `{workflow}` | none |
+| `click.refused.unknown_button` | none | none |
+| `click.refused.unbound` | none | none |
+| `click.refused.expired` | none | none |
+| `click.refused.unreadable` | none | none |
+| `click.refused.mcp_unbound` | none | none |
+| `click.refused.unreadable_approval` | none | none |
+| `click.refused.unreadable_workflow` | none | none |
+| `click.refused.decision_failed` | none | none |
+| `modal.refused.unknown_form` | none | none |
+| `modal.refused.expired` | none | none |
+| `modal.refused.unreadable` | none | none |
+| `modal.refused.not_recorded` | none | none |
+| `approval.requested.title` | `{workflow}` | none |
+| `approval.requested.body` | `{action}` | none |
+| `approval.requested.body.task_retry` | `{action}` | none |
+| `approval.budget.rounds` | none | none |
+| `approval.budget.tasks` | none | none |
+| `approval.budget.value` | `{used}`, `{allowed}` | none |
+| `approval.button.approve` | none | 80 chars |
+| `approval.button.reject` | none | 80 chars |
+| `approval.approved.title` | `{workflow}` | none |
+| `approval.declined.title` | `{workflow}` | none |
+| `approval.recorded` | none | none |
+| `approval.reject.modal.title` | none | 45 chars |
+| `approval.reject.modal.label` | none | 45 chars |
+| `approval.reject.modal.placeholder` | none | 100 chars |
+| `approval.rejected.title` | `{workflow}` | none |
+| `approval.rejected.body` | `{user}` | none |
+| `approval.rejected.body.with_reason` | `{user}`, `{reason}` | none |
+| `workflow.failed.title` | `{workflow}` | none |
+| `workflow.completed.title` | `{workflow}` | none |
+| `gate.failed.title` | `{workflow}`, `{gate}` | none |
+| `gate.failed.body` | none | none |
+| `permission.card.title` | `{tool}` | none |
+| `permission.card.body.tool` | `{tool}` | none |
+| `permission.card.body.request` | none | none |
+| `permission.card.field.action` | none | none |
+| `permission.card.field.access` | none | none |
+| `permission.card.field.tools` | none | none |
+| `permission.button.allow_once` | none | 80 chars |
+| `permission.button.always_allow` | none | 80 chars |
+| `permission.button.deny` | none | 80 chars |
+| `permission.click.request_unavailable` | none | none |
+| `permission.click.tool_unknown` | none | none |
+| `permission.refused.conflict` | none | none |
+| `permission.refused.expired` | none | none |
+| `permission.refused.not_found` | none | none |
+| `permission.refused.failed` | none | none |
+| `permission.session.title` | none | none |
+| `permission.session.tool` | `{tool}` | none |
+| `permission.session.request` | none | none |
+| `permission.allowed.title` | none | none |
+| `permission.denied.title` | none | none |
+| `permission.denied.body` | none | none |
+| `permission.fallback.tool` | none | none |
+| `permission.fallback.request` | none | none |
+| `permission.fallback.access` | none | none |
+| `permission.summary.codemode` | none | none |
+| `permission.summary.command` | `{command}` | none |
+| `permission.summary.command.unavailable` | none | none |
+| `permission.summary.read` | `{path}` | none |
+| `permission.summary.read.no_path` | none | none |
+| `permission.summary.write` | `{path}` | none |
+| `permission.summary.write.no_path` | none | none |
+| `permission.summary.edit` | `{path}` | none |
+| `permission.summary.edit.no_path` | none | none |
+| `permission.summary.list` | `{path}` | none |
+| `permission.summary.list.no_path` | none | none |
+| `permission.summary.search.pattern_in_path` | `{pattern}`, `{path}` | none |
+| `permission.summary.search.pattern` | `{pattern}` | none |
+| `permission.summary.search.path` | `{path}` | none |
+| `permission.summary.search` | none | none |
+| `permission.summary.find` | `{pattern}` | none |
+| `permission.summary.git_status` | none | none |
+| `permission.summary.git_diff` | none | none |
+| `permission.summary.call.no_arguments` | `{tool}` | none |
+| `permission.summary.call` | `{tool}`, `{arguments}` | none |
+| `permission.redacted` | none | none |
+| `chat.identity_unverified` | none | none |
+| `chat.internal_error` | `{error}` | none |
+| `chat.output_dir_failed` | `{error}` | none |
+| `chat.artifact_missing` | `{path}` | none |
+| `chat.busy.queue` | none | none |
+| `chat.busy.interrupt` | none | none |
+| `chat.busy.steer` | none | none |
+| `chat.busy.queue_failed` | none | none |
+| `chat.command_failed` | `{error}` | none |
+| `chat.permission_expired` | none | none |
+| `chat.run_failed` | `{detail}` | none |
+| `chat.run_failed.no_detail` | none | none |
+| `chat.run_no_output` | none | none |
+| `chat.thread.default_name` | none | none |
+| `reset.done` | none | none |
+| `reset.nothing` | `{session}` | none |
+| `stop.failed` | none | none |
+| `stop.done` | none | none |
+| `stop.idle` | none | none |
+| `progress.line` | `{activity}`, `{seconds}` | none |
+| `progress.thinking` | none | none |
+| `progress.approval_received` | none | none |
+| `progress.step` | `{step}` | none |
+| `progress.writing` | none | none |
+| `progress.checking` | none | none |
+| `progress.adjusting` | none | none |
+| `progress.compacting` | none | none |
+| `progress.waiting_approval` | `{request}` | none |
+| `progress.tool.command` | none | none |
+| `progress.tool.read` | none | none |
+| `progress.tool.read.path` | `{path}` | none |
+| `progress.tool.write` | none | none |
+| `progress.tool.write.path` | `{path}` | none |
+| `progress.tool.edit` | none | none |
+| `progress.tool.edit_file` | none | none |
+| `progress.tool.edit.path` | `{path}` | none |
+| `progress.tool.find` | none | none |
+| `progress.tool.search` | none | none |
+| `progress.tool.search.path` | `{path}` | none |
+| `progress.tool.git` | none | none |
+| `progress.tool.other` | none | none |
+| `digest.title` | none | none |
+| `digest.title.paged` | `{page}`, `{pages}` | none |
+| `digest.body.one` | `{count}` | none |
+| `digest.body.one.window` | `{count}`, `{window}` | none |
+| `digest.body.other` | `{count}` | none |
+| `digest.body.other.window` | `{count}`, `{window}` | none |
+| `digest.window` | `{start}`, `{end}`, `{offset}` | none |
+| `digest.item` | `{time}`, `{outcome}` | none |
+| `digest.item.untitled` | none | none |
+| `digest.item.no_detail` | none | none |
+| `digest.item.unreadable.label` | `{id}` | none |
+| `digest.item.unreadable` | `{time}` | none |
+| `test_message.title` | none | none |
+| `test_message.body` | none | none |
+<!-- gateway-message-ids:end -->
+
+The English text of each id is the `EN` table in
+`crates/agentos-gateway/src/i18n.rs`.
+
 ### `[context]` keys (v0.7)
 
 - `"compaction"`: `none | sliding | summarize` (compactor installed for

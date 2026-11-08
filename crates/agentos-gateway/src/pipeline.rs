@@ -18,6 +18,7 @@ use crate::audit::{GatewayAudit, GatewayAuditRecord, now_ms};
 use crate::authorize::{AuthorizationDecision, AuthorizationService};
 use crate::domain::{InboundCommand, MessageKind, OutboundMessage, Severity};
 use crate::error::GatewayError;
+use crate::i18n::Catalog;
 use crate::identity::IdentitySource;
 use crate::render;
 
@@ -95,6 +96,8 @@ pub struct GatewayCore {
     pub skills: Arc<dyn SkillActions>,
     pub audit: Arc<dyn GatewayAudit>,
     pub dedup: InboundDedup,
+    /// Message catalog every reply renders through (ADR 0039).
+    pub catalog: Arc<Catalog>,
 }
 
 impl Default for GatewayCore {
@@ -107,6 +110,7 @@ impl Default for GatewayCore {
             skills: Arc::new(actions_stub::NoSkills),
             audit: Arc::new(crate::audit::NullAudit),
             dedup: InboundDedup::default(),
+            catalog: Arc::default(),
         }
     }
 }
@@ -122,6 +126,7 @@ pub struct GatewayCoreBuilder {
     skills: Option<Arc<dyn SkillActions>>,
     audit: Option<Arc<dyn GatewayAudit>>,
     dedup: Option<InboundDedup>,
+    catalog: Option<Arc<Catalog>>,
 }
 
 impl GatewayCoreBuilder {
@@ -157,6 +162,11 @@ impl GatewayCoreBuilder {
         self.dedup = Some(value);
         self
     }
+    /// Optional: the English catalog with no overrides when unset.
+    pub fn catalog(mut self, value: Arc<Catalog>) -> Self {
+        self.catalog = Some(value);
+        self
+    }
 
     pub fn build(self) -> Result<GatewayCore, GatewayError> {
         Ok(GatewayCore {
@@ -179,6 +189,7 @@ impl GatewayCoreBuilder {
                 .audit
                 .ok_or_else(|| GatewayError::Invalid("audit port missing".into()))?,
             dedup: self.dedup.unwrap_or_default(),
+            catalog: self.catalog.unwrap_or_default(),
         })
     }
 }
@@ -238,7 +249,7 @@ impl GatewayCore {
         {
             record.result = format!("unauthorized: {error}");
             self.audit.record(&record).await;
-            return Ok(GatewayOutcome::Rejected(error.to_string()));
+            return Ok(GatewayOutcome::Rejected(self.catalog.error_text(&error)));
         }
         record.authorized = true;
 
@@ -248,10 +259,11 @@ impl GatewayCore {
             Ok(message) => (message.clone(), format!("ok: {}", message.kind.name())),
             Err(error) => (
                 render::render_error(
+                    &self.catalog,
                     &inbound.conversation,
                     &self.identity.snapshot(),
-                    "Command failed",
-                    &error.to_string(),
+                    &self.catalog.text("error.command_failed"),
+                    &self.catalog.error_text(error),
                 ),
                 format!("error: {error}"),
             ),
@@ -271,6 +283,7 @@ impl GatewayCore {
             crate::domain::GatewayCommand::Status => {
                 let report = self.actions.status().await?;
                 Ok(render::render_status(
+                    &self.catalog,
                     &conversation,
                     &self.identity.snapshot(),
                     &report,
@@ -280,6 +293,7 @@ impl GatewayCore {
             crate::domain::GatewayCommand::ListWorkflows { limit } => {
                 let workflows = self.actions.list_workflows((*limit).clamp(1, 25)).await?;
                 Ok(render::render_workflows(
+                    &self.catalog,
                     &conversation,
                     &self.identity.snapshot(),
                     &workflows,
@@ -288,6 +302,7 @@ impl GatewayCore {
             crate::domain::GatewayCommand::GetWorkflow { workflow_id } => {
                 let detail = self.actions.get_workflow(workflow_id).await?;
                 Ok(render::render_workflow(
+                    &self.catalog,
                     &conversation,
                     &self.identity.snapshot(),
                     &detail,
@@ -296,6 +311,7 @@ impl GatewayCore {
             crate::domain::GatewayCommand::ListApprovals { workflow_id } => {
                 let approvals = self.actions.list_approvals(workflow_id.as_deref()).await?;
                 Ok(render::render_approvals(
+                    &self.catalog,
                     &conversation,
                     &self.identity.snapshot(),
                     &approvals,
@@ -304,6 +320,7 @@ impl GatewayCore {
             crate::domain::GatewayCommand::McpList => {
                 let servers = self.mcp.list_servers().await?;
                 Ok(render::render_mcp_list(
+                    &self.catalog,
                     &conversation,
                     &self.identity.snapshot(),
                     &servers,
@@ -312,6 +329,7 @@ impl GatewayCore {
             crate::domain::GatewayCommand::McpStatus { server } => {
                 let summary = self.mcp.server_status(server).await?;
                 Ok(render::render_mcp_server(
+                    &self.catalog,
                     &conversation,
                     &self.identity.snapshot(),
                     &summary,
@@ -320,6 +338,7 @@ impl GatewayCore {
             crate::domain::GatewayCommand::McpTools { server } => {
                 let tools = self.mcp.server_tools(server).await?;
                 Ok(render::render_mcp_tools(
+                    &self.catalog,
                     &conversation,
                     &self.identity.snapshot(),
                     server,
@@ -329,6 +348,7 @@ impl GatewayCore {
             crate::domain::GatewayCommand::McpReconnect { server } => {
                 let summary = self.mcp.reconnect(server).await?;
                 Ok(render::render_mcp_server(
+                    &self.catalog,
                     &conversation,
                     &self.identity.snapshot(),
                     &summary,
@@ -339,6 +359,7 @@ impl GatewayCore {
                 // never the slash command; this renders the prompt.
                 let (summary, actions) = self.mcp.toggle_confirm(server).await?;
                 Ok(render::render_mcp_toggle_confirm(
+                    &self.catalog,
                     &conversation,
                     &self.identity.snapshot(),
                     &summary,
@@ -348,6 +369,7 @@ impl GatewayCore {
             crate::domain::GatewayCommand::McpLogin { server } => {
                 let url = self.mcp.login_url(server).await?;
                 Ok(render::render_mcp_login(
+                    &self.catalog,
                     &conversation,
                     &self.identity.snapshot(),
                     server,
@@ -357,6 +379,7 @@ impl GatewayCore {
             crate::domain::GatewayCommand::McpLogout { server } => {
                 let summary = self.mcp.logout(server).await?;
                 Ok(render::render_mcp_server(
+                    &self.catalog,
                     &conversation,
                     &self.identity.snapshot(),
                     &summary,
@@ -365,6 +388,7 @@ impl GatewayCore {
             crate::domain::GatewayCommand::ListSkills { filter, page } => {
                 let catalog = self.skills.list_skills().await?;
                 Ok(render::render_skills(
+                    &self.catalog,
                     &conversation,
                     &self.identity.snapshot(),
                     &catalog,
@@ -377,6 +401,7 @@ impl GatewayCore {
                 // click-time authorization.
                 let preview = self.actions.cancel_preview(workflow_id).await?;
                 Ok(render::render_cancel_preview(
+                    &self.catalog,
                     &conversation,
                     &self.identity.snapshot(),
                     &preview,
@@ -389,6 +414,7 @@ impl GatewayCore {
 /// Renders a duplicate notice for providers that re-delivered a
 /// command inside the dedup window (already answered as Duplicate).
 pub fn duplicate_notice(
+    catalog: &Catalog,
     conversation: &crate::domain::ConversationAddress,
 ) -> crate::domain::OutboundMessage {
     use crate::domain::OutboundMessage;
@@ -396,8 +422,8 @@ pub fn duplicate_notice(
         conversation: conversation.clone(),
         kind: MessageKind::Notice,
         severity: Severity::Information,
-        title: Some("Duplicate request ignored".into()),
-        body: "This command matches a recent request; nothing was executed twice.".into(),
+        title: Some(catalog.text("duplicate.title")),
+        body: catalog.text("duplicate.body"),
         fields: Vec::new(),
         actions: Vec::new(),
         link: None,
@@ -596,6 +622,7 @@ mod tests {
             skills: Arc::new(actions_stub::NoSkills),
             audit: Arc::new(NullAudit),
             dedup: InboundDedup::default(),
+            catalog: Arc::default(),
         }
     }
 
@@ -686,6 +713,7 @@ mod tests {
             skills: Arc::new(actions_stub::NoSkills),
             audit: Arc::new(NullAudit),
             dedup: InboundDedup::default(),
+            catalog: Arc::default(),
         };
         let outcome = core
             .handle(
@@ -798,6 +826,7 @@ mod tests {
             skills: Arc::new(actions_stub::NoSkills),
             audit: Arc::new(NullAudit),
             dedup: InboundDedup::default(),
+            catalog: Arc::default(),
         }
     }
 

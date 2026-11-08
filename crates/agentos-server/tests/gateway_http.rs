@@ -104,10 +104,24 @@ fn gateway_settings(hex_key: &str) -> ServerSettings {
                 chat_channels: Vec::new(),
                 busy_input_mode: None,
                 quiet_hours: None,
+                locale: None,
+                templates: Default::default(),
             }),
         },
         ..Default::default()
     }
+}
+
+/// [`gateway_settings`] with operator template overrides.
+fn gateway_settings_with_templates(hex_key: &str, templates: &[(&str, &str)]) -> ServerSettings {
+    let mut settings = gateway_settings(hex_key);
+    if let Some(discord) = settings.gateway.discord.as_mut() {
+        discord.templates = templates
+            .iter()
+            .map(|(id, text)| ((*id).to_owned(), (*text).to_owned()))
+            .collect();
+    }
+    settings
 }
 
 /// Builds a signed Discord interaction request.
@@ -1002,4 +1016,69 @@ async fn cancel_preview_of_a_finished_workflow_has_no_buttons() {
         "{preview}"
     );
     assert!(button_ids(&preview).is_empty(), "{preview}");
+}
+
+/// Operator `templates` change rendered card titles (ADR 0039): the
+/// `/status` reply and a notify-channel approval card. Ids without an
+/// override keep the English text, and an override naming an unknown id
+/// fails settings validation (the server start) with that id named.
+#[tokio::test]
+async fn template_overrides_change_rendered_card_titles() {
+    let signer = signing();
+    let key = hex::encode(signer.verifying_key().as_bytes());
+    let (server, state) = spawn_with_state(
+        gateway_settings_with_templates(
+            &key,
+            &[
+                ("status.title", "Fleet status"),
+                ("approval.requested.title", "Decision needed for {workflow}"),
+            ],
+        ),
+        None,
+    )
+    .await;
+
+    let (status, payload) = signed_post(
+        &server,
+        Some(&signer),
+        &interaction(2, "4242", json!({ "name": "status" })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let embed = &payload["data"]["embeds"][0];
+    let title = embed["title"].as_str().unwrap_or_default();
+    assert!(title.ends_with("Fleet status"), "{embed}");
+    assert!(!format!("{embed}").contains("AgentOS status"), "{embed}");
+    assert!(
+        format!("{:?}", embed["fields"]).contains("Pending approvals"),
+        "fields without an override stay English: {embed}"
+    );
+
+    let id = seed_workflow(&state, agentos_team::WorkflowPhase::Execution).await;
+    let event = agentos_team::WorkflowEvent::ApprovalRequested {
+        workflow_id: id.clone(),
+        fingerprint: "fp-1".into(),
+        action: "deploy to staging".into(),
+    };
+    let app = state.gateway.get().expect("gateway");
+    let card = agentos_server::gateway::attention_card(app, &state, &event, "chan-1")
+        .await
+        .expect("approval card");
+    assert_eq!(
+        card.title.as_deref(),
+        Some(format!("Decision needed for {}", id.0).as_str())
+    );
+    assert!(
+        card.body.contains("Buttons expire in 5 minutes"),
+        "{}",
+        card.body
+    );
+
+    let error = gateway_settings_with_templates(&key, &[("workflow.exploded", "boom")])
+        .validate()
+        .expect_err("unknown message id");
+    assert!(
+        error.to_string().contains("\"workflow.exploded\""),
+        "{error}"
+    );
 }

@@ -504,6 +504,14 @@
             "type": "string"
           }
         },
+        "locale": {
+          "description": "Language of gateway messages. Only `\"en\"` (the default) is\navailable; any other value fails the server start.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "notify_channel": {
           "description": "Channel that receives attention notifications (approvals\nrequested, workflow failures). Absent = no notifications.",
           "type": [
@@ -537,6 +545,17 @@
             "string",
             "null"
           ],
+          "default": null
+        },
+        "templates": {
+          "description": "Per-message wording overrides: message id (for example\n`\"workflow.failed.title\"`) to template text with the id's\n`{placeholders}`. Unknown ids, unknown placeholders and text\nover a Discord limit fail the server start. The id list is in\ndocs/guides/configuration.md.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          },
           "default": null
         },
         "transport": {

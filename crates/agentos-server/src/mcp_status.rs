@@ -689,14 +689,18 @@ async fn notify_mcp_linked(
     } else {
         agentos_gateway::domain::Severity::Attention
     };
+    let catalog = &app.catalog;
     let title = if connected {
-        format!("MCP auth complete — {name} linked")
+        catalog.render("mcp.auth.linked.title", &[("server", &name)])
     } else {
-        format!("MCP auth needs a look — {name}: {status}")
+        catalog.render(
+            "mcp.auth.attention.title",
+            &[("server", &name), ("status", &status)],
+        )
     };
     let mut body = match tool_count {
-        Some(count) => format!("Verify probe after sign-in: {count} tool(s) ready for runs."),
-        None => "Verify probe after sign-in.".into(),
+        Some(count) => catalog.render("mcp.auth.body.tools", &[("count", &count)]),
+        None => catalog.text("mcp.auth.body"),
     };
     if let Some(detail) = detail {
         body = format!("{body} {detail}");

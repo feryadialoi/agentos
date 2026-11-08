@@ -33,6 +33,10 @@
 				// Quiet hours: hold workflow completions and gate failures overnight and send one
 				// digest when the window ends. Approvals and workflow failures still go immediately.
 				// "quiet_hours": { "start": "22:00", "end": "07:00", "utc_offset": "+07:00" }
+				// Message wording: "en" is the only locale today. Templates replace single messages by
+				// id, with the id's {placeholders}; the id list is in docs/guides/configuration.md.
+				// "locale": "en",
+				// "templates": { "workflow.failed.title": "FAILED: {workflow}", "approval.button.approve": "Ship it" }
 			}
 		}
 	}

@@ -31,9 +31,6 @@ pub const AUDIT_CATEGORIES: [&str; 1] = ["gateway"];
 /// Longest test message text accepted.
 pub const TEST_MESSAGE_MAX_CHARS: usize = 500;
 
-const DEFAULT_TEST_MESSAGE: &str =
-    "Test message from AgentOS Studio. Gateway delivery through the outbox works.";
-
 fn not_configured() -> Response {
     Json(json!({ "configured": false })).into_response()
 }
@@ -228,9 +225,11 @@ pub async fn send_test_message(
         .as_deref()
         .map(str::trim)
         .filter(|text| !text.is_empty())
-        .unwrap_or(DEFAULT_TEST_MESSAGE)
-        .to_owned();
-    if text.chars().count() > TEST_MESSAGE_MAX_CHARS {
+        .map(str::to_owned);
+    if text
+        .as_ref()
+        .is_some_and(|text| text.chars().count() > TEST_MESSAGE_MAX_CHARS)
+    {
         return ApiError::bad_request(format!(
             "text must be at most {TEST_MESSAGE_MAX_CHARS} characters"
         ))
@@ -260,8 +259,8 @@ pub async fn send_test_message(
         },
         kind: MessageKind::Notice,
         severity: Severity::Information,
-        title: Some("AgentOS test message".into()),
-        body: text,
+        title: Some(app.catalog.text("test_message.title")),
+        body: text.unwrap_or_else(|| app.catalog.text("test_message.body")),
         fields: Vec::new(),
         actions: Vec::new(),
         link: None,

@@ -281,6 +281,8 @@ async fn socket_chat_ux_thread_typing_and_replies() {
                 chat_channels: Vec::new(),
                 busy_input_mode: None,
                 quiet_hours: None,
+                locale: None,
+                templates: Default::default(),
             }),
         },
         ..Default::default()
@@ -417,6 +419,8 @@ async fn slash_skill_runs_through_the_chat_path_and_is_authorized_like_chat() {
                 chat_channels: Vec::new(),
                 busy_input_mode: None,
                 quiet_hours: None,
+                locale: None,
+                templates: Default::default(),
             }),
         },
         ..Default::default()
@@ -579,6 +583,8 @@ async fn socket_chat_requires_channel_mention_and_joins_threads() {
                 chat_channels: vec!["chan-2".to_owned()],
                 busy_input_mode: None,
                 quiet_hours: None,
+                locale: None,
+                templates: Default::default(),
             }),
         },
         ..Default::default()

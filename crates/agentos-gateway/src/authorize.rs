@@ -13,6 +13,7 @@ use async_trait::async_trait;
 
 use crate::domain::{ConversationAddress, ExternalPrincipal, GatewayCommand};
 use crate::error::GatewayError;
+use crate::i18n::Catalog;
 
 /// Result of binding + policy evaluation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +58,8 @@ pub struct BindingTable {
     pub scope_allowlist: HashSet<String>,
     /// Allowed channel ids. Empty = no channel restriction.
     pub channel_allowlist: HashSet<String>,
+    /// Refusal wording (ADR 0039); English when not set.
+    pub catalog: Arc<Catalog>,
 }
 
 impl BindingTable {
@@ -97,7 +100,7 @@ impl AuthorizationService for BindingTable {
     ) -> Result<AuthorizationDecision, GatewayError> {
         if !self.scope_allowed_for(external) {
             return Ok(AuthorizationDecision::Denied(
-                "this installation is not in the gateway allowlist".into(),
+                self.catalog.text("auth.denied.installation"),
             ));
         }
         match self.bindings.get(&external.binding_key()) {
@@ -109,7 +112,7 @@ impl AuthorizationService for BindingTable {
                 match self.bindings.get(&wildcard) {
                     Some(principal) => Ok(AuthorizationDecision::Allowed(principal.clone())),
                     None => Ok(AuthorizationDecision::Denied(
-                        "this user is not bound to an AgentOS principal; ask an operator to bind your identity".into(),
+                        self.catalog.text("auth.denied.unbound"),
                     )),
                 }
             }
@@ -124,12 +127,12 @@ impl AuthorizationService for BindingTable {
     ) -> Result<(), GatewayError> {
         if !self.scope_allowed(conversation) {
             return Err(GatewayError::Unauthorized(
-                "scope is not on the gateway allowlist".into(),
+                self.catalog.text("auth.denied.scope"),
             ));
         }
         if !self.channel_allowed(conversation) {
             return Err(GatewayError::Unauthorized(
-                "channel is not on the gateway allowlist".into(),
+                self.catalog.text("auth.denied.channel"),
             ));
         }
         // State-changing commands (MCP management) bind to the
@@ -137,7 +140,7 @@ impl AuthorizationService for BindingTable {
         // an operator can change (membership is never authorization).
         if command.requires_operator() && principal != "operator" {
             return Err(GatewayError::Unauthorized(
-                "state-changing commands need the operator principal".into(),
+                self.catalog.text("auth.denied.operator_only"),
             ));
         }
         Ok(())
@@ -153,7 +156,8 @@ impl BindingTable {
 }
 
 /// Optional wrapper: always-deny, for deployments with the gateway
-/// enabled but no bindings provisioned yet.
+/// enabled but no bindings provisioned yet. It carries no deployment
+/// settings, so its refusals use the built-in English catalog.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DenyAll;
 
@@ -164,7 +168,7 @@ impl AuthorizationService for DenyAll {
         _external: &ExternalPrincipal,
     ) -> Result<AuthorizationDecision, GatewayError> {
         Ok(AuthorizationDecision::Denied(
-            "the gateway is enabled but no user bindings are provisioned".into(),
+            Catalog::english().text("auth.denied.no_bindings"),
         ))
     }
 
@@ -174,7 +178,9 @@ impl AuthorizationService for DenyAll {
         _conversation: &ConversationAddress,
         _command: &GatewayCommand,
     ) -> Result<(), GatewayError> {
-        Err(GatewayError::Unauthorized("all commands are denied".into()))
+        Err(GatewayError::Unauthorized(
+            Catalog::english().text("auth.denied.all"),
+        ))
     }
 }
 

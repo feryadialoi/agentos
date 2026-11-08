@@ -28,6 +28,7 @@ pub mod commands_spec;
 pub mod confirmation;
 pub mod domain;
 pub mod error;
+pub mod i18n;
 pub mod identity;
 pub mod pipeline;
 pub mod render;
@@ -46,5 +47,6 @@ pub use domain::{
     MessageAction, MessageField, MessageKind, MessageProvider, OutboundMessage, Severity,
 };
 pub use error::GatewayError;
+pub use i18n::{Catalog, CatalogError};
 pub use identity::{DiscordPresentation, IdentitySnapshot, IdentitySource};
 pub use pipeline::{GatewayCore, GatewayOutcome};

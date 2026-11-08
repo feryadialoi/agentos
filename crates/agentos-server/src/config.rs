@@ -143,6 +143,27 @@ pub struct DiscordGatewaySettings {
     pub transport: Option<String>,
     /// Quiet hours for notify-channel notifications; `None` = off.
     pub quiet_hours: Option<crate::quiet_hours::QuietHours>,
+    /// Gateway message locale; `None` = `"en"`. Checked by
+    /// [`ServerSettings::validate`].
+    pub locale: Option<String>,
+    /// Message id -> template overrides (ADR 0039). Checked by
+    /// [`ServerSettings::validate`].
+    pub templates: std::collections::BTreeMap<String, String>,
+}
+
+impl DiscordGatewaySettings {
+    /// The message catalog these settings describe: the configured locale
+    /// plus the operator's template overrides.
+    pub fn message_catalog(
+        &self,
+    ) -> Result<agentos_gateway::Catalog, agentos_gateway::CatalogError> {
+        agentos_gateway::Catalog::new(
+            self.locale
+                .as_deref()
+                .unwrap_or(agentos_gateway::i18n::DEFAULT_LOCALE),
+            &self.templates,
+        )
+    }
 }
 
 impl ServerSettings {
@@ -260,6 +281,8 @@ impl ServerSettings {
                             }
                         }
                     }),
+                    locale: discord.locale.clone(),
+                    templates: discord.templates.clone().unwrap_or_default(),
                 });
             }
         }
@@ -268,6 +291,11 @@ impl ServerSettings {
 
     /// Rejects insecure combinations before anything binds to a socket.
     pub fn validate(&self) -> Result<(), SettingsError> {
+        if let Some(discord) = &self.gateway.discord {
+            discord
+                .message_catalog()
+                .map_err(SettingsError::GatewayMessages)?;
+        }
         if self.is_loopback_bind() {
             return Ok(());
         }
@@ -310,6 +338,8 @@ pub enum SettingsError {
          config (or pass --acknowledge-remote-bind)"
     )]
     RemoteWithoutAcknowledgment,
+    #[error("server.gateway.discord: {0}")]
+    GatewayMessages(agentos_gateway::CatalogError),
 }
 
 #[cfg(test)]
@@ -358,5 +388,57 @@ mod tests {
         let settings = ServerSettings::from_config_section(&section);
         assert_eq!(settings.body_limit_bytes, 4096);
         assert_eq!(settings.execution.max_queued_runs, 7);
+    }
+
+    fn gateway_section(locale: Option<&str>, templates: &[(&str, &str)]) -> ServerSection {
+        ServerSection {
+            gateway: Some(agentos::config::ServerGatewaySection {
+                discord: Some(agentos::config::gateway_discord::GatewayDiscordSection {
+                    locale: locale.map(str::to_owned),
+                    templates: Some(
+                        templates
+                            .iter()
+                            .map(|(id, text)| ((*id).to_owned(), (*text).to_owned()))
+                            .collect(),
+                    ),
+                    ..Default::default()
+                }),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn gateway_locale_and_templates_are_checked_at_start() {
+        let settings = ServerSettings::from_config_section(&gateway_section(
+            Some("en"),
+            &[("workflow.failed.title", "FAILED {workflow}")],
+        ));
+        settings.validate().expect("valid templates");
+        let discord = settings.gateway.discord.as_ref().expect("discord");
+        let catalog = discord.message_catalog().expect("catalog");
+        assert_eq!(
+            catalog.render("workflow.failed.title", &[("workflow", &"wf-1")]),
+            "FAILED wf-1"
+        );
+
+        let unknown_locale = ServerSettings::from_config_section(&gateway_section(Some("fr"), &[]))
+            .validate()
+            .expect_err("unknown locale");
+        assert!(
+            unknown_locale.to_string().contains("\"fr\""),
+            "{unknown_locale}"
+        );
+
+        let bad_placeholder = ServerSettings::from_config_section(&gateway_section(
+            None,
+            &[("workflow.failed.title", "{gate} failed")],
+        ))
+        .validate()
+        .expect_err("foreign placeholder");
+        assert!(
+            bad_placeholder.to_string().contains("`{gate}`"),
+            "{bad_placeholder}"
+        );
     }
 }

@@ -69,6 +69,9 @@ pub struct GatewayApp {
     pub command_sync: std::sync::Mutex<std::collections::BTreeMap<String, (&'static str, u64)>>,
     /// Whether the notify-channel pump is subscribed to the event bus.
     pub notifier_running: std::sync::atomic::AtomicBool,
+    /// Message catalog every user-visible gateway string renders through
+    /// (ADR 0039); the core, authorizer and outbox share this instance.
+    pub catalog: Arc<gw::Catalog>,
 }
 
 impl GatewayApp {
@@ -87,7 +90,15 @@ impl GatewayApp {
             bindings = config.user_bindings.len(),
             "binding gateway config"
         );
+        // `ServerSettings::validate` already refused a bad locale or
+        // template at start; settings built in code without it fall back
+        // to English with a loud log.
+        let catalog = Arc::new(config.message_catalog().unwrap_or_else(|error| {
+            tracing::error!(%error, "gateway message templates invalid; using English defaults");
+            gw::Catalog::english()
+        }));
         let mut table = gw::authorize::BindingTable::new();
+        table.catalog = catalog.clone();
         for (installation_id, user_id, principal) in &config.user_bindings {
             // A row without an installation id binds the user across
             // the provider's installations for this deployment; a row
@@ -118,10 +129,12 @@ impl GatewayApp {
         let actions: Arc<dyn WorkflowActions> = Arc::new(ServerWorkflowActions {
             state: state.clone(),
             confirmations: confirmations.clone(),
+            catalog: catalog.clone(),
         });
         let mcp: Arc<dyn gw::actions::McpActions> = Arc::new(ServerMcpActions {
             state: state.clone(),
             confirmations: confirmations.clone(),
+            catalog: catalog.clone(),
         });
         let audit: Arc<dyn GatewayAudit> = Arc::new(ServerAudit {
             state: state.clone(),
@@ -139,6 +152,7 @@ impl GatewayApp {
                 state: state.clone(),
             }))
             .audit(audit)
+            .catalog(catalog.clone())
             .build()
         {
             Ok(core) => core,
@@ -179,7 +193,8 @@ impl GatewayApp {
                     state.executions.clone(),
                     crate::outbox::OutboxPolicy::default(),
                 )
-                .with_quiet_hours(config.quiet_hours),
+                .with_quiet_hours(config.quiet_hours)
+                .with_catalog(catalog.clone()),
             ),
             api,
             identity,
@@ -190,6 +205,7 @@ impl GatewayApp {
             socket_health: Arc::default(),
             command_sync: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             notifier_running: std::sync::atomic::AtomicBool::new(false),
+            catalog,
         })
     }
 
@@ -268,6 +284,7 @@ struct ServerWorkflowActions {
     state: Arc<ServerState>,
     /// Mints the cancel preview's confirm/keep tokens.
     confirmations: Arc<gw::ConfirmationRegistry>,
+    catalog: Arc<gw::Catalog>,
 }
 
 /// `/skills` over the same discovery the agent and the HTTP surface use.
@@ -300,6 +317,7 @@ impl gw::actions::SkillActions for ServerSkillActions {
 struct ServerMcpActions {
     state: Arc<ServerState>,
     confirmations: Arc<gw::ConfirmationRegistry>,
+    catalog: Arc<gw::Catalog>,
 }
 
 impl ServerMcpActions {
@@ -396,12 +414,12 @@ impl gw::actions::McpActions for ServerMcpActions {
             .mint(payload.to_string(), APPROVALS_OWNER)
             .token;
         let action_label = if target_state {
-            "Confirm enable"
+            self.catalog.text("mcp.toggle.button.enable")
         } else {
-            "Confirm disable"
+            self.catalog.text("mcp.toggle.button.disable")
         };
         let actions = vec![gw::domain::MessageAction {
-            label: action_label.to_owned(),
+            label: action_label,
             action: format!("gw:mcptoggle:{token}"),
             style: if target_state {
                 gw::domain::ActionStyle::Primary
@@ -418,9 +436,10 @@ impl gw::actions::McpActions for ServerMcpActions {
             .map(|mut view| {
                 // A deliberate user action, not a failure: the reply
                 // should say what changed and how to go back.
-                view.detail = Some(format!(
-                    "Stored OAuth tokens cleared; run /mcp login {name} to link again."
-                ));
+                view.detail = Some(
+                    self.catalog
+                        .render("mcp.logout.detail", &[("server", &name)]),
+                );
                 self.summary(view, None)
             })
     }
@@ -543,7 +562,10 @@ impl WorkflowActions for ServerWorkflowActions {
             .await
             .map_err(upstream)?
             .ok_or_else(|| {
-                gw::GatewayError::Invalid(format!("workflow {workflow_id} not found"))
+                gw::GatewayError::Invalid(
+                    self.catalog
+                        .render("workflow.not_found", &[("workflow", &workflow_id)]),
+                )
             })?;
         let tasks = store.get_tasks(&id).await.map_err(upstream)?;
         Ok(WorkflowDetail {
@@ -574,7 +596,10 @@ impl WorkflowActions for ServerWorkflowActions {
                     .await
                     .map_err(upstream)?
                     .ok_or_else(|| {
-                        gw::GatewayError::Invalid(format!("workflow {workflow_id} not found"))
+                        gw::GatewayError::Invalid(
+                            self.catalog
+                                .render("workflow.not_found", &[("workflow", &workflow_id)]),
+                        )
                     })?,
             ],
             None => store.list_workflows().await.map_err(upstream)?,
@@ -622,7 +647,10 @@ impl WorkflowActions for ServerWorkflowActions {
             .await
             .map_err(upstream)?
             .ok_or_else(|| {
-                gw::GatewayError::Invalid(format!("workflow {workflow_id} not found"))
+                gw::GatewayError::Invalid(
+                    self.catalog
+                        .render("workflow.not_found", &[("workflow", &workflow_id)]),
+                )
             })?;
         let tasks = store.get_tasks(&id).await.map_err(upstream)?;
         let pending_approvals = store.pending_approvals(&id).await.map_err(upstream)?.len();
@@ -644,12 +672,12 @@ impl WorkflowActions for ServerWorkflowActions {
             let keep = self.confirmations.mint(payload, APPROVALS_OWNER).token;
             vec![
                 gw::domain::MessageAction {
-                    label: "Confirm cancel".into(),
+                    label: self.catalog.text("cancel.button.confirm"),
                     action: format!("gw:wcancel:{confirm}"),
                     style: gw::domain::ActionStyle::Danger,
                 },
                 gw::domain::MessageAction {
-                    label: "Keep running".into(),
+                    label: self.catalog.text("cancel.button.keep"),
                     action: format!("gw:wkeep:{keep}"),
                     style: gw::domain::ActionStyle::Secondary,
                 },
@@ -781,7 +809,11 @@ pub async fn discord_interactions(
 }
 
 /// Reads the interaction options into a typed read-only command.
-fn parse_command(command: &str, options: &[(String, String)]) -> Result<GatewayCommand, String> {
+fn parse_command(
+    catalog: &gw::Catalog,
+    command: &str,
+    options: &[(String, String)],
+) -> Result<GatewayCommand, String> {
     let find = |name: &str| {
         options
             .iter()
@@ -796,19 +828,19 @@ fn parse_command(command: &str, options: &[(String, String)]) -> Result<GatewayC
             // the fallback for the `inspect` alias.
             let workflow_id = find("id")
                 .or_else(|| find("workflow"))
-                .ok_or("pass `id: <workflow id>`")?;
+                .ok_or_else(|| catalog.text("usage.workflow_id"))?;
             Ok(GatewayCommand::GetWorkflow { workflow_id })
         }
         "workflow-cancel" => {
             let workflow_id = find("id")
                 .or_else(|| find("workflow"))
-                .ok_or("pass `id: <workflow id>`")?;
+                .ok_or_else(|| catalog.text("usage.workflow_id"))?;
             Ok(GatewayCommand::CancelWorkflow { workflow_id })
         }
         "approvals" => Ok(GatewayCommand::ListApprovals {
             workflow_id: find("workflow"),
         }),
-        "help" => Err(help_text()),
+        "help" => Err(help_text(catalog)),
         "skills" => Ok(GatewayCommand::ListSkills {
             filter: find("name"),
             page: find("page")
@@ -819,7 +851,7 @@ fn parse_command(command: &str, options: &[(String, String)]) -> Result<GatewayC
         // through `mcp <sub>`.
         "mcp" => Ok(GatewayCommand::McpList),
         other if other.starts_with("mcp ") => {
-            let server = find("name").ok_or("pass `name: <server name>`")?;
+            let server = find("name").ok_or_else(|| catalog.text("usage.mcp_name"))?;
             match other.split_once(' ').map(|(_, sub)| sub) {
                 Some("list") => Ok(GatewayCommand::McpList),
                 Some("show") | Some("status") => Ok(GatewayCommand::McpStatus { server }),
@@ -828,12 +860,10 @@ fn parse_command(command: &str, options: &[(String, String)]) -> Result<GatewayC
                 Some("toggle") => Ok(GatewayCommand::McpToggle { server }),
                 Some("login") => Ok(GatewayCommand::McpLogin { server }),
                 Some("logout") => Ok(GatewayCommand::McpLogout { server }),
-                _ => Err("unknown /mcp subcommand — /help lists the set".into()),
+                _ => Err(catalog.text("usage.unknown_mcp_subcommand")),
             }
         }
-        other => Err(format!(
-            "unknown command `{other}` — /help lists the command set"
-        )),
+        other => Err(catalog.render("usage.unknown_command", &[("command", &other)])),
     }
 }
 
@@ -849,7 +879,7 @@ async fn autocomplete_choices(
     value: &str,
     interaction: &discord::DiscordInteraction,
 ) -> Vec<Value> {
-    let _ = (app, interaction); // user-scoped filtering widens with permission phases
+    let _ = interaction; // user-scoped filtering widens with permission phases
     let needle = value.to_lowercase();
     if matches!((command, option), ("skill" | "skills", "name")) {
         let (skills, _) = crate::skills::active_skills(state.clone()).await;
@@ -898,7 +928,11 @@ async fn autocomplete_choices(
             {
                 return None; // typed prefix matches neither id nor goal
             }
-            Some((id.clone(), format!("{id} — {title}")))
+            let label = app.catalog.render(
+                "autocomplete.workflow",
+                &[("workflow", &id), ("goal", &title)],
+            );
+            Some((id.clone(), label))
         })
         .collect();
     // Discord shows at most 25 choices.
@@ -909,16 +943,8 @@ async fn autocomplete_choices(
         .collect()
 }
 
-fn help_text() -> String {
-    "Commands: /status, /workflows, /workflow <id>, /workflow-cancel <id>, \
-     /approvals [workflow], \
-     /mcp [list], /mcp show|tools|reconnect|toggle|login|logout <name>, \
-     /skills [name] [page], /skill <name> [request], /help. \
-     MCP state changes (reconnect, toggle, login, logout) need the operator \
-     principal; toggles confirm through a button. Turns have no time limit: \
-     send /stop or `stop` in the task's thread (mention me in a channel) to \
-     cancel one."
-        .into()
+fn help_text(catalog: &gw::Catalog) -> String {
+    catalog.text("help.text")
 }
 
 /// Click dispatch. Single-use expiring token, owner = bound principal;
@@ -931,7 +957,7 @@ async fn component_click_reply(
     custom_id: &str,
 ) -> Value {
     let Some((kind, token)) = parse_custom_id(custom_id) else {
-        return sticky_response("That button is not part of the gateway command set.");
+        return sticky_response(&app.catalog.text("click.refused.unknown_button"));
     };
     // Permission-grant buttons rejoin the approval flow code-wise below
     // (approval cards decide a workflow; these decide a tool gate).
@@ -952,20 +978,18 @@ async fn component_click_reply(
         Ok(gw::authorize::AuthorizationDecision::Allowed(_))
     );
     if !authorized {
-        return sticky_response("Not authorized for approval actions.");
+        return sticky_response(&app.catalog.text("click.refused.unbound"));
     }
     let Some(entry) =
         app.confirmations
             .consume(&token, APPROVALS_OWNER, std::time::SystemTime::now())
     else {
         // Expired, reused, or minted for another owner: uniform.
-        return sticky_response(
-            "That action expired or was already used — ask for a fresh status with /mcp show.",
-        );
+        return sticky_response(&app.catalog.text("click.refused.expired"));
     };
     let payload: Value = match serde_json::from_str(&entry.payload) {
         Ok(payload) => payload,
-        Err(_) => return sticky_response("That action's context is unreadable."),
+        Err(_) => return sticky_response(&app.catalog.text("click.refused.unreadable")),
     };
 
     let mcptoggle_flow = kind.as_str() == "mcptoggle";
@@ -984,10 +1008,10 @@ async fn component_click_reply(
             .await
         {
             Ok(gw::authorize::AuthorizationDecision::Allowed(principal)) => principal,
-            _ => return sticky_response("Not authorized for MCP management."),
+            _ => return sticky_response(&app.catalog.text("click.refused.mcp_unbound")),
         };
         let Some(server) = payload.get("server").and_then(Value::as_str) else {
-            return sticky_response("That action's context is unreadable.");
+            return sticky_response(&app.catalog.text("click.refused.unreadable"));
         };
         let enabled = payload
             .get("enabled")
@@ -1015,19 +1039,20 @@ async fn component_click_reply(
         return decision_card(
             app,
             &renderer,
-            &format!("MCP toggle: {server}"),
-            if enabled {
-                "Enabled: future agent runs may use this server."
+            &app.catalog
+                .render("mcp.toggle.title", &[("server", &server)]),
+            &if enabled {
+                app.catalog.text("mcp.toggle.done.enabled")
             } else {
-                "Disabled: future agent runs skip this server."
+                app.catalog.text("mcp.toggle.done.disabled")
             },
             vec![
                 gw::domain::MessageField {
-                    label: "Status".into(),
+                    label: app.catalog.text("mcp.server.field.status"),
                     value: summary.status.clone(),
                 },
                 gw::domain::MessageField {
-                    label: "Transport".into(),
+                    label: app.catalog.text("mcp.server.field.transport"),
                     value: summary.transport.clone(),
                 },
             ],
@@ -1038,18 +1063,18 @@ async fn component_click_reply(
         // Tool-gate decision: registered PermissionBroker decides (the
         // broker itself is idempotent on decided permissions).
         let Some(execution) = payload.get("execution").and_then(Value::as_str) else {
-            return sticky_response("That action's context is unreadable.");
+            return sticky_response(&app.catalog.text("click.refused.unreadable"));
         };
         let Some(permission) = payload.get("permission").and_then(Value::as_str) else {
-            return sticky_response("That action's context is unreadable.");
+            return sticky_response(&app.catalog.text("click.refused.unreadable"));
         };
         // A card decides only from its own conversation: the turn passed
         // that surface's allowlists, a click elsewhere did not.
         let Some(surface) = payload.get("surface").and_then(Value::as_str) else {
-            return sticky_response("That action's context is unreadable.");
+            return sticky_response(&app.catalog.text("click.refused.unreadable"));
         };
         if surface != interaction.channel_id && interaction.thread_id.as_deref() != Some(surface) {
-            return sticky_response("Not authorized for approval actions.");
+            return sticky_response(&app.catalog.text("click.refused.unbound"));
         }
         let decision = if kind == "pmallow" {
             crate::broker::Decision::AllowOnce
@@ -1059,14 +1084,16 @@ async fn component_click_reply(
             crate::broker::Decision::Deny
         };
         let outcome = state.broker.decide(execution, permission, decision).await;
+        let request_fallback = app.catalog.text("permission.click.request_unavailable");
+        let tool_fallback = app.catalog.text("permission.click.tool_unknown");
         let request = payload
             .get("request")
             .and_then(Value::as_str)
-            .unwrap_or("Request details unavailable");
+            .unwrap_or(&request_fallback);
         let tool = payload
             .get("tool")
             .and_then(Value::as_str)
-            .unwrap_or("this tool");
+            .unwrap_or(&tool_fallback);
         tracing::info!(
             user = %interaction.user_id,
             %execution,
@@ -1078,7 +1105,7 @@ async fn component_click_reply(
         );
         return match outcome {
             Ok(_) => permission_update(app, &kind, tool, request),
-            Err(error) => sticky_response(permission_click_refusal(error.code)),
+            Err(error) => sticky_response(&permission_click_refusal(&app.catalog, error.code)),
         };
     }
 
@@ -1087,10 +1114,10 @@ async fn component_click_reply(
     }
 
     let Some(workflow) = payload.get("workflow").and_then(Value::as_str) else {
-        return sticky_response("That action's context is unreadable; use /approvals.");
+        return sticky_response(&app.catalog.text("click.refused.unreadable_approval"));
     };
     let Some(fingerprint) = payload.get("fingerprint").and_then(Value::as_str) else {
-        return sticky_response("That action's context is unreadable; use /approvals.");
+        return sticky_response(&app.catalog.text("click.refused.unreadable_approval"));
     };
     if kind == "rej" {
         // Reject asks for a reason first. The clicked token is spent; the
@@ -1100,7 +1127,7 @@ async fn component_click_reply(
             .confirmations
             .mint(entry.payload.clone(), APPROVALS_OWNER)
             .token;
-        return reject_reason_modal(&token);
+        return reject_reason_modal(&app.catalog, &token);
     }
     let approved = kind == "apr";
     // The decision lands through the audited WorkflowApi (same path as
@@ -1127,7 +1154,7 @@ async fn component_click_reply(
     .await;
     match outcome {
         Ok(_) => decision_update(app, approved, workflow),
-        Err(_) => sticky_response("The decision did not record cleanly; use /approvals."),
+        Err(_) => sticky_response(&app.catalog.text("click.refused.decision_failed")),
     }
 }
 
@@ -1136,22 +1163,22 @@ const REJECT_REASON_INPUT: &str = "reason";
 
 /// MODAL response (type 9) asking for an optional reject reason. The
 /// submit arrives as `gw:rsn:<token>`.
-fn reject_reason_modal(token: &str) -> Value {
+fn reject_reason_modal(catalog: &gw::Catalog, token: &str) -> Value {
     json!({
         "type": 9,
         "data": {
             "custom_id": format!("gw:rsn:{token}"),
-            "title": "Reject approval",
+            "title": catalog.text("approval.reject.modal.title"),
             "components": [{
                 "type": 1,
                 "components": [{
                     "type": 4,
                     "custom_id": REJECT_REASON_INPUT,
-                    "label": "Reason",
+                    "label": catalog.text("approval.reject.modal.label"),
                     "style": 2,
                     "required": false,
                     "max_length": crate::workflows::DECISION_REASON_MAX_CHARS,
-                    "placeholder": "Optional: why this is rejected",
+                    "placeholder": catalog.text("approval.reject.modal.placeholder"),
                 }],
             }],
         },
@@ -1201,28 +1228,28 @@ async fn modal_submit_reply(
     fields: &[(String, String)],
 ) -> Value {
     let Some((kind, token)) = parse_custom_id(custom_id) else {
-        return sticky_response("That form is not part of the gateway command set.");
+        return sticky_response(&app.catalog.text("modal.refused.unknown_form"));
     };
     if kind != "rsn" {
-        return sticky_response("That form is not part of the gateway command set.");
+        return sticky_response(&app.catalog.text("modal.refused.unknown_form"));
     }
     // Submit-time authorization, same rule as clicks: the binding is
     // resolved before the token is looked at.
     let Some(principal) = bound_principal(app, &interaction.user_id).await else {
-        return sticky_response("Not authorized for approval actions.");
+        return sticky_response(&app.catalog.text("click.refused.unbound"));
     };
     let Some(entry) =
         app.confirmations
             .consume(&token, APPROVALS_OWNER, std::time::SystemTime::now())
     else {
-        return sticky_response("That form expired or was already used; use /approvals.");
+        return sticky_response(&app.catalog.text("modal.refused.expired"));
     };
     let payload: Value = serde_json::from_str(&entry.payload).unwrap_or(Value::Null);
     let (Some(workflow), Some(fingerprint)) = (
         payload.get("workflow").and_then(Value::as_str),
         payload.get("fingerprint").and_then(Value::as_str),
     ) else {
-        return sticky_response("That form's context is unreadable; use /approvals.");
+        return sticky_response(&app.catalog.text("modal.refused.unreadable"));
     };
     let reason = crate::workflows::normalize_reason(
         fields
@@ -1254,25 +1281,29 @@ async fn modal_submit_reply(
     )
     .await;
     if outcome.is_err() {
-        return sticky_response(
-            "The rejection did not record (the approval may already be decided); use /approvals.",
-        );
+        return sticky_response(&app.catalog.text("modal.refused.not_recorded"));
     }
     let who = if interaction.username.is_empty() {
         interaction.user_id.as_str()
     } else {
         interaction.username.as_str()
     };
-    let line = match &reason {
-        Some(reason) => format!("Rejected by {who}: {reason}"),
-        None => format!("Rejected by {who}"),
+    let body = match &reason {
+        Some(reason) => app.catalog.render(
+            "approval.rejected.body.with_reason",
+            &[("user", &who), ("reason", reason)],
+        ),
+        None => app
+            .catalog
+            .render("approval.rejected.body", &[("user", &who)]),
     };
     let renderer = discord::DiscordRenderer::from_snapshot(app.identity.snapshot());
     decision_card(
         app,
         &renderer,
-        &format!("Rejected: {workflow}"),
-        &format!("{line}\n\nThe decision is recorded in AgentOS audit history."),
+        &app.catalog
+            .render("approval.rejected.title", &[("workflow", &workflow)]),
+        &body,
         Vec::new(),
     )
 }
@@ -1287,7 +1318,7 @@ async fn cancel_click_reply(
     payload: &Value,
 ) -> Value {
     let Some(workflow) = payload.get("workflow").and_then(Value::as_str) else {
-        return sticky_response("That action's context is unreadable; use /workflows.");
+        return sticky_response(&app.catalog.text("click.refused.unreadable_workflow"));
     };
     let principal = bound_principal(app, &interaction.user_id)
         .await
@@ -1304,8 +1335,9 @@ async fn cancel_click_reply(
         return decision_card(
             app,
             &renderer,
-            &format!("Kept running: {workflow}"),
-            "Nothing was cancelled.",
+            &app.catalog
+                .render("cancel.kept.title", &[("workflow", &workflow)]),
+            &app.catalog.text("cancel.kept.body"),
             Vec::new(),
         );
     }
@@ -1327,18 +1359,18 @@ async fn cancel_click_reply(
         decision_card(
             app,
             &renderer,
-            "Cancellation requested",
-            &format!("Workflow {workflow} stops its running tasks; pending approvals are dropped."),
+            &app.catalog.text("cancel.requested.title"),
+            &app.catalog
+                .render("cancel.requested.body", &[("workflow", &workflow)]),
             Vec::new(),
         )
     } else {
         decision_card(
             app,
             &renderer,
-            "Nothing to cancel",
-            &format!(
-                "Workflow {workflow} is not running on this server (it finished or the server restarted)."
-            ),
+            &app.catalog.text("cancel.not_running.title"),
+            &app.catalog
+                .render("cancel.not_running.body", &[("workflow", &workflow)]),
             Vec::new(),
         )
     }
@@ -1411,21 +1443,21 @@ async fn send_permission_notices(
             kind: gw::domain::MessageKind::Notice,
             severity: Severity::Attention,
             title: Some(truncate_permission_detail(
-                &format!(
-                    "Permission needed: {}",
-                    sanitize_permission_detail(&notice.tool)
+                &app.catalog.render(
+                    "permission.card.title",
+                    &[("tool", &sanitize_permission_detail(&notice.tool))],
                 ),
                 DISCORD_EMBED_TITLE_LIMIT,
             )),
-            body: permission_card_body(&notice.tool),
+            body: permission_card_body(&app.catalog, &notice.tool),
             fields: {
                 let mut fields = vec![
                     gw::domain::MessageField {
-                        label: "Action".into(),
+                        label: app.catalog.text("permission.card.field.action"),
                         value: notice.request.clone(),
                     },
                     gw::domain::MessageField {
-                        label: "Access".into(),
+                        label: app.catalog.text("permission.card.field.access"),
                         value: notice.side_effect.clone(),
                     },
                 ];
@@ -1433,7 +1465,7 @@ async fn send_permission_notices(
                     // An operator's explicit `ask` on the runner: the ids
                     // the sandboxed script declares up front (ADR 0037).
                     fields.push(gw::domain::MessageField {
-                        label: "Tools".into(),
+                        label: app.catalog.text("permission.card.field.tools"),
                         value: notice.tools.join(", "),
                     });
                 }
@@ -1441,17 +1473,17 @@ async fn send_permission_notices(
             },
             actions: vec![
                 gw::domain::MessageAction {
-                    label: "Allow once".into(),
+                    label: app.catalog.text("permission.button.allow_once"),
                     action: format!("gw:pmallow:{allow}"),
                     style: gw::domain::ActionStyle::Primary,
                 },
                 gw::domain::MessageAction {
-                    label: "Always allow".into(),
+                    label: app.catalog.text("permission.button.always_allow"),
                     action: format!("gw:pmsession:{allow_session}"),
                     style: gw::domain::ActionStyle::Secondary,
                 },
                 gw::domain::MessageAction {
-                    label: "Deny".into(),
+                    label: app.catalog.text("permission.button.deny"),
                     action: format!("gw:pmdeny:{deny}"),
                     style: gw::domain::ActionStyle::Danger,
                 },
@@ -1475,34 +1507,23 @@ async fn send_permission_notices(
 const DISCORD_EMBED_TITLE_LIMIT: usize = 256;
 
 /// Card copy stating exactly what each button covers.
-fn permission_card_body(tool: &str) -> String {
-    let always = if crate::broker::grant_covers_whole_tool(tool) {
+fn permission_card_body(catalog: &gw::Catalog, tool: &str) -> String {
+    if crate::broker::grant_covers_whole_tool(tool) {
         let tool = truncate_permission_detail(&sanitize_permission_detail(tool), 200);
-        format!(
-            "Always allow covers `{tool}` with any arguments for the rest of this \
-             session; other tools still ask."
-        )
+        catalog.render("permission.card.body.tool", &[("tool", &tool)])
     } else {
-        "Always allow covers this exact request for the rest of this session.".to_owned()
-    };
-    format!("Allow once runs this call only. {always} An expired ask stops this turn.")
+        catalog.text("permission.card.body.request")
+    }
 }
 
 /// Plain answer for a click the broker refused, by its error code.
-fn permission_click_refusal(code: &str) -> &'static str {
-    match code {
-        "decision_conflict" => {
-            "This request was already decided differently, so your click changed nothing."
-        }
-        "permission_expired" => {
-            "This request already ended (it timed out or the turn stopped), so nothing ran. \
-             Ask again and I'll re-request."
-        }
-        "permission_not_found" => {
-            "This request is no longer pending, so your click changed nothing."
-        }
-        _ => "That permission decision did not record, so nothing changed. Please try again.",
-    }
+fn permission_click_refusal(catalog: &gw::Catalog, code: &str) -> String {
+    catalog.text(match code {
+        "decision_conflict" => "permission.refused.conflict",
+        "permission_expired" => "permission.refused.expired",
+        "permission_not_found" => "permission.refused.not_found",
+        _ => "permission.refused.failed",
+    })
 }
 
 /// Ephemeral (only-clicker-visible) type-4 response.
@@ -1515,37 +1536,36 @@ fn sticky_response(text: &str) -> Value {
 /// WorkflowApi decision path; the edit is delivery UX.
 fn decision_update(app: &GatewayApp, approved: bool, workflow_id: &str) -> Value {
     let renderer = discord::DiscordRenderer::from_snapshot(app.identity.snapshot());
-    let (title, body) = if approved {
-        (
-            format!("Approved — {workflow_id}"),
-            "The decision is recorded in AgentOS audit history.",
-        )
-    } else {
-        (
-            format!("Rejected — {workflow_id}"),
-            "The decision is recorded in AgentOS audit history.",
-        )
-    };
-    decision_card(app, &renderer, &title, body, Vec::new())
+    let title = app.catalog.render(
+        if approved {
+            "approval.approved.title"
+        } else {
+            "approval.declined.title"
+        },
+        &[("workflow", &workflow_id)],
+    );
+    let body = app.catalog.text("approval.recorded");
+    decision_card(app, &renderer, &title, &body, Vec::new())
 }
 
 /// Tool-gate resolution card (Allow once / Always allow / Deny).
 fn permission_update(app: &GatewayApp, kind: &str, tool: &str, request: &str) -> Value {
     let renderer = discord::DiscordRenderer::from_snapshot(app.identity.snapshot());
+    let catalog = &app.catalog;
     let (title, body) = if kind == "pmsession" {
         let scope = if crate::broker::grant_covers_whole_tool(tool) {
             let tool = truncate_permission_detail(&sanitize_permission_detail(tool), 200);
-            format!("`{tool}` runs without asking until the session ends; other tools still ask.")
+            catalog.render("permission.session.tool", &[("tool", &tool)])
         } else {
-            "This exact request runs without asking until the session ends.".to_owned()
+            catalog.text("permission.session.request")
         };
-        ("Allowed for this session".to_owned(), scope)
+        (catalog.text("permission.session.title"), scope)
     } else if kind == "pmallow" {
-        ("Granted, continuing".to_owned(), String::new())
+        (catalog.text("permission.allowed.title"), String::new())
     } else {
         (
-            "Denied".to_owned(),
-            "The turn continues without this tool.".to_owned(),
+            catalog.text("permission.denied.title"),
+            catalog.text("permission.denied.body"),
         )
     };
     decision_card(
@@ -1554,7 +1574,7 @@ fn permission_update(app: &GatewayApp, kind: &str, tool: &str, request: &str) ->
         &title,
         &body,
         vec![gw::domain::MessageField {
-            label: "Action".into(),
+            label: catalog.text("permission.card.field.action"),
             value: request.to_owned(),
         }],
     )
@@ -1616,7 +1636,7 @@ pub(crate) async fn slash_reply(
 ) -> Value {
     let renderer = discord::DiscordRenderer::from_snapshot(app.identity.snapshot());
 
-    let parsed = parse_command(command, &options);
+    let parsed = parse_command(&app.catalog, command, &options);
     // The cancel preview carries buttons only the invoker should see.
     let ephemeral = matches!(parsed, Ok(GatewayCommand::CancelWorkflow { .. }));
     let message = match parsed {
@@ -1631,19 +1651,21 @@ pub(crate) async fn slash_reply(
             match app.core.handle(inbound, degraded).await {
                 Ok(GatewayOutcome::Reply(message)) => *message,
                 Ok(GatewayOutcome::Duplicate) => {
-                    gw::pipeline::duplicate_notice(&app.conversation(interaction))
+                    gw::pipeline::duplicate_notice(&app.catalog, &app.conversation(interaction))
                 }
                 Ok(GatewayOutcome::Rejected(reason)) => render::render_error(
+                    &app.catalog,
                     &app.conversation(interaction),
                     &app.identity.snapshot(),
-                    "Not authorized",
+                    &app.catalog.text("error.not_authorized"),
                     &reason,
                 ),
                 Err(error) => render::render_error(
+                    &app.catalog,
                     &app.conversation(interaction),
                     &app.identity.snapshot(),
-                    "Command failed",
-                    &error.to_string(),
+                    &app.catalog.text("error.command_failed"),
+                    &app.catalog.error_text(&error),
                 ),
             }
         }
@@ -1691,8 +1713,9 @@ async fn start_skill_turn(
             .find(|(key, _)| key == wanted)
             .map(|(_, value)| value.clone())
     };
+    let catalog = app.catalog.clone();
     let Some(name) = option("name") else {
-        return reply("Pass `name: <skill name>`; /skills lists them.".into());
+        return reply(catalog.text("skill.usage"));
     };
     let (parent_channel, _) = resolve_surface(app, &interaction.channel_id).await;
     if !chat_channel_allowed(
@@ -1702,7 +1725,7 @@ async fn start_skill_turn(
         &interaction.channel_id,
     ) {
         tracing::info!(user = %interaction.user_id, %parent_channel, "discord skill turn rejected outside allowlist");
-        return reply("Chat is not enabled in this channel.".into());
+        return reply(catalog.text("skill.channel_disabled"));
     }
     let installation_id = app
         .settings
@@ -1723,14 +1746,14 @@ async fn start_skill_turn(
         Ok(gw::authorize::AuthorizationDecision::Denied(reason)) => return reply(reason),
         Err(error) => {
             tracing::warn!(%error, "discord skill turn identity resolution failed");
-            return reply("I couldn't verify your AgentOS identity".into());
+            return reply(catalog.text("chat.identity_unverified"));
         }
     }
     let (skills, _) = crate::skills::active_skills(state.clone()).await;
     if !skills.iter().any(|skill| skill.name == name) {
-        return reply(format!(
-            "Unknown skill `{}`; /skills lists them.",
-            name.chars().take(64).collect::<String>()
+        return reply(catalog.render(
+            "skill.unknown",
+            &[("skill", &name.chars().take(64).collect::<String>())],
         ));
     }
     match state
@@ -1739,22 +1762,28 @@ async fn start_skill_turn(
         .await
     {
         Ok(true) => {}
-        Ok(false) => return reply(format!("Skill `{name}` was already started.")),
+        Ok(false) => return reply(catalog.render("skill.already_started", &[("skill", &name)])),
         Err(error) => {
             tracing::warn!(%error, "discord skill turn claim failed closed");
-            return reply("I couldn't safely start that skill. Please try again.".into());
+            return reply(catalog.text("skill.start_failed"));
         }
     }
 
     let request = option("request");
     let text = skill_turn_text(&name, request.as_deref());
     let notice = match &request {
-        Some(request) => format!(
-            "<@{}> started skill `{name}`: {}",
-            interaction.user_id,
-            request.chars().take(1500).collect::<String>()
+        Some(request) => catalog.render(
+            "skill.started.with_request",
+            &[
+                ("user", &interaction.user_id),
+                ("skill", &name),
+                ("request", &request.chars().take(1500).collect::<String>()),
+            ],
         ),
-        None => format!("<@{}> started skill `{name}`", interaction.user_id),
+        None => catalog.render(
+            "skill.started",
+            &[("user", &interaction.user_id), ("skill", &name)],
+        ),
     };
     let channel = interaction.channel_id.clone();
     let user = interaction.user_id.clone();
@@ -1791,7 +1820,7 @@ async fn start_skill_turn(
             .complete_gateway_ingress("discord", &installation_id, &interaction_id)
             .await;
     });
-    reply(format!("Starting skill `{name}`."))
+    reply(catalog.render("skill.starting", &[("skill", &name)]))
 }
 
 async fn inbound_command(
@@ -1957,7 +1986,7 @@ fn spawn_slash_registration(app: Arc<GatewayApp>) {
     let Some(application_id) = app.settings.application_id.clone() else {
         return;
     };
-    let commands: Vec<serde_json::Value> = gw::commands_spec::command_set()
+    let commands: Vec<serde_json::Value> = gw::commands_spec::command_set(&app.catalog)
         .iter()
         .map(|command| command.to_discord_json())
         .collect();
@@ -2280,10 +2309,11 @@ async fn handle_socket_message(
                 let outcome = reset_chat_session(app.clone(), state.clone(), payload.clone()).await;
                 (Err(outcome), Vec::new())
             }
-            "help" => (Err(help_text()), Vec::new()),
+            "help" => (Err(help_text(&app.catalog)), Vec::new()),
             _ => (
-                Err(format!(
-                    "unknown message command `{command_name}` — sent as plain text, only /status, /tasks and /help are available; full commands like /mcp go through Discord's slash picker (type `/`, then choose the command from the popup)"
+                Err(app.catalog.render(
+                    "usage.unknown_message_command",
+                    &[("command", &command_name)],
                 )),
                 Vec::new(),
             ),
@@ -2317,8 +2347,13 @@ async fn handle_socket_message(
         // Local parse failures (/help, unknown command) answer inline
         // without touching the pipeline: no authorization question is
         // being asked, the command is not actionable.
-        let rendered =
-            render::render_error(&conversation, &app.identity.snapshot(), text, &help_text());
+        let rendered = render::render_error(
+            &app.catalog,
+            &conversation,
+            &app.identity.snapshot(),
+            text,
+            &help_text(&app.catalog),
+        );
         if let Err(error) = app.delivery.send(rendered).await {
             tracing::warn!(%error, "discord socket command reply failed");
         }
@@ -2343,19 +2378,21 @@ async fn handle_socket_message(
         Ok(GatewayOutcome::Reply(message)) => *message,
         Ok(GatewayOutcome::Duplicate) => {
             tracing::debug!("discord socket message dedup");
-            gw::pipeline::duplicate_notice(&conversation)
+            gw::pipeline::duplicate_notice(&app.catalog, &conversation)
         }
         Ok(GatewayOutcome::Rejected(reason)) => render::render_error(
+            &app.catalog,
             &conversation,
             &app.identity.snapshot(),
-            "Not authorized",
+            &app.catalog.text("error.not_authorized"),
             &reason,
         ),
         Err(error) => render::render_error(
+            &app.catalog,
             &conversation,
             &app.identity.snapshot(),
-            "Command failed",
-            &error.to_string(),
+            &app.catalog.text("error.command_failed"),
+            &app.catalog.error_text(&error),
         ),
     };
     // Chat-style reply: every message-command answer quotes the
@@ -2516,21 +2553,19 @@ async fn reset_chat_session(
     let key = chat_session_key(&app, &payload).await;
     let session = match state.store.create_session(&key).await {
         Ok(session) => session,
-        Err(error) => return format!("internal error: {error}"),
+        Err(error) => {
+            return app
+                .catalog
+                .render("chat.internal_error", &[("error", &error)]);
+        }
     };
     let previous = chat_sessions()
         .lock()
         .expect("chat sessions")
         .insert(key.clone(), session);
     match previous {
-        Some(_) => "started a fresh active transcript for this channel — \
-                    durable long-term memory, workflows, and approvals are \
-                    unaffected"
-            .to_owned(),
-        None => format!(
-            "no prior conversation to reset — this channel \
-                         already starts fresh ({key})"
-        ),
+        Some(_) => app.catalog.text("reset.done"),
+        None => app.catalog.render("reset.nothing", &[("session", &key)]),
     }
 }
 
@@ -2777,7 +2812,7 @@ async fn run_discord_chat(
             send_chat_reply(
                 &app,
                 &inbound_surface,
-                "I couldn't verify your AgentOS identity".into(),
+                app.catalog.text("chat.identity_unverified"),
             )
             .await;
             return;
@@ -2794,7 +2829,7 @@ async fn run_discord_chat(
             .start_thread_from_message(
                 &parent_channel,
                 &message_id,
-                &discord_task_thread_name(&text),
+                &discord_task_thread_name(&app.catalog, &text),
             )
             .await;
         match created {
@@ -2876,7 +2911,13 @@ async fn run_discord_chat(
                     Ok(session) => session,
                     Err(error) => {
                         tracing::warn!(%error, "discord chat session creation failed");
-                        send_chat_reply(&app, &surface, format!("internal error: {error}")).await;
+                        send_chat_reply(
+                            &app,
+                            &surface,
+                            app.catalog
+                                .render("chat.internal_error", &[("error", &error)]),
+                        )
+                        .await;
                         return;
                     }
                 }
@@ -2904,10 +2945,11 @@ async fn run_discord_chat(
         };
         react(&app, &raw_channel, &message_id, false, ACK).await;
         let reply = stop_reply(
+            &app.catalog,
             !active.is_empty() || cancelled_queued != 0,
             interrupted.is_err(),
         );
-        let _ = deliver_chat_chunks(&app, &surface, &message_id, &raw_channel, reply).await;
+        let _ = deliver_chat_chunks(&app, &surface, &message_id, &raw_channel, &reply).await;
         let _ = state
             .executions
             .complete_gateway_ingress("discord", &memory_scope.installation_id, &message_id)
@@ -2955,7 +2997,8 @@ async fn run_discord_chat(
             send_chat_reply(
                 &app,
                 &surface,
-                format!("I couldn't prepare the requested output directory: {error}"),
+                app.catalog
+                    .render("chat.output_dir_failed", &[("error", &error)]),
             )
             .await;
             return;
@@ -3072,10 +3115,9 @@ async fn run_discord_chat(
                 Ok(final_text) => {
                     if let Some(path) = &expected_artifact {
                         if !path.is_file() {
-                            let error = format!(
-                                "The run stopped without creating `{}`. I did not mark the requested artifact as delivered.",
-                                path.display()
-                            );
+                            let error = app
+                                .catalog
+                                .render("chat.artifact_missing", &[("path", &path.display())]);
                             tracing::warn!(artifact = %path.display(), "discord artifact contract failed");
                             react(&app, &raw_channel, &message_id, false, WORKING).await;
                             send_chat_reply(&app, &surface, error).await;
@@ -3210,34 +3252,29 @@ async fn run_discord_chat(
                             tracing::warn!(%error, "discord interrupt-on-input failed");
                         }
                     }
-                    let notice = match busy_mode {
-                        crate::runtime_control::BusyInputMode::Queue => {
-                            "Queued behind the current task. Send `/stop` to cancel the active task and clear pending follow-ups."
-                        }
-                        crate::runtime_control::BusyInputMode::Interrupt => {
-                            "Stopping the current task; your message is queued to run next."
-                        }
-                        crate::runtime_control::BusyInputMode::Steer => {
-                            "Got it. I’ll apply that at the next safe step, after the current tool action finishes."
-                        }
-                    };
-                    send_chat_reply(&app, &surface, notice.to_owned()).await;
+                    let notice = app.catalog.text(match busy_mode {
+                        crate::runtime_control::BusyInputMode::Queue => "chat.busy.queue",
+                        crate::runtime_control::BusyInputMode::Interrupt => "chat.busy.interrupt",
+                        crate::runtime_control::BusyInputMode::Steer => "chat.busy.steer",
+                    });
+                    send_chat_reply(&app, &surface, notice).await;
                 }
                 Ok(false) => {}
                 Err(queue_error) => {
                     tracing::warn!(%queue_error, "discord durable queue write failed");
-                    send_chat_reply(
-                        &app,
-                        &surface,
-                        "I couldn't safely queue that message. Please try again after the current task finishes."
-                            .to_owned(),
-                    )
-                    .await;
+                    send_chat_reply(&app, &surface, app.catalog.text("chat.busy.queue_failed"))
+                        .await;
                 }
             }
         }
         Err(error) => {
-            send_chat_reply(&app, &surface, format!("command failed: {error}")).await;
+            send_chat_reply(
+                &app,
+                &surface,
+                app.catalog
+                    .render("chat.command_failed", &[("error", &error)]),
+            )
+            .await;
         }
     }
     if let Err(error) = state
@@ -3285,7 +3322,7 @@ fn schedule_next_discord_chat(
     });
 }
 
-fn discord_task_thread_name(text: &str) -> String {
+fn discord_task_thread_name(catalog: &gw::Catalog, text: &str) -> String {
     let name = text
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -3293,7 +3330,7 @@ fn discord_task_thread_name(text: &str) -> String {
         .replace('@', "＠");
     let clipped = name.chars().take(80).collect::<String>();
     if clipped.is_empty() {
-        "AgentOS task".into()
+        catalog.text("chat.thread.default_name")
     } else {
         clipped
     }
@@ -3329,14 +3366,14 @@ fn existing_message_thread(info: &Value, parent_channel: &str, message_id: &str)
 }
 
 /// The honest answer to a stop request: a failed cancel never reads as stopped.
-fn stop_reply(had_work: bool, interrupt_failed: bool) -> &'static str {
-    if interrupt_failed {
-        "I couldn't stop the current task; it may still be running. Send `/stop` again to retry."
+fn stop_reply(catalog: &gw::Catalog, had_work: bool, interrupt_failed: bool) -> String {
+    catalog.text(if interrupt_failed {
+        "stop.failed"
     } else if had_work {
-        "Stopped the current task and cleared its queued follow-ups. Any pending permission request for it is no longer valid."
+        "stop.done"
     } else {
-        "Nothing is running in this conversation right now."
-    }
+        "stop.idle"
+    })
 }
 
 fn is_stop_request(text: &str) -> bool {
@@ -3493,7 +3530,8 @@ async fn chat_terminal(
     let mut next_progress = started + CHAT_PROGRESS_DELAY;
     let mut next_heartbeat = started + CHAT_PROGRESS_HEARTBEAT;
     let mut progress_message = None;
-    let mut progress_text = "Thinking…".to_owned();
+    let catalog = &app.catalog;
+    let mut progress_text = catalog.text("progress.thinking");
     let mut progress_changed = true;
     let mut tool_activity = std::collections::HashMap::<String, String>::new();
     let mut announced_permissions = std::collections::HashSet::new();
@@ -3504,10 +3542,10 @@ async fn chat_terminal(
             break;
         }
         if matches!(live.status, crate::api::RunStatus::WaitingPermission) {
-            let pending = pending_permission_notices(state, &entry.spec.id).await;
+            let pending = pending_permission_notices(catalog, state, &entry.spec.id).await;
             let unseen = unseen_permission_notices(&announced_permissions, pending);
             if let Some(notice) = unseen.first() {
-                progress_text = permission_wait_activity(notice);
+                progress_text = permission_wait_activity(catalog, notice);
                 publish_chat_progress(
                     app,
                     surface,
@@ -3552,10 +3590,16 @@ async fn chat_terminal(
                 } => {
                     let unseen = unseen_permission_notices(
                         &announced_permissions,
-                        vec![permission_notice(permission_id, tool, input, side_effect)],
+                        vec![permission_notice(
+                            catalog,
+                            permission_id,
+                            tool,
+                            input,
+                            side_effect,
+                        )],
                     );
                     if let Some(notice) = unseen.first() {
-                        progress_text = permission_wait_activity(notice);
+                        progress_text = permission_wait_activity(catalog, notice);
                         publish_chat_progress(
                             app,
                             surface,
@@ -3579,32 +3623,29 @@ async fn chat_terminal(
                 } if announced_permissions.contains(permission_id) => {
                     clear_chat_progress(app, surface, progress_message.as_deref()).await;
                     entry.cancel.cancel();
-                    return Err(
-                        "that tool approval expired, so I stopped this turn safely — nothing is still running in the background"
-                            .to_owned(),
-                    );
+                    return Err(catalog.text("chat.permission_expired"));
                 }
                 crate::events::ExecutionEvent::PermissionDecided {
                     outcome: crate::events::PermissionOutcome::Allowed,
                     ..
                 } => {
-                    progress_text = "Approval received; continuing…".into();
+                    progress_text = catalog.text("progress.approval_received");
                     progress_changed = true;
                 }
                 crate::events::ExecutionEvent::TurnStarted { index } => {
-                    progress_text = format!("Working through step {index}…");
+                    progress_text = catalog.render("progress.step", &[("step", index)]);
                     progress_changed = true;
                 }
                 crate::events::ExecutionEvent::ModelRequestStarted { .. } => {
-                    progress_text = "Thinking…".into();
+                    progress_text = catalog.text("progress.thinking");
                     progress_changed = true;
                 }
                 crate::events::ExecutionEvent::MessageDelta { .. } => {
-                    progress_text = "Writing the response…".into();
+                    progress_text = catalog.text("progress.writing");
                     progress_changed = true;
                 }
                 crate::events::ExecutionEvent::ToolCallRequested { call } => {
-                    let activity = tool_activity_text(call);
+                    let activity = tool_activity_text(catalog, call);
                     tool_activity.insert(call.id.clone(), activity.clone());
                     progress_text = activity;
                     progress_changed = true;
@@ -3613,21 +3654,21 @@ async fn chat_terminal(
                     progress_text = tool_activity
                         .get(call_id)
                         .cloned()
-                        .unwrap_or_else(|| generic_tool_activity(tool).to_owned());
+                        .unwrap_or_else(|| generic_tool_activity(catalog, tool));
                     progress_changed = true;
                 }
                 crate::events::ExecutionEvent::ToolCompleted { call_id, .. } => {
                     tool_activity.remove(call_id);
-                    progress_text = "Checking the result…".into();
+                    progress_text = catalog.text("progress.checking");
                     progress_changed = true;
                 }
                 crate::events::ExecutionEvent::ToolFailed { call_id, .. } => {
                     tool_activity.remove(call_id);
-                    progress_text = "Adjusting the approach…".into();
+                    progress_text = catalog.text("progress.adjusting");
                     progress_changed = true;
                 }
                 crate::events::ExecutionEvent::ContextCompacted { .. } => {
-                    progress_text = "Organizing the conversation context…".into();
+                    progress_text = catalog.text("progress.compacting");
                     progress_changed = true;
                 }
                 _ => {}
@@ -3642,17 +3683,20 @@ async fn chat_terminal(
         Some(terminal) if !terminal.final_text.is_empty() => Ok(terminal.final_text),
         Some(terminal) => match terminal.status {
             crate::api::RunStatus::Failed => Err(match &terminal.error_message {
-                Some(detail) if !detail.is_empty() => format!("run failed: {detail}"),
-                _ => "run failed without detail".to_owned(),
+                Some(detail) if !detail.is_empty() => {
+                    catalog.render("chat.run_failed", &[("detail", detail)])
+                }
+                _ => catalog.text("chat.run_failed.no_detail"),
             }),
             crate::api::RunStatus::Cancelled => Err(String::new()),
-            _ => Err("run ended without output".to_owned()),
+            _ => Err(catalog.text("chat.run_no_output")),
         },
         None => Ok(String::new()),
     }
 }
 
 async fn pending_permission_notices(
+    catalog: &gw::Catalog,
     state: &Arc<ServerState>,
     execution_id: &str,
 ) -> Vec<PermissionNotice> {
@@ -3662,7 +3706,7 @@ async fn pending_permission_notices(
             .filter(|row| row.state == "pending")
             .map(|row| {
                 let input = serde_json::from_str(&row.input_json).unwrap_or(Value::Null);
-                permission_notice(&row.id, &row.tool, &input, &row.side_effect)
+                permission_notice(catalog, &row.id, &row.tool, &input, &row.side_effect)
             })
             .collect(),
         Err(error) => {
@@ -3674,9 +3718,9 @@ async fn pending_permission_notices(
                 .into_iter()
                 .map(|id| PermissionNotice {
                     id,
-                    tool: "Unknown tool".into(),
-                    request: "Request details are temporarily unavailable".into(),
-                    side_effect: "unknown".into(),
+                    tool: catalog.text("permission.fallback.tool"),
+                    request: catalog.text("permission.fallback.request"),
+                    side_effect: catalog.text("permission.fallback.access"),
                     tools: Vec::new(),
                 })
                 .collect()
@@ -3684,7 +3728,13 @@ async fn pending_permission_notices(
     }
 }
 
-fn permission_notice(id: &str, tool: &str, input: &Value, side_effect: &str) -> PermissionNotice {
+fn permission_notice(
+    catalog: &gw::Catalog,
+    id: &str,
+    tool: &str,
+    input: &Value,
+    side_effect: &str,
+) -> PermissionNotice {
     let tools = if tool == agentos_codemode::tools::EXECUTE_TOOL_NAME {
         input
             .get("code")
@@ -3697,62 +3747,97 @@ fn permission_notice(id: &str, tool: &str, input: &Value, side_effect: &str) -> 
     PermissionNotice {
         id: id.to_owned(),
         tool: tool.to_owned(),
-        request: permission_request_summary(tool, input),
+        request: permission_request_summary(catalog, tool, input),
         side_effect: side_effect.to_owned(),
         tools,
     }
 }
 
-fn permission_request_summary(tool: &str, input: &Value) -> String {
+fn permission_request_summary(catalog: &gw::Catalog, tool: &str, input: &Value) -> String {
     let path = visible_tool_path(input);
     let summary = match tool {
-        agentos_codemode::tools::EXECUTE_TOOL_NAME => {
-            "Run a sandboxed MCP workflow (see Tools for what it calls)".into()
-        }
+        agentos_codemode::tools::EXECUTE_TOOL_NAME => catalog.text("permission.summary.codemode"),
         "shell" => input
             .get("command")
             .or_else(|| input.get("cmd"))
             .and_then(Value::as_str)
-            .map(|command| format!("Run command: `{}`", sanitize_permission_detail(command)))
-            .unwrap_or_else(|| "Run a command (command details unavailable)".into()),
-        "read_file" => permission_path_summary("Read", path),
-        "write_file" => permission_path_summary("Write", path),
-        "edit_file" | "apply_patch" => permission_path_summary("Edit", path),
+            .map(|command| {
+                catalog.render(
+                    "permission.summary.command",
+                    &[("command", &sanitize_permission_detail(command))],
+                )
+            })
+            .unwrap_or_else(|| catalog.text("permission.summary.command.unavailable")),
+        "read_file" => permission_path_summary(
+            catalog,
+            "permission.summary.read",
+            "permission.summary.read.no_path",
+            path,
+        ),
+        "write_file" => permission_path_summary(
+            catalog,
+            "permission.summary.write",
+            "permission.summary.write.no_path",
+            path,
+        ),
+        "edit_file" | "apply_patch" => permission_path_summary(
+            catalog,
+            "permission.summary.edit",
+            "permission.summary.edit.no_path",
+            path,
+        ),
         "grep" => {
             let pattern = input
                 .get("pattern")
                 .and_then(Value::as_str)
                 .map(sanitize_permission_detail);
             match (pattern, path) {
-                (Some(pattern), Some(path)) => format!("Search for `{pattern}` in `{path}`"),
-                (Some(pattern), None) => format!("Search for `{pattern}`"),
-                (None, Some(path)) => format!("Search in `{path}`"),
-                (None, None) => "Search project files".into(),
+                (Some(pattern), Some(path)) => catalog.render(
+                    "permission.summary.search.pattern_in_path",
+                    &[("pattern", &pattern), ("path", &path)],
+                ),
+                (Some(pattern), None) => catalog.render(
+                    "permission.summary.search.pattern",
+                    &[("pattern", &pattern)],
+                ),
+                (None, Some(path)) => {
+                    catalog.render("permission.summary.search.path", &[("path", &path)])
+                }
+                (None, None) => catalog.text("permission.summary.search"),
             }
         }
         "glob" | "list_files" => input
             .get("pattern")
             .and_then(Value::as_str)
             .map(|pattern| {
-                format!(
-                    "Find files matching `{}`",
-                    sanitize_permission_detail(pattern)
+                catalog.render(
+                    "permission.summary.find",
+                    &[("pattern", &sanitize_permission_detail(pattern))],
                 )
             })
-            .unwrap_or_else(|| permission_path_summary("List", path)),
-        "git_status" => "Inspect Git status".into(),
-        "git_diff" => "Inspect Git changes".into(),
-        _ if input.as_object().is_some_and(|map| map.is_empty()) => {
-            format!(
-                "Call `{}` with no arguments",
-                sanitize_permission_detail(tool)
-            )
-        }
+            .unwrap_or_else(|| {
+                permission_path_summary(
+                    catalog,
+                    "permission.summary.list",
+                    "permission.summary.list.no_path",
+                    path,
+                )
+            }),
+        "git_status" => catalog.text("permission.summary.git_status"),
+        "git_diff" => catalog.text("permission.summary.git_diff"),
+        _ if input.as_object().is_some_and(|map| map.is_empty()) => catalog.render(
+            "permission.summary.call.no_arguments",
+            &[("tool", &sanitize_permission_detail(tool))],
+        ),
         _ => {
-            let detail = sanitize_permission_detail(&redact_secret_values(input).to_string());
-            format!(
-                "Call `{}` with: `{detail}`",
-                sanitize_permission_detail(tool)
+            let detail =
+                sanitize_permission_detail(&redact_secret_values(catalog, input).to_string());
+            catalog.render(
+                "permission.summary.call",
+                &[
+                    ("tool", &sanitize_permission_detail(tool)),
+                    ("arguments", &detail),
+                ],
             )
         }
     };
@@ -3761,7 +3846,7 @@ fn permission_request_summary(tool: &str, input: &Value) -> String {
 
 /// Card copy never echoes values under credential-looking keys: these
 /// arguments come from generated code and land in a shared channel.
-fn redact_secret_values(input: &Value) -> Value {
+fn redact_secret_values(catalog: &gw::Catalog, input: &Value) -> Value {
     const SECRET_KEY_PARTS: [&str; 9] = [
         "token",
         "secret",
@@ -3779,22 +3864,35 @@ fn redact_secret_values(input: &Value) -> Value {
                 .map(|(key, value)| {
                     let lowered = key.to_lowercase();
                     let value = if SECRET_KEY_PARTS.iter().any(|part| lowered.contains(part)) {
-                        json!("[redacted]")
+                        json!(catalog.text("permission.redacted"))
                     } else {
-                        redact_secret_values(value)
+                        redact_secret_values(catalog, value)
                     };
                     (key.clone(), value)
                 })
                 .collect(),
         ),
-        Value::Array(items) => Value::Array(items.iter().map(redact_secret_values).collect()),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| redact_secret_values(catalog, item))
+                .collect(),
+        ),
         other => other.clone(),
     }
 }
 
-fn permission_path_summary(action: &str, path: Option<String>) -> String {
-    path.map(|path| format!("{action} `{path}`"))
-        .unwrap_or_else(|| format!("{action} a file (path unavailable)"))
+/// `with_path` naming the path, or `without` when it is unknown.
+fn permission_path_summary(
+    catalog: &gw::Catalog,
+    with_path: &str,
+    without: &str,
+    path: Option<String>,
+) -> String {
+    match path {
+        Some(path) => catalog.render(with_path, &[("path", &path)]),
+        None => catalog.text(without),
+    }
 }
 
 fn sanitize_permission_detail(detail: &str) -> String {
@@ -3824,38 +3922,64 @@ fn unseen_permission_notices(
         .collect()
 }
 
-fn permission_wait_activity(notice: &PermissionNotice) -> String {
-    format!("Waiting for approval: {}…", notice.request)
+fn permission_wait_activity(catalog: &gw::Catalog, notice: &PermissionNotice) -> String {
+    catalog.render("progress.waiting_approval", &[("request", &notice.request)])
 }
 
-fn generic_tool_activity(tool: &str) -> &'static str {
-    match tool {
-        "shell" => "Running command…",
-        "read_file" => "Reading file…",
-        "write_file" | "edit_file" | "apply_patch" => "Editing files…",
-        "glob" | "list_files" => "Finding files…",
-        "grep" => "Searching code…",
-        "git_status" | "git_diff" => "Checking Git changes…",
-        _ => "Using a tool…",
-    }
+fn generic_tool_activity(catalog: &gw::Catalog, tool: &str) -> String {
+    catalog.text(match tool {
+        "shell" => "progress.tool.command",
+        "read_file" => "progress.tool.read",
+        "write_file" | "edit_file" | "apply_patch" => "progress.tool.edit",
+        "glob" | "list_files" => "progress.tool.find",
+        "grep" => "progress.tool.search",
+        "git_status" | "git_diff" => "progress.tool.git",
+        _ => "progress.tool.other",
+    })
 }
 
-fn tool_activity_text(call: &agentos_core::events::ToolCallView) -> String {
+fn tool_activity_text(catalog: &gw::Catalog, call: &agentos_core::events::ToolCallView) -> String {
     let path = visible_tool_path(&call.input);
     match call.tool.as_str() {
-        "read_file" => activity_with_path("Reading", path),
-        "write_file" => activity_with_path("Writing", path),
-        "edit_file" => activity_with_path("Editing", path),
-        "grep" => path
-            .map(|path| format!("Searching in `{path}`…"))
-            .unwrap_or_else(|| "Searching code…".into()),
-        _ => generic_tool_activity(&call.tool).to_owned(),
+        "read_file" => activity_with_path(
+            catalog,
+            "progress.tool.read",
+            "progress.tool.read.path",
+            path,
+        ),
+        "write_file" => activity_with_path(
+            catalog,
+            "progress.tool.write",
+            "progress.tool.write.path",
+            path,
+        ),
+        "edit_file" => activity_with_path(
+            catalog,
+            "progress.tool.edit_file",
+            "progress.tool.edit.path",
+            path,
+        ),
+        "grep" => activity_with_path(
+            catalog,
+            "progress.tool.search",
+            "progress.tool.search.path",
+            path,
+        ),
+        _ => generic_tool_activity(catalog, &call.tool),
     }
 }
 
-fn activity_with_path(action: &str, path: Option<String>) -> String {
-    path.map(|path| format!("{action} `{path}`…"))
-        .unwrap_or_else(|| format!("{action} file…"))
+/// `with_path` naming the path, or `without` when it is unknown.
+fn activity_with_path(
+    catalog: &gw::Catalog,
+    without: &str,
+    with_path: &str,
+    path: Option<String>,
+) -> String {
+    match path {
+        Some(path) => catalog.render(with_path, &[("path", &path)]),
+        None => catalog.text(without),
+    }
 }
 
 fn visible_tool_path(input: &Value) -> Option<String> {
@@ -3889,7 +4013,10 @@ async fn publish_chat_progress(
 ) {
     let elapsed = elapsed.as_secs();
     let payload = json!({
-        "content": format!("⏳ {progress} ({elapsed}s elapsed)"),
+        "content": app.catalog.render(
+            "progress.line",
+            &[("activity", &progress), ("seconds", &elapsed)],
+        ),
         "allowed_mentions": { "parse": [] },
     });
     if move_to_latest {
@@ -4156,6 +4283,7 @@ pub async fn attention_card(
         _ => None,
     };
     attention_message(
+        &app.catalog,
         &app.confirmations,
         app.settings.application_id.as_deref().unwrap_or_default(),
         event,
@@ -4215,7 +4343,8 @@ pub fn notify_subscriptions() -> Vec<Value> {
     samples
         .into_iter()
         .filter_map(|(event, label, sample)| {
-            let message = attention_message(&scratch, "", &sample, "", None)?;
+            let message =
+                attention_message(&gw::Catalog::english(), &scratch, "", &sample, "", None)?;
             let quiet_hours = match crate::quiet_hours::routing("attention", &message) {
                 crate::quiet_hours::Routing::Immediate => "immediate",
                 crate::quiet_hours::Routing::Hold => "held",
@@ -4232,25 +4361,30 @@ pub fn notify_subscriptions() -> Vec<Value> {
 
 /// Rework budget fields of a `task_retry` approval, from the numbers the
 /// engine stored at escalation time.
-fn retry_budget_fields(budget: &Value) -> Vec<gw::domain::MessageField> {
+fn retry_budget_fields(catalog: &gw::Catalog, budget: &Value) -> Vec<gw::domain::MessageField> {
     let pair = |used: &str, allowed: &str| {
-        Some(format!(
-            "{} of {}",
-            budget.get(used)?.as_u64()?,
-            budget.get(allowed)?.as_u64()?
+        Some(catalog.render(
+            "approval.budget.value",
+            &[
+                ("used", &budget.get(used)?.as_u64()?),
+                ("allowed", &budget.get(allowed)?.as_u64()?),
+            ],
         ))
     };
     [
-        ("Rework rounds", pair("roundsUsed", "roundsAllowed")),
         (
-            "Rework tasks",
+            "approval.budget.rounds",
+            pair("roundsUsed", "roundsAllowed"),
+        ),
+        (
+            "approval.budget.tasks",
             pair("reworkTasksUsed", "reworkTasksAllowed"),
         ),
     ]
     .into_iter()
     .filter_map(|(label, value)| {
         Some(gw::domain::MessageField {
-            label: label.into(),
+            label: catalog.text(label),
             value: value?,
         })
     })
@@ -4260,6 +4394,7 @@ fn retry_budget_fields(budget: &Value) -> Vec<gw::domain::MessageField> {
 /// Maps bus events onto attention-class messages. Verification of
 /// delivery belongs to the adapter; the pump only filters.
 fn attention_message(
+    catalog: &gw::Catalog,
     confirmations: &gw::ConfirmationRegistry,
     installation_id: &str,
     event: &WorkflowEvent,
@@ -4289,32 +4424,27 @@ fn attention_message(
             let approve = confirmations.mint(&payload, APPROVALS_OWNER).token;
             let reject = confirmations.mint(&payload, APPROVALS_OWNER).token;
             let task_retry = approval.filter(|request| request.action_kind == "task_retry");
-            let outcomes = if task_retry.is_some() {
-                "Approve grants one more rework round. \
-                 Reject cancels the task (retry_denied)."
+            let body_id = if task_retry.is_some() {
+                "approval.requested.body.task_retry"
             } else {
-                "Approving runs the requested action; \
-                 rejecting leaves the workflow as-is."
+                "approval.requested.body"
             };
             if let Some(budget) = task_retry.and_then(|request| request.action.get("budget")) {
-                fields = retry_budget_fields(budget);
+                fields = retry_budget_fields(catalog, budget);
             }
             (
                 agentos_gateway::domain::MessageKind::ApprovalNotice,
                 Severity::Attention,
-                format!("Approval requested — {}", workflow_id.0),
-                format!(
-                    "{action}\n\n{outcomes}\n\
-                     Buttons expire in 5 minutes and work once."
-                ),
+                catalog.render("approval.requested.title", &[("workflow", &workflow_id.0)]),
+                catalog.render(body_id, &[("action", action)]),
                 vec![
                     gw::domain::MessageAction {
-                        label: "Approve".into(),
+                        label: catalog.text("approval.button.approve"),
                         action: format!("gw:apr:{approve}"),
                         style: gw::domain::ActionStyle::Primary,
                     },
                     gw::domain::MessageAction {
-                        label: "Reject".into(),
+                        label: catalog.text("approval.button.reject"),
                         action: format!("gw:rej:{reject}"),
                         style: gw::domain::ActionStyle::Danger,
                     },
@@ -4329,14 +4459,14 @@ fn attention_message(
             agentos_team::WorkflowPhase::Failed => (
                 agentos_gateway::domain::MessageKind::Notice,
                 Severity::Failure,
-                format!("Workflow failed — {}", workflow_id.0),
+                catalog.render("workflow.failed.title", &[("workflow", &workflow_id.0)]),
                 detail.clone(),
                 Vec::new(),
             ),
             agentos_team::WorkflowPhase::Completed => (
                 agentos_gateway::domain::MessageKind::Notice,
                 Severity::Information,
-                format!("Workflow completed — {}", workflow_id.0),
+                catalog.render("workflow.completed.title", &[("workflow", &workflow_id.0)]),
                 detail.clone(),
                 Vec::new(),
             ),
@@ -4350,8 +4480,11 @@ fn attention_message(
         } => (
             agentos_gateway::domain::MessageKind::Notice,
             Severity::Attention,
-            format!("Gate failed — {} ({gate})", workflow_id.0),
-            "A quality gate failed; the workflow may block or rework.".into(),
+            catalog.render(
+                "gate.failed.title",
+                &[("workflow", &workflow_id.0), ("gate", gate)],
+            ),
+            catalog.text("gate.failed.body"),
             Vec::new(),
         ),
         _ => return None,
@@ -4381,8 +4514,15 @@ mod tests {
     use super::*;
     use agentos_gateway::commands_spec::command_set;
 
+    fn en() -> gw::Catalog {
+        gw::Catalog::english()
+    }
+
     fn registered_set() -> Vec<Value> {
-        command_set().iter().map(|c| c.to_discord_json()).collect()
+        command_set(&en())
+            .iter()
+            .map(|c| c.to_discord_json())
+            .collect()
     }
 
     #[test]
@@ -4414,20 +4554,23 @@ mod tests {
     #[test]
     fn workflow_command_reads_the_registered_id_option() {
         let options = vec![("id".to_owned(), "wf-1".to_owned())];
-        match parse_command("workflow", &options) {
+        match parse_command(&en(), "workflow", &options) {
             Ok(GatewayCommand::GetWorkflow { workflow_id }) => assert_eq!(workflow_id, "wf-1"),
             other => panic!("expected GetWorkflow, got {other:?}"),
         }
         let legacy = vec![("workflow".to_owned(), "wf-2".to_owned())];
-        match parse_command("inspect", &legacy) {
+        match parse_command(&en(), "inspect", &legacy) {
             Ok(GatewayCommand::GetWorkflow { workflow_id }) => assert_eq!(workflow_id, "wf-2"),
             other => panic!("expected GetWorkflow, got {other:?}"),
         }
-        assert!(parse_command("workflow", &[]).is_err());
+        assert!(parse_command(&en(), "workflow", &[]).is_err());
     }
 
     fn desired_set() -> Vec<Value> {
-        command_set().iter().map(|c| c.to_discord_json()).collect()
+        command_set(&en())
+            .iter()
+            .map(|c| c.to_discord_json())
+            .collect()
     }
 
     #[test]
@@ -4618,11 +4761,16 @@ mod tests {
     #[test]
     fn permission_summary_names_the_exact_action_safely() {
         assert_eq!(
-            permission_request_summary("shell", &json!({ "command": "npm run build\n@everyone" }),),
+            permission_request_summary(
+                &en(),
+                "shell",
+                &json!({ "command": "npm run build\n@everyone" }),
+            ),
             "Run command: `npm run build ＠everyone`"
         );
         assert_eq!(
             permission_request_summary(
+                &en(),
                 "edit_file",
                 &json!({ "path": "/Users/operator/secret/index.html" }),
             ),
@@ -4630,6 +4778,7 @@ mod tests {
         );
         assert_eq!(
             permission_request_summary(
+                &en(),
                 "grep",
                 &json!({ "pattern": "PermissionNotice", "path": "src/gateway.rs" }),
             ),
@@ -4640,6 +4789,7 @@ mod tests {
     #[test]
     fn mcp_card_names_the_id_bounds_the_arguments_and_hides_secrets() {
         let notice = permission_notice(
+            &en(),
             "permission-1",
             "gateos.crm_update",
             &json!({
@@ -4670,24 +4820,24 @@ mod tests {
             "fits a Discord field (1024)"
         );
         assert_eq!(
-            permission_request_summary("a.b", &json!({})),
+            permission_request_summary(&en(), "a.b", &json!({})),
             "Call `a.b` with no arguments"
         );
     }
 
     #[test]
     fn card_copy_states_what_always_allow_covers() {
-        let mcp = permission_card_body("gateos.crm_update");
+        let mcp = permission_card_body(&en(), "gateos.crm_update");
         assert!(
             mcp.contains("`gateos.crm_update` with any arguments"),
             "{mcp}"
         );
         assert!(mcp.contains("other tools still ask"), "{mcp}");
-        let shell = permission_card_body("shell");
+        let shell = permission_card_body(&en(), "shell");
         assert!(shell.contains("this exact request"), "{shell}");
         // A tool id is server data: both the title and the body stay bounded.
         assert!(
-            permission_card_body(&format!("a.{}", "b".repeat(9_000)))
+            permission_card_body(&en(), &format!("a.{}", "b".repeat(9_000)))
                 .chars()
                 .count()
                 < 4_096
@@ -4697,6 +4847,7 @@ mod tests {
     #[test]
     fn runner_card_lists_the_ids_the_script_declares() {
         let notice = permission_notice(
+            &en(),
             "permission-1",
             "mcp_execute",
             &json!({ "code": "await mcp.call('a.one', {}); await mcp.call(\"b.two\", {});" }),
@@ -4716,16 +4867,16 @@ mod tests {
         };
 
         assert_eq!(
-            permission_wait_activity(&notice),
+            permission_wait_activity(&en(), &notice),
             "Waiting for approval: Edit `src/main.rs`…"
         );
     }
 
     #[test]
     fn stop_reply_never_claims_a_stop_that_failed() {
-        assert!(stop_reply(true, true).starts_with("I couldn't stop"));
-        assert!(stop_reply(true, false).starts_with("Stopped"));
-        assert!(stop_reply(false, false).starts_with("Nothing is running"));
+        assert!(stop_reply(&en(), true, true).starts_with("I couldn't stop"));
+        assert!(stop_reply(&en(), true, false).starts_with("Stopped"));
+        assert!(stop_reply(&en(), false, false).starts_with("Nothing is running"));
     }
 
     #[test]
@@ -4759,7 +4910,7 @@ mod tests {
             "discord:thread:landing-page:4242"
         );
         assert_eq!(
-            discord_task_thread_name("  create   landing page\nwith one index.html  "),
+            discord_task_thread_name(&en(), "  create   landing page\nwith one index.html  "),
             "create landing page with one index.html"
         );
     }
@@ -4801,8 +4952,76 @@ mod tests {
             json!({ "command": "echo do-not-render-this" }),
         );
 
-        assert_eq!(tool_activity_text(&read), "Reading `src/app.rs`…");
-        assert_eq!(tool_activity_text(&edit), "Editing `…/index.html`…");
-        assert_eq!(tool_activity_text(&shell), "Running command…");
+        assert_eq!(tool_activity_text(&en(), &read), "Reading `src/app.rs`…");
+        assert_eq!(tool_activity_text(&en(), &edit), "Editing `…/index.html`…");
+        assert_eq!(tool_activity_text(&en(), &shell), "Running command…");
+    }
+
+    /// String literals shaped like a message id (`"group.name"`) whose first
+    /// segment is a catalog group.
+    fn id_literals(source: &str, groups: &std::collections::HashSet<&str>) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut rest = source;
+        while let Some(start) = rest.find('"') {
+            rest = &rest[start + 1..];
+            let len = rest
+                .find(|c: char| {
+                    !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.')
+                })
+                .unwrap_or(rest.len());
+            let candidate = &rest[..len];
+            if rest[len..].starts_with('"')
+                && candidate.contains('.')
+                && candidate
+                    .split('.')
+                    .next()
+                    .is_some_and(|group| groups.contains(group))
+            {
+                found.push(candidate.to_owned());
+            }
+        }
+        found
+    }
+
+    /// Every id the gateway code names exists in the catalog (a typo would
+    /// render the bare id), and every catalog id is used somewhere.
+    #[test]
+    fn gateway_code_and_message_catalog_agree() {
+        let i18n = include_str!("../../agentos-gateway/src/i18n.rs");
+        let error_text = i18n
+            .split_once("pub fn error_text")
+            .and_then(|(_, rest)| rest.split_once("fn warn_once"))
+            .map(|(body, _)| body)
+            .expect("error_text body");
+        let sources = [
+            include_str!("gateway.rs"),
+            include_str!("mcp_status.rs"),
+            include_str!("quiet_hours.rs"),
+            include_str!("outbox.rs"),
+            include_str!("gateway_admin.rs"),
+            include_str!("config.rs"),
+            include_str!("../../agentos-gateway/src/render.rs"),
+            include_str!("../../agentos-gateway/src/pipeline.rs"),
+            include_str!("../../agentos-gateway/src/authorize.rs"),
+            include_str!("../../agentos-gateway/src/commands_spec.rs"),
+            error_text,
+        ];
+        let ids = gw::Catalog::ids();
+        let groups: std::collections::HashSet<&str> =
+            ids.iter().filter_map(|id| id.split('.').next()).collect();
+        let named: std::collections::BTreeSet<String> = sources
+            .iter()
+            .flat_map(|source| id_literals(source, &groups))
+            .collect();
+        let unknown: Vec<&String> = named
+            .iter()
+            .filter(|id| !ids.contains(&id.as_str()))
+            .collect();
+        assert!(
+            unknown.is_empty(),
+            "ids missing from the catalog: {unknown:?}"
+        );
+        let unused: Vec<&&str> = ids.iter().filter(|id| !named.contains(**id)).collect();
+        assert!(unused.is_empty(), "catalog ids no code renders: {unused:?}");
     }
 }

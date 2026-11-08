@@ -10,6 +10,7 @@
 //!
 //! The window is a fixed UTC offset (no DST, no time zone database).
 
+use agentos_gateway::Catalog;
 use agentos_gateway::domain::{
     ConversationAddress, MessageField, MessageKind, OutboundMessage, Severity,
 };
@@ -191,29 +192,34 @@ fn clip(text: &str, max_chars: usize) -> String {
 
 /// The digest line for one held item: label = the notice title (kind
 /// and workflow id), value = local time and the outcome line.
-fn digest_field(offset_minutes: i32, item: &HeldItem) -> MessageField {
+fn digest_field(catalog: &Catalog, offset_minutes: i32, item: &HeldItem) -> MessageField {
     let stamp = local_stamp(offset_minutes, item.created_ms);
     match &item.message {
         Some(message) => {
+            let untitled = catalog.text("digest.item.untitled");
             let label = message
                 .title
                 .as_deref()
                 .filter(|title| !title.trim().is_empty())
-                .unwrap_or("Notification");
+                .unwrap_or(&untitled);
+            let no_detail = catalog.text("digest.item.no_detail");
             let outcome = message
                 .body
                 .lines()
                 .map(str::trim)
                 .find(|line| !line.is_empty())
-                .unwrap_or("(no detail)");
+                .unwrap_or(&no_detail);
             MessageField {
                 label: clip(label, DIGEST_LABEL_CHARS),
-                value: clip(&format!("{stamp}: {outcome}"), DIGEST_VALUE_CHARS),
+                value: clip(
+                    &catalog.render("digest.item", &[("time", &stamp), ("outcome", &outcome)]),
+                    DIGEST_VALUE_CHARS,
+                ),
             }
         }
         None => MessageField {
-            label: format!("Held notification #{}", item.id),
-            value: format!("{stamp}: the stored message could not be read"),
+            label: catalog.render("digest.item.unreadable.label", &[("id", &item.id)]),
+            value: catalog.render("digest.item.unreadable", &[("time", &stamp)]),
         },
     }
 }
@@ -224,16 +230,23 @@ fn digest_field(offset_minutes: i32, item: &HeldItem) -> MessageField {
 /// is `None` when rows held under an earlier configuration are
 /// released after quiet hours were turned off (times are then UTC).
 pub fn build_digests(
+    catalog: &Catalog,
     quiet: Option<&QuietHours>,
     conversation: &ConversationAddress,
     items: &[HeldItem],
 ) -> Vec<(OutboundMessage, Vec<i64>)> {
     let offset = quiet.map_or(0, |quiet| quiet.offset_minutes);
-    let window = quiet.map_or_else(String::new, |quiet| format!(" ({})", quiet.describe()));
+    let window = quiet.map(|quiet| {
+        let (start, end, offset) = quiet.parts();
+        catalog.render(
+            "digest.window",
+            &[("start", &start), ("end", &end), ("offset", &offset)],
+        )
+    });
     let mut pages: Vec<(Vec<MessageField>, Vec<i64>)> = Vec::new();
     let mut used = 0usize;
     for item in items {
-        let field = digest_field(offset, item);
+        let field = digest_field(catalog, offset, item);
         let size = field.label.chars().count() + field.value.chars().count();
         let full = pages.last().is_none_or(|(fields, _)| {
             fields.len() >= DIGEST_MAX_FIELDS || used + size > DIGEST_CHAR_BUDGET
@@ -253,14 +266,25 @@ pub fn build_digests(
         .enumerate()
         .map(|(index, (fields, ids))| {
             let title = if total_pages > 1 {
-                format!("Overnight digest ({} of {total_pages})", index + 1)
+                catalog.render(
+                    "digest.title.paged",
+                    &[("page", &(index + 1)), ("pages", &total_pages)],
+                )
             } else {
-                "Overnight digest".to_owned()
+                catalog.text("digest.title")
             };
-            let body = format!(
-                "{} notification{} held during quiet hours{window}.",
-                items.len(),
-                if items.len() == 1 { " was" } else { "s were" },
+            let body_id = match (items.len() == 1, window.is_some()) {
+                (true, false) => "digest.body.one",
+                (true, true) => "digest.body.one.window",
+                (false, false) => "digest.body.other",
+                (false, true) => "digest.body.other.window",
+            };
+            let body = catalog.render(
+                body_id,
+                &[
+                    ("count", &items.len()),
+                    ("window", &window.as_deref().unwrap_or_default()),
+                ],
             );
             let message = OutboundMessage {
                 conversation: conversation.clone(),
@@ -468,7 +492,7 @@ mod tests {
                 message: None,
             },
         ];
-        let digests = build_digests(Some(&quiet), &conversation(), &items);
+        let digests = build_digests(&Catalog::english(), Some(&quiet), &conversation(), &items);
         assert_eq!(digests.len(), 1);
         let (digest, ids) = &digests[0];
         assert_eq!(ids, &vec![4, 9]);
@@ -489,10 +513,10 @@ mod tests {
             digest.fields[1].value,
             "2026-11-09 03:00: the stored message could not be read"
         );
-        assert!(build_digests(Some(&quiet), &conversation(), &[]).is_empty());
+        assert!(build_digests(&Catalog::english(), Some(&quiet), &conversation(), &[]).is_empty());
 
         // Released after quiet hours were turned off: UTC times, no window.
-        let released = build_digests(None, &conversation(), &items[..1]);
+        let released = build_digests(&Catalog::english(), None, &conversation(), &items[..1]);
         assert_eq!(
             released[0].0.body,
             "1 notification was held during quiet hours."
@@ -518,7 +542,7 @@ mod tests {
                 )),
             })
             .collect();
-        let digests = build_digests(Some(&quiet), &conversation(), &short);
+        let digests = build_digests(&Catalog::english(), Some(&quiet), &conversation(), &short);
         assert_eq!(digests.len(), 2, "25 fields per message");
         assert_eq!(digests[0].0.fields.len(), 25);
         assert_eq!(digests[1].0.fields.len(), 5);
@@ -545,7 +569,7 @@ mod tests {
                 )),
             })
             .collect();
-        let digests = build_digests(Some(&quiet), &conversation(), &long);
+        let digests = build_digests(&Catalog::english(), Some(&quiet), &conversation(), &long);
         assert!(digests.len() > 1, "the per-embed character budget splits");
         for (digest, _) in &digests {
             let chars: usize = digest

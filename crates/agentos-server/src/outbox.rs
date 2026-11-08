@@ -103,6 +103,8 @@ pub struct Outbox {
     policy: OutboxPolicy,
     quiet: Option<QuietHours>,
     clock: Arc<dyn Clock>,
+    /// Digest wording (ADR 0039); English unless the gateway sets one.
+    catalog: Arc<agentos_gateway::Catalog>,
 }
 
 pub(crate) fn severity_name(severity: Severity) -> &'static str {
@@ -121,12 +123,19 @@ impl Outbox {
             policy,
             quiet: None,
             clock: Arc::new(SystemClock),
+            catalog: Arc::default(),
         }
     }
 
     /// Turns quiet hours on (`Some`) or off.
     pub fn with_quiet_hours(mut self, quiet: Option<QuietHours>) -> Self {
         self.quiet = quiet;
+        self
+    }
+
+    /// The message catalog digests render through.
+    pub fn with_catalog(mut self, catalog: Arc<agentos_gateway::Catalog>) -> Self {
+        self.catalog = catalog;
         self
     }
 
@@ -220,9 +229,12 @@ impl Outbox {
                     thread_id: key.1.clone(),
                 }
             });
-            for (message, ids) in
-                crate::quiet_hours::build_digests(self.quiet.as_ref(), &conversation, items)
-            {
+            for (message, ids) in crate::quiet_hours::build_digests(
+                &self.catalog,
+                self.quiet.as_ref(),
+                &conversation,
+                items,
+            ) {
                 let payload = serde_json::to_string(&message).map_err(|error| error.to_string())?;
                 payloads.push((key, payload, ids));
             }

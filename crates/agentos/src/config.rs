@@ -395,6 +395,15 @@ pub mod gateway_discord {
         /// MCP sign-in notices still go immediately. Absent = off.
         #[serde(deserialize_with = "deserialize_quiet_hours")]
         pub quiet_hours: Option<QuietHoursSection>,
+        /// Language of gateway messages. Only `"en"` (the default) is
+        /// available; any other value fails the server start.
+        pub locale: Option<String>,
+        /// Per-message wording overrides: message id (for example
+        /// `"workflow.failed.title"`) to template text with the id's
+        /// `{placeholders}`. Unknown ids, unknown placeholders and text
+        /// over a Discord limit fail the server start. The id list is in
+        /// docs/guides/configuration.md.
+        pub templates: Option<std::collections::BTreeMap<String, String>>,
     }
 
     /// A daily quiet window on a fixed UTC offset (no DST, no time zone

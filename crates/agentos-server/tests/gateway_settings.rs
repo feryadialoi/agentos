@@ -154,6 +154,8 @@ async fn configured_gateway_settings_health_audit_and_test_message() {
         transport: None,
         // 00:00 to 00:01 UTC: closed for all but one minute a day.
         quiet_hours: Some(QuietHours::new(0, 1, 0)),
+        locale: None,
+        templates: Default::default(),
     };
     let (server, state) = spawn(Some(full)).await;
 

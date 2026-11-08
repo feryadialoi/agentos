@@ -9,12 +9,14 @@
 
 use serde_json::{Value, json};
 
+use crate::i18n::Catalog;
+
 /// One command option. `autocomplete` marks dynamic value sourcing (ids
 /// resolved at interaction time, filtered to what the caller may use).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandOption {
     pub name: &'static str,
-    pub description: &'static str,
+    pub description: String,
     pub autocomplete: bool,
 }
 
@@ -22,7 +24,7 @@ pub struct CommandOption {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubCommandSpec {
     pub name: &'static str,
-    pub description: &'static str,
+    pub description: String,
     pub options: Vec<CommandOption>,
 }
 
@@ -31,7 +33,7 @@ pub struct SubCommandSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopCommandSpec {
     pub name: &'static str,
-    pub description: &'static str,
+    pub description: String,
     pub options: Vec<CommandOption>,
     pub subcommands: Vec<SubCommandSpec>,
 }
@@ -67,64 +69,66 @@ impl TopCommandSpec {
 }
 
 /// The flat surface (the former `/agentos` group) plus the `/mcp`
-/// management group.
-pub fn command_set() -> Vec<TopCommandSpec> {
+/// management group. Descriptions come from the message catalog
+/// (`command.*` ids, at most 100 characters each).
+pub fn command_set(catalog: &Catalog) -> Vec<TopCommandSpec> {
+    let text = |id: &str| catalog.text(id);
     vec![
         TopCommandSpec {
             name: "status",
-            description: "AgentOS gateway status",
+            description: text("command.status.description"),
             options: vec![],
             subcommands: vec![],
         },
         TopCommandSpec {
             name: "workflows",
-            description: "Recent workflows being executed by the team",
+            description: text("command.workflows.description"),
             options: vec![],
             subcommands: vec![],
         },
         TopCommandSpec {
             name: "workflow",
-            description: "Inspect one workflow in detail",
+            description: text("command.workflow.description"),
             options: vec![CommandOption {
                 name: "id",
-                description: "The workflow id to inspect",
+                description: text("command.workflow.option.id"),
                 autocomplete: true,
             }],
             subcommands: vec![],
         },
         TopCommandSpec {
             name: "workflow-cancel",
-            description: "Preview cancelling one workflow, then confirm or keep it running",
+            description: text("command.workflow_cancel.description"),
             options: vec![CommandOption {
                 name: "id",
-                description: "The workflow id to cancel",
+                description: text("command.workflow_cancel.option.id"),
                 autocomplete: true,
             }],
             subcommands: vec![],
         },
         TopCommandSpec {
             name: "approvals",
-            description: "Pending approvals, optionally scoped to a workflow",
+            description: text("command.approvals.description"),
             options: vec![CommandOption {
                 name: "workflow",
-                description: "Scope to one workflow",
+                description: text("command.approvals.option.workflow"),
                 autocomplete: true,
             }],
             subcommands: vec![],
         },
-        mcp_command(),
+        mcp_command(catalog),
         TopCommandSpec {
             name: "skills",
-            description: "List the skills an agent turn can load",
+            description: text("command.skills.description"),
             options: vec![
                 CommandOption {
                     name: "name",
-                    description: "Filter by skill name or description",
+                    description: text("command.skills.option.name"),
                     autocomplete: true,
                 },
                 CommandOption {
                     name: "page",
-                    description: "Page number",
+                    description: text("command.skills.option.page"),
                     autocomplete: false,
                 },
             ],
@@ -132,16 +136,16 @@ pub fn command_set() -> Vec<TopCommandSpec> {
         },
         TopCommandSpec {
             name: "skill",
-            description: "Start a chat turn that follows one skill",
+            description: text("command.skill.description"),
             options: vec![
                 CommandOption {
                     name: "name",
-                    description: "The skill to use",
+                    description: text("command.skill.option.name"),
                     autocomplete: true,
                 },
                 CommandOption {
                     name: "request",
-                    description: "What to do with it",
+                    description: text("command.skill.option.request"),
                     autocomplete: false,
                 },
             ],
@@ -149,7 +153,7 @@ pub fn command_set() -> Vec<TopCommandSpec> {
         },
         TopCommandSpec {
             name: "help",
-            description: "List gateway commands",
+            description: text("command.help.description"),
             options: vec![],
             subcommands: vec![],
         },
@@ -157,50 +161,51 @@ pub fn command_set() -> Vec<TopCommandSpec> {
 }
 
 /// The `/mcp` management group: operators manage servers from chat.
-pub fn mcp_command() -> TopCommandSpec {
+pub fn mcp_command(catalog: &Catalog) -> TopCommandSpec {
+    let text = |id: &str| catalog.text(id);
     let server = || CommandOption {
         name: "name",
-        description: "Configured MCP server name",
+        description: text("command.mcp.option.name"),
         autocomplete: true,
     };
     TopCommandSpec {
         name: "mcp",
-        description: "Manage MCP servers (list/show/tools are read-only; changes are operator actions)",
+        description: text("command.mcp.description"),
         options: vec![],
         subcommands: vec![
             SubCommandSpec {
                 name: "list",
-                description: "Configured servers with status and tool counts",
+                description: text("command.mcp.list.description"),
                 options: vec![],
             },
             SubCommandSpec {
                 name: "show",
-                description: "One server's detail (status, last probe, error)",
+                description: text("command.mcp.show.description"),
                 options: vec![server()],
             },
             SubCommandSpec {
                 name: "tools",
-                description: "The tool catalog of a connected server",
+                description: text("command.mcp.tools.description"),
                 options: vec![server()],
             },
             SubCommandSpec {
                 name: "reconnect",
-                description: "Force a fresh connection probe (operator)",
+                description: text("command.mcp.reconnect.description"),
                 options: vec![server()],
             },
             SubCommandSpec {
                 name: "toggle",
-                description: "Enable or disable for future runs (operator; confirm button)",
+                description: text("command.mcp.toggle.description"),
                 options: vec![server()],
             },
             SubCommandSpec {
                 name: "login",
-                description: "Start the OAuth sign-in for a remote server (operator)",
+                description: text("command.mcp.login.description"),
                 options: vec![server()],
             },
             SubCommandSpec {
                 name: "logout",
-                description: "Discard the stored OAuth tokens (operator)",
+                description: text("command.mcp.logout.description"),
                 options: vec![server()],
             },
         ],
@@ -213,7 +218,10 @@ mod tests {
 
     #[test]
     fn command_set_covers_the_flattened_surface() {
-        let names: Vec<_> = command_set().iter().map(|c| c.name).collect();
+        let names: Vec<_> = command_set(&Catalog::english())
+            .iter()
+            .map(|c| c.name)
+            .collect();
         assert_eq!(
             names,
             [
@@ -228,7 +236,7 @@ mod tests {
                 "help"
             ]
         );
-        let mcp = mcp_command();
+        let mcp = mcp_command(&Catalog::english());
         let mcp_subs: Vec<_> = mcp.subcommands.iter().map(|s| s.name).collect();
         assert_eq!(
             mcp_subs,
@@ -246,7 +254,7 @@ mod tests {
 
     #[test]
     fn discord_json_carries_string_options_and_subcommands() {
-        let workflow = command_set()
+        let workflow = command_set(&Catalog::english())
             .into_iter()
             .find(|c| c.name == "workflow")
             .expect("workflow");
@@ -256,7 +264,7 @@ mod tests {
         assert_eq!(options[0]["type"], 3, "STRING option");
         assert_eq!(options[0]["autocomplete"], true);
 
-        let mcp = mcp_command().to_discord_json();
+        let mcp = mcp_command(&Catalog::english()).to_discord_json();
         let options = mcp["options"].as_array().expect("options");
         assert_eq!(options[0]["type"], 1, "SUB_COMMAND");
         assert_eq!(options[0]["name"], "list");

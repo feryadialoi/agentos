@@ -83,6 +83,25 @@ pub enum LinkKind {
     Studio,
 }
 
+/// What cancelling one workflow would stop, shown before the operator
+/// confirms. `actions` is empty when the workflow already finished.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelPreview {
+    pub workflow_id: String,
+    /// Mission goal, verbatim.
+    pub goal: String,
+    pub phase: String,
+    /// The workflow reached a terminal phase: nothing to cancel.
+    pub finished: bool,
+    pub running: usize,
+    pub queued: usize,
+    pub blocked: usize,
+    /// Undecided approvals that cancelling drops.
+    pub pending_approvals: usize,
+    /// Confirm/keep actions (single-use tokens minted server-side).
+    pub actions: Vec<crate::domain::MessageAction>,
+}
+
 #[async_trait]
 pub trait WorkflowActions: Send + Sync {
     async fn status(&self) -> Result<StatusReport, GatewayError>;
@@ -94,6 +113,14 @@ pub trait WorkflowActions: Send + Sync {
     ) -> Result<Vec<ApprovalSummary>, GatewayError>;
     /// Agent Studio target link when the deployment configures one.
     async fn studio_link(&self, kind: LinkKind, target: &str) -> Option<String>;
+    /// The cancel preview plus its confirm/keep actions. Deployments
+    /// that cannot cancel from chat keep the default refusal.
+    async fn cancel_preview(&self, workflow_id: &str) -> Result<CancelPreview, GatewayError> {
+        let _ = workflow_id;
+        Err(GatewayError::Unauthorized(
+            "workflow cancellation is not available here".into(),
+        ))
+    }
 }
 
 /// One configured MCP server, summarized for an operator (the manager's

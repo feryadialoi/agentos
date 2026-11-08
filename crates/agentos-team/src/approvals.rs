@@ -68,6 +68,10 @@ pub struct ApprovalDecision {
     /// Human operator, server authority, or static-policy handle.
     pub authority: String,
     pub at_ms: u64,
+    /// Optional operator note (a reject reason from chat or Studio).
+    /// Absent on rows written before reasons existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Where approval decisions come from: a server endpoint, a CLI prompt,
@@ -101,6 +105,7 @@ impl ApprovalHandler for DenyAllApprovals {
             approved: false,
             authority: self.authority.clone(),
             at_ms: crate::now_ms(),
+            reason: None,
         })
     }
 }
@@ -137,6 +142,7 @@ impl ApprovalHandler for StaticApprovalStore {
             approved: self.always_approve,
             authority: self.authority.clone(),
             at_ms: crate::now_ms(),
+            reason: None,
         })
     }
 }
@@ -198,6 +204,26 @@ mod tests {
         );
         let external = ApprovalRequest::new(wf, "external", action);
         assert_ne!(a.id, external.id, "different kind = different fingerprint");
+    }
+
+    #[test]
+    fn decisions_without_a_reason_still_read_and_omit_it() {
+        // Rows written before reasons existed carry no `reason` key.
+        let old: ApprovalDecision =
+            serde_json::from_str(r#"{"approved":false,"authority":"operator","atMs":7}"#)
+                .expect("old row");
+        assert_eq!(old.reason, None);
+        assert!(
+            !serde_json::to_string(&old)
+                .expect("json")
+                .contains("reason")
+        );
+        let noted = ApprovalDecision {
+            reason: Some("wrong branch".into()),
+            ..old
+        };
+        let json = serde_json::to_string(&noted).expect("json");
+        assert!(json.contains(r#""reason":"wrong branch""#), "{json}");
     }
 
     #[tokio::test]
@@ -265,6 +291,7 @@ mod tests {
                     approved: true,
                     authority: "operator".into(),
                     at_ms: crate::now_ms(),
+                    reason: None,
                 },
             )
             .await

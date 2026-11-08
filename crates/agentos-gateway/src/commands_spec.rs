@@ -93,6 +93,16 @@ pub fn command_set() -> Vec<TopCommandSpec> {
             subcommands: vec![],
         },
         TopCommandSpec {
+            name: "workflow-cancel",
+            description: "Preview cancelling one workflow, then confirm or keep it running",
+            options: vec![CommandOption {
+                name: "id",
+                description: "The workflow id to cancel",
+                autocomplete: true,
+            }],
+            subcommands: vec![],
+        },
+        TopCommandSpec {
             name: "approvals",
             description: "Pending approvals, optionally scoped to a workflow",
             options: vec![CommandOption {
@@ -210,6 +220,7 @@ mod tests {
                 "status",
                 "workflows",
                 "workflow",
+                "workflow-cancel",
                 "approvals",
                 "mcp",
                 "skills",

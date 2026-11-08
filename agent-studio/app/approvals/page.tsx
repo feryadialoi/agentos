@@ -186,7 +186,7 @@ function ApprovalRow({
   const act = (approved: boolean) => {
     if (!confirming) return;
     decide.mutate(
-      { fingerprint: confirming.fingerprint, approved },
+      { fingerprint: confirming.fingerprint, approved, reason: reason.trim() || undefined },
       {
         onSuccess: (result) => {
           toast("success", result.approved ? "Action approved" : "Action rejected", `${workflowId.slice(0, 13)} continues`);
@@ -235,9 +235,10 @@ function ApprovalRow({
           </DialogHeader>
           <p className="rounded-md bg-secondary/60 p-2.5 font-mono text-[11px]">{confirming?.action}</p>
           <label className="mt-2 flex flex-col gap-1 text-xs text-muted-foreground">
-            Reason (advisory — the current server decision API does not persist it)
+            Reason (optional, saved with the decision)
             <input
               value={reason}
+              maxLength={500}
               onChange={(e) => setReason(e.target.value)}
               className="h-8 rounded-md border border-input bg-transparent px-2.5 text-[13px] text-foreground"
               placeholder="context for the audit trail"

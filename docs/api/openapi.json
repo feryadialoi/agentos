@@ -1682,6 +1682,11 @@
         "properties": {
           "approved": {
             "type": "boolean"
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 500,
+            "description": "Optional operator note stored with the decision; blank is ignored, longer input is cut to 500 characters"
           }
         }
       },
@@ -1699,6 +1704,13 @@
           },
           "authority": {
             "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The stored operator note, when one was given"
           }
         }
       },

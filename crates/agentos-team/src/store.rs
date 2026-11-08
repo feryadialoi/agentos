@@ -654,6 +654,7 @@ mod tests {
                     approved: true,
                     authority: "human".into(),
                     at_ms: crate::now_ms(),
+                    reason: None,
                 },
             )
             .await

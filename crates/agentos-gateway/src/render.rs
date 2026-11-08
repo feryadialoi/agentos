@@ -496,6 +496,54 @@ pub fn render_mcp_login(
     message
 }
 
+/// `/workflow-cancel <id>`: what cancelling stops, with confirm/keep
+/// actions; a finished workflow answers without actions.
+pub fn render_cancel_preview(
+    conversation: &ConversationAddress,
+    persona: &IdentitySnapshot,
+    preview: &crate::actions::CancelPreview,
+) -> OutboundMessage {
+    let mut message = base(
+        conversation,
+        persona,
+        format!("Cancel workflow {}", preview.workflow_id),
+        MessageKind::ConfirmationPrompt,
+        if preview.finished {
+            Severity::Information
+        } else {
+            Severity::Attention
+        },
+    );
+    message.fields.push(crate::domain::MessageField {
+        label: "Phase".into(),
+        value: preview.phase.clone(),
+    });
+    if preview.finished {
+        message.body = format!(
+            "{}\n\nThis workflow already finished; there is nothing to cancel.",
+            truncate(&preview.goal, 300)
+        );
+        return message;
+    }
+    message.body = format!(
+        "{}\n\nCancelling stops running tasks and drops pending approvals. Confirm?",
+        truncate(&preview.goal, 300)
+    );
+    message.fields.push(crate::domain::MessageField {
+        label: "Tasks".into(),
+        value: format!(
+            "{} running, {} queued, {} blocked",
+            preview.running, preview.queued, preview.blocked
+        ),
+    });
+    message.fields.push(crate::domain::MessageField {
+        label: "Pending approvals dropped".into(),
+        value: preview.pending_approvals.to_string(),
+    });
+    message.actions = preview.actions.clone();
+    message
+}
+
 /// Errors surface exact, safe gateway/AgentOS messages.
 pub fn render_error(
     conversation: &ConversationAddress,

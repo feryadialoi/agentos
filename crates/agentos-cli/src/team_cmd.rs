@@ -239,6 +239,7 @@ pub async fn run(command: CommandKind) -> anyhow::Result<()> {
                 approved,
                 authority: "operator-over-cli".into(),
                 at_ms: agentos_team::now_ms(),
+                reason: None,
             };
             store
                 .decide_approval(&id, &fingerprint, &decision)

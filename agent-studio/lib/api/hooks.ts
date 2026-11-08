@@ -146,11 +146,11 @@ export function useCancelWorkflow(id: string) {
 export function useDecideApproval(id: string) {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: async ({ fingerprint, approved }: { fingerprint: string; approved: boolean }) =>
+    mutationFn: async ({ fingerprint, approved, reason }: { fingerprint: string; approved: boolean; reason?: string }) =>
       approvalDecisionResponseSchema.parse(
         await api(`/api/v1/workflows/${id}/approvals/${fingerprint}`, {
           method: "POST",
-          body: { approved },
+          body: reason ? { approved, reason } : { approved },
         }),
       ),
     onSuccess: () => {

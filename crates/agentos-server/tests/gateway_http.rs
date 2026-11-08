@@ -47,6 +47,16 @@ async fn spawn_with_state(
     settings: ServerSettings,
     identity_package: Option<std::path::PathBuf>,
 ) -> (String, Arc<ServerState>) {
+    let (server, state, _db) = spawn_with_db(settings, identity_package).await;
+    (server, state)
+}
+
+/// [`spawn_with_state`] plus the execution database path, for tests that
+/// read the audit log directly.
+async fn spawn_with_db(
+    settings: ServerSettings,
+    identity_package: Option<std::path::PathBuf>,
+) -> (String, Arc<ServerState>, std::path::PathBuf) {
     init_tracing();
     let root = tempfile::tempdir().expect("workspace dir");
     let agent = agentos::Agent::builder()
@@ -58,7 +68,7 @@ async fn spawn_with_state(
         .expect("agent");
     let store = Arc::new(MemoryStore::new());
     let db_path = root.path().join(".agentos").join("executions.sqlite3");
-    let config = ServerConfig::new(agent, store, db_path, settings, Vec::new());
+    let config = ServerConfig::new(agent, store, db_path.clone(), settings, Vec::new());
     let config = match identity_package {
         Some(package) => config.with_identity_package(package),
         None => config,
@@ -75,7 +85,7 @@ async fn spawn_with_state(
     tokio::spawn(async move {
         axum::serve(listener, app).await.expect("serve");
     });
-    (base, state)
+    (base, state, db_path)
 }
 
 fn gateway_settings(hex_key: &str) -> ServerSettings {
@@ -511,4 +521,484 @@ async fn orbi_identity_renders_from_the_identity_subsystem() {
     // A bound user served commands; identity never changed policy.
     let fields = format!("{:?}", payload["data"]["embeds"][0]["fields"]);
     assert!(fields.contains("Pending approvals"), "execution confirmed");
+}
+
+/// [`interaction`] with an explicit interaction id (the gateway dedups by
+/// id) and the source message a component or modal belongs to.
+fn interaction_with_id(kind: u8, user_id: &str, id: &str, data: Value) -> Value {
+    let mut payload = interaction(kind, user_id, data);
+    payload["id"] = json!(id);
+    payload["message"] = json!({ "id": "card-1" });
+    payload
+}
+
+/// Seeds one workflow record (no engine) in the given phase.
+async fn seed_workflow(
+    state: &ServerState,
+    phase: agentos_team::WorkflowPhase,
+) -> agentos_team::WorkflowId {
+    let id = agentos_team::WorkflowId::new();
+    let plan = agentos_team::WorkflowPlan::parse(
+        r#"{"goal":"ship it","tasks":[{"id":"x1","title":"a","description":"d","role":"developer","acceptanceCriteria":["done"]}]}"#,
+    )
+    .expect("plan");
+    let team = agentos_team::TeamConfig::parse(
+        r#"{"name":"t","defaultModel":"mock/x","agents":[{"name":"dev","role":"developer","isolation":"shared","permissions":["read_file"]}]}"#,
+    )
+    .expect("team");
+    let mut record =
+        agentos_team::store::WorkflowRecord::new(id.clone(), plan, team, agentos_team::now_ms());
+    record.phase = phase;
+    state
+        .workflows
+        .store
+        .create_workflow(&record)
+        .await
+        .expect("workflow");
+    id
+}
+
+/// Gateway audit rows (`category = gateway`) with the given action.
+async fn gateway_audit_rows(db: &std::path::Path, action: &str) -> Vec<(String, Value)> {
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db.display()))
+        .await
+        .expect("audit db");
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT actor, detail_json FROM audit_log WHERE category = 'gateway' AND action = ?",
+    )
+    .bind(action)
+    .fetch_all(&pool)
+    .await
+    .expect("audit rows");
+    rows.into_iter()
+        .map(|(actor, detail)| (actor, serde_json::from_str(&detail).expect("detail")))
+        .collect()
+}
+
+/// Custom ids of the buttons on an interaction reply.
+fn button_ids(reply: &Value) -> Vec<String> {
+    reply["data"]["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|row| row["components"].as_array().cloned().unwrap_or_default())
+        .filter_map(|button| button["custom_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Reject asks for a reason: the click answers with a MODAL (type 9)
+/// carrying a fresh single-use token, the click token is spent, an
+/// unbound submit is refused, the bound submit records approved=false
+/// with the reason and updates the card, and a second submit is refused.
+#[tokio::test]
+async fn reject_opens_a_reason_modal_and_the_submit_decides_once() {
+    let signer = signing();
+    let (server, state, db) = spawn_with_db(
+        gateway_settings(&hex::encode(signer.verifying_key().as_bytes())),
+        None,
+    )
+    .await;
+    let id = seed_workflow(&state, agentos_team::WorkflowPhase::Execution).await;
+    let request =
+        agentos_team::ApprovalRequest::new(id.clone(), "deliver", json!({"branch":"main"}));
+    state
+        .workflows
+        .store
+        .upsert_approval(&request)
+        .await
+        .expect("approval");
+    let app = state.gateway.get().expect("gateway");
+    let payload = json!({"workflow": id.0, "fingerprint": request.id}).to_string();
+    let reject = app.confirmations.mint(payload, "gw:approvals").token;
+
+    let click = interaction_with_id(
+        3,
+        "4242",
+        "rej-click-1",
+        json!({ "custom_id": format!("gw:rej:{reject}") }),
+    );
+    let (status, modal) = signed_post(&server, Some(&signer), &click).await;
+    assert_eq!(status, 200);
+    assert_eq!(modal["type"], 9, "reject answers with a modal: {modal}");
+    let modal_id = modal["data"]["custom_id"].as_str().expect("modal id");
+    assert!(modal_id.starts_with("gw:rsn:"), "{modal_id}");
+    let input = &modal["data"]["components"][0]["components"][0];
+    assert_eq!(input["custom_id"], "reason");
+    assert_eq!(input["required"], false);
+    assert_eq!(input["max_length"], 500);
+    let still_pending = state
+        .workflows
+        .store
+        .get_approval(&id, &request.id)
+        .await
+        .expect("approval")
+        .expect("present");
+    assert!(
+        still_pending.decision.is_none(),
+        "the click decides nothing"
+    );
+
+    // The clicked token is spent.
+    let again = interaction_with_id(
+        3,
+        "4242",
+        "rej-click-2",
+        json!({ "custom_id": format!("gw:rej:{reject}") }),
+    );
+    let (_, reply) = signed_post(&server, Some(&signer), &again).await;
+    assert!(
+        format!("{reply}").contains("expired or was already used"),
+        "{reply}"
+    );
+
+    let submit = |user: &str, interaction_id: &str| {
+        interaction_with_id(
+            5,
+            user,
+            interaction_id,
+            json!({
+                "custom_id": modal_id,
+                "components": [{ "type": 1, "components": [
+                    { "type": 4, "custom_id": "reason", "value": "  wrong branch  " }
+                ] }],
+            }),
+        )
+    };
+
+    // Unbound user: refused before the token is touched.
+    let (_, reply) = signed_post(&server, Some(&signer), &submit("9999", "rsn-0")).await;
+    assert!(format!("{reply}").contains("Not authorized"), "{reply}");
+
+    let (status, reply) = signed_post(&server, Some(&signer), &submit("4242", "rsn-1")).await;
+    assert_eq!(status, 200);
+    assert_eq!(reply["type"], 7, "the card updates in place: {reply}");
+    assert!(
+        format!("{reply}").contains("Rejected by opus: wrong branch"),
+        "{reply}"
+    );
+    assert_eq!(button_ids(&reply), Vec::<String>::new(), "buttons cleared");
+    let decided = state
+        .workflows
+        .store
+        .get_approval(&id, &request.id)
+        .await
+        .expect("approval")
+        .expect("present")
+        .decision
+        .expect("decided");
+    assert!(!decided.approved);
+    assert_eq!(decided.reason.as_deref(), Some("wrong branch"));
+
+    // Second submit of the same modal: single use.
+    let (_, reply) = signed_post(&server, Some(&signer), &submit("4242", "rsn-2")).await;
+    assert_eq!(reply["type"], 4, "{reply}");
+    assert!(
+        format!("{reply}").contains("expired or was already used"),
+        "{reply}"
+    );
+
+    let audits = gateway_audit_rows(&db, "approval_decision").await;
+    assert_eq!(audits.len(), 1, "one recorded decision: {audits:?}");
+    assert_eq!(audits[0].0, "operator-A");
+    assert_eq!(audits[0].1["approved"], false);
+    assert_eq!(audits[0].1["reason"], "wrong branch");
+}
+
+/// A `task_retry` approval card shows the rework budget the engine stored
+/// and says what each button does; its Approve button records the grant.
+#[tokio::test]
+async fn task_retry_card_shows_the_rework_budget() {
+    let signer = signing();
+    let (server, state) = spawn_with_state(
+        gateway_settings(&hex::encode(signer.verifying_key().as_bytes())),
+        None,
+    )
+    .await;
+    let id = seed_workflow(&state, agentos_team::WorkflowPhase::Execution).await;
+    let request = agentos_team::ApprovalRequest::new(
+        id.clone(),
+        "task_retry",
+        json!({
+            "taskId": "x1",
+            "reason": "rework budget exhausted (rounds 1/1, pool 3/8)",
+            "budget": {
+                "roundsUsed": 1, "roundsAllowed": 1,
+                "reworkTasksUsed": 3, "reworkTasksAllowed": 8,
+            },
+        }),
+    );
+    state
+        .workflows
+        .store
+        .upsert_approval(&request)
+        .await
+        .expect("approval");
+    let event = agentos_team::WorkflowEvent::ApprovalRequested {
+        workflow_id: id.clone(),
+        fingerprint: request.id.clone(),
+        action: "task retry x1: rework budget exhausted".into(),
+    };
+    let app = state.gateway.get().expect("gateway");
+    let card = agentos_server::gateway::attention_card(app, &state, &event, "chan-1")
+        .await
+        .expect("approval card");
+    let fields: Vec<(String, String)> = card
+        .fields
+        .iter()
+        .map(|field| (field.label.clone(), field.value.clone()))
+        .collect();
+    assert_eq!(
+        fields,
+        vec![
+            ("Rework rounds".to_owned(), "1 of 1".to_owned()),
+            ("Rework tasks".to_owned(), "3 of 8".to_owned()),
+        ]
+    );
+    assert!(
+        card.body.contains("Approve grants one more rework round"),
+        "{}",
+        card.body
+    );
+    assert!(card.body.contains("retry_denied"), "{}", card.body);
+
+    // The card's own Approve token decides through the click path.
+    let approve = card
+        .actions
+        .iter()
+        .find(|action| action.action.starts_with("gw:apr:"))
+        .expect("approve button")
+        .action
+        .clone();
+    let (_, reply) = signed_post(
+        &server,
+        Some(&signer),
+        &interaction_with_id(3, "4242", "retry-apr", json!({ "custom_id": approve })),
+    )
+    .await;
+    assert_eq!(reply["type"], 7, "{reply}");
+    let decision = state
+        .workflows
+        .store
+        .get_approval(&id, &request.id)
+        .await
+        .expect("approval")
+        .expect("present")
+        .decision
+        .expect("decided");
+    assert!(decision.approved);
+    assert_eq!(decision.reason, None);
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "e2e")
+        .env("GIT_AUTHOR_EMAIL", "e2e@t")
+        .env("GIT_COMMITTER_NAME", "e2e")
+        .env("GIT_COMMITTER_EMAIL", "e2e@t")
+        .output()
+        .expect("git");
+    assert!(output.status.success(), "git {args:?} failed");
+}
+
+/// Starts a real (scripted, offline) workflow that parks on its delivery
+/// approval, so it is live in the server's registry with one pending
+/// approval.
+async fn start_parked_workflow(state: &Arc<ServerState>) -> agentos_team::WorkflowId {
+    let dir = tempfile::tempdir().expect("tmp");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo dir");
+    git(&repo, &["init", "-qb", "main"]);
+    std::fs::write(repo.join("README.md"), "base\n").expect("readme");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "init"]);
+    std::mem::forget(dir);
+
+    const TEAM: &str = r#"{
+      "name": "gw-team", "defaultModel": "mock/x",
+      "agents": [
+        { "name": "dev", "role": "developer", "isolation": "git_worktree",
+          "permissions": ["write_file", "git_commit", "read_file", "list_files"] },
+        { "name": "rev", "role": "reviewer", "isolation": "shared" }
+      ],
+      "workflow": { "maxConcurrent": 2, "reworkRounds": 1, "approvals": ["deliver"] }
+    }"#;
+    const PLAN: &str = r#"{
+      "goal": "cancel me from chat",
+      "tasks": [
+        {"id":"t1","title":"implement","description":"produce artifacts/done.md","role":"developer",
+         "acceptanceCriteria":["artifacts/done.md exists"]}
+      ]
+    }"#;
+    let dev = vec![vec![
+        MockTurn::ToolUses(vec![
+            (
+                "write_file".to_owned(),
+                json!({"path": "artifacts/done.md", "content": "delivered\n"}),
+            ),
+            (
+                "git_commit".to_owned(),
+                json!({"message": "task work", "add_all": true}),
+            ),
+        ]),
+        MockTurn::Text("implementation complete".to_owned()),
+    ]];
+    let rev = vec![vec![MockTurn::Text(
+        "{\"verdict\": \"pass\", \"findings\": []}".to_owned(),
+    )]];
+    let scripts =
+        std::collections::HashMap::from([("dev".to_owned(), dev), ("rev".to_owned(), rev)]);
+    let plan: agentos_team::WorkflowPlan = serde_json::from_str(PLAN).expect("plan");
+    let mut config = agentos_team::EngineConfig::new(repo);
+    config.mock_scripts = Some(Arc::new(scripts));
+    config.approvals = Arc::new(agentos_team::approvals::PollingApprovals {
+        store: state.workflows.store.clone(),
+        poll: std::time::Duration::from_millis(200),
+    });
+    let id = state
+        .workflows
+        .clone()
+        .start_with_config(&json!(TEAM), plan, config)
+        .await
+        .expect("workflow starts");
+    for _ in 0..300 {
+        let pending = state
+            .workflows
+            .store
+            .pending_approvals(&id)
+            .await
+            .expect("pending");
+        if !pending.is_empty() {
+            return id;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("workflow never parked on its delivery approval");
+}
+
+fn cancel_command(id: &agentos_team::WorkflowId, interaction_id: &str) -> Value {
+    interaction_with_id(
+        2,
+        "4242",
+        interaction_id,
+        json!({
+            "name": "workflow-cancel",
+            "options": [{ "name": "id", "type": 3, "value": id.0 }],
+        }),
+    )
+}
+
+/// `/workflow-cancel`: an ephemeral preview with confirm/keep tokens; an
+/// unbound click is refused, Keep cancels nothing, Confirm requests the
+/// cancellation, and every decision lands in the gateway audit log.
+#[tokio::test]
+async fn cancel_preview_then_keep_or_confirm() {
+    let signer = signing();
+    let (server, state, db) = spawn_with_db(
+        gateway_settings(&hex::encode(signer.verifying_key().as_bytes())),
+        None,
+    )
+    .await;
+    let id = start_parked_workflow(&state).await;
+
+    let (status, preview) =
+        signed_post(&server, Some(&signer), &cancel_command(&id, "cancel-1")).await;
+    assert_eq!(status, 200);
+    assert_eq!(preview["type"], 4, "{preview}");
+    assert_eq!(preview["data"]["flags"], 64, "ephemeral preview");
+    let text = format!("{preview}");
+    assert!(text.contains("cancel me from chat"), "goal shown: {text}");
+    assert!(text.contains("0 running, 0 queued, 0 blocked"), "{text}");
+    assert!(text.contains("Pending approvals dropped"), "{text}");
+    let buttons = button_ids(&preview);
+    let confirm = buttons
+        .iter()
+        .find(|id| id.starts_with("gw:wcancel:"))
+        .expect("confirm button")
+        .clone();
+    let keep = buttons
+        .iter()
+        .find(|id| id.starts_with("gw:wkeep:"))
+        .expect("keep button")
+        .clone();
+
+    // Unbound user: refused before the token is touched.
+    let (_, reply) = signed_post(
+        &server,
+        Some(&signer),
+        &interaction_with_id(3, "9999", "wc-0", json!({ "custom_id": confirm })),
+    )
+    .await;
+    assert!(format!("{reply}").contains("Not authorized"), "{reply}");
+
+    // Keep: nothing is cancelled.
+    let (_, reply) = signed_post(
+        &server,
+        Some(&signer),
+        &interaction_with_id(3, "4242", "wk-1", json!({ "custom_id": keep })),
+    )
+    .await;
+    assert_eq!(reply["type"], 7, "{reply}");
+    assert!(format!("{reply}").contains("Kept running"), "{reply}");
+    assert!(
+        gateway_audit_rows(&db, "workflow_cancel").await.is_empty(),
+        "keep requests no cancellation"
+    );
+    assert_eq!(
+        gateway_audit_rows(&db, "workflow_cancel_declined")
+            .await
+            .len(),
+        1
+    );
+
+    // Confirm (the token the unbound click left alone is still good).
+    let (_, reply) = signed_post(
+        &server,
+        Some(&signer),
+        &interaction_with_id(3, "4242", "wc-1", json!({ "custom_id": confirm })),
+    )
+    .await;
+    assert_eq!(reply["type"], 7, "{reply}");
+    assert!(
+        format!("{reply}").contains("Cancellation requested"),
+        "{reply}"
+    );
+    let audits = gateway_audit_rows(&db, "workflow_cancel").await;
+    assert_eq!(audits.len(), 1, "{audits:?}");
+    assert_eq!(audits[0].0, "operator-A");
+    assert_eq!(audits[0].1["workflow"], id.0);
+    assert_eq!(audits[0].1["requested"], true);
+
+    // The confirm token is single use.
+    let (_, reply) = signed_post(
+        &server,
+        Some(&signer),
+        &interaction_with_id(3, "4242", "wc-2", json!({ "custom_id": confirm })),
+    )
+    .await;
+    assert!(
+        format!("{reply}").contains("expired or was already used"),
+        "{reply}"
+    );
+}
+
+/// A finished workflow answers "already finished" with no buttons.
+#[tokio::test]
+async fn cancel_preview_of_a_finished_workflow_has_no_buttons() {
+    let signer = signing();
+    let (server, state) = spawn_with_state(
+        gateway_settings(&hex::encode(signer.verifying_key().as_bytes())),
+        None,
+    )
+    .await;
+    let id = seed_workflow(&state, agentos_team::WorkflowPhase::Completed).await;
+    let (_, preview) =
+        signed_post(&server, Some(&signer), &cancel_command(&id, "cancel-done")).await;
+    assert_eq!(preview["data"]["flags"], 64, "{preview}");
+    assert!(
+        format!("{preview}").contains("already finished"),
+        "{preview}"
+    );
+    assert!(button_ids(&preview).is_empty(), "{preview}");
 }

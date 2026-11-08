@@ -9,6 +9,7 @@ pub const TYPE_PING: u8 = 1;
 pub const TYPE_APPLICATION_COMMAND: u8 = 2;
 pub const TYPE_MESSAGE_COMPONENT: u8 = 3;
 pub const TYPE_AUTOCOMPLETE: u8 = 4;
+pub const TYPE_MODAL_SUBMIT: u8 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InteractionError {
@@ -174,6 +175,35 @@ pub enum ParsedRequest {
         option: String,
         value: String,
     },
+    /// A submitted modal form: the modal's `custom_id` plus every text
+    /// input as `(input custom_id, submitted value)`.
+    ModalSubmit {
+        custom_id: String,
+        fields: Vec<(String, String)>,
+    },
+}
+
+/// Collects `(custom_id, value)` from a modal's submitted components.
+/// Text inputs arrive inside action rows (`components`) or, in the newer
+/// label layout, under a single `component`; both are walked.
+fn modal_fields(components: &[Value], depth: usize, fields: &mut Vec<(String, String)>) {
+    if depth > 4 {
+        return; // malformed nesting; give up rather than loop
+    }
+    for component in components {
+        if let (Some(id), Some(value)) = (
+            component.get("custom_id").and_then(Value::as_str),
+            component.get("value").and_then(Value::as_str),
+        ) {
+            fields.push((id.to_owned(), value.to_owned()));
+        }
+        if let Some(children) = component.get("components").and_then(Value::as_array) {
+            modal_fields(children, depth + 1, fields);
+        }
+        if let Some(child) = component.get("component") {
+            modal_fields(std::slice::from_ref(child), depth + 1, fields);
+        }
+    }
 }
 
 impl DiscordInteraction {
@@ -268,6 +298,21 @@ impl DiscordInteraction {
                     .ok_or(InteractionError::MissingFields("custom_id"))?
                     .to_owned();
                 ParsedRequest::ComponentClick { custom_id }
+            }
+            TYPE_MODAL_SUBMIT => {
+                let data = object
+                    .get("data")
+                    .ok_or(InteractionError::MissingFields("data"))?;
+                let custom_id = data
+                    .get("custom_id")
+                    .and_then(Value::as_str)
+                    .ok_or(InteractionError::MissingFields("custom_id"))?
+                    .to_owned();
+                let mut fields = Vec::new();
+                if let Some(components) = data.get("components").and_then(Value::as_array) {
+                    modal_fields(components, 0, &mut fields);
+                }
+                ParsedRequest::ModalSubmit { custom_id, fields }
             }
             _ => return Err(InteractionError::UnsupportedType),
         };
@@ -466,6 +511,85 @@ mod tests {
             ParsedRequest::ComponentClick { custom_id } => assert_eq!(custom_id, "act:tok"),
             other => panic!("wrong kind {other:?}"),
         }
+    }
+
+    #[test]
+    fn modal_submit_carries_the_custom_id_and_text_inputs() {
+        let payload = serde_json::json!({
+            "id": "6", "type": 5, "token": "t",
+            "channel_id": "c", "channel": { "type": 0, "id": "c" },
+            "member": { "user": user_block() },
+            "message": { "id": "m-1" },
+            "data": {
+                "custom_id": "gw:rsn:tok",
+                "components": [
+                    { "type": 1, "components": [
+                        { "type": 4, "custom_id": "reason", "value": "wrong branch" }
+                    ] }
+                ],
+            },
+        });
+        let interaction = DiscordInteraction::parse(&payload).expect("parsed");
+        assert_eq!(interaction.kind, TYPE_MODAL_SUBMIT);
+        assert_eq!(interaction.user_id, "100");
+        match interaction.request {
+            ParsedRequest::ModalSubmit { custom_id, fields } => {
+                assert_eq!(custom_id, "gw:rsn:tok");
+                assert_eq!(
+                    fields,
+                    vec![("reason".to_owned(), "wrong branch".to_owned())]
+                );
+            }
+            other => panic!("wrong kind {other:?}"),
+        }
+    }
+
+    #[test]
+    fn modal_submit_reads_label_wrapped_inputs_and_empty_forms() {
+        // Newer label layout: the input sits under `component`.
+        let labelled = serde_json::json!({
+            "id": "7", "type": 5, "token": "t", "channel_id": "c",
+            "data": {
+                "custom_id": "gw:rsn:tok",
+                "components": [
+                    { "type": 18, "component":
+                        { "type": 4, "custom_id": "reason", "value": "" } }
+                ],
+            },
+        });
+        match DiscordInteraction::parse(&labelled)
+            .expect("parsed")
+            .request
+        {
+            ParsedRequest::ModalSubmit { fields, .. } => {
+                assert_eq!(fields, vec![("reason".to_owned(), String::new())]);
+            }
+            other => panic!("wrong kind {other:?}"),
+        }
+
+        let bare = serde_json::json!({
+            "id": "8", "type": 5, "token": "t", "channel_id": "c",
+            "data": { "custom_id": "gw:rsn:tok" },
+        });
+        match DiscordInteraction::parse(&bare).expect("parsed").request {
+            ParsedRequest::ModalSubmit { custom_id, fields } => {
+                assert_eq!(custom_id, "gw:rsn:tok");
+                assert!(fields.is_empty());
+            }
+            other => panic!("wrong kind {other:?}"),
+        }
+    }
+
+    #[test]
+    fn modal_submit_without_custom_id_is_refused() {
+        let payload = serde_json::json!({
+            "id": "9", "type": 5, "token": "t", "channel_id": "c",
+            "data": { "components": [] },
+        });
+        assert_eq!(
+            DiscordInteraction::parse(&payload).unwrap_err(),
+            InteractionError::MissingFields("custom_id")
+        );
     }
 
     #[test]

@@ -460,6 +460,7 @@ async fn pending_approvals_aggregate_across_workflows() {
                         approved: true,
                         authority: "test".into(),
                         at_ms: agentos_team::now_ms(),
+                        reason: None,
                     },
                 )
                 .await

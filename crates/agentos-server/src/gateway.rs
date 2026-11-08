@@ -104,6 +104,7 @@ impl GatewayApp {
         let confirmations = gw::confirmation::shared();
         let actions: Arc<dyn WorkflowActions> = Arc::new(ServerWorkflowActions {
             state: state.clone(),
+            confirmations: confirmations.clone(),
         });
         let mcp: Arc<dyn gw::actions::McpActions> = Arc::new(ServerMcpActions {
             state: state.clone(),
@@ -235,6 +236,8 @@ impl IdentitySource for ServerIdentitySource {
 /// Provider-neutral commands execute against the team workflow store.
 struct ServerWorkflowActions {
     state: Arc<ServerState>,
+    /// Mints the cancel preview's confirm/keep tokens.
+    confirmations: Arc<gw::ConfirmationRegistry>,
 }
 
 /// `/skills` over the same discovery the agent and the HTTP surface use.
@@ -576,6 +579,64 @@ impl WorkflowActions for ServerWorkflowActions {
             LinkKind::Studio => base,
         })
     }
+
+    async fn cancel_preview(
+        &self,
+        workflow_id: &str,
+    ) -> Result<gw::CancelPreview, gw::GatewayError> {
+        use agentos_team::TaskState;
+        let store = self.state.workflows.store.clone();
+        let id = WorkflowId(workflow_id.to_owned());
+        let record = store
+            .get_workflow(&id)
+            .await
+            .map_err(upstream)?
+            .ok_or_else(|| {
+                gw::GatewayError::Invalid(format!("workflow {workflow_id} not found"))
+            })?;
+        let tasks = store.get_tasks(&id).await.map_err(upstream)?;
+        let pending_approvals = store.pending_approvals(&id).await.map_err(upstream)?.len();
+        let count = |states: &[TaskState]| {
+            tasks
+                .iter()
+                .filter(|task| states.contains(&task.state))
+                .count()
+        };
+        let finished = record.phase.is_terminal();
+        let actions = if finished {
+            Vec::new()
+        } else {
+            let payload = json!({ "workflow": workflow_id }).to_string();
+            let confirm = self
+                .confirmations
+                .mint(payload.clone(), APPROVALS_OWNER)
+                .token;
+            let keep = self.confirmations.mint(payload, APPROVALS_OWNER).token;
+            vec![
+                gw::domain::MessageAction {
+                    label: "Confirm cancel".into(),
+                    action: format!("gw:wcancel:{confirm}"),
+                    style: gw::domain::ActionStyle::Danger,
+                },
+                gw::domain::MessageAction {
+                    label: "Keep running".into(),
+                    action: format!("gw:wkeep:{keep}"),
+                    style: gw::domain::ActionStyle::Secondary,
+                },
+            ]
+        };
+        Ok(gw::CancelPreview {
+            workflow_id: workflow_id.to_owned(),
+            goal: record.goal.clone(),
+            phase: record.phase.name().to_owned(),
+            finished,
+            running: count(&[TaskState::Assigned, TaskState::Running]),
+            queued: count(&[TaskState::Pending, TaskState::Ready]),
+            blocked: count(&[TaskState::Blocked]),
+            pending_approvals,
+            actions,
+        })
+    }
 }
 
 // ----------------------------------------------------------------- audit
@@ -677,6 +738,10 @@ pub async fn discord_interactions(
             let reply = component_click_reply(&app, &state, &interaction, custom_id).await;
             axum::Json(reply).into_response()
         }
+        discord::ParsedRequest::ModalSubmit { custom_id, fields } => {
+            let reply = modal_submit_reply(&app, &state, &interaction, custom_id, fields).await;
+            axum::Json(reply).into_response()
+        }
         discord::ParsedRequest::Autocomplete { .. } => {
             // Autocomplete is conversational; the HTTP interactions
             // surface keeps it WS-side in this phase.
@@ -699,6 +764,12 @@ fn parse_command(command: &str, options: &[(String, String)]) -> Result<GatewayC
         "workflow" | "inspect" => {
             let workflow_id = find("workflow").ok_or("pass `workflow: <workflow id>`")?;
             Ok(GatewayCommand::GetWorkflow { workflow_id })
+        }
+        "workflow-cancel" => {
+            let workflow_id = find("id")
+                .or_else(|| find("workflow"))
+                .ok_or("pass `id: <workflow id>`")?;
+            Ok(GatewayCommand::CancelWorkflow { workflow_id })
         }
         "approvals" => Ok(GatewayCommand::ListApprovals {
             workflow_id: find("workflow"),
@@ -773,7 +844,7 @@ async fn autocomplete_choices(
     }
     let is_workflow_option = matches!(
         (command, option),
-        ("workflow", "id") | ("workflow" | "approvals", "workflow")
+        ("workflow" | "workflow-cancel", "id") | ("workflow" | "approvals", "workflow")
     );
     if !is_workflow_option {
         return Vec::new();
@@ -805,7 +876,8 @@ async fn autocomplete_choices(
 }
 
 fn help_text() -> String {
-    "Commands: /status, /workflows, /workflow <id>, /approvals [workflow], \
+    "Commands: /status, /workflows, /workflow <id>, /workflow-cancel <id>, \
+     /approvals [workflow], \
      /mcp [list], /mcp show|tools|reconnect|toggle|login|logout <name>, \
      /skills [name] [page], /skill <name> [request], /help. \
      MCP state changes (reconnect, toggle, login, logout) need the operator \
@@ -976,23 +1048,265 @@ async fn component_click_reply(
         };
     }
 
+    if matches!(kind.as_str(), "wcancel" | "wkeep") {
+        return cancel_click_reply(app, state, interaction, &kind, &payload).await;
+    }
+
     let Some(workflow) = payload.get("workflow").and_then(Value::as_str) else {
         return sticky_response("That action's context is unreadable; use /approvals.");
     };
     let Some(fingerprint) = payload.get("fingerprint").and_then(Value::as_str) else {
         return sticky_response("That action's context is unreadable; use /approvals.");
     };
+    if kind == "rej" {
+        // Reject asks for a reason first. The clicked token is spent; the
+        // modal carries a fresh single-use token bound to the same
+        // approval, so the submit re-runs the same checks.
+        let token = app
+            .confirmations
+            .mint(entry.payload.clone(), APPROVALS_OWNER)
+            .token;
+        return reject_reason_modal(&token);
+    }
     let approved = kind == "apr";
     // The decision lands through the audited WorkflowApi (same path as
     // the HTTP approval endpoint, so events + audit rules hold).
     let workflow_id = agentos_team::WorkflowId(workflow.to_owned());
-    match state
+    let outcome = state
         .workflows
-        .decide(&workflow_id, fingerprint, approved)
-        .await
-    {
+        .decide(&workflow_id, fingerprint, approved, None)
+        .await;
+    audit_gateway_decision(
+        state,
+        &bound_principal(app, &interaction.user_id)
+            .await
+            .unwrap_or_else(|| "unverified".to_owned()),
+        "approval_decision",
+        json!({
+            "workflow": workflow,
+            "fingerprint": fingerprint,
+            "approved": approved,
+            "external_user": interaction.user_id,
+            "recorded": outcome.is_ok(),
+        }),
+    )
+    .await;
+    match outcome {
         Ok(_) => decision_update(app, approved, workflow),
         Err(_) => sticky_response("The decision did not record cleanly; use /approvals."),
+    }
+}
+
+/// Text input id inside the reject-reason modal.
+const REJECT_REASON_INPUT: &str = "reason";
+
+/// MODAL response (type 9) asking for an optional reject reason. The
+/// submit arrives as `gw:rsn:<token>`.
+fn reject_reason_modal(token: &str) -> Value {
+    json!({
+        "type": 9,
+        "data": {
+            "custom_id": format!("gw:rsn:{token}"),
+            "title": "Reject approval",
+            "components": [{
+                "type": 1,
+                "components": [{
+                    "type": 4,
+                    "custom_id": REJECT_REASON_INPUT,
+                    "label": "Reason",
+                    "style": 2,
+                    "required": false,
+                    "max_length": crate::workflows::DECISION_REASON_MAX_CHARS,
+                    "placeholder": "Optional: why this is rejected",
+                }],
+            }],
+        },
+    })
+}
+
+/// The AgentOS principal bound to a Discord user, if any.
+async fn bound_principal(app: &GatewayApp, user_id: &str) -> Option<String> {
+    match app
+        .core
+        .authorizer
+        .resolve_principal(&gw::domain::ExternalPrincipal {
+            provider: MessageProvider::Discord,
+            installation_id: app.settings.application_id.clone().unwrap_or_default(),
+            external_user_id: user_id.to_owned(),
+        })
+        .await
+    {
+        Ok(gw::authorize::AuthorizationDecision::Allowed(principal)) => Some(principal),
+        _ => None,
+    }
+}
+
+/// Records a decision taken from chat in the server audit log
+/// (category `gateway`). Best effort, like every gateway audit write.
+async fn audit_gateway_decision(
+    state: &Arc<ServerState>,
+    actor: &str,
+    action: &str,
+    detail: Value,
+) {
+    ServerAudit {
+        state: state.clone(),
+    }
+    .write(actor, action, detail)
+    .await;
+}
+
+/// Reject-reason modal submit: re-checks the binding, spends the
+/// modal's single-use token, records `approved=false` with the reason,
+/// then updates the original approval card in place.
+async fn modal_submit_reply(
+    app: &GatewayApp,
+    state: &Arc<ServerState>,
+    interaction: &discord::DiscordInteraction,
+    custom_id: &str,
+    fields: &[(String, String)],
+) -> Value {
+    let Some((kind, token)) = parse_custom_id(custom_id) else {
+        return sticky_response("That form is not part of the gateway command set.");
+    };
+    if kind != "rsn" {
+        return sticky_response("That form is not part of the gateway command set.");
+    }
+    // Submit-time authorization, same rule as clicks: the binding is
+    // resolved before the token is looked at.
+    let Some(principal) = bound_principal(app, &interaction.user_id).await else {
+        return sticky_response("Not authorized for approval actions.");
+    };
+    let Some(entry) =
+        app.confirmations
+            .consume(&token, APPROVALS_OWNER, std::time::SystemTime::now())
+    else {
+        return sticky_response("That form expired or was already used; use /approvals.");
+    };
+    let payload: Value = serde_json::from_str(&entry.payload).unwrap_or(Value::Null);
+    let (Some(workflow), Some(fingerprint)) = (
+        payload.get("workflow").and_then(Value::as_str),
+        payload.get("fingerprint").and_then(Value::as_str),
+    ) else {
+        return sticky_response("That form's context is unreadable; use /approvals.");
+    };
+    let reason = crate::workflows::normalize_reason(
+        fields
+            .iter()
+            .find(|(id, _)| id == REJECT_REASON_INPUT)
+            .map(|(_, value)| value.as_str()),
+    );
+    let outcome = state
+        .workflows
+        .decide(
+            &agentos_team::WorkflowId(workflow.to_owned()),
+            fingerprint,
+            false,
+            reason.clone(),
+        )
+        .await;
+    audit_gateway_decision(
+        state,
+        &principal,
+        "approval_decision",
+        json!({
+            "workflow": workflow,
+            "fingerprint": fingerprint,
+            "approved": false,
+            "reason": reason,
+            "external_user": interaction.user_id,
+            "recorded": outcome.is_ok(),
+        }),
+    )
+    .await;
+    if outcome.is_err() {
+        return sticky_response(
+            "The rejection did not record (the approval may already be decided); use /approvals.",
+        );
+    }
+    let who = if interaction.username.is_empty() {
+        interaction.user_id.as_str()
+    } else {
+        interaction.username.as_str()
+    };
+    let line = match &reason {
+        Some(reason) => format!("Rejected by {who}: {reason}"),
+        None => format!("Rejected by {who}"),
+    };
+    let renderer = discord::DiscordRenderer::from_snapshot(app.identity.snapshot());
+    decision_card(
+        app,
+        &renderer,
+        &format!("Rejected: {workflow}"),
+        &format!("{line}\n\nThe decision is recorded in AgentOS audit history."),
+        Vec::new(),
+    )
+}
+
+/// Cancel preview buttons: Confirm cancels through the WorkflowApi, Keep
+/// changes nothing. Both are audited and update the ephemeral preview.
+async fn cancel_click_reply(
+    app: &GatewayApp,
+    state: &Arc<ServerState>,
+    interaction: &discord::DiscordInteraction,
+    kind: &str,
+    payload: &Value,
+) -> Value {
+    let Some(workflow) = payload.get("workflow").and_then(Value::as_str) else {
+        return sticky_response("That action's context is unreadable; use /workflows.");
+    };
+    let principal = bound_principal(app, &interaction.user_id)
+        .await
+        .unwrap_or_else(|| "unverified".to_owned());
+    let renderer = discord::DiscordRenderer::from_snapshot(app.identity.snapshot());
+    if kind == "wkeep" {
+        audit_gateway_decision(
+            state,
+            &principal,
+            "workflow_cancel_declined",
+            json!({ "workflow": workflow, "external_user": interaction.user_id }),
+        )
+        .await;
+        return decision_card(
+            app,
+            &renderer,
+            &format!("Kept running: {workflow}"),
+            "Nothing was cancelled.",
+            Vec::new(),
+        );
+    }
+    let requested = state
+        .workflows
+        .cancel(&agentos_team::WorkflowId(workflow.to_owned()));
+    audit_gateway_decision(
+        state,
+        &principal,
+        "workflow_cancel",
+        json!({
+            "workflow": workflow,
+            "external_user": interaction.user_id,
+            "requested": requested,
+        }),
+    )
+    .await;
+    if requested {
+        decision_card(
+            app,
+            &renderer,
+            "Cancellation requested",
+            &format!("Workflow {workflow} stops its running tasks; pending approvals are dropped."),
+            Vec::new(),
+        )
+    } else {
+        decision_card(
+            app,
+            &renderer,
+            "Nothing to cancel",
+            &format!(
+                "Workflow {workflow} is not running on this server (it finished or the server restarted)."
+            ),
+            Vec::new(),
+        )
     }
 }
 
@@ -1265,7 +1579,10 @@ pub(crate) async fn slash_reply(
 ) -> Value {
     let renderer = discord::DiscordRenderer::from_snapshot(app.identity.snapshot());
 
-    let message = match parse_command(command, &options) {
+    let parsed = parse_command(command, &options);
+    // The cancel preview carries buttons only the invoker should see.
+    let ephemeral = matches!(parsed, Ok(GatewayCommand::CancelWorkflow { .. }));
+    let message = match parsed {
         Err(text) => {
             return json!({
                 "type": 4,
@@ -1294,7 +1611,11 @@ pub(crate) async fn slash_reply(
             }
         }
     };
-    renderer.interaction_reply(&message)
+    let mut reply = renderer.interaction_reply(&message);
+    if ephemeral {
+        reply["data"]["flags"] = json!(64);
+    }
+    reply
 }
 
 /// Start of the chat text a `/skill` turn runs with. Plain-text messages
@@ -1750,6 +2071,16 @@ async fn handle_socket_interaction(app: Arc<GatewayApp>, state: Arc<ServerState>
                 .await
             {
                 tracing::warn!(%error, "discord socket component reply failed");
+            }
+        }
+        discord::ParsedRequest::ModalSubmit { custom_id, fields } => {
+            let reply = modal_submit_reply(&app, &state, &interaction, custom_id, fields).await;
+            if let Err(error) = app
+                .api
+                .interaction_callback(&interaction.interaction_id, &interaction.token, &reply)
+                .await
+            {
+                tracing::warn!(%error, "discord socket modal reply failed");
             }
         }
         _ => { /* pings are HTTP-only; components land in a later phase */ }
@@ -3669,7 +4000,7 @@ pub async fn run_notifier(app: Arc<GatewayApp>, state: Arc<ServerState>) {
     loop {
         match events.recv().await {
             Ok((_seq, event)) => {
-                if let Some(message) = attention_message(&app, &event, &channel) {
+                if let Some(message) = attention_card(&app, &state, &event, &channel).await {
                     if let Err(error) = app.delivery.send(message).await {
                         tracing::warn!(%error, "gateway notification delivery failed");
                     }
@@ -3685,13 +4016,68 @@ pub async fn run_notifier(app: Arc<GatewayApp>, state: Arc<ServerState>) {
     }
 }
 
+/// The attention card for one bus event, with the stored approval
+/// request attached when the event asks for a decision (task retries
+/// carry their rework budget there; nothing is recomputed here).
+pub async fn attention_card(
+    app: &GatewayApp,
+    state: &ServerState,
+    event: &WorkflowEvent,
+    channel_id: &str,
+) -> Option<agentos_gateway::domain::OutboundMessage> {
+    let approval = match event {
+        WorkflowEvent::ApprovalRequested {
+            workflow_id,
+            fingerprint,
+            ..
+        } => state
+            .workflows
+            .store
+            .get_approval(workflow_id, fingerprint)
+            .await
+            .ok()
+            .flatten(),
+        _ => None,
+    };
+    attention_message(app, event, channel_id, approval.as_ref())
+}
+
+/// Rework budget fields of a `task_retry` approval, from the numbers the
+/// engine stored at escalation time.
+fn retry_budget_fields(budget: &Value) -> Vec<gw::domain::MessageField> {
+    let pair = |used: &str, allowed: &str| {
+        Some(format!(
+            "{} of {}",
+            budget.get(used)?.as_u64()?,
+            budget.get(allowed)?.as_u64()?
+        ))
+    };
+    [
+        ("Rework rounds", pair("roundsUsed", "roundsAllowed")),
+        (
+            "Rework tasks",
+            pair("reworkTasksUsed", "reworkTasksAllowed"),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(label, value)| {
+        Some(gw::domain::MessageField {
+            label: label.into(),
+            value: value?,
+        })
+    })
+    .collect()
+}
+
 /// Maps bus events onto attention-class messages. Verification of
 /// delivery belongs to the adapter; the pump only filters.
 fn attention_message(
     app: &GatewayApp,
     event: &WorkflowEvent,
     channel_id: &str,
+    approval: Option<&agentos_team::ApprovalRequest>,
 ) -> Option<agentos_gateway::domain::OutboundMessage> {
+    let mut fields = Vec::new();
     // (kind, severity, title, body, actions)
     let (kind, severity, title, body, actions): (
         agentos_gateway::domain::MessageKind,
@@ -3713,13 +4099,23 @@ fn attention_message(
                 json!({"workflow": workflow_id.0, "fingerprint": fingerprint}).to_string();
             let approve = app.confirmations.mint(&payload, APPROVALS_OWNER).token;
             let reject = app.confirmations.mint(&payload, APPROVALS_OWNER).token;
+            let task_retry = approval.filter(|request| request.action_kind == "task_retry");
+            let outcomes = if task_retry.is_some() {
+                "Approve grants one more rework round. \
+                 Reject cancels the task (retry_denied)."
+            } else {
+                "Approving runs the requested action; \
+                 rejecting leaves the workflow as-is."
+            };
+            if let Some(budget) = task_retry.and_then(|request| request.action.get("budget")) {
+                fields = retry_budget_fields(budget);
+            }
             (
                 agentos_gateway::domain::MessageKind::ApprovalNotice,
                 Severity::Attention,
                 format!("Approval requested — {}", workflow_id.0),
                 format!(
-                    "{action}\n\nApproving runs the requested action; \
-                     rejecting leaves the workflow as-is.\n\
+                    "{action}\n\n{outcomes}\n\
                      Buttons expire in 5 minutes and work once."
                 ),
                 vec![
@@ -3783,7 +4179,7 @@ fn attention_message(
         severity,
         title: Some(title),
         body,
-        fields: Vec::new(),
+        fields,
         actions,
         link: None,
         replaces: None,

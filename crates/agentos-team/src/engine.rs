@@ -851,7 +851,8 @@ impl Engine {
         &mut self,
         supervisor: &mut Supervisor,
     ) -> Result<(), WorkflowError> {
-        let decisions = supervisor.rework_decisions(&self.tasks().await?);
+        let tasks = self.tasks().await?;
+        let decisions = supervisor.rework_decisions(&tasks);
         for action in decisions {
             match action {
                 SupervisorAction::ScheduleRework {
@@ -862,7 +863,21 @@ impl Engine {
                     self.metrics.rework_rounds += 1;
                 }
                 SupervisorAction::Escalate { task_id, reason } => {
-                    let approved = self.request_task_retry(&task_id, &reason).await?;
+                    // The rework budget as the supervisor saw it, stored
+                    // with the request so every surface shows the same
+                    // numbers without recomputing them.
+                    let rounds_used = tasks
+                        .iter()
+                        .find(|task| task.def.id == task_id)
+                        .map(|task| task.rework_rounds)
+                        .unwrap_or_default();
+                    let budget = serde_json::json!({
+                        "roundsUsed": rounds_used,
+                        "roundsAllowed": supervisor.policy.rework_rounds,
+                        "reworkTasksUsed": supervisor.rework_granted,
+                        "reworkTasksAllowed": supervisor.policy.max_rework_tasks,
+                    });
+                    let approved = self.request_task_retry(&task_id, &reason, budget).await?;
                     if approved {
                         self.grant_rework(&task_id, &format!("human approved retry: {reason}"))
                             .await?;
@@ -883,11 +898,14 @@ impl Engine {
         Ok(())
     }
 
-    /// Durable approval request for one task's retry (§3G).
+    /// Durable approval request for one task's retry (§3G). `budget`
+    /// carries the rework counts at escalation time (`roundsUsed`,
+    /// `roundsAllowed`, `reworkTasksUsed`, `reworkTasksAllowed`).
     async fn request_task_retry(
         &mut self,
         task_id: &str,
         reason: &str,
+        budget: serde_json::Value,
     ) -> Result<bool, WorkflowError> {
         let request = ApprovalRequest::new(
             self.id.clone(),
@@ -895,6 +913,7 @@ impl Engine {
             serde_json::json!({
                 "taskId": task_id.to_owned(),
                 "reason": reason.to_owned(),
+                "budget": budget,
             }),
         );
         let exists = self

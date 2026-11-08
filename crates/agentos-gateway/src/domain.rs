@@ -186,6 +186,12 @@ pub enum GatewayCommand {
         filter: Option<String>,
         page: usize,
     },
+    /// `/workflow-cancel <id>`: renders a preview with confirm/keep
+    /// actions. Nothing is cancelled here; the confirm action does that
+    /// after its own click-time authorization.
+    CancelWorkflow {
+        workflow_id: String,
+    },
 }
 
 impl GatewayCommand {
@@ -204,13 +210,16 @@ impl GatewayCommand {
             Self::McpLogin { .. } => "mcp_login",
             Self::McpLogout { .. } => "mcp_logout",
             Self::ListSkills { .. } => "list_skills",
+            Self::CancelWorkflow { .. } => "cancel_workflow_preview",
         }
     }
 
     /// Optional target resource identifiers for authorization + audit.
     pub fn target(&self) -> Option<&str> {
         match self {
-            Self::GetWorkflow { workflow_id } => Some(workflow_id.as_str()),
+            Self::GetWorkflow { workflow_id } | Self::CancelWorkflow { workflow_id } => {
+                Some(workflow_id.as_str())
+            }
             Self::ListApprovals {
                 workflow_id: Some(workflow_id),
             } => Some(workflow_id.as_str()),

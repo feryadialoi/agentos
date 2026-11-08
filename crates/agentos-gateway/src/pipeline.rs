@@ -372,6 +372,16 @@ impl GatewayCore {
                     *page,
                 ))
             }
+            crate::domain::GatewayCommand::CancelWorkflow { workflow_id } => {
+                // Preview only: the confirm button cancels, after its own
+                // click-time authorization.
+                let preview = self.actions.cancel_preview(workflow_id).await?;
+                Ok(render::render_cancel_preview(
+                    &conversation,
+                    &self.identity.snapshot(),
+                    &preview,
+                ))
+            }
         }
     }
 }

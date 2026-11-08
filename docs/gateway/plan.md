@@ -48,8 +48,8 @@ The conversation routing entries below reflect the later Discord rule update.
 | §8 workflow conversations | missing | plan generation/confirmation flow absent |
 | §9 active turn | partial | queue-after-turn works; steering needs supervisor mid-run injection API |
 | §10 streaming progress | ⚠️ partial | typing bubble + 👀/⚙️/✅ reaction choreography (an editable card was tried and rejected: Discord's "(edited)" marker noise); no stream of true partial progress yet |
-| §11 approvals | ✅ partial | approval cards with Approve/Reject buttons: click-time binding check, expiring single-use tokens, update-in-place + durable audit-trail decisions; rejection-reason modal + expiration display open |
-| §12 retry/cancel | partial | cancel endpoint exists; retry endpoint absent |
+| §11 approvals | ✅ implemented | approval cards with Approve/Reject buttons: click-time binding check, expiring single-use tokens, update-in-place + durable audit-trail decisions; Reject opens a reason modal (optional, 500 chars) whose submit re-checks the binding, spends its own single-use token, and stores the reason on the decision (`ApprovalDecision.reason`, also accepted by the HTTP decide route and Studio); cards state the 5-minute expiry |
+| §12 retry/cancel | partial | `task_retry` cards show the rework budget stored at escalation (rounds and rework tasks used of allowed) and what Approve/Reject do; `/workflow-cancel <id>` answers with an ephemeral preview (goal, phase, running/queued/blocked counts, pending approvals) and Confirm/Keep single-use buttons, audited under `gateway`; a manual retry endpoint is still absent, and a cancel does not interrupt a workflow parked on an approval (the engine only checks cancellation in its run loop) |
 | §13 attachments | ✅ phase-1 | images board agent turns as real content blocks: Discord-CDN-only fetch (SSRF host allowlist at both gateway + adapter), 10 MB cap, magic-byte sniffing (stated types untrusted); non-image media ride as honest metadata notes; voice/PDF transcode open |
 | §14 reactions | missing | |
 | §15 notifications | partial | attention pump only; no subscriptions/quiet hours/digest |

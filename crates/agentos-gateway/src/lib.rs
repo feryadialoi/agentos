@@ -33,8 +33,8 @@ pub mod pipeline;
 pub mod render;
 
 pub use actions::{
-    ApprovalSummary, LinkKind, ProviderReadiness, StatusReport, TaskSummary, WorkflowActions,
-    WorkflowDetail, WorkflowSummary,
+    ApprovalSummary, CancelPreview, LinkKind, ProviderReadiness, StatusReport, TaskSummary,
+    WorkflowActions, WorkflowDetail, WorkflowSummary,
 };
 pub use adapter::MessageAdapter;
 pub use audit::{GatewayAudit, GatewayAuditRecord};

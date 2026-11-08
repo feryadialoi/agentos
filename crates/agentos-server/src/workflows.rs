@@ -197,12 +197,14 @@ impl WorkflowApi {
     }
 
     /// Records an operator decision made over HTTP; the engine's
-    /// polling handler picks it up within seconds.
+    /// polling handler picks it up within seconds. `reason` is an
+    /// optional operator note stored with the decision.
     pub async fn decide(
         &self,
         id: &WorkflowId,
         fingerprint: &str,
         approved: bool,
+        reason: Option<String>,
     ) -> Result<serde_json::Value, Response> {
         // Serialize check→decide→record: two concurrent operator POSTs
         // (client retry races) must not both observe "undecided" and
@@ -242,6 +244,7 @@ impl WorkflowApi {
             approved,
             authority: "operator-over-http".into(),
             at_ms: agentos_team::now_ms(),
+            reason,
         };
         self.store
             .decide_approval(id, fingerprint, &decision)
@@ -264,6 +267,7 @@ impl WorkflowApi {
             "actionKind": request.action_kind,
             "approved": approved,
             "authority": decision.authority,
+            "reason": decision.reason,
         }))
     }
 
@@ -435,6 +439,19 @@ pub async fn workflow_events(
 #[derive(Debug, serde::Deserialize)]
 pub struct ApproveBody {
     pub approved: bool,
+    /// Optional operator note stored with the decision (max 500 chars).
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Longest operator note a decision keeps; longer input is cut here.
+pub const DECISION_REASON_MAX_CHARS: usize = 500;
+
+/// Trims a decision note: blank becomes `None`, long input is cut at
+/// [`DECISION_REASON_MAX_CHARS`] characters.
+pub fn normalize_reason(reason: Option<&str>) -> Option<String> {
+    let trimmed = reason?.trim();
+    (!trimmed.is_empty()).then(|| trimmed.chars().take(DECISION_REASON_MAX_CHARS).collect())
 }
 
 pub async fn workflow_approve(
@@ -445,7 +462,12 @@ pub async fn workflow_approve(
     let id = WorkflowId(id_text);
     match state
         .workflows
-        .decide(&id, &fingerprint, body.approved)
+        .decide(
+            &id,
+            &fingerprint,
+            body.approved,
+            normalize_reason(body.reason.as_deref()),
+        )
         .await
     {
         Ok(body) => Json(body).into_response(),

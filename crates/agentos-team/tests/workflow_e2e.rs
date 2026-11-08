@@ -528,7 +528,7 @@ async fn cancel_ends_a_workflow_parked_on_an_approval() {
         .iter()
         .position(|(_, e)| {
             matches!(e, agentos_team::events::WorkflowEvent::ApprovalDecided {
-                fingerprint, approved: false, authority, ..
+                fingerprint, approved: false, authority, cancelled: true, ..
             } if *fingerprint == parked.id && authority == "workflow-cancelled")
         })
         .expect("approval closing event");

@@ -18,7 +18,7 @@ import {
   useWorkflowEvents,
   queryKeys,
 } from "@/lib/api/hooks";
-import { deriveWorkflowState } from "@/lib/events/derive";
+import { approvalOutcome, deriveWorkflowState } from "@/lib/events/derive";
 import { PageHeader } from "@/components/layout/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -151,13 +151,16 @@ function ApprovalSection({
         <div>
           <h3 className="mb-1 text-[11px] uppercase tracking-wider text-muted-foreground">History</h3>
           <ul className="flex flex-col gap-1 text-xs">
-            {derived.approvalHistory.map((h) => (
-              <li key={`${h.fingerprint}-${h.seq}`} className="flex items-center gap-2">
-                <Badge status={h.approved ? "completed" : "failed"}>{h.approved ? "approved" : "rejected"}</Badge>
-                <span className="font-mono text-[10px] text-muted-foreground">{h.fingerprint.slice(0, 24)}…</span>
-                <span className="text-muted-foreground">by {h.authority}</span>
-              </li>
-            ))}
+            {derived.approvalHistory.map((h) => {
+              const outcome = approvalOutcome(h);
+              return (
+                <li key={`${h.fingerprint}-${h.seq}`} className="flex items-center gap-2">
+                  <Badge status={outcome.tone}>{outcome.label}</Badge>
+                  <span className="font-mono text-[10px] text-muted-foreground">{h.fingerprint.slice(0, 24)}…</span>
+                  {outcome.by && <span className="text-muted-foreground">by {outcome.by}</span>}
+                </li>
+              );
+            })}
           </ul>
         </div>
       )}

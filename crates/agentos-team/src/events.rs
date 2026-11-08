@@ -81,6 +81,11 @@ pub enum WorkflowEvent {
         fingerprint: String,
         approved: bool,
         authority: String,
+        /// True when nobody decided: a workflow cancel closed the parked
+        /// request (`approved` is then `false`). Absent on events recorded
+        /// before the flag existed, which read as `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cancelled: bool,
     },
 }
 
@@ -219,6 +224,7 @@ impl std::fmt::Display for WorkflowEvent {
                 fingerprint,
                 approved,
                 authority,
+                ..
             } => {
                 write!(
                     f,
@@ -226,5 +232,51 @@ impl std::fmt::Display for WorkflowEvent {
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `cancelled` rides on a cancel close only; ordinary decisions and
+    /// events recorded before the flag have no such key.
+    #[test]
+    fn approval_decided_carries_cancelled_only_when_set() {
+        let closed = WorkflowEvent::ApprovalDecided {
+            workflow_id: WorkflowId("wf".into()),
+            fingerprint: "fp".into(),
+            approved: false,
+            authority: "workflow-cancelled".into(),
+            cancelled: true,
+        };
+        let json = serde_json::to_value(&closed).expect("serialize");
+        assert_eq!(json["cancelled"], true, "{json}");
+
+        let decided = WorkflowEvent::ApprovalDecided {
+            workflow_id: WorkflowId("wf".into()),
+            fingerprint: "fp".into(),
+            approved: true,
+            authority: "operator-over-http".into(),
+            cancelled: false,
+        };
+        let json = serde_json::to_value(&decided).expect("serialize");
+        assert!(json.get("cancelled").is_none(), "{json}");
+
+        let old: WorkflowEvent = serde_json::from_value(serde_json::json!({
+            "type": "approval_decided",
+            "workflow_id": "wf",
+            "fingerprint": "fp",
+            "approved": false,
+            "authority": "operator-over-http",
+        }))
+        .expect("old event reads");
+        assert!(matches!(
+            old,
+            WorkflowEvent::ApprovalDecided {
+                cancelled: false,
+                ..
+            }
+        ));
     }
 }

@@ -18,7 +18,7 @@ import {
 import { useWorkflow, useCancelWorkflow, useDecideApproval, usePendingApprovals, queryKeys } from "@/lib/api/hooks";
 import { ApiError } from "@/lib/api/client";
 import { useWorkflowFeed } from "@/lib/events/use-workflow-feed";
-import { deriveWorkflowState } from "@/lib/events/derive";
+import { approvalOutcome, deriveWorkflowState, isCancelledDecision } from "@/lib/events/derive";
 import { WorkflowGraph } from "@/features/workflows/graph";
 import { PageHeader } from "@/components/layout/page-header";
 import { Badge, statusTone } from "@/components/ui/badge";
@@ -334,8 +334,15 @@ function describeEvent(event: { type: string; [k: string]: unknown }): string {
       return `${event.task_id} rework round ${event.round}: ${event.reason}`;
     case "approval_requested":
       return String(event.action ?? "");
-    case "approval_decided":
-      return `${event.approved ? "approved" : "rejected"} by ${event.authority}`;
+    case "approval_decided": {
+      const authority = String(event.authority ?? "");
+      const cancelled = typeof event.cancelled === "boolean" ? event.cancelled : undefined;
+      return approvalOutcome({
+        approved: event.approved === true,
+        authority,
+        cancelled: isCancelledDecision({ cancelled, authority }),
+      }).text;
+    }
     case "message_recorded": {
       const message = event.message as { from?: string; to?: string } | undefined;
       return `${message?.from ?? "?"} → ${message?.to ?? "?"}`;
@@ -455,13 +462,16 @@ function ApprovalPanel({
         <section>
           <h2 className="mb-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">History</h2>
           <ul className="flex flex-col gap-1 text-xs">
-            {derived.approvalHistory.map((h) => (
-              <li key={`${h.fingerprint}-${h.seq}`} className="flex items-center gap-2">
-                <Badge status={h.approved ? "completed" : "failed"}>{h.approved ? "approved" : "rejected"}</Badge>
-                <span className="font-mono text-[10px] text-muted-foreground">{h.fingerprint.slice(0, 24)}…</span>
-                <span className="text-muted-foreground">by {h.authority}</span>
-              </li>
-            ))}
+            {derived.approvalHistory.map((h) => {
+              const outcome = approvalOutcome(h);
+              return (
+                <li key={`${h.fingerprint}-${h.seq}`} className="flex items-center gap-2">
+                  <Badge status={outcome.tone}>{outcome.label}</Badge>
+                  <span className="font-mono text-[10px] text-muted-foreground">{h.fingerprint.slice(0, 24)}…</span>
+                  {outcome.by && <span className="text-muted-foreground">by {outcome.by}</span>}
+                </li>
+              );
+            })}
           </ul>
         </section>
       )}

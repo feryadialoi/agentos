@@ -22,7 +22,44 @@ export interface ApprovalHistoryItem {
   fingerprint: string;
   approved: boolean;
   authority: string;
+  /** Closed by a workflow cancel: neither approved nor rejected. */
+  cancelled: boolean;
   seq: number;
+}
+
+/** Authority the engine records when a workflow cancel closes a parked approval. */
+export const CANCELLED_AUTHORITY = "workflow-cancelled";
+
+/**
+ * Whether an approval_decided event is a cancel close. Prefers the event's
+ * `cancelled` flag; events recorded before the flag existed fall back to the
+ * engine's cancel authority.
+ */
+export function isCancelledDecision(event: { cancelled?: boolean; authority: string }): boolean {
+  return event.cancelled ?? event.authority === CANCELLED_AUTHORITY;
+}
+
+/**
+ * How one approval outcome reads in the UI: badge text, badge tone, who
+ * decided (none for a cancel close), and the one-line event summary.
+ */
+export function approvalOutcome(item: { approved: boolean; cancelled: boolean; authority: string }): {
+  label: string;
+  tone: "completed" | "failed" | "neutral";
+  by: string | null;
+  text: string;
+} {
+  if (item.cancelled) {
+    const label = "Closed: workflow cancelled";
+    return { label, tone: "neutral", by: null, text: label };
+  }
+  const label = item.approved ? "approved" : "rejected";
+  return {
+    label,
+    tone: item.approved ? "completed" : "failed",
+    by: item.authority,
+    text: `${label} by ${item.authority}`,
+  };
 }
 
 export interface DerivedWorkflowState {
@@ -129,6 +166,7 @@ export function deriveWorkflowState(events: SequencedEvent[]): DerivedWorkflowSt
           fingerprint: event.fingerprint,
           approved: event.approved,
           authority: event.authority,
+          cancelled: isCancelledDecision(event),
           seq,
         });
         state.pendingApprovals = state.pendingApprovals.filter(

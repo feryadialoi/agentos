@@ -276,6 +276,7 @@ impl WorkflowApi {
             fingerprint: fingerprint.to_owned(),
             approved,
             authority: decision.authority.clone(),
+            cancelled: false,
         };
         let seq = self
             .store

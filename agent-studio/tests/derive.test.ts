@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { deriveWorkflowState } from "@/lib/events/derive";
-import type { SequencedEvent } from "@/lib/api/types";
+import { approvalOutcome, deriveWorkflowState } from "@/lib/events/derive";
+import { sequencedEventSchema, type SequencedEvent } from "@/lib/api/types";
 
 function ev(seq: number, event: Record<string, unknown>): SequencedEvent {
   return { seq, event: event as SequencedEvent["event"] };
@@ -184,5 +184,67 @@ describe("deriveWorkflowState", () => {
     ]);
     // Last write wins per delivery order; ordering is the feed's job.
     expect(state.tasks.get("t1")!.state).toBe("running");
+  });
+});
+
+describe("approval closed by a workflow cancel", () => {
+  const closed = (extra: Record<string, unknown>) =>
+    deriveWorkflowState([
+      ev(1, { type: "approval_requested", workflow_id: wf, fingerprint: "fp", action: "deploy" }),
+      ev(2, {
+        type: "approval_decided",
+        workflow_id: wf,
+        fingerprint: "fp",
+        approved: false,
+        authority: "workflow-cancelled",
+        ...extra,
+      }),
+    ]);
+
+  it("reads as closed, not rejected, from the cancelled flag", () => {
+    const parsed = sequencedEventSchema.parse({
+      seq: 2,
+      event: {
+        type: "approval_decided",
+        workflow_id: wf,
+        fingerprint: "fp",
+        approved: false,
+        authority: "workflow-cancelled",
+        cancelled: true,
+      },
+    });
+    expect(parsed.event).toMatchObject({ cancelled: true });
+
+    const state = closed({ cancelled: true });
+    expect(state.pendingApprovals).toHaveLength(0);
+    const item = state.approvalHistory[0];
+    expect(item.cancelled).toBe(true);
+    expect(approvalOutcome(item)).toEqual({
+      label: "Closed: workflow cancelled",
+      tone: "neutral",
+      by: null,
+      text: "Closed: workflow cancelled",
+    });
+  });
+
+  it("falls back to the cancel authority for events without the flag", () => {
+    const item = closed({}).approvalHistory[0];
+    expect(item.cancelled).toBe(true);
+    expect(approvalOutcome(item).label).toBe("Closed: workflow cancelled");
+  });
+
+  it("keeps an operator rejection a rejection", () => {
+    const state = deriveWorkflowState([
+      ev(1, {
+        type: "approval_decided",
+        workflow_id: wf,
+        fingerprint: "fp",
+        approved: false,
+        authority: "operator-over-http",
+      }),
+    ]);
+    const outcome = approvalOutcome(state.approvalHistory[0]);
+    expect(outcome).toMatchObject({ label: "rejected", tone: "failed", by: "operator-over-http" });
+    expect(outcome.text).toBe("rejected by operator-over-http");
   });
 });

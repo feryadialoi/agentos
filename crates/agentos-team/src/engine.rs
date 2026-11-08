@@ -1616,6 +1616,7 @@ impl Engine {
                 fingerprint: fingerprint.to_owned(),
                 approved: decision.approved,
                 authority: decision.authority.clone(),
+                cancelled: decision.cancelled,
             })
             .await?;
         }
@@ -1654,6 +1655,7 @@ impl Engine {
                 fingerprint: fingerprint.to_owned(),
                 approved: false,
                 authority: ApprovalDecision::CANCELLED_AUTHORITY.into(),
+                cancelled: true,
             })
             .await?;
         }

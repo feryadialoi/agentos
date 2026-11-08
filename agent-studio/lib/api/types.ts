@@ -306,6 +306,9 @@ export const workflowEventSchema = z.union([
     fingerprint: z.string(),
     approved: z.boolean(),
     authority: z.string(),
+    // True when nobody decided: the workflow was cancelled while the
+    // request was parked. Absent on events recorded before the flag.
+    cancelled: z.boolean().optional(),
   }),
 ]);
 export type WorkflowEvent = z.infer<typeof workflowEventSchema>;

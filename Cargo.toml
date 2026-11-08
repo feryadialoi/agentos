@@ -28,7 +28,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/agentos-rs/agentos"
+repository = "https://github.com/feryadialoi/agentos"
 rust-version = "1.85"
 
 [workspace.dependencies]

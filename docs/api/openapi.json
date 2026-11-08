@@ -1455,6 +1455,182 @@
           }
         }
       }
+    },
+    "/api/v1/gateway/settings": {
+      "get": {
+        "summary": "Effective message gateway settings, read-only (edited in agentos.jsonc); bot token and public key are reported only as configured or not",
+        "responses": {
+          "200": {
+            "description": "The settings, or {\"configured\": false} when no gateway is configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GatewaySettings"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/gateway/health": {
+      "get": {
+        "summary": "Live gateway health: WebSocket transport state, slash-command sync per guild, outbox counts by state, notifier pump",
+        "responses": {
+          "200": {
+            "description": "The health report, or {\"configured\": false} when no gateway is configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GatewayHealth"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/gateway/test-message": {
+      "post": {
+        "summary": "Queue a plain information message for the notify channel through the outbox, and audit it",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "text": {
+                    "type": "string",
+                    "maxLength": 500,
+                    "description": "Message text; a default line is sent when absent or blank"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Queued; the id is the outbox row shown by /api/v1/gateway/deliveries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "channelId",
+                    "state"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "integer"
+                    },
+                    "channelId": {
+                      "type": "string"
+                    },
+                    "state": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body or text longer than 500 characters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No gateway is configured (code gateway_not_configured)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No notify channel is configured (code notify_channel_missing)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/audit": {
+      "get": {
+        "summary": "Audit log rows of one category, newest first. Only the gateway category is served",
+        "parameters": [
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "gateway"
+              ],
+              "default": "gateway"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "description": "Only rows with an id below this one (the previous page's nextBefore)",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of audit rows",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Category not served",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2140,6 +2316,126 @@
             "additionalProperties": {
               "type": "integer"
             }
+          }
+        }
+      },
+      "GatewaySettings": {
+        "type": "object",
+        "required": [
+          "configured"
+        ],
+        "description": "When configured is true: provider, install (applicationId, transport, botToken.configured, publicKey.configured, studioBaseUrl), access (guildAllowlist, channelAllowlist, chatChannels, busyInputMode, userBindings[{installationId, externalUserId, principal}]) and notifications (notifyChannel, quietHours {start, end, utcOffset, description, openNow, endsAtMs} or null, subscriptions[{event, label, severity, quietHours: immediate|held}]). Secret values never appear.",
+        "properties": {
+          "configured": {
+            "type": "boolean"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "install": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "access": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "notifications": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      },
+      "GatewayHealth": {
+        "type": "object",
+        "required": [
+          "configured"
+        ],
+        "description": "When configured is true: transport, websocket (null for the interactions transport; else started, connected, lastHeartbeatAckMs, lastHeartbeatAckAgeMs, lastReadyMs, lastResumedMs, reconnects), commandSync[{guild, state: current|registered|failed, atMs}], outbox.counts by state, notifier {notifyChannelConfigured, running}, checkedAtMs.",
+        "properties": {
+          "configured": {
+            "type": "boolean"
+          },
+          "transport": {
+            "type": "string"
+          },
+          "websocket": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": true
+          },
+          "commandSync": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "outbox": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "notifier": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "checkedAtMs": {
+            "type": "integer"
+          }
+        }
+      },
+      "AuditPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "nextBefore"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "tsMs",
+                "category",
+                "actor",
+                "action"
+              ],
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "tsMs": {
+                  "type": "integer"
+                },
+                "category": {
+                  "type": "string"
+                },
+                "actor": {
+                  "type": "string"
+                },
+                "action": {
+                  "type": "string"
+                },
+                "detail": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "nextBefore": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Pass as before for the next page; null when this page was not full"
           }
         }
       },

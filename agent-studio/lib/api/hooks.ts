@@ -6,14 +6,18 @@
  */
 "use client";
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api/client";
 import {
   approvalDecisionResponseSchema,
   executionSchema,
+  auditPageSchema,
   gatewayDeliveryPageSchema,
   gatewayDeliverySchema,
+  gatewayHealthSchema,
+  gatewaySettingsSchema,
   identitySchema,
+  testMessageResponseSchema,
   messageSchema,
   modelRegistrySchema,
   modelEntrySchema,
@@ -60,6 +64,9 @@ export const queryKeys = {
   identity: ["identity"] as const,
   gatewayDeliveries: (state: GatewayDeliveryState | "all") =>
     ["gateway", "deliveries", state] as const,
+  gatewaySettings: ["gateway", "settings"] as const,
+  gatewayHealth: ["gateway", "health"] as const,
+  gatewayAudit: ["gateway", "audit"] as const,
 };
 
 function isTerminalPhase(phase: WorkflowSummary["phase"]): boolean {
@@ -429,6 +436,56 @@ export function useDeleteGatewayDelivery() {
     },
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: ["gateway", "deliveries"] });
+    },
+  });
+}
+
+// ---------------------------------------------------------------- gateway settings (v0.13, read-only)
+
+/** Effective gateway settings (secrets only as configured flags). */
+export function useGatewaySettings() {
+  return useQuery({
+    queryKey: queryKeys.gatewaySettings,
+    queryFn: async () => gatewaySettingsSchema.parse(await api("/api/v1/gateway/settings")),
+  });
+}
+
+/** Live transport, command sync, outbox counts and notifier state. */
+export function useGatewayHealth() {
+  return useQuery({
+    queryKey: queryKeys.gatewayHealth,
+    queryFn: async () => gatewayHealthSchema.parse(await api("/api/v1/gateway/health")),
+    refetchInterval: 10_000,
+  });
+}
+
+/** Gateway audit rows, newest first, paged with the server's `nextBefore` cursor. */
+export function useGatewayAudit(pageSize = 25) {
+  return useInfiniteQuery({
+    queryKey: queryKeys.gatewayAudit,
+    initialPageParam: null as number | null,
+    queryFn: async ({ pageParam }) => {
+      const query = new URLSearchParams({ category: "gateway", limit: String(pageSize) });
+      if (pageParam != null) query.set("before", String(pageParam));
+      return auditPageSchema.parse(await api(`/api/v1/audit?${query.toString()}`));
+    },
+    getNextPageParam: (page) => page.nextBefore,
+  });
+}
+
+/** Queues a test message for the notify channel through the outbox. */
+export function useSendGatewayTestMessage() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (text: string) =>
+      testMessageResponseSchema.parse(
+        await api("/api/v1/gateway/test-message", {
+          method: "POST",
+          body: text.trim() ? { text } : {},
+        }),
+      ),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: ["gateway"] });
     },
   });
 }

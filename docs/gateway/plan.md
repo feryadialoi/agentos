@@ -59,7 +59,7 @@ The conversation routing entries below reflect the later Discord rule update.
 | §19 delivery quality | ✅ partial | char-safe chunker with boundary discipline (paragraph > line > sentence > space, no mid-rune cuts, no cutting inside an open code fence) |
 | §20 security | partial | signature/replay/allowlists/token TTL done; no per-user rate limit |
 | §21 reliability | partial | dedup + durable replay done; durable outbound queue (ADR 0038): attention, permission and MCP sign-in notices go through `gateway_outbox` with exponential backoff (2 s doubling, 5 min cap, 6 attempts), Discord `retry_after` honored on 429, 4xx straight to dead, `sending` rows recovered on restart, dead letters listed/retried/deleted via `/api/v1/gateway/deliveries` and Studio `/gateway/deliveries`; chat answer chunks stay direct but a chunk that exhausts its retries is recorded dead; delivery is at least once; gateway socket cursor persistence still missing |
-| §22 Agent Studio | missing | |
+| §22 Agent Studio | ✅ read-only | `/gateway` overview: effective settings with bot token and public key shown only as configured, live health (socket connected, heartbeat ack age, READY/RESUME times, reconnects, slash-command sync per guild, outbox counts, notifier), allowlists and user bindings, notify-channel subscriptions with quiet-hours routing, test message through the outbox (audited), gateway audit trail with paging; `/gateway/deliveries` dashboard as a sub-tab. Editing stays in `agentos.jsonc` by decision |
 | §24 tests | partial | `gateway_http.rs`, `gateway_ws.rs` cover parsing/routing basics |
 
 ## Phase 1 backlog (current work)

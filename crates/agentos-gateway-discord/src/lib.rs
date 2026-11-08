@@ -19,8 +19,8 @@ pub mod signature;
 
 pub use adapter::DiscordAdapter;
 pub use gateway_ws::{
-    EventHandler as GatewayEventHandler, GatewayEvent, GatewaySocketConfig,
-    run as run_gateway_socket,
+    EventHandler as GatewayEventHandler, GatewayEvent, GatewaySocketConfig, SocketHealth,
+    SocketHealthSnapshot, run as run_gateway_socket,
 };
 pub use interaction::{DiscordInteraction, InteractionError, ParsedRequest};
 pub use render::{DiscordRenderer, RenderedDiscord};

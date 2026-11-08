@@ -88,6 +88,15 @@ impl QuietHours {
         Some(utc_ms + (end - now).rem_euclid(DAY_MS) as u64)
     }
 
+    /// `(start "HH:MM", end "HH:MM", offset "+HH:MM")`, as configured.
+    pub fn parts(&self) -> (String, String, String) {
+        (
+            clock_text(self.start_minute),
+            clock_text(self.end_minute),
+            offset_text(self.offset_minutes),
+        )
+    }
+
     /// `HH:MM to HH:MM UTC+HH:MM`, for the digest body.
     pub fn describe(&self) -> String {
         format!(

@@ -128,6 +128,20 @@ CREATE INDEX IF NOT EXISTS ix_gateway_outbox_due
     ON gateway_outbox(state, next_attempt_ms, id);
 "#;
 
+/// One `audit_log` row as the audit read API returns it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditRow {
+    /// The row's `seq`; also the paging cursor.
+    pub id: i64,
+    pub ts_ms: u64,
+    pub category: String,
+    pub actor: String,
+    pub action: String,
+    /// Parsed `detail_json`; `None` when absent or unreadable.
+    pub detail: Option<serde_json::Value>,
+}
+
 /// One durable outbound gateway message (ADR 0038). `state` is
 /// `pending | sending | delivered | dead`, plus `held` (kept back by
 /// quiet hours) and `digested` (a held row folded into the digest row
@@ -1348,6 +1362,39 @@ impl ExecutionStore {
         .await
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Newest-first page of one category's audit rows, only rows with
+    /// `seq` below `before` (the previous page's last id) when given.
+    pub async fn list_audit(
+        &self,
+        category: &str,
+        limit: u32,
+        before: Option<i64>,
+    ) -> Result<Vec<AuditRow>, String> {
+        let rows: Vec<(i64, i64, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT seq, ts_ms, actor, action, detail_json FROM audit_log \
+             WHERE category = ? AND (? IS NULL OR seq < ?) \
+             ORDER BY seq DESC LIMIT ?",
+        )
+        .bind(category)
+        .bind(before)
+        .bind(before)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, ts_ms, actor, action, detail)| AuditRow {
+                id,
+                ts_ms: ts_ms.max(0) as u64,
+                category: category.to_owned(),
+                actor,
+                action,
+                detail: detail.and_then(|text| serde_json::from_str(&text).ok()),
+            })
+            .collect())
     }
 
     /// Startup recovery: in-flight executions are marked

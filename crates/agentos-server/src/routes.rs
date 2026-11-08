@@ -174,6 +174,19 @@ pub fn router(state: Arc<ServerState>) -> Router {
             "/api/v1/gateway/deliveries/{id}/retry",
             post(crate::outbox::retry_delivery),
         )
+        .route(
+            "/api/v1/gateway/settings",
+            get(crate::gateway_admin::get_settings),
+        )
+        .route(
+            "/api/v1/gateway/health",
+            get(crate::gateway_admin::get_health),
+        )
+        .route(
+            "/api/v1/gateway/test-message",
+            post(crate::gateway_admin::send_test_message),
+        )
+        .route("/api/v1/audit", get(crate::gateway_admin::list_audit))
         .route("/api/v1/identity", get(crate::identity::get_identity))
         .route("/api/v1/identity/avatar", get(crate::identity::get_avatar))
         .route("/api/v1/openapi.json", get(openapi))

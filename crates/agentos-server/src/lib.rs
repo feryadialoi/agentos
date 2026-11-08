@@ -47,6 +47,7 @@ pub mod broker;
 pub mod config;
 pub mod events;
 pub mod gateway;
+pub mod gateway_admin;
 pub mod identity;
 pub mod mcp_status;
 pub mod outbox;

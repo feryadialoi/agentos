@@ -105,7 +105,7 @@ pub struct Outbox {
     clock: Arc<dyn Clock>,
 }
 
-fn severity_name(severity: Severity) -> &'static str {
+pub(crate) fn severity_name(severity: Severity) -> &'static str {
     match severity {
         Severity::Information => "information",
         Severity::Attention => "attention",
@@ -138,6 +138,11 @@ impl Outbox {
 
     pub fn policy(&self) -> &OutboxPolicy {
         &self.policy
+    }
+
+    /// The configured quiet window and "now" by this outbox's clock.
+    pub fn quiet_hours(&self) -> (Option<QuietHours>, u64) {
+        (self.quiet, self.clock.now_ms())
     }
 
     /// Whether the quiet window is open now.
@@ -442,6 +447,22 @@ fn not_dead(id: i64) -> Response {
     .into_response()
 }
 
+/// Row count for every outbox state (zero included), in dashboard order.
+pub(crate) async fn counts_by_state(
+    store: &ExecutionStore,
+) -> Result<serde_json::Map<String, Value>, String> {
+    let counts = store.outbox_counts().await?;
+    let mut by_state = serde_json::Map::new();
+    for name in OUTBOX_STATES {
+        let count = counts
+            .iter()
+            .find(|(state, _)| state == name)
+            .map_or(0, |(_, count)| *count);
+        by_state.insert(name.to_owned(), json!(count));
+    }
+    Ok(by_state)
+}
+
 /// `GET /api/v1/gateway/deliveries?state=&limit=&before=`: newest first,
 /// with row counts per state.
 pub async fn list_deliveries(
@@ -467,18 +488,10 @@ pub async fn list_deliveries(
         Ok(rows) => rows,
         Err(error) => return ApiError::internal(error).into_response(),
     };
-    let counts = match state.executions.outbox_counts().await {
+    let by_state = match counts_by_state(&state.executions).await {
         Ok(counts) => counts,
         Err(error) => return ApiError::internal(error).into_response(),
     };
-    let mut by_state = serde_json::Map::new();
-    for name in OUTBOX_STATES {
-        let count = counts
-            .iter()
-            .find(|(state, _)| state == name)
-            .map_or(0, |(_, count)| *count);
-        by_state.insert(name.to_owned(), json!(count));
-    }
     Json(json!({
         "items": rows.iter().map(row_json).collect::<Vec<_>>(),
         "counts": by_state,

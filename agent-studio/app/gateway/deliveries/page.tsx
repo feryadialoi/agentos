@@ -17,6 +17,7 @@ import {
   useGatewayDeliveries,
   useRetryGatewayDelivery,
 } from "@/lib/api/hooks";
+import { GatewayNav } from "@/components/gateway/gateway-nav";
 import { PageHeader } from "@/components/layout/page-header";
 import { Badge, type StatusTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -84,6 +85,7 @@ export default function GatewayDeliveriesPage() {
           recording it can post that message twice.
         </p>
       </PageHeader>
+      <GatewayNav current="deliveries" />
 
       <div className="flex flex-col gap-4 overflow-y-auto p-6">
         <Tabs value={filter} onValueChange={(value) => setFilter(value as Filter)}>

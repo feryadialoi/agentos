@@ -14,6 +14,7 @@
 //! for Discord); production uses the constant.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use tokio_tungstenite::tungstenite::Message;
@@ -27,6 +28,53 @@ const DEFAULT_GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json"
 pub struct GatewaySocketConfig {
     pub bot_token: String,
     pub gateway_url: Option<String>,
+    /// Live socket state for the health endpoint; written by the loop,
+    /// read by anyone holding the `Arc`.
+    pub health: Arc<SocketHealth>,
+}
+
+/// Observed socket state. Written only by [`run`]; reading it never
+/// changes socket behaviour. Timestamps are Unix milliseconds, 0 = never.
+#[derive(Debug, Default)]
+pub struct SocketHealth {
+    connected: AtomicBool,
+    last_heartbeat_ack_ms: AtomicU64,
+    last_ready_ms: AtomicU64,
+    last_resumed_ms: AtomicU64,
+    reconnects: AtomicU64,
+}
+
+/// A point-in-time copy of [`SocketHealth`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocketHealthSnapshot {
+    /// The handshake completed and the connection has not died since.
+    pub connected: bool,
+    pub last_heartbeat_ack_ms: Option<u64>,
+    pub last_ready_ms: Option<u64>,
+    pub last_resumed_ms: Option<u64>,
+    /// Connections lost (or never made) after the first attempt.
+    pub reconnects: u64,
+}
+
+impl SocketHealth {
+    pub fn snapshot(&self) -> SocketHealthSnapshot {
+        let stamp = |value: &AtomicU64| Some(value.load(Ordering::Relaxed)).filter(|ms| *ms > 0);
+        SocketHealthSnapshot {
+            connected: self.connected.load(Ordering::Relaxed),
+            last_heartbeat_ack_ms: stamp(&self.last_heartbeat_ack_ms),
+            last_ready_ms: stamp(&self.last_ready_ms),
+            last_resumed_ms: stamp(&self.last_resumed_ms),
+            reconnects: self.reconnects.load(Ordering::Relaxed),
+        }
+    }
+
+    fn stamp(value: &AtomicU64) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as u64)
+            .unwrap_or(0);
+        value.store(now, Ordering::Relaxed);
+    }
 }
 
 /// A dispatched event: the opcode-0 `t` and `d`, plus the sequence `s`.
@@ -82,6 +130,7 @@ pub async fn run(
                 // Transient connect failures (Discord restarts, local
                 // dev races) reconnect with the same backoff path.
                 tracing::warn!(%error, "discord gateway connect failed; retrying");
+                config.health.reconnects.fetch_add(1, Ordering::Relaxed);
                 sleep_before_reconnect().await;
                 continue;
             }
@@ -101,8 +150,15 @@ pub async fn run(
         )
         .await
         {
-            Ok(()) => return Ok(()), // shutdown taken inside
-            Err(error) => tracing::warn!(%error, "discord gateway socket dying; reconnecting"),
+            Ok(()) => {
+                config.health.connected.store(false, Ordering::Relaxed);
+                return Ok(()); // shutdown taken inside
+            }
+            Err(error) => {
+                config.health.connected.store(false, Ordering::Relaxed);
+                config.health.reconnects.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(%error, "discord gateway socket dying; reconnecting")
+            }
         }
         if let Some(resume_url) = session
             .as_ref()
@@ -147,6 +203,7 @@ async fn socket_loop(
 ) -> Result<(), GatewayError> {
     let heartbeat_interval =
         handshake(&config.bot_token, sink, stream, session, last_sequence).await?;
+    config.health.connected.store(true, Ordering::Relaxed);
 
     let mut heartbeat = tokio::time::interval(std::cmp::max(
         heartbeat_interval,
@@ -185,6 +242,7 @@ async fn socket_loop(
                         }
                         match kind.as_str() {
                             "READY" => {
+                                SocketHealth::stamp(&config.health.last_ready_ms);
                                 *session = Some((
                                     payload
                                         .get("resume_gateway_url")
@@ -199,6 +257,7 @@ async fn socket_loop(
                                 ));
                             }
                             "RESUMED" => {
+                                SocketHealth::stamp(&config.health.last_resumed_ms);
                                 tracing::info!("discord gateway session resumed");
                             }
                             "MESSAGE_CREATE" | "INTERACTION_CREATE" => {
@@ -209,7 +268,10 @@ async fn socket_loop(
                         }
                     }
                     DecodedFrame::Control { opcode, payload } => match opcode {
-                        OPCODE_HELLO | OPCODE_HEARTBEAT_ACK => {} // already negotiated / lives on
+                        OPCODE_HELLO => {} // already negotiated
+                        OPCODE_HEARTBEAT_ACK => {
+                            SocketHealth::stamp(&config.health.last_heartbeat_ack_ms);
+                        }
                         OPCODE_RECONNECT => {
                             return Err(GatewayError::Delivery(
                                 "discord gateway requested reconnect".into(),
@@ -439,7 +501,10 @@ mod tests {
         let config = GatewaySocketConfig {
             bot_token: "test-token".into(),
             gateway_url: Some(format!("ws://127.0.0.1:{port}")),
+            health: Arc::default(),
         };
+        let health = config.health.clone();
+        assert_eq!(health.snapshot().last_ready_ms, None);
         let run_handle = tokio::spawn(run(config, handler, shutdown.clone()));
 
         // The dispatcher must observe READY and MESSAGE_CREATE.
@@ -456,6 +521,10 @@ mod tests {
             }
         }
         assert!(saw_message, "MESSAGE_CREATE dispatch not observed");
+        // READY was processed before the dispatch that followed it.
+        // (`connected` is not asserted: the stand-in closes after 300 ms.)
+        let observed = health.snapshot();
+        assert!(observed.last_ready_ms.is_some(), "{observed:?}");
         shutdown.cancel();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), run_handle).await;
     }

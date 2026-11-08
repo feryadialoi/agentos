@@ -61,6 +61,14 @@ pub struct GatewayApp {
     /// a button stays usable for as long as the broker is waiting on it.
     permission_card_ttl: std::time::Duration,
     recent_mentions: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    /// Live WebSocket transport state (read by `GET /gateway/health`).
+    pub socket_health: Arc<discord::SocketHealth>,
+    /// Last slash-command sync outcome per allowlisted guild (WebSocket
+    /// transport only): `(state, unix ms)` with state `current`,
+    /// `registered` or `failed`.
+    pub command_sync: std::sync::Mutex<std::collections::BTreeMap<String, (&'static str, u64)>>,
+    /// Whether the notify-channel pump is subscribed to the event bus.
+    pub notifier_running: std::sync::atomic::AtomicBool,
 }
 
 impl GatewayApp {
@@ -179,7 +187,17 @@ impl GatewayApp {
             settings: config,
             permission_card_ttl: state.settings.permissions.timeout,
             recent_mentions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            socket_health: Arc::default(),
+            command_sync: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            notifier_running: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    fn note_command_sync(&self, guild: &str, outcome: &'static str) {
+        self.command_sync
+            .lock()
+            .expect("command sync")
+            .insert(guild.to_owned(), (outcome, gateway_now_ms()));
     }
 
     fn conversation(&self, interaction: &discord::DiscordInteraction) -> ConversationAddress {
@@ -1836,6 +1854,7 @@ pub fn spawn_discord_socket(
     let config = discord::GatewaySocketConfig {
         bot_token: token,
         gateway_url,
+        health: app.socket_health.clone(),
     };
 
     spawn_slash_registration(app.clone());
@@ -1976,10 +1995,14 @@ fn spawn_slash_registration(app: Arc<GatewayApp>) {
                         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                         continue;
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        app.note_command_sync(&guild, "failed");
+                        break;
+                    }
                 };
                 if !needs_registration(&current, &desired) {
                     tracing::debug!(%guild, "discord guild commands already current");
+                    app.note_command_sync(&guild, "current");
                     return;
                 }
                 match app
@@ -1989,6 +2012,7 @@ fn spawn_slash_registration(app: Arc<GatewayApp>) {
                 {
                     Ok(_) => {
                         tracing::debug!(%guild, "discord guild commands registered");
+                        app.note_command_sync(&guild, "registered");
                         return;
                     }
                     Err(error) => {
@@ -1996,6 +2020,7 @@ fn spawn_slash_registration(app: Arc<GatewayApp>) {
                             tracing::warn!(
                                 %error, %guild, "discord guild command registration failed"
                             );
+                            app.note_command_sync(&guild, "failed");
                         } else {
                             tracing::debug!(attempt, %error, "guild registration retrying");
                             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
@@ -4081,6 +4106,8 @@ pub async fn run_notifier(app: Arc<GatewayApp>, state: Arc<ServerState>) {
         return; // no channel configured: quiet pump (explicitly allowed)
     };
     let mut events = state.workflows.bus.subscribe();
+    app.notifier_running
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     loop {
         match events.recv().await {
             Ok((_seq, event)) => {
@@ -4096,7 +4123,11 @@ pub async fn run_notifier(app: Arc<GatewayApp>, state: Arc<ServerState>) {
             Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                 tracing::warn!(missed, "gateway notifier lagged; events skipped");
             }
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                app.notifier_running
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
         }
     }
 }
@@ -4124,7 +4155,79 @@ pub async fn attention_card(
             .flatten(),
         _ => None,
     };
-    attention_message(app, event, channel_id, approval.as_ref())
+    attention_message(
+        &app.confirmations,
+        app.settings.application_id.as_deref().unwrap_or_default(),
+        event,
+        channel_id,
+        approval.as_ref(),
+    )
+}
+
+/// The notify-channel subscriptions for the settings view: one sample
+/// of each event the notifier posts, run through [`attention_message`]
+/// and the quiet-hours [`crate::quiet_hours::routing`], so the answer
+/// comes from the code that decides it. Approval buttons minted for the
+/// sample go into a throwaway registry and are never sent.
+pub fn notify_subscriptions() -> Vec<Value> {
+    let scratch = gw::confirmation::shared();
+    let workflow_id = || WorkflowId("example".into());
+    let samples = [
+        (
+            "approval_requested",
+            "Approval requested",
+            WorkflowEvent::ApprovalRequested {
+                workflow_id: workflow_id(),
+                fingerprint: String::new(),
+                action: String::new(),
+            },
+        ),
+        (
+            "workflow_failed",
+            "Workflow failed",
+            WorkflowEvent::WorkflowTerminal {
+                workflow_id: workflow_id(),
+                phase: agentos_team::WorkflowPhase::Failed,
+                detail: String::new(),
+            },
+        ),
+        (
+            "workflow_completed",
+            "Workflow completed",
+            WorkflowEvent::WorkflowTerminal {
+                workflow_id: workflow_id(),
+                phase: agentos_team::WorkflowPhase::Completed,
+                detail: String::new(),
+            },
+        ),
+        (
+            "gate_failed",
+            "Quality gate failed",
+            WorkflowEvent::GateEvaluated {
+                workflow_id: workflow_id(),
+                gate: String::new(),
+                verdict: GateVerdict::Fail,
+                round: 1,
+                evidence: Value::Null,
+            },
+        ),
+    ];
+    samples
+        .into_iter()
+        .filter_map(|(event, label, sample)| {
+            let message = attention_message(&scratch, "", &sample, "", None)?;
+            let quiet_hours = match crate::quiet_hours::routing("attention", &message) {
+                crate::quiet_hours::Routing::Immediate => "immediate",
+                crate::quiet_hours::Routing::Hold => "held",
+            };
+            Some(json!({
+                "event": event,
+                "label": label,
+                "severity": crate::outbox::severity_name(message.severity),
+                "quietHours": quiet_hours,
+            }))
+        })
+        .collect()
 }
 
 /// Rework budget fields of a `task_retry` approval, from the numbers the
@@ -4157,7 +4260,8 @@ fn retry_budget_fields(budget: &Value) -> Vec<gw::domain::MessageField> {
 /// Maps bus events onto attention-class messages. Verification of
 /// delivery belongs to the adapter; the pump only filters.
 fn attention_message(
-    app: &GatewayApp,
+    confirmations: &gw::ConfirmationRegistry,
+    installation_id: &str,
     event: &WorkflowEvent,
     channel_id: &str,
     approval: Option<&agentos_team::ApprovalRequest>,
@@ -4182,8 +4286,8 @@ fn attention_message(
             // registry's single-use rule guarantees one decision.
             let payload =
                 json!({"workflow": workflow_id.0, "fingerprint": fingerprint}).to_string();
-            let approve = app.confirmations.mint(&payload, APPROVALS_OWNER).token;
-            let reject = app.confirmations.mint(&payload, APPROVALS_OWNER).token;
+            let approve = confirmations.mint(&payload, APPROVALS_OWNER).token;
+            let reject = confirmations.mint(&payload, APPROVALS_OWNER).token;
             let task_retry = approval.filter(|request| request.action_kind == "task_retry");
             let outcomes = if task_retry.is_some() {
                 "Approve grants one more rework round. \
@@ -4255,7 +4359,7 @@ fn attention_message(
     Some(agentos_gateway::domain::OutboundMessage {
         conversation: ConversationAddress {
             provider: MessageProvider::Discord,
-            installation_id: app.settings.application_id.clone().unwrap_or_default(),
+            installation_id: installation_id.to_owned(),
             scope_id: None,
             channel_id: channel_id.to_owned(),
             thread_id: None,
@@ -4279,6 +4383,32 @@ mod tests {
 
     fn registered_set() -> Vec<Value> {
         command_set().iter().map(|c| c.to_discord_json()).collect()
+    }
+
+    #[test]
+    fn notify_subscriptions_follow_the_quiet_hours_routing() {
+        let routes: Vec<(String, String)> = notify_subscriptions()
+            .iter()
+            .map(|row| {
+                (
+                    row["event"].as_str().unwrap_or_default().to_owned(),
+                    row["quietHours"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        let expected = [
+            ("approval_requested", "immediate"),
+            ("workflow_failed", "immediate"),
+            ("workflow_completed", "held"),
+            ("gate_failed", "held"),
+        ];
+        assert_eq!(
+            routes,
+            expected
+                .iter()
+                .map(|(event, route)| ((*event).to_owned(), (*route).to_owned()))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

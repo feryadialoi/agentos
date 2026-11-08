@@ -60,7 +60,7 @@ const NAV_SECTIONS: {
     items: [
       { href: "/approvals", label: "Approvals", icon: CheckCircle2 },
       { href: "/artifacts", label: "Artifacts", icon: FileDiff },
-      { href: "/gateway/deliveries", label: "Gateway", icon: Send },
+      { href: "/gateway", label: "Gateway", icon: Send },
     ],
   },
   {

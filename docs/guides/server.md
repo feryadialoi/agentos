@@ -169,6 +169,26 @@ cancelled with reason `shutdown`.
   (both answer 409 for rows that are not dead). Delivered rows age out on
   the event retention window; dead rows stay until deleted. Agent Studio
   shows the queue at `/gateway/deliveries`.
+- Gateway administration (read-only; settings are edited in `agentos.jsonc`):
+  `GET /api/v1/gateway/settings` returns the effective Discord settings
+  (application id, transport, allowlists, chat channels, notify channel,
+  busy input mode, Studio base URL, user bindings, quiet hours with
+  `openNow`, and the notify-channel subscriptions with what quiet hours do
+  to each). The bot token and public key appear only as
+  `{ "configured": true | false }`, never as values. `GET
+  /api/v1/gateway/health` reports the WebSocket transport (connected, last
+  heartbeat ack age, last READY and RESUME, reconnects; `null` for the
+  interactions transport), slash-command sync per guild, outbox counts per
+  state and whether the notifier runs. Both answer `{ "configured": false }`
+  without a gateway. `GET /api/v1/audit?category=gateway&limit=&before=`
+  pages audit rows newest first (`before` = the previous page's
+  `nextBefore`); only the `gateway` category is served. `POST
+  /api/v1/gateway/test-message` with optional `{ "text": "..." }` (500
+  characters max) queues an information message for the notify channel
+  through the outbox, audits it as `test_message`, and answers 202 with
+  the delivery id; 409 `notify_channel_missing` without a notify channel,
+  404 `gateway_not_configured` without a gateway. Agent Studio shows all of
+  this at `/gateway`.
 - Legacy `/v1` endpoints live for compatibility (old JSON field names); prefer
   `/api/v1`.
 

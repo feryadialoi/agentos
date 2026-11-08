@@ -479,6 +479,113 @@ export const gatewayDeliveryPageSchema = z.object({
 });
 export type GatewayDeliveryPage = z.infer<typeof gatewayDeliveryPageSchema>;
 
+// ---------------------------------------------------------------- gateway settings (v0.13, read-only)
+
+const notConfiguredSchema = z.object({ configured: z.literal(false) });
+
+export const gatewaySubscriptionSchema = z.object({
+  event: z.string(),
+  label: z.string(),
+  severity: z.string(),
+  /** What quiet hours do with this event: sent anyway, or held for the digest. */
+  quietHours: z.enum(["immediate", "held"]),
+});
+export type GatewaySubscription = z.infer<typeof gatewaySubscriptionSchema>;
+
+export const gatewayUserBindingSchema = z.object({
+  installationId: z.string().nullable(),
+  externalUserId: z.string(),
+  principal: z.string(),
+});
+export type GatewayUserBinding = z.infer<typeof gatewayUserBindingSchema>;
+
+export const gatewaySettingsSchema = z.discriminatedUnion("configured", [
+  notConfiguredSchema,
+  z.object({
+    configured: z.literal(true),
+    provider: z.string(),
+    install: z.object({
+      applicationId: z.string().nullable(),
+      transport: z.string(),
+      /** Secrets are reported as configured or not; their values never leave the server. */
+      botToken: z.object({ configured: z.boolean() }),
+      publicKey: z.object({ configured: z.boolean() }),
+      studioBaseUrl: z.string().nullable(),
+    }),
+    access: z.object({
+      guildAllowlist: z.array(z.string()),
+      channelAllowlist: z.array(z.string()),
+      chatChannels: z.array(z.string()),
+      busyInputMode: z.string(),
+      userBindings: z.array(gatewayUserBindingSchema),
+    }),
+    notifications: z.object({
+      notifyChannel: z.string().nullable(),
+      quietHours: z
+        .object({
+          start: z.string(),
+          end: z.string(),
+          utcOffset: z.string(),
+          description: z.string(),
+          openNow: z.boolean(),
+          endsAtMs: z.number().nullable(),
+        })
+        .nullable(),
+      subscriptions: z.array(gatewaySubscriptionSchema),
+    }),
+  }),
+]);
+export type GatewaySettings = z.infer<typeof gatewaySettingsSchema>;
+
+export const gatewayHealthSchema = z.discriminatedUnion("configured", [
+  notConfiguredSchema,
+  z.object({
+    configured: z.literal(true),
+    transport: z.string(),
+    /** Null for the interactions transport (no socket). */
+    websocket: z
+      .object({
+        started: z.boolean(),
+        connected: z.boolean(),
+        lastHeartbeatAckMs: z.number().nullable(),
+        lastHeartbeatAckAgeMs: z.number().nullable(),
+        lastReadyMs: z.number().nullable(),
+        lastResumedMs: z.number().nullable(),
+        reconnects: z.number(),
+      })
+      .nullable(),
+    commandSync: z.array(z.object({ guild: z.string(), state: z.string(), atMs: z.number() })),
+    outbox: z.object({ counts: z.record(z.string(), z.number()) }),
+    notifier: z.object({ notifyChannelConfigured: z.boolean(), running: z.boolean() }),
+    checkedAtMs: z.number(),
+  }),
+]);
+export type GatewayHealth = z.infer<typeof gatewayHealthSchema>;
+
+export const auditRowSchema = z.object({
+  id: z.number(),
+  tsMs: z.number(),
+  category: z.string(),
+  actor: z.string(),
+  action: z.string(),
+  detail: z.record(z.string(), z.unknown()).nullable().optional(),
+});
+export type AuditRow = z.infer<typeof auditRowSchema>;
+
+export const auditPageSchema = z.object({
+  items: z.array(auditRowSchema),
+  /** Pass as `before` for the next page; null when this page was not full. */
+  nextBefore: z.number().nullable(),
+});
+export type AuditPage = z.infer<typeof auditPageSchema>;
+
+export const testMessageResponseSchema = z.object({
+  id: z.number(),
+  channelId: z.string(),
+  state: z.string(),
+});
+export type TestMessageResponse = z.infer<typeof testMessageResponseSchema>;
+
 // ---------------------------------------------------------------- validation (v0.12)
 
 export const validationIssueSchema = z.object({

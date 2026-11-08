@@ -770,7 +770,11 @@ fn parse_command(command: &str, options: &[(String, String)]) -> Result<GatewayC
         "status" | "health" => Ok(GatewayCommand::Status),
         "workflows" | "missions" => Ok(GatewayCommand::ListWorkflows { limit: 10 }),
         "workflow" | "inspect" => {
-            let workflow_id = find("workflow").ok_or("pass `workflow: <workflow id>`")?;
+            // `/workflow` registers its option as `id`; `workflow` stays as
+            // the fallback for the `inspect` alias.
+            let workflow_id = find("id")
+                .or_else(|| find("workflow"))
+                .ok_or("pass `id: <workflow id>`")?;
             Ok(GatewayCommand::GetWorkflow { workflow_id })
         }
         "workflow-cancel" => {
@@ -4271,6 +4275,21 @@ mod tests {
 
     fn registered_set() -> Vec<Value> {
         command_set().iter().map(|c| c.to_discord_json()).collect()
+    }
+
+    #[test]
+    fn workflow_command_reads_the_registered_id_option() {
+        let options = vec![("id".to_owned(), "wf-1".to_owned())];
+        match parse_command("workflow", &options) {
+            Ok(GatewayCommand::GetWorkflow { workflow_id }) => assert_eq!(workflow_id, "wf-1"),
+            other => panic!("expected GetWorkflow, got {other:?}"),
+        }
+        let legacy = vec![("workflow".to_owned(), "wf-2".to_owned())];
+        match parse_command("inspect", &legacy) {
+            Ok(GatewayCommand::GetWorkflow { workflow_id }) => assert_eq!(workflow_id, "wf-2"),
+            other => panic!("expected GetWorkflow, got {other:?}"),
+        }
+        assert!(parse_command("workflow", &[]).is_err());
     }
 
     fn desired_set() -> Vec<Value> {

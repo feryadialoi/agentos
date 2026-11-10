@@ -23,7 +23,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: cargo test
         run: cargo test --workspace
-      - name: cargo build --release (embedders: examples)
+      - name: "cargo build --release (embedders: examples)"
         run: cargo build --release -p agentos -p agentos-cli
       - name: eval tier-1 (offline suite over the mock provider, ADR 0024)
         run: cargo run -q -p agentos-cli -- eval run --suite offline-core --trials 1

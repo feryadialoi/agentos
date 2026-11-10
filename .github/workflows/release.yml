@@ -88,9 +88,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.version.outputs.tag }}
-        run: >-
-          gh release create "$TAG" dist/*
-          --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+        # GitHub's API sometimes answers 500. Retry, and if a failed attempt still created the
+        # release, upload the archives to it instead of failing on "already exists".
+        run: |
+          for attempt in 1 2 3; do
+            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber && exit 0
+            elif gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
+                --target "$GITHUB_SHA" --title "$TAG" --generate-notes; then
+              exit 0
+            fi
+            echo "attempt $attempt failed; retrying in $((attempt * 15))s"
+            sleep $((attempt * 15))
+          done
+          exit 1
 
   # The server image, tagged with the release version and the commit.
   image:

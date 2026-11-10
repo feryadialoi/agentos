@@ -1,5 +1,8 @@
 name: CI
 
+# Fast checks fail fast: lint reports in a few minutes, independent of the slower test job.
+# The release build is not repeated here; release.yml builds it on every merge to main.
+
 on:
   push:
     branches: [main]
@@ -9,7 +12,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,12 +24,30 @@ jobs:
         run: cargo fmt --all --check
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    runs-on: ubuntu-latest
+    env:
+      # Debug info made the workspace's test build about 13 GB, enough to fill the runner's disk
+      # (the linker died with SIGBUS). Tests do not need it.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - name: Free runner disk
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: cargo test
         run: cargo test --workspace
-      - name: "cargo build --release (embedders: examples)"
-        run: cargo build --release -p agentos -p agentos-cli
       - name: eval tier-1 (offline suite over the mock provider, ADR 0024)
         run: cargo run -q -p agentos-cli -- eval run --suite offline-core --trials 1
+      - name: Disk after the build
+        if: always()
+        run: df -h /
+
   bench-compile:
     runs-on: ubuntu-latest
     steps:

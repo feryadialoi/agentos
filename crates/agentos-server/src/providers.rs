@@ -875,6 +875,8 @@ async fn probe(provider: &dyn Provider, model: &str) -> Result<String, ProviderE
 
 /// Verifies one provider: model discovery when the endpoint supports it,
 /// otherwise a probe against an explicit or default model.
+// The error is axum's `Response` (128 bytes), returned straight to the handler.
+#[allow(clippy::result_large_err)]
 pub async fn verify_provider(
     registry: &ProviderRegistry,
     catalog: &ProviderCatalog,

@@ -414,8 +414,8 @@ impl Slot {
             status: STATUS_DISCONNECTED,
             detail,
         };
-        let transport = transport_for(&self.name, entry).map_err(&unusable)?;
-        let oauth = oauth_runtime_for(&self.name, entry, workspace).map_err(&unusable)?;
+        let transport = transport_for(&self.name, entry).map_err(unusable)?;
+        let oauth = oauth_runtime_for(&self.name, entry, workspace).map_err(unusable)?;
         let timeout = entry.timeout_ms.map(Duration::from_millis);
         let (client, descriptors) =
             Client::connect_transport_configured(&transport, oauth, timeout)

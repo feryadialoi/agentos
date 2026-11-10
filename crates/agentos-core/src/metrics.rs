@@ -355,7 +355,7 @@ impl Metrics {
                 "agentos_http_requests_total {http_requests}\n",
                 "# HELP agentos_http_request_duration_seconds_sum Cumulative HTTP request wall time.\n",
                 "# TYPE agentos_http_request_duration_seconds_sum counter\n",
-                "agentos_http_request_duration_seconds_sum {http_request_seconds_sum}\n",
+                "agentos_http_request_duration_seconds_sum {http_request_seconds_sum:.3}\n",
                 "# HELP agentos_http_request_duration_seconds_count HTTP requests (duration sample).\n",
                 "# TYPE agentos_http_request_duration_seconds_count counter\n",
                 "agentos_http_request_duration_seconds_count {http_requests}\n",
@@ -416,8 +416,7 @@ impl Metrics {
             permission_decision_millis_sum = snapshot.permission_decision_millis_sum,
             permission_decision_millis_count = snapshot.permission_decision_millis_count,
             http_requests = snapshot.http_requests,
-            http_request_seconds_sum =
-                format!("{:.3}", snapshot.http_request_millis as f64 / 1000.0),
+            http_request_seconds_sum = snapshot.http_request_millis as f64 / 1000.0,
             http_client_errors = snapshot.http_client_errors,
             http_server_errors = snapshot.http_server_errors,
             executions_queued_total = snapshot.executions_queued_total,

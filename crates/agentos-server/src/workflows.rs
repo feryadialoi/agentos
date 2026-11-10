@@ -5,6 +5,10 @@
 //! total order (ADR 0033). Human approvals resolve over HTTP through
 //! `PollingApprovals` (§3G).
 
+// The helpers here return axum's `Response` (128 bytes) as their error so a
+// handler can pass it straight back; boxing it would only add unwrapping.
+#![allow(clippy::result_large_err)]
+
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::PathBuf;

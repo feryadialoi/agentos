@@ -34,12 +34,14 @@ come from GateOS's VPS setup.
    AGENTOS_API_KEY=$(openssl rand -hex 32)
    MEMORYOS_API_KEY=<token from step 1>
    AGENTOS_OPENCODE_GO_API_KEY=<model provider key>
+   AGENTOS_CONFIG_GID=$(id -g)
    ENV
    chmod 600 .env
    ```
 
    Copy `deploy/agentos.jsonc.example` from the repository to `~/agentos/deploy/agentos.jsonc`, fill
-   in the Discord values, and `chmod 600` it.
+   in the Discord values, and `chmod 640` it. The container runs as uid 10001 and reads the file
+   through the deploy user's group (`AGENTOS_CONFIG_GID`); other users on the host cannot.
 
 3. GitHub secrets on this repository: `VPS_HOST` = `ssh.feryadi.dev` (the DNS record Cloudflare
    does not proxy), `VPS_USER` = `deploy`, `VPS_SSH_KEY` = the whole `~/.ssh/gateos_deploy`.

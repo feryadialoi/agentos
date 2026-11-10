@@ -92,6 +92,8 @@ pub struct Config {
     pub skills: Option<SkillsSection>,
     /// Hierarchical Knowledge Base (v0.9, ADR 0029).
     pub knowledge: Option<KnowledgeSection>,
+    /// Conversational memory backend (v0.15, ADR 0040).
+    pub memory: Option<MemorySection>,
     pub mcp: Option<McpSection>,
     /// Sandbox budget for Code Mode MCP execution (ADR 0027).
     #[serde(alias = "codeMode")]
@@ -565,6 +567,34 @@ pub struct KnowledgeSection {
     pub project: Option<KnowledgeProjectSection>,
 }
 
+/// `memory`: where conversational memory lives. Absent = `local`.
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct MemorySection {
+    /// `local` (default, SQLite, no setup), `memoryos` or `off`.
+    pub backend: Option<MemoryBackend>,
+    /// `local`: database path relative to the workspace
+    /// (default `.agentos/memory.sqlite3`).
+    pub db: Option<String>,
+    /// `memoryos`: server base URL, such as `http://localhost:8080`.
+    pub url: Option<String>,
+    /// `memoryos`: environment variable holding the API key.
+    pub api_key_env: Option<String>,
+    /// `memoryos`: base scope (default `agent:agentos`). Each caller gets
+    /// `<scope>.<installation>.<principal>[.<guild>]`.
+    pub scope: Option<String>,
+    /// `memoryos`: per-request timeout in milliseconds (default 5000).
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum MemoryBackend {
+    Local,
+    Memoryos,
+    Off,
+}
+
 /// `[knowledge.project]`: declares the project a repository belongs to.
 #[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
@@ -745,6 +775,7 @@ fn merge_layered(
         server: project.server.clone().or_else(|| global.server.clone()),
         context: project.context.clone().or_else(|| global.context.clone()),
         skills: project.skills.clone().or_else(|| global.skills.clone()),
+        memory: project.memory.clone().or_else(|| global.memory.clone()),
         knowledge: project
             .knowledge
             .clone()

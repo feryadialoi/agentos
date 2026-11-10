@@ -6,6 +6,12 @@
 		// Production: export this variable with a PostgreSQL URL.
 		// "database_url_env": "AGENTOS_DATABASE_URL"
 	},
+	// Conversational memory. Omit for the zero-setup SQLite default.
+	// With a MemoryOS server (export MEMORYOS_API_KEY):
+	// "memory": {
+	// 	"backend": "memoryos",
+	// 	"url": "http://localhost:8080"
+	// },
 	"server": {
 		"gateway": {
 			"discord": {

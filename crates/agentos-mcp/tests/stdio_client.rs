@@ -31,6 +31,7 @@ fn ctx() -> ToolContext {
         workspace: std::path::PathBuf::default(),
         cancellation: CancellationToken::new(),
         approval: None,
+        caller: None,
     }
 }
 
@@ -280,6 +281,7 @@ async fn cancellation_maps_to_cancelled_error() {
     let ctx = ToolContext {
         workspace: std::path::PathBuf::default(),
         approval: None,
+        caller: None,
         cancellation: {
             let token = CancellationToken::new();
             let trigger = token.clone();

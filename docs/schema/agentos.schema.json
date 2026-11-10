@@ -85,6 +85,17 @@
         }
       ]
     },
+    "memory": {
+      "description": "Conversational memory backend (v0.15, ADR 0040).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MemorySection"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "model": {
       "description": "A bare model spec (`...\"openai/gpt-5\"`) or a `[model]` section\n(`name = \"...\"`).",
       "anyOf": [
@@ -768,6 +779,74 @@
         },
         "url": {
           "description": "Streamable HTTP endpoint (when set, `command` is ignored).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "MemoryBackend": {
+      "type": "string",
+      "enum": [
+        "local",
+        "memoryos",
+        "off"
+      ]
+    },
+    "MemorySection": {
+      "description": "`memory`: where conversational memory lives. Absent = `local`.",
+      "type": "object",
+      "properties": {
+        "api_key_env": {
+          "description": "`memoryos`: environment variable holding the API key.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "backend": {
+          "description": "`local` (default, SQLite, no setup), `memoryos` or `off`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryBackend"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "db": {
+          "description": "`local`: database path relative to the workspace\n(default `.agentos/memory.sqlite3`).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "scope": {
+          "description": "`memoryos`: base scope (default `agent:agentos`). Each caller gets\n`<scope>.<installation>.<principal>[.<guild>]`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "timeout_ms": {
+          "description": "`memoryos`: per-request timeout in milliseconds (default 5000).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "url": {
+          "description": "`memoryos`: server base URL, such as `http://localhost:8080`.",
           "type": [
             "string",
             "null"

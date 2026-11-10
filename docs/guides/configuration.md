@@ -66,13 +66,12 @@ Deterministic rules:
 ```
 
 SQLite remains the zero-setup local backend. For a durable multi-process
-deployment, run PostgreSQL with the `vector` extension and export
-`AGENTOS_DATABASE_URL`. The direct environment variable takes precedence;
-`database_url_env` can name a differently managed secret variable. AgentOS
-applies idempotent session and conversational-memory migrations at startup,
-so the deployment database role needs schema creation rights. Provision the
-`vector` extension separately with an administrative migration; the supplied
-`compose.postgres.yml` initialization does this for local deployments.
+deployment, run PostgreSQL and export `AGENTOS_DATABASE_URL`. The direct
+environment variable takes precedence; `database_url_env` can name a
+differently managed secret variable. AgentOS applies idempotent session
+migrations at startup, so the deployment database role needs schema creation
+rights. Conversational memory has its own setting; see
+[Conversational memory](#conversational-memory-v015).
 
 ## Discord chat addressing
 
@@ -677,6 +676,47 @@ tools plus an availability note in the system prompt — document bodies are
 never auto-injected. The CLI surfaces the `agentos knowledge …` commands
 (init/list/inspect/ingest/search/generate/status/reindex/approve); details
 in `docs/guides/knowledge.md` and ADR 0029.
+
+### Conversational memory (v0.15)
+
+With no `memory` block, `agentos serve` keeps memory in a SQLite file with
+keyword search. Nothing to set up.
+
+```jsonc
+{
+  "memory": {
+    "backend": "local",                // default; "memoryos" or "off"
+    "db": ".agentos/memory.sqlite3"    // local only, relative to the workspace
+  }
+}
+```
+
+Point it at a MemoryOS server for fact reconciliation, semantic recall with
+reranking, quarantine and history:
+
+```jsonc
+{
+  "memory": {
+    "backend": "memoryos",
+    "url": "http://localhost:8080",
+    "api_key_env": "MEMORYOS_API_KEY", // default
+    "scope": "agent:agentos",          // default; each person gets <scope>.<app>.<principal>[.<guild>]
+    "timeout_ms": 5000                 // default, per request
+  }
+}
+```
+
+The Discord gateway records each message and the agent's answer, and adds
+recalled facts and earlier messages to the prompt as untrusted context. The
+agent gets `memory_remember`, `memory_recall` and `memory_forget`, scoped to
+the person it is talking to. Runs with no person behind them (CLI, TUI, HTTP
+API) get an error from these tools instead of a guessed scope.
+
+If MemoryOS cannot be reached at startup, or the API key variable is not set,
+the server starts without memory and prints why. It does not switch to the
+local backend on its own. A `user:` scope needs a MemoryOS key with `user`
+trust; with an agent key, facts saved there wait for admin approval. Design:
+ADR 0040.
 
 ## CLI
 

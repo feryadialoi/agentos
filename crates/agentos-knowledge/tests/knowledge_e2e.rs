@@ -266,6 +266,7 @@ fn tools_execute_against_engine() {
         workspace: fixture.repo_root(),
         cancellation: tokio_util::sync::CancellationToken::new(),
         approval: None,
+        caller: None,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

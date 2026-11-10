@@ -35,6 +35,7 @@ fn tool_context(workspace: PathBuf) -> ToolContext {
         workspace,
         cancellation: CancellationToken::new(),
         approval: None,
+        caller: None,
     }
 }
 

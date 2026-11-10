@@ -36,6 +36,8 @@ use crate::error::AgentError;
 pub struct RunToolPolicy {
     pub allowed_tools: Option<HashSet<String>>,
     pub workspace: Option<std::path::PathBuf>,
+    /// Who this run acts for; handed to every tool as `ToolContext::caller`.
+    pub caller: Option<agentos_core::tool::ToolCaller>,
 }
 
 impl RunToolPolicy {
@@ -43,11 +45,17 @@ impl RunToolPolicy {
         Self {
             allowed_tools: Some(names.into_iter().map(Into::into).collect()),
             workspace: None,
+            caller: None,
         }
     }
 
     pub fn with_workspace(mut self, workspace: impl Into<std::path::PathBuf>) -> Self {
         self.workspace = Some(workspace.into());
+        self
+    }
+
+    pub fn with_caller(mut self, caller: agentos_core::tool::ToolCaller) -> Self {
+        self.caller = Some(caller);
         self
     }
 
@@ -1172,11 +1180,12 @@ impl Executor {
 
         let workspace = tool_policy.workspace.as_deref().unwrap_or(&self.workspace);
         let approval = &approval;
+        let caller = tool_policy.caller.as_ref();
         let mut executed = futures::stream::iter(runnable)
             .map(|(i, call)| async move {
                 (
                     i,
-                    self.execute_one(&call, cancel, events, workspace, approval)
+                    self.execute_one(&call, cancel, events, workspace, approval, caller)
                         .await,
                 )
             })
@@ -1224,6 +1233,7 @@ impl Executor {
         events: &EventSink,
         workspace: &std::path::Path,
         approval: &Arc<dyn ApprovalHandler>,
+        caller: Option<&agentos_core::tool::ToolCaller>,
     ) -> ContentBlock {
         let (id, name, input) = call;
         let started = Instant::now();
@@ -1246,6 +1256,7 @@ impl Executor {
                         workspace: workspace.to_path_buf(),
                         cancellation: cancel.child_token(),
                         approval: Some(approval.clone()),
+                        caller: caller.cloned(),
                     };
                     let fut = tool.execute(input, &ctx);
                     tokio::select! {

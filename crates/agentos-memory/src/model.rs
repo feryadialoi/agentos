@@ -1,19 +1,16 @@
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MemoryError {
     #[error("memory backend error: {0}")]
     Backend(String),
-    #[error("PostgreSQL extension `vector` is not installed in this database")]
-    MissingVectorExtension,
-    #[error("superseded memory fact {0} does not exist in this scope")]
-    InvalidSupersedes(Uuid),
-    #[error("embedding dimension must be 1536, got {0}")]
-    EmbeddingDimension(usize),
+    #[error("memory fact {0} is not a current fact in this scope")]
+    UnknownFact(String),
+    #[error("invalid memory input: {0}")]
+    InvalidInput(String),
 }
 
-/// Hard authorization boundary applied before either lexical or vector ranking.
+/// Hard authorization boundary, applied before any ranking in every backend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryScope {
     pub installation_id: String,
@@ -21,66 +18,61 @@ pub struct MemoryScope {
     pub guild_id: Option<String>,
 }
 
+/// One message of a conversation, kept as raw evidence. Recording the same
+/// `id` again in the same scope replaces the stored content (an edit).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConversationEvent {
+pub struct Turn {
     pub id: String,
-    pub scope: MemoryScope,
+    pub session_id: String,
     pub channel_id: String,
     pub thread_id: Option<String>,
-    pub session_id: String,
     pub author_id: String,
+    /// `user`, `assistant` or `system`.
     pub role: String,
     pub content: String,
-    pub reply_to_event_id: Option<String>,
+    pub reply_to_id: Option<String>,
     pub occurred_at_ms: u64,
-    pub edited_at_ms: Option<u64>,
-    pub deleted_at_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone)]
-pub struct NewMemoryFact {
-    pub scope: MemoryScope,
-    pub kind: String,
+/// A fact the agent decided to keep.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewFact {
+    /// Who or what the fact is about, such as `user` or `project agentos`.
     pub subject: String,
+    /// Short relation in snake_case, such as `prefers` or `works_on`.
+    pub kind: String,
+    /// One self-contained statement.
     pub value: String,
-    pub source_event_ids: Vec<String>,
-    pub confidence: f32,
+    /// 0 to 1. Higher facts are recalled first when nothing matches the query.
     pub importance: f32,
-    pub valid_from_ms: Option<u64>,
-    pub valid_until_ms: Option<u64>,
-    pub supersedes: Option<Uuid>,
-    pub embedding: Option<Vec<f32>>,
+    /// When the fact stops being true on its own.
+    pub expires_at_ms: Option<u64>,
+    /// Id of a current fact this one replaces.
+    pub supersedes: Option<String>,
+}
+
+/// Outcome of [`crate::Memory::remember`].
+#[derive(Debug, Clone, Serialize)]
+pub struct Remembered {
+    pub id: String,
+    /// `active`, `corroborated` (an existing fact already said this) or
+    /// `quarantined` (stored, but hidden from recall until approved).
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct MemoryFact {
-    pub id: Uuid,
-    pub kind: String,
-    pub subject: String,
-    pub value: String,
-    pub confidence: f32,
-    pub importance: f32,
-    pub created_at_ms: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct CoreMemory {
-    pub id: Uuid,
-    pub kind: String,
-    pub subject: String,
-    pub value: String,
-    pub confidence: f32,
-    pub importance: f32,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct EpisodicHit {
-    pub event_id: String,
-    pub session_id: String,
-    pub author_id: String,
-    pub content: String,
-    pub occurred_at_ms: u64,
-    pub lexical_rank: Option<f32>,
-    pub semantic_distance: Option<f32>,
-    pub score: f32,
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum Recalled {
+    Fact {
+        id: String,
+        subject: String,
+        kind: String,
+        value: String,
+    },
+    Message {
+        id: String,
+        author_id: String,
+        content: String,
+        occurred_at_ms: u64,
+    },
 }

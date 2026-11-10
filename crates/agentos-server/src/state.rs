@@ -51,6 +51,9 @@ pub struct ServerConfig {
     /// Identity package directory (contains `SOUL.md` + avatar). `None`
     /// = the built-in neutral identity is used (spec §8).
     pub identity_package: Option<PathBuf>,
+    /// Conversational memory (`LocalMemory` or `MemoryOsMemory`). `None`
+    /// = the deployment runs without memory.
+    pub memory: Option<Arc<dyn agentos_memory::Memory>>,
 }
 
 impl ServerConfig {
@@ -72,7 +75,15 @@ impl ServerConfig {
             skill_roots: Vec::new(),
             workflow_providers: Vec::new(),
             identity_package: None,
+            memory: None,
         }
+    }
+
+    /// Sets the conversational memory the gateway records to and recalls
+    /// from (CLI `serve` builds it from the `memory` config block).
+    pub fn with_memory(mut self, memory: Arc<dyn agentos_memory::Memory>) -> Self {
+        self.memory = Some(memory);
+        self
     }
 
     /// Sets the skill discovery roots (CLI `serve` wires the same
@@ -107,9 +118,8 @@ pub struct ServerState {
     pub settings: ServerSettings,
     pub agent: Agent,
     pub store: Arc<dyn SessionStore>,
-    /// Scoped conversational memory. Present for PostgreSQL deployments;
-    /// SQLite remains a transcript-only local-development backend.
-    pub memory: Option<Arc<dyn agentos_memory::MemoryStore>>,
+    /// Scoped conversational memory, whichever backend is configured.
+    pub memory: Option<Arc<dyn agentos_memory::Memory>>,
     pub executions: Arc<ExecutionStore>,
     pub supervisor: Arc<Supervisor>,
     /// Provider-neutral runtime control boundary used by gateways.
@@ -157,15 +167,7 @@ impl ServerState {
         settings.validate().map_err(|error| error.to_string())?;
 
         let shutdown = CancellationToken::new();
-        let memory: Option<Arc<dyn agentos_memory::MemoryStore>> =
-            match config.store.postgres_pool_handle() {
-                Some(pool) => Some(Arc::new(
-                    agentos_memory::PostgresMemoryStore::from_pool(pool)
-                        .await
-                        .map_err(|error| format!("memory store: {error}"))?,
-                )),
-                None => None,
-            };
+        let memory = config.memory.clone();
         let executions = match config.store.sqlite_pool_handle() {
             Some(pool) => Arc::new(ExecutionStore::with_pool(pool).await?),
             // Non-SQLite session stores (memory, future Postgres) get their

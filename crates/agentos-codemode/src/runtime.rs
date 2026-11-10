@@ -1033,6 +1033,7 @@ mod tests {
             workspace: std::env::temp_dir(),
             cancellation: CancellationToken::new(),
             approval: None,
+            caller: None,
         }
     }
 

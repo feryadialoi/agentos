@@ -438,6 +438,7 @@ mod tests {
             workspace: dir.to_path_buf(),
             cancellation: CancellationToken::new(),
             approval: None,
+            caller: None,
         }
     }
 

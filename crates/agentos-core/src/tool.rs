@@ -47,6 +47,18 @@ pub struct ToolContext {
     /// operations (Code Mode asks per underlying MCP call, ADR 0037).
     /// `None` means no human can be reached: such a tool must fail closed.
     pub approval: Option<std::sync::Arc<dyn crate::permission::ApprovalHandler>>,
+    /// Who the run acts for, set by gateways. Tools that keep per-person
+    /// state (memory) scope by it. `None` means no caller identity: such a
+    /// tool must fail closed rather than guess a scope.
+    pub caller: Option<ToolCaller>,
+}
+
+/// Identity of the person a run acts for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCaller {
+    pub installation_id: String,
+    pub principal_id: String,
+    pub guild_id: Option<String>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -55,6 +67,7 @@ impl std::fmt::Debug for ToolContext {
             .field("workspace", &self.workspace)
             .field("cancellation", &self.cancellation)
             .field("approval", &self.approval.is_some())
+            .field("caller", &self.caller)
             .finish()
     }
 }

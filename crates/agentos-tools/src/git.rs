@@ -399,7 +399,10 @@ mod tests {
         assert!(setup.status.success(), "git init failed");
         // A repo-local identity, so GitCommitTool can commit on machines with no global git
         // identity (CI runners).
-        for (key, value) in [("user.name", "Test Agent"), ("user.email", "test@agentos.local")] {
+        for (key, value) in [
+            ("user.name", "Test Agent"),
+            ("user.email", "test@agentos.local"),
+        ] {
             let config = std::process::Command::new("git")
                 .args(["config", key, value])
                 .current_dir(&root)

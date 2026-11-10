@@ -331,7 +331,7 @@ async fn registry_rejects_invalid_manifests_and_duplicates() {
     std::fs::write(dir2.path().join("one/a.jsonc"), &manifest_text).unwrap();
     std::fs::write(dir2.path().join("two/b.jsonc"), &manifest_text).unwrap();
     let result = ScenarioRegistry::load_directory(dir2.path());
-    eprintln!("registry-debug: {:?}", &result);
+    eprintln!("registry-debug: {:?}", result);
     assert!(
         matches!(result, Err(EvalError::DuplicateScenario(id, _, _)) if id == "dup-001"),
         "expected duplicate scenario error"

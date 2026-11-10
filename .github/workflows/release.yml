@@ -108,12 +108,17 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
+      # The binaries report the version without the tag's leading "v"; the image does the same.
+      - id: plain
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64
           push: true
-          build-args: AGENTOS_VERSION=${{ needs.version.outputs.tag }}
+          build-args: AGENTOS_VERSION=${{ steps.plain.outputs.version }}
           tags: |
             ghcr.io/feryadialoi/agentos:${{ needs.version.outputs.tag }}
             ghcr.io/feryadialoi/agentos:${{ github.sha }}

@@ -21,8 +21,12 @@ services:
     volumes:
       # Sessions, local memory and the agent's working files.
       - workspace:/workspace
-      # Holds the Discord bot token, so it stays a host file with mode 600.
+      # Holds the Discord bot token: a host file with mode 640, owned by the deploy user.
       - ./agentos.jsonc:/workspace/agentos.jsonc:ro
+    # The container runs as uid 10001; the deploy user's group lets it read the config file
+    # without making the file readable by every user on the host.
+    group_add:
+      - ${AGENTOS_CONFIG_GID:?set AGENTOS_CONFIG_GID in deploy/.env to the output of id -g}
     networks:
       - default
       - memoryos

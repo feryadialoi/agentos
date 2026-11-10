@@ -28,10 +28,7 @@ use crate::approval::InteractiveApproval;
 use crate::config_resolve::ResolvedConfig;
 
 /// The release version CI stamps in through `AGENTOS_VERSION`, else the crate's.
-const VERSION: &str = match option_env!("AGENTOS_VERSION") {
-    Some(version) => version,
-    None => env!("CARGO_PKG_VERSION"),
-};
+const VERSION: &str = agentos_server::VERSION;
 
 /// Inspect this repository, invoke tools, and produce a grounded answer.
 #[derive(Parser)]

@@ -71,3 +71,10 @@ pub use config::{
 };
 pub use persist::ExecutionStore;
 pub use state::{ProviderMeta, ServerConfig, ServerState};
+
+/// The release version CI stamps in through `AGENTOS_VERSION`, else the
+/// crate's. The health endpoints and `agentos --version` both report it.
+pub const VERSION: &str = match option_env!("AGENTOS_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};

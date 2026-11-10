@@ -36,6 +36,8 @@ RUN useradd --system --uid 10001 --user-group --home-dir /home/agentos --create-
     && mkdir -p /workspace \
     && chown agentos:agentos /workspace
 COPY --from=builder /app/target/release/agentos /usr/local/bin/agentos
+# Identity packages (SOUL.md + avatar), selected with `identity.package` in the config.
+COPY identities /usr/share/agentos/identities
 USER 10001:10001
 # The config file and every database (sessions, local memory) live in the workspace volume.
 WORKDIR /workspace

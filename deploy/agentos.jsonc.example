@@ -13,6 +13,10 @@
     "enabled": true,
     "db": ".agentos/sessions.sqlite3"
   },
+  // Packages shipped in the image; "neutral" is the other one.
+  "identity": {
+    "package": "/usr/share/agentos/identities/orbi"
+  },
   "memory": {
     "backend": "memoryos",
     // MemoryOS's container on the shared memoryos_default network.

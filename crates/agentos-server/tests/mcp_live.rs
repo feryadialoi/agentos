@@ -58,6 +58,7 @@ impl Harness {
             workspace: self.agent_workspace.path().to_path_buf(),
             cancellation: CancellationToken::new(),
             approval: None,
+            caller: None,
         };
         let out = tool
             .execute(&json!({ "code": code }), &context)

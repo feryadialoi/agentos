@@ -139,6 +139,7 @@ async fn load_skill_tool_does_not_execute_content() {
         workspace: dir.path().to_path_buf(),
         cancellation: CancellationToken::new(),
         approval: None,
+        caller: None,
     };
     let out = tool
         .execute(&serde_json::json!({"name": "helper"}), &ctx)

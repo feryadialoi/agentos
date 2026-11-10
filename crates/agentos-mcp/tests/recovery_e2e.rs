@@ -26,6 +26,7 @@ fn tool_context(workspace: &Path) -> ToolContext {
         workspace: workspace.to_path_buf(),
         cancellation: CancellationToken::new(),
         approval: None,
+        caller: None,
     }
 }
 

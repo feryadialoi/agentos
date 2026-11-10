@@ -327,6 +327,7 @@ mod tests {
             workspace: std::env::temp_dir(),
             cancellation: tokio_util::sync::CancellationToken::new(),
             approval: None,
+            caller: None,
         }
     }
 

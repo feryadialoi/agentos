@@ -18,6 +18,7 @@ agentos-identity.workspace = true
 agentos-eval.workspace = true
 agentos-knowledge.workspace = true
 agentos-mcp.workspace = true
+agentos-memory.workspace = true
 agentos-codemode.workspace = true
 agentos-multi.workspace = true
 agentos-provider.workspace = true

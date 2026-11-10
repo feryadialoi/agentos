@@ -288,7 +288,7 @@ See [`docs/architecture/autonomous-team-workflows.md`](docs/architecture/autonom
 | `agentos-runtime` | The model-tool-model loop, permission enforcement, compaction, context budgeting, cancellation |
 | `agentos-tools` | Built-in file, search, git and shell tools with workspace containment and an optional OS sandbox |
 | `agentos-session` | Durable sessions: in-memory, SQLite and PostgreSQL backends |
-| `agentos-memory` | Scoped conversational memory with PostgreSQL/pgvector retrieval |
+| `agentos-memory` | Scoped conversational memory: standalone SQLite (FTS5) or a MemoryOS server, plus the agent's memory tools |
 | `agentos-mcp` | Model Context Protocol client (stdio and HTTP, OAuth) with permission-bound tools |
 | `agentos-codemode` | Code Mode: a sandboxed JavaScript runner over MCP tools |
 | `agentos-skills` | `SKILL.md` discovery and progressive loading |

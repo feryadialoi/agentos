@@ -1,11 +1,13 @@
 name: Release
 
-# Every merge to main is a release: the next patch version after the newest v* tag, or the crate's
-# version when there is none. The release creates the tag; nobody tags by hand. Same scheme as
-# MemoryOS.
+# Every merge to main is a release, once CI passes on it: the next patch version after the newest v*
+# tag, or the crate's version when there is none. The release creates the tag; nobody tags by hand.
+# Same scheme as MemoryOS. A merge whose CI fails is neither released nor deployed.
 
 on:
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [main]
 
 permissions:
@@ -18,15 +20,20 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The merge commit CI passed on. github.sha would be the newest commit on main instead.
+  SHA: ${{ github.event.workflow_run.head_sha }}
 
 jobs:
   version:
+    # Only a push to main whose CI succeeded; pull request CI runs never release.
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.next.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.SHA }}
           fetch-depth: 0
       - id: next
         run: |
@@ -54,6 +61,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SHA }}
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-11-06
         with:
           toolchain: stable
@@ -95,7 +104,7 @@ jobs:
             if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
               gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber && exit 0
             elif gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
-                --target "$GITHUB_SHA" --title "$TAG" --generate-notes; then
+                --target "$SHA" --title "$TAG" --generate-notes; then
               exit 0
             fi
             echo "attempt $attempt failed; retrying in $((attempt * 15))s"
@@ -113,6 +122,8 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SHA }}
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -132,7 +143,7 @@ jobs:
           build-args: AGENTOS_VERSION=${{ steps.plain.outputs.version }}
           tags: |
             ghcr.io/feryadialoi/agentos:${{ needs.version.outputs.tag }}
-            ghcr.io/feryadialoi/agentos:${{ github.sha }}
+            ghcr.io/feryadialoi/agentos:${{ env.SHA }}
             ghcr.io/feryadialoi/agentos:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -150,7 +161,7 @@ jobs:
       - name: Update the VPS
         uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
         env:
-          SHA: ${{ github.sha }}
+          SHA: ${{ env.SHA }}
           TAG: ${{ needs.version.outputs.tag }}
           # Valid only while this job runs, so the VPS stores no Git or registry credential. The
           # repository is private, so the checkout is fetched with it too.

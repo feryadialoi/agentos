@@ -5,7 +5,8 @@ AgentOS runs on the GateOS VPS next to MemoryOS. It is private: the server liste
 transport. Memory is the VPS's own MemoryOS, reached on the shared `memoryos_default` Docker network
 at `http://memoryos:8080`.
 
-`.github/workflows/release.yml` deploys every merge to main: it picks the next patch version, builds
+`.github/workflows/release.yml` deploys every merge to main once CI passes on it (a merge whose CI
+fails is not released): it picks the next patch version, builds
 the release binaries and `ghcr.io/feryadialoi/agentos:<version>`, publishes the release, then SSHes in
 as `deploy` and runs `deploy/docker-compose.yml` from the checkout in `/home/deploy/agentos`. The
 deploy job fetches the private repository and pulls the image with its own short-lived token, so the

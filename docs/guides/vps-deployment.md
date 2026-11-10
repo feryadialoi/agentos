@@ -1,0 +1,65 @@
+# VPS deployment
+
+AgentOS runs on the GateOS VPS next to MemoryOS. It is private: the server listens on
+`127.0.0.1:4096` only, there is no domain or nginx site, and Discord works over the outbound `ws`
+transport. Memory is the VPS's own MemoryOS, reached on the shared `memoryos_default` Docker network
+at `http://memoryos:8080`.
+
+`.github/workflows/release.yml` deploys every merge to main: it picks the next patch version, builds
+the release binaries and `ghcr.io/feryadialoi/agentos:<version>`, publishes the release, then SSHes in
+as `deploy` and runs `deploy/docker-compose.yml` from the checkout in `/home/deploy/agentos`. The
+deploy job fetches the private repository and pulls the image with its own short-lived token, so the
+VPS stores no GitHub credential. Nothing here needs sudo.
+
+## One-time setup
+
+Needs MemoryOS on the VPS first (its `docs/vps-deployment.md`), because the AgentOS container joins
+MemoryOS's network. The `deploy` user, its SSH key (`~/.ssh/gateos_deploy` on the Mac) and Docker
+come from GateOS's VPS setup.
+
+1. A MemoryOS key for AgentOS, printed once:
+
+   ```bash
+   ssh -i ~/.ssh/gateos_deploy deploy@ssh.feryadi.dev
+   cd ~/memoryos
+   docker compose -f deploy/docker-compose.yml exec memoryos memoryos key create \
+     --tenant agentos --name agentos --scopes 'agent:agentos.*' --max-trust agent
+   ```
+
+2. Config and secrets, still on the VPS:
+
+   ```bash
+   mkdir -p ~/agentos/deploy && cd ~/agentos/deploy
+   cat > .env <<ENV
+   AGENTOS_API_KEY=$(openssl rand -hex 32)
+   MEMORYOS_API_KEY=<token from step 1>
+   AGENTOS_OPENCODE_GO_API_KEY=<model provider key>
+   ENV
+   chmod 600 .env
+   ```
+
+   Copy `deploy/agentos.jsonc.example` from the repository to `~/agentos/deploy/agentos.jsonc`, fill
+   in the Discord values, and `chmod 600` it.
+
+3. GitHub secrets on this repository: `VPS_HOST` = `ssh.feryadi.dev` (the DNS record Cloudflare
+   does not proxy), `VPS_USER` = `deploy`, `VPS_SSH_KEY` = the whole `~/.ssh/gateos_deploy`.
+
+4. Stop `agentos serve` on the Mac before the first deploy. Both would read the same Discord bot,
+   and both would answer every message.
+
+## Operating it
+
+```bash
+cd ~/agentos
+docker compose -f deploy/docker-compose.yml ps
+docker compose -f deploy/docker-compose.yml logs -f agentos
+docker compose -f deploy/docker-compose.yml exec agentos agentos --version
+curl -s http://127.0.0.1:4096/health/ready
+```
+
+From the Mac, the API and Studio are one tunnel away:
+`ssh -i ~/.ssh/gateos_deploy -L 4096:127.0.0.1:4096 deploy@ssh.feryadi.dev`, then
+`http://127.0.0.1:4096` with `AGENTOS_API_KEY` from `.env` as the bearer token.
+
+Sessions, local files and the agent's workspace live in the `agentos_workspace` volume and survive
+redeploys. A config change is `docker compose -f deploy/docker-compose.yml restart agentos`.

@@ -1,0 +1,41 @@
+# AgentOS server on the VPS, next to MemoryOS. One-time setup: docs/guides/vps-deployment.md.
+# By hand: docker compose -f deploy/docker-compose.yml up -d --build
+
+name: agentos
+
+services:
+  agentos:
+    image: ${AGENTOS_IMAGE:-agentos:local}
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    # AGENTOS_API_KEY, MEMORYOS_API_KEY and the model provider key. Never committed.
+    env_file: .env
+    environment:
+      AGENTOS_LOG_FORMAT: ${AGENTOS_LOG_FORMAT:-json}
+    # Loopback only: Discord runs over the outbound ws transport, and the API and Studio are
+    # reached through an SSH tunnel.
+    ports:
+      - ${AGENTOS_PUBLISH:-127.0.0.1:4096}:4096
+    volumes:
+      # Sessions, local memory and the agent's working files.
+      - workspace:/workspace
+      # Holds the Discord bot token, so it stays a host file with mode 600.
+      - ./agentos.jsonc:/workspace/agentos.jsonc:ro
+    networks:
+      - default
+      - memoryos
+    mem_limit: ${AGENTOS_MEM_LIMIT:-1024m}
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  # Created by MemoryOS's compose project; MemoryOS answers there at http://memoryos:8080.
+  memoryos:
+    external: true
+    name: memoryos_default
+
+volumes:
+  workspace:

@@ -27,9 +27,15 @@ use agentos::{Agent, SessionId};
 use crate::approval::InteractiveApproval;
 use crate::config_resolve::ResolvedConfig;
 
+/// The release version CI stamps in through `AGENTOS_VERSION`, else the crate's.
+const VERSION: &str = match option_env!("AGENTOS_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 /// Inspect this repository, invoke tools, and produce a grounded answer.
 #[derive(Parser)]
-#[command(name = "agentos", version, about = "Rust-native coding agent")]
+#[command(name = "agentos", version = VERSION, about = "Rust-native coding agent")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,

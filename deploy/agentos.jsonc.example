@@ -1,0 +1,38 @@
+// Copy to deploy/agentos.jsonc on the VPS and fill the <...> values. chmod 600: it holds the
+// Discord bot token. Secrets that can come from the environment go in deploy/.env instead.
+{
+  "model": "opencode/glm-5.3-flash",
+  "providers": {
+    "opencode": {
+      "type": "openai-compatible",
+      "baseURL": "https://opencode.ai/zen/go/v1",
+      "apiKeyEnv": "AGENTOS_OPENCODE_GO_API_KEY"
+    }
+  },
+  "sessions": {
+    "enabled": true,
+    "db": ".agentos/sessions.sqlite3"
+  },
+  "memory": {
+    "backend": "memoryos",
+    // MemoryOS's container on the shared memoryos_default network.
+    "url": "http://memoryos:8080"
+  },
+  "server": {
+    "gateway": {
+      "discord": {
+        "application_id": "<application id>",
+        "public_key": "<public key>",
+        "bot_token": "<bot token>",
+        "guild_allowlist": ["<guild id>"],
+        "channel_allowlist": ["<channel id>"],
+        "user_bindings": [
+          { "user_id": "<discord user id>", "principal": "operator" }
+        ],
+        "notify_channel": "<channel id>",
+        "busy_input_mode": "queue",
+        "transport": "ws"
+      }
+    }
+  }
+}

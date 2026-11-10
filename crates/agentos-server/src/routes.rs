@@ -384,14 +384,14 @@ async fn not_found() -> Response {
 async fn health() -> Json<HealthDto> {
     Json(HealthDto {
         status: "ok".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: crate::VERSION.into(),
     })
 }
 
 async fn health_live() -> Json<HealthDto> {
     Json(HealthDto {
         status: "ok".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: crate::VERSION.into(),
     })
 }
 
@@ -414,7 +414,7 @@ async fn health_ready(State(state): State<Arc<ServerState>>) -> Response {
     match tokio::time::timeout(std::time::Duration::from_secs(2), probe).await {
         Ok(Ok(())) => Json(HealthDto {
             status: "ok".into(),
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: crate::VERSION.into(),
         })
         .into_response(),
         Ok(Err(error)) => {

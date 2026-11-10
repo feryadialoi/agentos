@@ -1,0 +1,9 @@
+target
+.git
+.agentos
+# Local config holds secrets (Discord bot token); the server's config is mounted at run time.
+agentos.jsonc
+agent-studio/node_modules
+agent-studio/.next
+deploy/.env
+deploy/agentos.jsonc

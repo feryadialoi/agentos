@@ -109,6 +109,15 @@ impl ConfirmationRegistry {
         Some(entry)
     }
 
+    /// Reads a live token's payload without consuming it, so a click can
+    /// be refused on who clicked without burning the card for the person
+    /// allowed to decide.
+    pub fn peek(&self, token: &str, now: SystemTime) -> Option<String> {
+        let entries = self.entries.lock().expect("confirmation registry");
+        let entry = entries.get(token)?;
+        (entry.expires_at > now).then(|| entry.payload.clone())
+    }
+
     pub fn len(&self) -> usize {
         self.entries.lock().expect("confirmation registry").len()
     }

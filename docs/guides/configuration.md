@@ -83,8 +83,9 @@ rights. Conversational memory has its own setting; see
 | Direct message | No mention is needed. |
 
 Guild and channel allowlists and the Discord user-to-principal binding still
-apply. Message commands such as `/status` are explicit invocations and follow
-their own command routing. The legacy `chat_channels` setting may still add a
+apply. Typed message commands such as `/status`, `/reset` and `/help` obey the
+same boundary: outside the allowlists, or from an unbound user, they get no
+reply. Direct messages are gated by the user binding alone. The legacy `chat_channels` setting may still add a
 channel to the allowed scope, but it no longer makes chat mention-free.
 Discord also offers an `@Orbi` role in some servers. Mentioning that role
 (`<@&role-id>`) does **not** address the bot; choose the Orbi bot user
@@ -98,7 +99,75 @@ policies: `queue` (the safe default, durable FIFO follow-ups), `interrupt`
 message for the next safe model boundary; AgentOS never mutates a running tool
 call). `/stop` is a deterministic control command: it cancels the active turn,
 invalidates pending approvals, and clears queued follow-ups for that
-conversation.
+conversation. Follow-ups still queued when the server restarts run when it
+comes back.
+
+### Discord safety: approvals, tool limits, peer bots
+
+- **Permission cards.** Only the person whose message asked for the tool, or a
+  user bound to the `operator` principal, can press Allow or Deny. Anyone else
+  gets a private refusal and the card stays live.
+- **`principal_tools`.** Limits the tools a principal's chat turns may use. A
+  principal that is not listed keeps every tool.
+- **`peer_bots`.** Discord user ids of other bots (a second AgentOS persona)
+  whose messages are handled like a person's. Each peer also needs a
+  `user_bindings` row, and must @mention this bot every time. All other bots
+  are ignored.
+- **Secrets.** The agent's file tools refuse `agentos.jsonc`, `agentos.json`,
+  `.env`, `.env.*`, `*.key` and `*.pem`, and `grep` skips them. The shell tool
+  refuses commands that name those files before any approval is asked.
+
+```jsonc
+"server": { "gateway": { "discord": {
+  "user_bindings": [
+    { "user_id": "510040047555444746", "principal": "operator" },
+    { "user_id": "111111111111111111", "principal": "member" },
+    { "user_id": "222222222222222222", "principal": "peer" }
+  ],
+  "principal_tools": {
+    "member": ["read_file", "list_files", "glob", "grep", "memory_recall",
+               "memory_remember", "reminder_set", "reminder_list", "reminder_cancel"],
+    "peer": ["memory_recall"]
+  },
+  "peer_bots": ["222222222222222222"]
+} } }
+```
+
+### Assistant profile and reminders
+
+`agent.profile` picks the base system prompt: `"coding"` (the default) works on
+the repository in the workspace; `"assistant"` is a day-to-day helper that
+chats, remembers, sets reminders and hands substantial coding work to a coding
+worker. `agentos serve` always registers `reminder_set`, `reminder_list` and
+`reminder_cancel`. Reminders are stored in `.agentos/reminders.sqlite3` and
+posted back into the Discord conversation they were set from, mentioning the
+person, when they fall due.
+
+### Coding worker (`agentos worker`)
+
+`agentos worker` runs on a machine with Claude Code or opencode installed and
+serves four MCP tools: `coding_start`, `coding_status`, `coding_result` and
+`coding_list`. Each job runs in a new git worktree of an allowlisted repository
+on branch `agentos/<job>`. Nothing is merged or pushed.
+
+```sh
+export AGENTOS_WORKER_TOKEN=$(openssl rand -hex 24)
+agentos worker --repo agentos=/Users/me/Project/agentos --listen 127.0.0.1:4097
+```
+
+The deployed AgentOS adds it as an HTTP MCP server. `${VAR}` in a header value
+reads the environment, so the token stays out of the file:
+
+```jsonc
+"mcp": { "servers": { "worker": {
+  "type": "http",
+  "url": "http://127.0.0.1:4097/mcp",
+  "headers": { "Authorization": "Bearer ${AGENTOS_WORKER_TOKEN}" }
+} } }
+```
+
+The worker listens on loopback. To reach it from a VPS, forward the port over
+SSH or Tailscale rather than binding it publicly.
 
 ### Discord quiet hours
 
@@ -332,6 +401,7 @@ it is out of date.
 | `cancel.not_running.body` | `{workflow}` | none |
 | `click.refused.unknown_button` | none | none |
 | `click.refused.unbound` | none | none |
+| `click.refused.not_requester` | none | none |
 | `click.refused.expired` | none | none |
 | `click.refused.unreadable` | none | none |
 | `click.refused.mcp_unbound` | none | none |

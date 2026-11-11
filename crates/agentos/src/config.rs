@@ -135,6 +135,20 @@ where
 pub struct AgentSection {
     pub name: Option<String>,
     pub max_turns: Option<u32>,
+    /// What the agent is for: `"coding"` (default) works on the
+    /// repository in its workspace; `"assistant"` is a day-to-day helper
+    /// that chats, remembers, sets reminders and hands substantial coding
+    /// work to a coding agent.
+    pub profile: Option<AgentProfile>,
+}
+
+/// The agent's base role, which picks its system prompt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentProfile {
+    #[default]
+    Coding,
+    Assistant,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
@@ -375,6 +389,17 @@ pub mod gateway_discord {
         pub channel_allowlist: Option<Vec<String>>,
         /// Explicit Discord user -> AgentOS principal bindings.
         pub user_bindings: Option<Vec<BindingUser>>,
+        /// Tools each principal's chat turns may use: principal name to
+        /// exact tool names (for example `"member": ["read_file", "grep",
+        /// "memory_recall"]`). A principal not listed here keeps every
+        /// tool, so existing deployments are unchanged.
+        pub principal_tools: Option<std::collections::BTreeMap<String, Vec<String>>>,
+        /// Discord user ids of other bots (for example a second AgentOS
+        /// persona) whose messages are handled like a person's. Every
+        /// other bot is ignored. A peer must @mention this bot each time
+        /// and needs its own `user_bindings` row, so two bots never
+        /// answer each other without being addressed.
+        pub peer_bots: Option<Vec<String>>,
         /// Agent Studio base URL for deep links in messages.
         pub studio_base_url: Option<String>,
         /// Channel that receives attention notifications (approvals

@@ -230,6 +230,8 @@ async fn tools_write_to_the_caller_scope_and_fail_closed_without_one() {
         installation_id: "app".into(),
         principal_id: "alice".into(),
         guild_id: Some("guild".into()),
+        user_id: None,
+        conversation: None,
     };
     let input = json!({ "subject": "alice", "kind": "prefers", "value": "Alice prefers tea" });
 

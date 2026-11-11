@@ -273,6 +273,24 @@ fn validate_shell_command(command: &str) -> Result<(), ToolError> {
                 .into(),
         ));
     }
+    // Secrets files are refused before any approval card: a hurried
+    // "Allow" on `cat agentos.jsonc` would post the bot token in chat.
+    let names_protected_file = command
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '\'' | '"' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | '`'
+                )
+        })
+        .filter_map(|word| word.rsplit('/').next())
+        .any(crate::fs_safety::is_protected_name);
+    if names_protected_file {
+        return Err(ToolError::InvalidInput(
+            "the command names a file that holds secrets (config, .env or key material); the agent may not touch it"
+                .into(),
+        ));
+    }
     for segment in command.split([';', '\n']) {
         for pipeline_part in segment.split(['|', '&']) {
             let words = pipeline_part.split_whitespace().collect::<Vec<_>>();
@@ -371,5 +389,20 @@ mod command_validation_tests {
             "node /Users/test/.agents/skills/design-taste-frontend/scripts/draw.mjs --show",
         )
         .expect("a script in a registered package can run after its path is loaded");
+    }
+
+    #[test]
+    fn secrets_files_are_refused_before_approval() {
+        for command in [
+            "cat agentos.jsonc",
+            "grep token /workspace/agentos.jsonc",
+            "cat .env | head",
+            "base64 <~/.config/agentos/memoryos.key",
+            "python3 -c 'open(\"agentos.jsonc\").read()'",
+        ] {
+            let error = validate_shell_command(command).expect_err(command);
+            assert!(error.to_string().contains("holds secrets"), "{command}");
+        }
+        validate_shell_command("cat agentos.jsonc.example && cargo test").expect("example is fine");
     }
 }

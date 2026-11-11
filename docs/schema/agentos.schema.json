@@ -217,6 +217,14 @@
       },
       "additionalProperties": false
     },
+    "AgentProfile": {
+      "description": "The agent's base role, which picks its system prompt.",
+      "type": "string",
+      "enum": [
+        "coding",
+        "assistant"
+      ]
+    },
     "AgentSection": {
       "type": "object",
       "properties": {
@@ -235,6 +243,17 @@
             "null"
           ],
           "default": null
+        },
+        "profile": {
+          "description": "What the agent is for: `\"coding\"` (default) works on the\nrepository in its workspace; `\"assistant\"` is a day-to-day helper\nthat chats, remembers, sets reminders and hands substantial coding\nwork to a coding agent.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentProfile"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false
@@ -529,6 +548,31 @@
             "string",
             "null"
           ],
+          "default": null
+        },
+        "peer_bots": {
+          "description": "Discord user ids of other bots (for example a second AgentOS\npersona) whose messages are handled like a person's. Every\nother bot is ignored. A peer must @mention this bot each time\nand needs its own `user_bindings` row, so two bots never\nanswer each other without being addressed.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        },
+        "principal_tools": {
+          "description": "Tools each principal's chat turns may use: principal name to\nexact tool names (for example `\"member\": [\"read_file\", \"grep\",\n\"memory_recall\"]`). A principal not listed here keeps every\ntool, so existing deployments are unchanged.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "default": null
         },
         "public_key": {

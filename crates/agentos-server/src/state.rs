@@ -54,6 +54,9 @@ pub struct ServerConfig {
     /// Conversational memory (`LocalMemory` or `MemoryOsMemory`). `None`
     /// = the deployment runs without memory.
     pub memory: Option<Arc<dyn agentos_memory::Memory>>,
+    /// Reminder rows the agent's reminder tools write; the server posts
+    /// them to Discord when due. `None` = no reminders.
+    pub reminders: Option<Arc<crate::reminders::ReminderStore>>,
 }
 
 impl ServerConfig {
@@ -76,7 +79,15 @@ impl ServerConfig {
             workflow_providers: Vec::new(),
             identity_package: None,
             memory: None,
+            reminders: None,
         }
+    }
+
+    /// Sets the reminder store the agent's reminder tools write to; the
+    /// gateway posts due reminders back into their conversations.
+    pub fn with_reminders(mut self, reminders: Arc<crate::reminders::ReminderStore>) -> Self {
+        self.reminders = Some(reminders);
+        self
     }
 
     /// Sets the conversational memory the gateway records to and recalls
@@ -300,6 +311,25 @@ impl ServerState {
             );
             if app.settings.notify_channel.is_some() {
                 tokio::spawn(crate::gateway::run_notifier(app.clone(), state.clone()));
+            }
+            if let Some(reminders) = config.reminders.clone() {
+                let api = app.api.clone();
+                tokio::spawn(crate::reminders::run_dispatcher(
+                    reminders,
+                    state.shutdown.clone(),
+                    move |conversation, payload| {
+                        let api = api.clone();
+                        async move {
+                            match api.create_message(&conversation, &payload).await {
+                                Ok(_) => true,
+                                Err(error) => {
+                                    tracing::warn!(%error, "reminder post failed");
+                                    false
+                                }
+                            }
+                        }
+                    },
+                ));
             }
             crate::gateway::spawn_discord_socket(app, state.clone(), state.shutdown.clone());
         }

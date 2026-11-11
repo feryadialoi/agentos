@@ -13,7 +13,7 @@ use walkdir::WalkDir;
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 
 use crate::fs_safety::{
-    SKIPPED_DIRS, canonical_workspace, effective_workspace, resolve_in_workspace,
+    SKIPPED_DIRS, canonical_workspace, effective_workspace, is_protected_path, resolve_in_workspace,
 };
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -148,7 +148,7 @@ fn grep_walk(
             Ok(e) => e,
             Err(_) => continue,
         };
-        if !entry.file_type().is_file() {
+        if !entry.file_type().is_file() || is_protected_path(entry.path()) {
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };

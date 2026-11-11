@@ -34,6 +34,33 @@ pub const SKIPPED_DIRS: [&str; 7] = [
     ".agentos",
 ];
 
+/// Whether a file name holds secrets the agent must never read or write:
+/// the AgentOS config (bot tokens, API keys), dotenv files and key
+/// material. The config file lives in the workspace root, so without this
+/// any read-only tool would hand its tokens to whoever is chatting.
+pub fn is_protected_name(name: &str) -> bool {
+    matches!(name, "agentos.jsonc" | "agentos.json" | ".env")
+        || name.starts_with(".env.")
+        || name.ends_with(".key")
+        || name.ends_with(".pem")
+}
+
+/// Whether the file name of `path` is protected.
+pub fn is_protected_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_protected_name)
+}
+
+fn reject_protected(path: &Path, requested: &str) -> Result<(), ToolError> {
+    if is_protected_path(path) {
+        return Err(ToolError::Execution(format!(
+            "{requested} holds secrets and is not accessible to the agent"
+        )));
+    }
+    Ok(())
+}
+
 /// Resolves a user/model-supplied path against the workspace root and
 /// verifies it stays inside.
 ///
@@ -73,6 +100,10 @@ pub fn resolve_in_workspace(root: &Path, requested: &str) -> Result<PathBuf, Too
             "path escapes workspace: {requested}"
         )));
     }
+    // Both the requested name and the resolved target: a symlink named
+    // `notes.txt` pointing at `agentos.jsonc` is still the config.
+    reject_protected(&candidate, requested)?;
+    reject_protected(&canonical, requested)?;
     Ok(canonical)
 }
 
@@ -122,6 +153,7 @@ pub async fn atomic_write(
         return Err(ToolError::InvalidInput("path must be a file".into()));
     }
     let candidate = root.join(normalized);
+    reject_protected(&candidate, requested)?;
     // Callers canonicalize the root at construction, but the signature
     // takes it raw; canonicalize once per call so containment checks
     // below compare against the resolved root.
@@ -139,6 +171,7 @@ pub async fn atomic_write(
                     "path escapes workspace: {requested}"
                 )));
             }
+            reject_protected(&canonical, requested)?;
         }
     }
 
@@ -256,5 +289,51 @@ mod tests {
         assert_eq!(normalize_lexical("../etc/passwd"), None);
         assert_eq!(normalize_lexical("a/../../etc/passwd"), None);
         assert_eq!(normalize_lexical("a/.."), Some("".into()));
+    }
+
+    #[test]
+    fn secrets_files_are_protected() {
+        for name in [
+            "agentos.jsonc",
+            "agentos.json",
+            ".env",
+            ".env.local",
+            "memoryos.key",
+            "tls.pem",
+        ] {
+            assert!(is_protected_name(name), "{name}");
+        }
+        for name in [
+            "agentos.jsonc.example",
+            "env.rs",
+            "keyboard.rs",
+            "README.md",
+        ] {
+            assert!(!is_protected_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn resolve_refuses_secrets_and_symlinks_to_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("agentos.jsonc"), "{\"bot_token\":\"x\"}").unwrap();
+        std::fs::write(root.join("notes.txt"), "hi").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("agentos.jsonc"), root.join("link.txt")).unwrap();
+
+        assert!(resolve_in_workspace(&root, "agentos.jsonc").is_err());
+        assert!(resolve_in_workspace(&root, "./agentos.jsonc").is_err());
+        assert!(resolve_in_workspace(&root, "notes.txt").is_ok());
+        #[cfg(unix)]
+        assert!(resolve_in_workspace(&root, "link.txt").is_err());
+    }
+
+    #[tokio::test]
+    async fn atomic_write_refuses_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        assert!(atomic_write(&root, ".env", b"X=1").await.is_err());
+        assert!(!root.join(".env").exists());
     }
 }

@@ -98,6 +98,8 @@ fn gateway_settings(hex_key: &str) -> ServerSettings {
                 guild_allowlist: Vec::new(),
                 channel_allowlist: Vec::new(),
                 user_bindings: vec![("".to_owned(), "4242".to_owned(), "operator-A".to_owned())],
+                principal_tools: Default::default(),
+                peer_bots: Vec::new(),
                 studio_base_url: Some("http://127.0.0.1:4095".into()),
                 transport: None,
                 notify_channel: None,

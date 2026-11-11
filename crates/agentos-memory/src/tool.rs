@@ -31,6 +31,7 @@ fn scope(ctx: &ToolContext) -> Result<MemoryScope, ToolError> {
         installation_id,
         principal_id,
         guild_id,
+        ..
     } = ctx
         .caller
         .clone()

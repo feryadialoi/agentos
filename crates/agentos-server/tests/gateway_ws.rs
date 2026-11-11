@@ -196,6 +196,21 @@ fn message_event(content: &str, author: &str, id: &str, channel: &str) -> (Strin
     )
 }
 
+fn bot_event(content: &str, author: &str, id: &str, channel: &str) -> (String, Value) {
+    let (kind, mut payload) = message_event(content, author, id, channel);
+    payload["author"]["bot"] = json!(true);
+    (kind, payload)
+}
+
+fn by_reply_ref_exists(answered: &[Value], id: &str) {
+    assert!(
+        answered
+            .iter()
+            .any(|d| d["payload"]["message_reference"]["message_id"] == id),
+        "no reply to {id}: {answered:?}"
+    );
+}
+
 fn dm_event(content: &str, author: &str, id: &str) -> (String, Value) {
     (
         "MESSAGE_CREATE".to_owned(),
@@ -274,7 +289,14 @@ async fn socket_chat_ux_thread_typing_and_replies() {
                 // itself is not enumerated anywhere.
                 guild_allowlist: Vec::new(),
                 channel_allowlist: vec!["chan-1".to_owned()],
-                user_bindings: vec![("".to_owned(), "4242".to_owned(), "operator-A".to_owned())],
+                user_bindings: vec![
+                    ("".to_owned(), "4242".to_owned(), "operator-A".to_owned()),
+                    ("".to_owned(), "5555".to_owned(), "peer".to_owned()),
+                    ("".to_owned(), "6666".to_owned(), "peer".to_owned()),
+                ],
+                principal_tools: Default::default(),
+                // 5555 is a peer persona; 6666 is a bound bot that is not.
+                peer_bots: vec!["5555".to_owned()],
                 studio_base_url: None,
                 notify_channel: None,
                 transport: Some("ws".into()),
@@ -315,17 +337,25 @@ async fn socket_chat_ux_thread_typing_and_replies() {
             message_event("/status", "4242", "thr-msg-1", "thr-9"),
             // …a main-channel command…
             message_event("/tasks", "4242", "chan-msg-1", "chan-1"),
-            // …an off-list channel: refused before anything executes.
+            // …an off-list channel: bystander traffic, never answered…
             message_event("/status", "4242", "bad-msg-1", "chan-9"),
+            // …and an unbound user in an allowed channel: also silent.
+            message_event("/reset", "9999", "stranger-msg-1", "chan-1"),
+            // Bots: a peer persona without a mention, and a non-peer bot
+            // with one, are both ignored; a peer that mentions is heard.
+            bot_event("/status", "5555", "peer-quiet-1", "chan-1"),
+            bot_event("<@app-1> /status", "6666", "other-bot-1", "chan-1"),
+            bot_event("<@app-1> /status", "5555", "peer-ping-1", "chan-1"),
         ],
     ));
 
     tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
 
     let answered = deliveries.lock().expect("deliveries");
-    // Off-list channel still gets its rendered refusal; all commands
-    // answered exactly once.
+    // Typed commands follow chat's boundary: the two in-bounds commands
+    // from the bound user and the peer's addressed one, each once.
     assert_eq!(answered.len(), 3, "answers: {answered:?}");
+    by_reply_ref_exists(&answered, "peer-ping-1");
     let by_reply_ref = |id: &str| -> Value {
         answered
             .iter()
@@ -341,13 +371,9 @@ async fn socket_chat_ux_thread_typing_and_replies() {
     );
     let channel_reply = by_reply_ref("chan-msg-1");
     assert_eq!(channel_reply["channel_id"], "chan-1");
-    let refused = by_reply_ref("bad-msg-1");
-    assert_eq!(refused["channel_id"], "chan-9", "refusals answer in place");
     assert!(
-        refused["payload"]["embeds"][0]["title"]
-            .as_str()
-            .is_some_and(|t| t.to_lowercase().contains("not authorized")),
-        "off-list refusal must say why: {refused:?}"
+        answered.iter().all(|d| d["channel_id"] != "chan-9"),
+        "off-list channel got a reply: {answered:?}"
     );
 
     let aux_seen = aux.lock().expect("aux");
@@ -413,6 +439,8 @@ async fn slash_skill_runs_through_the_chat_path_and_is_authorized_like_chat() {
                     ("".to_owned(), "4242".to_owned(), "operator-A".to_owned()),
                     ("".to_owned(), "7777".to_owned(), "operator-B".to_owned()),
                 ],
+                principal_tools: Default::default(),
+                peer_bots: Vec::new(),
                 studio_base_url: None,
                 notify_channel: None,
                 transport: Some("ws".into()),
@@ -577,6 +605,8 @@ async fn socket_chat_requires_channel_mention_and_joins_threads() {
                 guild_allowlist: Vec::new(),
                 channel_allowlist: vec!["chan-1".to_owned()],
                 user_bindings: vec![("".to_owned(), "4242".to_owned(), "operator-A".to_owned())],
+                principal_tools: Default::default(),
+                peer_bots: Vec::new(),
                 studio_base_url: None,
                 notify_channel: None,
                 transport: Some("ws".into()),

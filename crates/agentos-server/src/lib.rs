@@ -55,6 +55,7 @@ pub mod persist;
 pub mod providers;
 pub mod quiet_hours;
 pub mod registry;
+pub mod reminders;
 pub mod routes;
 pub mod runtime_control;
 pub mod skills;

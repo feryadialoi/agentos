@@ -410,6 +410,10 @@ const EN: &[(&str, &str)] = &[
         "Not authorized for approval actions.",
     ),
     (
+        "click.refused.not_requester",
+        "Only the person who asked, or an operator, can decide this permission.",
+    ),
+    (
         "click.refused.expired",
         "That action expired or was already used \u{2014} ask for a fresh status with /mcp show.",
     ),

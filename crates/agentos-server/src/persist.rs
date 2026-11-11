@@ -748,6 +748,18 @@ impl ExecutionStore {
         Ok(result.rows_affected() == 1)
     }
 
+    /// Conversations that still hold queued follow-ups, oldest first.
+    pub async fn queued_gateway_conversations(&self) -> Result<Vec<String>, String> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT conversation_key FROM gateway_inbox WHERE state = 'queued' \
+             GROUP BY conversation_key ORDER BY MIN(seq)",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(rows.into_iter().map(|(key,)| key).collect())
+    }
+
     /// Atomically claims the oldest queued follow-up for one conversation.
     pub async fn claim_next_gateway_message(
         &self,
@@ -1828,6 +1840,22 @@ mod tests {
                 .await
                 .expect("duplicate enqueue")
         );
+        store
+            .enqueue_gateway_message("other", "o1", "{}", "o1")
+            .await
+            .expect("enqueue other");
+        assert_eq!(
+            store
+                .queued_gateway_conversations()
+                .await
+                .expect("queued conversations"),
+            vec!["conversation".to_owned(), "other".to_owned()],
+            "startup drain sees every conversation with queued input, oldest first"
+        );
+        store
+            .cancel_gateway_queue("other")
+            .await
+            .expect("cancel other");
         let first = store
             .claim_next_gateway_message("conversation")
             .await

@@ -87,7 +87,11 @@ impl BindingTable {
     }
 
     fn channel_allowed(&self, conversation: &ConversationAddress) -> bool {
-        self.channel_allowlist.is_empty()
+        // A direct message has no guild, and its channel id is per user,
+        // so it can never be on a channel allowlist. DMs are gated by the
+        // user binding alone, the same rule chat follows.
+        conversation.scope_id.is_none()
+            || self.channel_allowlist.is_empty()
             || self.channel_allowlist.contains(&conversation.channel_id)
     }
 }

@@ -59,6 +59,12 @@ pub struct ToolCaller {
     pub installation_id: String,
     pub principal_id: String,
     pub guild_id: Option<String>,
+    /// The chat platform's own user id for the person, when the run came
+    /// from a chat message (for example a Discord user id).
+    pub user_id: Option<String>,
+    /// Where replies for this run go: the chat channel or thread id.
+    /// Tools that answer later (reminders) deliver there.
+    pub conversation: Option<String>,
 }
 
 impl std::fmt::Debug for ToolContext {

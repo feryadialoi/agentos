@@ -54,10 +54,19 @@ pub fn transport_for(
                 .url
                 .clone()
                 .ok_or_else(|| format!("server {name}: transport \"http\" requires `url`"))?;
+            // `${VAR}` in a header value reads the environment, so a
+            // bearer token can stay out of the config file.
+            let mut headers = std::collections::HashMap::new();
+            for (key, value) in &entry.headers {
+                let expanded = agentos_mcp::client::expand_env_vars(value).ok_or_else(|| {
+                    format!("server {name}: header {key} names a missing environment variable")
+                })?;
+                headers.insert(key.clone(), expanded);
+            }
             return Ok(Transport::Http(HttpConfig {
                 name: name.to_owned(),
                 url,
-                headers: entry.headers.clone().into_iter().collect(),
+                headers,
             }));
         }
         "stdio" => {}

@@ -982,19 +982,41 @@ async fn component_click_reply(
     // Click-time authorization (the mint is not the grant): the
     // binding table resolves the principal; an unbound user is refused
     // before the token is even looked at.
-    let authorized = matches!(
-        app.core
-            .authorizer
-            .resolve_principal(&gw::domain::ExternalPrincipal {
-                provider: MessageProvider::Discord,
-                installation_id: app.settings.application_id.clone().unwrap_or_default(),
-                external_user_id: interaction.user_id.clone(),
-            })
-            .await,
-        Ok(gw::authorize::AuthorizationDecision::Allowed(_))
-    );
-    if !authorized {
-        return sticky_response(&app.catalog.text("click.refused.unbound"));
+    let clicker_principal = match app
+        .core
+        .authorizer
+        .resolve_principal(&gw::domain::ExternalPrincipal {
+            provider: MessageProvider::Discord,
+            installation_id: app.settings.application_id.clone().unwrap_or_default(),
+            external_user_id: interaction.user_id.clone(),
+        })
+        .await
+    {
+        Ok(gw::authorize::AuthorizationDecision::Allowed(principal)) => principal,
+        _ => return sticky_response(&app.catalog.text("click.refused.unbound")),
+    };
+    // A tool permission belongs to the person whose turn asked for it:
+    // another bound user may not grant shell or file access on their
+    // behalf. Operators may decide any card. Checked before consuming so
+    // a refused click leaves the card live for the requester.
+    if permission_flow {
+        let requester = app
+            .confirmations
+            .peek(&token, std::time::SystemTime::now())
+            .and_then(|payload| serde_json::from_str::<Value>(&payload).ok())
+            .and_then(|payload| {
+                payload
+                    .get("requester")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+        if !may_decide_permission(
+            requester.as_deref(),
+            &interaction.user_id,
+            clicker_principal.as_str(),
+        ) {
+            return sticky_response(&app.catalog.text("click.refused.not_requester"));
+        }
     }
     let Some(entry) =
         app.confirmations
@@ -1392,6 +1414,41 @@ fn parse_custom_id(custom_id: &str) -> Option<(String, String)> {
     (!token.is_empty()).then(|| (kind.to_owned(), token.to_owned()))
 }
 
+/// Narrows a turn's tools to what the principal is allowed. A turn that is
+/// already restricted keeps only the tools both lists name.
+fn restrict_to_principal(
+    policy: agentos::RunToolPolicy,
+    allowed: Option<&Vec<String>>,
+) -> agentos::RunToolPolicy {
+    let Some(allowed) = allowed else {
+        return policy;
+    };
+    let names: std::collections::HashSet<String> = match &policy.allowed_tools {
+        Some(current) => allowed
+            .iter()
+            .filter(|name| current.contains(*name))
+            .cloned()
+            .collect(),
+        None => allowed.iter().cloned().collect(),
+    };
+    agentos::RunToolPolicy {
+        allowed_tools: Some(names),
+        ..policy
+    }
+}
+
+/// Who may decide a tool-permission card: the user whose turn asked, or
+/// an operator. Cards minted before requesters were recorded carry none
+/// and stay decidable by any bound user, as before.
+fn may_decide_permission(requester: Option<&str>, clicker: &str, principal: &str) -> bool {
+    principal == "operator" || requester.is_none_or(|requester| requester == clicker)
+}
+
+/// Discord user id behind a gateway turn's principal (`gateway:{id}`).
+fn gateway_requester(principal: &str) -> Option<&str> {
+    principal.strip_prefix("gateway:")
+}
+
 /// Owner key minted on approval tokens: any clicker may consume AFTER
 /// the binding table authorizes their principal (§17: two users must
 /// never double-execute — the first authorized click wins).
@@ -1416,6 +1473,7 @@ async fn send_permission_notices(
     app: &GatewayApp,
     surface: &str,
     execution_id: &str,
+    requester: Option<&str>,
     pending: &[PermissionNotice],
 ) -> Vec<String> {
     if pending.is_empty() {
@@ -1428,6 +1486,7 @@ async fn send_permission_notices(
                 "execution": execution_id,
                 "permission": notice.id,
                 "surface": surface,
+                "requester": requester,
                 "decision": decision,
                 "tool": notice.tool,
                 "request": notice.request,
@@ -1934,6 +1993,23 @@ pub fn spawn_discord_socket(
             handle_socket_event(app, state, event, arrived_at_ms, preceded_by_mention).await;
         });
     });
+    // Follow-ups queued before a restart would otherwise wait for the next
+    // new message in their conversation. Nothing runs at boot (in-flight
+    // turns were failed on startup), so each conversation starts its
+    // oldest queued message now.
+    let drain_app = app.clone();
+    let drain_state = state.clone();
+    tokio::spawn(async move {
+        match drain_state.executions.queued_gateway_conversations().await {
+            Ok(keys) => {
+                for key in keys {
+                    tracing::info!(conversation = %key, "resuming queued discord follow-up");
+                    schedule_next_discord_chat(drain_app.clone(), drain_state.clone(), key);
+                }
+            }
+            Err(error) => tracing::warn!(%error, "discord inbox drain at startup failed"),
+        }
+    });
     tokio::spawn(discord::run_gateway_socket(config, handler, shutdown));
 }
 
@@ -2176,12 +2252,18 @@ async fn handle_socket_message(
     arrived_at_ms: u64,
     preceded_by_mention: bool,
 ) {
-    // Never react to the bot itself.
-    if payload
+    // Never react to the bot itself or to other bots, except listed peer
+    // personas, which must address this bot by mention every time.
+    let author_is_bot = payload
         .pointer("/author/bot")
         .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+        .unwrap_or(false);
+    let peer_bot = author_is_bot
+        && payload
+            .pointer("/author/id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| app.settings.peer_bots.iter().any(|peer| peer == id));
+    if author_is_bot && !peer_bot {
         return;
     }
     // Creating a thread from a message causes Discord to dispatch a synthetic
@@ -2216,6 +2298,9 @@ async fn handle_socket_message(
     // bystander traffic.
     let mentioned =
         content.contains(&format!("<@{bot_id}>")) || content.contains(&format!("<@!{bot_id}>"));
+    if peer_bot && !mentioned {
+        return; // peers never get mention-free thread follow-ups or commands
+    }
     let is_dm = payload.get("guild_id").is_none();
     // A leading user mention precedes the command when the message was
     // typed with the bot pinged; Discord delivers it as raw `<@id>`
@@ -2303,6 +2388,34 @@ async fn handle_socket_message(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
+    let (parent_channel, thread_id) = resolve_surface(&app, &raw_channel).await;
+
+    // Typed commands obey the same boundary as chat: inside the guild and
+    // channel allowlists, from a bound user. Anything else is bystander
+    // traffic and gets no reply, so `/reset` or `/help` typed in some
+    // other channel neither creates sessions nor advertises the bot.
+    let guild_id = payload.get("guild_id").and_then(Value::as_str);
+    if !chat_channel_allowed(&app, guild_id, &parent_channel, &raw_channel) {
+        return;
+    }
+    let bound = matches!(
+        app.core
+            .authorizer
+            .resolve_principal(&ExternalPrincipal {
+                provider: MessageProvider::Discord,
+                installation_id: app
+                    .settings
+                    .application_id
+                    .clone()
+                    .unwrap_or_else(|| "-".into()),
+                external_user_id: author_id.clone(),
+            })
+            .await,
+        Ok(gw::authorize::AuthorizationDecision::Allowed(_))
+    );
+    if !bound {
+        return;
+    }
 
     // Message commands stay positional-less: exactly the no-arg set.
     let (command, _options): (Result<GatewayCommand, String>, Vec<(String, String)>) =
@@ -2327,7 +2440,6 @@ async fn handle_socket_message(
                 Vec::new(),
             ),
         };
-    let (parent_channel, thread_id) = resolve_surface(&app, &raw_channel).await;
     let conversation = ConversationAddress {
         provider: MessageProvider::Discord,
         installation_id: app
@@ -3064,11 +3176,16 @@ async fn run_discord_chat(
     } else {
         agentos::RunToolPolicy::default()
     };
-    // Memory tools scope every read and write to this caller.
+    let tool_policy =
+        restrict_to_principal(tool_policy, app.settings.principal_tools.get(&principal));
+    // Memory tools scope every read and write to this caller; reminder
+    // tools deliver back to this user in this conversation.
     let tool_policy = tool_policy.with_caller(agentos_core::tool::ToolCaller {
         installation_id: memory_scope.installation_id.clone(),
         principal_id: memory_scope.principal_id.clone(),
         guild_id: memory_scope.guild_id.clone(),
+        user_id: Some(author_id.clone()),
+        conversation: Some(surface.clone()),
     });
 
     let outcome = state
@@ -3553,8 +3670,16 @@ async fn chat_terminal(
                 next_progress = std::time::Instant::now() + CHAT_PROGRESS_INTERVAL;
                 next_heartbeat = std::time::Instant::now() + CHAT_PROGRESS_HEARTBEAT;
             }
-            announced_permissions
-                .extend(send_permission_notices(app, surface, &entry.spec.id, &unseen).await);
+            announced_permissions.extend(
+                send_permission_notices(
+                    app,
+                    surface,
+                    &entry.spec.id,
+                    gateway_requester(&entry.spec.principal),
+                    &unseen,
+                )
+                .await,
+            );
         }
         let now = std::time::Instant::now();
         if ((progress_changed && now >= next_progress) || now >= next_heartbeat)
@@ -3608,7 +3733,14 @@ async fn chat_terminal(
                         next_heartbeat = std::time::Instant::now() + CHAT_PROGRESS_HEARTBEAT;
                     }
                     announced_permissions.extend(
-                        send_permission_notices(app, surface, &entry.spec.id, &unseen).await,
+                        send_permission_notices(
+                            app,
+                            surface,
+                            &entry.spec.id,
+                            gateway_requester(&entry.spec.principal),
+                            &unseen,
+                        )
+                        .await,
                     );
                 }
                 crate::events::ExecutionEvent::PermissionDecided {
@@ -4517,6 +4649,35 @@ mod tests {
             .iter()
             .map(|c| c.to_discord_json())
             .collect()
+    }
+
+    #[test]
+    fn only_the_requester_or_an_operator_decides_a_permission() {
+        assert!(may_decide_permission(Some("42"), "42", "member"));
+        assert!(!may_decide_permission(Some("42"), "77", "member"));
+        assert!(may_decide_permission(Some("42"), "77", "operator"));
+        // Cards minted before requesters were recorded stay decidable.
+        assert!(may_decide_permission(None, "77", "member"));
+        assert_eq!(gateway_requester("gateway:42"), Some("42"));
+        assert_eq!(gateway_requester("api"), None);
+    }
+
+    #[test]
+    fn principal_tool_lists_narrow_a_turn() {
+        let member = vec!["read_file".to_owned(), "memory_recall".to_owned()];
+        let open = restrict_to_principal(agentos::RunToolPolicy::default(), Some(&member));
+        let allowed = open.allowed_tools.expect("restricted");
+        assert!(allowed.contains("read_file") && !allowed.contains("shell"));
+
+        let artifact = agentos::RunToolPolicy::allow_only(["read_file", "write_file"]);
+        let both = restrict_to_principal(artifact, Some(&member))
+            .allowed_tools
+            .expect("restricted");
+        assert_eq!(both.len(), 1);
+        assert!(both.contains("read_file"));
+
+        let unlisted = restrict_to_principal(agentos::RunToolPolicy::default(), None);
+        assert!(unlisted.allowed_tools.is_none());
     }
 
     #[test]

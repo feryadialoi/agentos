@@ -14,6 +14,8 @@ use agentos::policies::Decision;
 #[derive(Debug, Clone)]
 pub struct ResolvedConfig {
     pub agent_name: String,
+    /// `agent.profile`: which base system prompt the agent gets.
+    pub agent_profile: agentos::config::AgentProfile,
     pub model: Option<String>,
     pub workspace: PathBuf,
     pub max_turns: u32,
@@ -145,6 +147,11 @@ impl ResolvedConfig {
 
         Ok(Self {
             agent_name,
+            agent_profile: config
+                .agent
+                .as_ref()
+                .and_then(|a| a.profile)
+                .unwrap_or_default(),
             model,
             workspace,
             max_turns,

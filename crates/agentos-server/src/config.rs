@@ -133,6 +133,11 @@ pub struct DiscordGatewaySettings {
     pub channel_allowlist: Vec<String>,
     /// `installation_id, user_id -> principal` binding rows.
     pub user_bindings: Vec<(String, String, String)>,
+    /// Principal -> the only tools its chat turns may use. Unlisted
+    /// principals are unrestricted.
+    pub principal_tools: std::collections::BTreeMap<String, Vec<String>>,
+    /// Bot user ids handled like people when they @mention this bot.
+    pub peer_bots: Vec<String>,
     pub studio_base_url: Option<String>,
     pub notify_channel: Option<String>,
     /// Legacy channel scope entries. Chat still requires an explicit mention.
@@ -249,6 +254,8 @@ impl ServerSettings {
                             )
                         })
                         .collect(),
+                    principal_tools: discord.principal_tools.clone().unwrap_or_default(),
+                    peer_bots: discord.peer_bots.clone().unwrap_or_default(),
                     studio_base_url: discord.studio_base_url.clone(),
                     notify_channel: discord.notify_channel.clone(),
                     chat_channels: discord.chat_channels.clone().unwrap_or_default(),

@@ -38,6 +38,7 @@ tower-http = { version = "0.6", default-features = false, features = ["cors"] }
 tracing.workspace = true
 uuid.workspace = true
 sqlx.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [dev-dependencies]
 async-trait.workspace = true

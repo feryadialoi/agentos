@@ -8,6 +8,7 @@ mod knowledge_cmd;
 mod mcp_cmd;
 mod skills_cmd;
 mod team_cmd;
+mod worker;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -101,6 +102,9 @@ enum Command {
     },
     /// List registered subagent identities from the [agents] config.
     AgentsList,
+    /// Hand coding tasks to Claude Code or opencode on this machine,
+    /// served as an MCP server a deployed AgentOS connects to.
+    Worker(crate::worker::WorkerArgs),
     /// Serve the HTTP control API.
     Serve {
         #[arg(long)]
@@ -418,6 +422,7 @@ async fn main() -> Result<()> {
         }
         Some(Command::Team { command }) => crate::team_cmd::run(command).await,
         Some(Command::AgentsList) => agents_list().await,
+        Some(Command::Worker(args)) => crate::worker::run(args).await,
         Some(Command::Serve {
             host,
             port,
@@ -808,7 +813,27 @@ async fn build_agent_builder(
         system_suffix.push_str(MEMORY_NOTE);
     }
 
-    if !system_suffix.is_empty() {
+    let assistant = resolved.agent_profile == agentos::config::AgentProfile::Assistant;
+    if assistant {
+        let base = format!(
+            "You are {}, a personal assistant people talk to over chat. Help with everyday\n\
+             work: answering questions, planning, writing, keeping track of things, and following\n\
+             up later. Keep replies short and conversational. Remember durable facts about the\n\
+             people you help with the memory tools when they are available. When someone asks to\n\
+             be reminded or wants a follow-up at a later time, use the reminder tools; reminders\n\
+             are delivered back into this conversation. You have a working directory at {} with\n\
+             file and shell tools for tasks that need them. Substantial coding work in a real\n\
+             repository belongs to a dedicated coding agent: when coding-worker tools are\n\
+             available, hand the task over with a clear brief and report the result instead of\n\
+             editing large codebases yourself. Load listed skills only through the load_skill\n\
+             tool; never probe ~/.claude, ~/.codex, ~/.agents, or other agent configuration\n\
+             directories with shell commands. Never read or reveal configuration files, keys or\n\
+             tokens.",
+            resolved.agent_name,
+            resolved.workspace.display()
+        );
+        builder = builder.system_prompt(format!("{base}\n{system_suffix}"));
+    } else if !system_suffix.is_empty() {
         let base = format!(
             "You are {}, a coding agent working inside the workspace at {}.\n\
              Use the provided tools to read files and run commands before answering questions\n\
@@ -1011,6 +1036,21 @@ async fn serve(
     if fallback_mock {
         builder = builder.with_mock_provider(vec![]);
     }
+    // Reminders: the agent sets them from chat, the server posts them back
+    // into the conversation when due.
+    let reminders = Arc::new(
+        agentos_server::reminders::ReminderStore::open(
+            &resolved
+                .workspace
+                .join(".agentos")
+                .join("reminders.sqlite3"),
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("opening reminders: {error}"))?,
+    );
+    for tool in agentos_server::reminders::reminder_tools(reminders.clone()) {
+        builder = builder.with_tool(tool);
+    }
     let agent = builder.build().context("building agent")?;
 
     let settings = {
@@ -1072,6 +1112,7 @@ async fn serve(
     if let Some(memory) = memory {
         server_config = server_config.with_memory(memory);
     }
+    server_config = server_config.with_reminders(reminders);
     let state = ServerState::start(
         server_config
             .with_skill_roots(skill_roots_for_server(&resolved))

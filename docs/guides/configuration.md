@@ -199,6 +199,32 @@ with the server's model key; Claude Code when `ANTHROPIC_API_KEY` or
 `CLAUDE_CODE_OAUTH_TOKEN` is set) and `mac-relay`, which serves the Mac's
 reverse SSH tunnel. `deploy/mac/README.md` sets up the Mac side.
 
+AgentOS never runs a coding agent itself, so it stays in its container. Each
+worker runs on its own machine, uses the agents installed there, and only
+talks MCP over HTTP:
+
+```mermaid
+flowchart LR
+  discord[Discord] --> agentos[agentos container]
+  agentos -- "coding_start picks a worker" --> pick{worker}
+
+  subgraph vps[VPS]
+    pick -- "http://worker:4097/mcp" --> worker["worker container<br/>opencode / claude inside<br/>repo cloned from the mounted .git"]
+    pick -- "http://mac-relay:4098/mcp" --> relay["mac-relay (socat)"]
+    relay --> sock[deploy/tunnel/mac-worker.sock]
+  end
+
+  subgraph mac[Mac]
+    ssh["ssh -R (launchd)"] --> macworker["agentos worker (native)<br/>127.0.0.1:4097"]
+    macworker --> macagents[opencode / claude]
+  end
+
+  sock -. "reverse SSH tunnel" .- ssh
+```
+
+A watcher polls started jobs every 30 seconds and posts the outcome to Discord
+when a job ends.
+
 ### Discord quiet hours
 
 `server.gateway.discord.quiet_hours` holds back low-urgency notify-channel

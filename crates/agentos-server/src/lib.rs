@@ -44,6 +44,7 @@
 
 pub mod api;
 pub mod broker;
+pub mod coding;
 pub mod config;
 pub mod events;
 pub mod gateway;

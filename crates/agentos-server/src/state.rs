@@ -57,6 +57,9 @@ pub struct ServerConfig {
     /// Reminder rows the agent's reminder tools write; the server posts
     /// them to Discord when due. `None` = no reminders.
     pub reminders: Option<Arc<crate::reminders::ReminderStore>>,
+    /// Coding workers; the server tells people in chat when a coding job
+    /// they started ends. `None` = no coding handoff.
+    pub coding: Option<Arc<crate::coding::CodingRouter>>,
 }
 
 impl ServerConfig {
@@ -80,6 +83,7 @@ impl ServerConfig {
             identity_package: None,
             memory: None,
             reminders: None,
+            coding: None,
         }
     }
 
@@ -87,6 +91,12 @@ impl ServerConfig {
     /// gateway posts due reminders back into their conversations.
     pub fn with_reminders(mut self, reminders: Arc<crate::reminders::ReminderStore>) -> Self {
         self.reminders = Some(reminders);
+        self
+    }
+
+    /// Sets the coding router whose finished jobs the gateway announces.
+    pub fn with_coding(mut self, coding: Arc<crate::coding::CodingRouter>) -> Self {
+        self.coding = Some(coding);
         self
     }
 
@@ -331,7 +341,39 @@ impl ServerState {
                     },
                 ));
             }
+            if let Some(coding) = config.coding.clone() {
+                let api = app.api.clone();
+                tokio::spawn(crate::coding::run_watcher(
+                    coding,
+                    state.shutdown.clone(),
+                    move |conversation, payload| {
+                        let api = api.clone();
+                        async move {
+                            match api.create_message(&conversation, &payload).await {
+                                Ok(_) => true,
+                                Err(error) => {
+                                    tracing::warn!(%error, "coding notice post failed");
+                                    false
+                                }
+                            }
+                        }
+                    },
+                ));
+            }
             crate::gateway::spawn_discord_socket(app, state.clone(), state.shutdown.clone());
+            // Extra persona bots: their own sockets and conversations; the
+            // main bot's workers deliver queued notices for all of them.
+            for extra in crate::gateway::GatewayApp::extra_bots(&state) {
+                tracing::info!(
+                    application_id = extra.settings.application_id.as_deref().unwrap_or("-"),
+                    "starting extra discord bot"
+                );
+                crate::gateway::spawn_discord_socket(
+                    Arc::new(extra),
+                    state.clone(),
+                    state.shutdown.clone(),
+                );
+            }
         }
 
         // Retention sweep: at startup and hourly.

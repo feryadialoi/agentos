@@ -35,6 +35,50 @@ services:
     security_opt:
       - no-new-privileges:true
 
+  # Coding worker: `coding.workers` in agentos.jsonc reaches it at http://worker:4097/mcp. It runs
+  # opencode (and Claude Code when a key is set) in git worktrees of the repositories below.
+  worker:
+    image: ${AGENTOS_WORKER_IMAGE:-agentos-worker:local}
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      target: worker
+    restart: unless-stopped
+    environment:
+      AGENTOS_WORKER_TOKEN: ${AGENTOS_WORKER_TOKEN:?set AGENTOS_WORKER_TOKEN in deploy/.env}
+      AGENTOS_OPENCODE_GO_API_KEY: ${AGENTOS_OPENCODE_GO_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
+      AGENTOS_WORKER_REPOS: ${AGENTOS_WORKER_REPOS:-agentos=/srv/agentos.git}
+      AGENTOS_WORKER_DEFAULT_AGENT: ${AGENTOS_WORKER_DEFAULT_AGENT:-opencode}
+    volumes:
+      # Clones, worktrees and job records.
+      - worker-home:/home/agentos
+      # The release checkout's history (only .git: deploy/ beside it holds secrets). The worker
+      # clones it once and fetches it before each job, so jobs start from the deployed main.
+      - ../.git:/srv/agentos.git:ro
+    group_add:
+      - ${AGENTOS_CONFIG_GID:?set AGENTOS_CONFIG_GID in deploy/.env to the output of id -g}
+    mem_limit: ${AGENTOS_WORKER_MEM_LIMIT:-2048m}
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+
+  # The Mac's worker: the Mac holds `ssh -R` to deploy/tunnel/mac-worker.sock (see
+  # deploy/mac/README.md), and this relay offers it on the compose network as
+  # http://mac-relay:4098/mcp. While the Mac is away, connections fail and AgentOS reports it offline.
+  mac-relay:
+    image: alpine/socat:1.8.0.3
+    restart: unless-stopped
+    # The socket belongs to the deploy user, who owns the SSH session.
+    user: ${AGENTOS_TUNNEL_UID:-1000}:${AGENTOS_CONFIG_GID:-1000}
+    command: ["TCP-LISTEN:4098,fork,reuseaddr", "UNIX-CONNECT:/run/tunnel/mac-worker.sock"]
+    volumes:
+      - ./tunnel:/run/tunnel
+    mem_limit: 64m
+    security_opt:
+      - no-new-privileges:true
+
 networks:
   # Created by MemoryOS's compose project; MemoryOS answers there at http://memoryos:8080.
   memoryos:
@@ -43,3 +87,4 @@ networks:
 
 volumes:
   workspace:
+  worker-home:

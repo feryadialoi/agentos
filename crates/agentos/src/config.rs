@@ -105,6 +105,29 @@ pub struct Config {
     /// Named provider instances, keyed by the prefix used in
     /// `<instance>/<model-id>` model specs.
     pub providers: Option<std::collections::BTreeMap<String, ProviderEntry>>,
+    /// Coding workers (`agentos worker`) the agent hands coding tasks to.
+    pub coding: Option<CodingSection>,
+}
+
+/// Where coding tasks run: one or more `agentos worker` endpoints, tried
+/// in the order listed when a task names no worker.
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct CodingSection {
+    pub workers: Vec<CodingWorkerEntry>,
+}
+
+/// One `agentos worker` endpoint.
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct CodingWorkerEntry {
+    /// Short name the agent and people use for it, such as `server` or `mac`.
+    pub name: String,
+    /// The worker's MCP endpoint, such as `http://worker:4097/mcp`.
+    pub url: String,
+    /// Environment variable holding the worker's bearer token.
+    #[serde(alias = "tokenEnv")]
+    pub token_env: String,
 }
 
 /// Accepts `model: "openai/gpt-5"` (string) or `model: { name = ... }`
@@ -370,6 +393,20 @@ pub struct ServerGatewaySection {
 /// Namespace the Discord section under its own path so provider keys
 /// never muddy the server config namespace.
 pub mod gateway_discord {
+    /// A further Discord bot served by the same process.
+    #[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+    #[serde(deny_unknown_fields, default)]
+    pub struct ExtraBot {
+        /// The bot's application (and user) id.
+        pub application_id: String,
+        /// Bot token. Prefer `bot_token_env`.
+        pub bot_token: Option<String>,
+        /// Environment variable holding the bot token.
+        pub bot_token_env: Option<String>,
+        /// Identity package directory (`SOUL.md` + avatar) the bot speaks as.
+        pub identity_package: Option<String>,
+    }
+
     /// Discord adapter settings for the message gateway.
     #[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
     #[serde(deny_unknown_fields, default)]
@@ -400,6 +437,15 @@ pub mod gateway_discord {
         /// and needs its own `user_bindings` row, so two bots never
         /// answer each other without being addressed.
         pub peer_bots: Option<Vec<String>>,
+        /// One conversation per Discord thread shared by everyone in it,
+        /// instead of one per person (default `false`). Each message is
+        /// prefixed with its author's name so the agent can tell them apart.
+        pub shared_thread_sessions: Option<bool>,
+        /// More bots served by this same process, each with its own
+        /// persona. They share the allowlists, bindings and tool limits
+        /// above, keep separate conversations, and treat each other as
+        /// peer bots.
+        pub extra_bots: Option<Vec<ExtraBot>>,
         /// Agent Studio base URL for deep links in messages.
         pub studio_base_url: Option<String>,
         /// Channel that receives attention notifications (approvals
@@ -816,6 +862,7 @@ fn merge_layered(
             .providers
             .clone()
             .or_else(|| global.providers.clone()),
+        coding: project.coding.clone().or_else(|| global.coding.clone()),
     })
 }
 

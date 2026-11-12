@@ -72,9 +72,49 @@ pub struct GatewayApp {
     /// Message catalog every user-visible gateway string renders through
     /// (ADR 0039); the core, authorizer and outbox share this instance.
     pub catalog: Arc<gw::Catalog>,
+    /// Persona block prepended to chat turns of an extra bot, so the one
+    /// shared agent speaks as that bot. `None` for the main bot.
+    pub persona: Option<String>,
+    /// Start of this bot's conversation keys: `discord` for the main bot,
+    /// `discord:<application id>` for an extra one.
+    pub session_prefix: String,
+    /// Installation id memory is scoped to: the main bot's for every bot,
+    /// so personas share what they know about a person.
+    pub memory_installation_id: String,
 }
 
 impl GatewayApp {
+    /// Durable conversation key for a surface (§4): thread → per user and
+    /// thread (or one per thread when threads are shared); DM → per user;
+    /// shared channel → per user and channel.
+    fn session_key(
+        &self,
+        author_id: &str,
+        parent: &str,
+        thread: Option<&str>,
+        is_dm: bool,
+    ) -> String {
+        chat_session_key_for_surface(
+            &self.session_prefix,
+            author_id,
+            parent,
+            thread,
+            is_dm,
+            self.settings.shared_thread_sessions,
+        )
+    }
+
+    /// Whether a conversation key belongs to this bot.
+    fn owns_session_key(&self, key: &str) -> bool {
+        key.strip_prefix(&self.session_prefix)
+            .and_then(|rest| rest.strip_prefix(':'))
+            .is_some_and(|rest| {
+                rest.starts_with("thread:")
+                    || rest.starts_with("dm:")
+                    || rest.starts_with("channel:")
+            })
+    }
+
     fn note_mention(&self, channel: &str) {
         let mut mentions = self.recent_mentions.lock().expect("recent mentions");
         mentions.retain(|_, at| at.elapsed() < std::time::Duration::from_secs(2));
@@ -85,7 +125,109 @@ impl GatewayApp {
     /// `None` when the Discord adapter is disabled. A broken public
     /// key only disables interaction handling (startup logs loudly).
     pub fn from_state(state: &Arc<ServerState>) -> Option<Self> {
-        let config = state.settings.gateway.discord.clone()?;
+        let mut config = state.settings.gateway.discord.clone()?;
+        // Extra bots served by this process are peers of the main bot.
+        for bot in &config.extra_bots {
+            if !config.peer_bots.contains(&bot.application_id) {
+                config.peer_bots.push(bot.application_id.clone());
+            }
+        }
+        let memory_installation_id = config.application_id.clone().unwrap_or_else(|| "-".into());
+        Self::build(
+            state,
+            config,
+            state.identity.clone(),
+            None,
+            "discord".into(),
+            memory_installation_id,
+        )
+    }
+
+    /// The extra bots of the configuration, each with its own token,
+    /// identity and conversations. Bots without a token are skipped.
+    pub fn extra_bots(state: &Arc<ServerState>) -> Vec<Self> {
+        let Some(main) = state.settings.gateway.discord.clone() else {
+            return Vec::new();
+        };
+        let memory_installation_id = main.application_id.clone().unwrap_or_else(|| "-".into());
+        let mut siblings: Vec<String> = main.application_id.iter().cloned().collect();
+        siblings.extend(main.extra_bots.iter().map(|b| b.application_id.clone()));
+        let mut apps = Vec::new();
+        for bot in &main.extra_bots {
+            let Some(token) = bot.bot_token.clone() else {
+                tracing::warn!(application_id = %bot.application_id, "extra discord bot has no token; skipped");
+                continue;
+            };
+            let mut config = main.clone();
+            config.application_id = Some(bot.application_id.clone());
+            config.bot_token = Some(token);
+            config.public_key = None;
+            config.notify_channel = None;
+            config.transport = Some("ws".into());
+            config.extra_bots = Vec::new();
+            for sibling in &siblings {
+                if sibling != &bot.application_id && !config.peer_bots.contains(sibling) {
+                    config.peer_bots.push(sibling.clone());
+                }
+            }
+            let identity: Arc<dyn agentos_identity::IdentityService> = match &bot.identity_package {
+                Some(dir) => Arc::new(agentos_identity::FileIdentityService::load(dir)),
+                None => Arc::new(agentos_identity::FileIdentityService::unconfigured()),
+            };
+            let persona = agentos_identity::persona_prompt_guarded(
+                identity.active_identity(),
+                &identity.load_status(),
+            );
+            let prefix = format!("discord:{}", bot.application_id);
+            if let Some(app) = Self::build(
+                state,
+                config,
+                identity,
+                Some(persona),
+                prefix,
+                memory_installation_id.clone(),
+            ) {
+                apps.push(app);
+            }
+        }
+        apps
+    }
+
+    fn build(
+        state: &Arc<ServerState>,
+        mut config: crate::config::DiscordGatewaySettings,
+        identity_service: Arc<dyn agentos_identity::IdentityService>,
+        persona: Option<String>,
+        session_prefix: String,
+        memory_installation_id: String,
+    ) -> Option<Self> {
+        // Sibling bots of this process talk to each other as the `peer`
+        // principal, which has no tools unless `principal_tools` grants some.
+        let siblings: Vec<String> = config
+            .extra_bots
+            .iter()
+            .map(|b| b.application_id.clone())
+            .chain(state.settings.gateway.discord.iter().flat_map(|main| {
+                main.application_id
+                    .iter()
+                    .cloned()
+                    .chain(main.extra_bots.iter().map(|b| b.application_id.clone()))
+            }))
+            .collect();
+        for sibling in siblings {
+            if Some(&sibling) == config.application_id.as_ref()
+                || config
+                    .user_bindings
+                    .iter()
+                    .any(|(_, user, _)| user == &sibling)
+            {
+                continue;
+            }
+            config
+                .user_bindings
+                .push((String::new(), sibling, "peer".into()));
+        }
+        config.principal_tools.entry("peer".into()).or_default();
         tracing::info!(
             bindings = config.user_bindings.len(),
             "binding gateway config"
@@ -140,7 +282,7 @@ impl GatewayApp {
             state: state.clone(),
         });
         let identity: Arc<ServerIdentitySource> = Arc::new(ServerIdentitySource {
-            identity: state.identity.clone(),
+            identity: identity_service,
         });
 
         let core = match gw::GatewayCore::builder()
@@ -206,6 +348,9 @@ impl GatewayApp {
             command_sync: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             notifier_running: std::sync::atomic::AtomicBool::new(false),
             catalog,
+            persona,
+            session_prefix,
+            memory_installation_id,
         })
     }
 
@@ -2002,7 +2147,10 @@ pub fn spawn_discord_socket(
     tokio::spawn(async move {
         match drain_state.executions.queued_gateway_conversations().await {
             Ok(keys) => {
-                for key in keys {
+                for key in keys
+                    .into_iter()
+                    .filter(|key| drain_app.owns_session_key(key))
+                {
                     tracing::info!(conversation = %key, "resuming queued discord follow-up");
                     schedule_next_discord_chat(drain_app.clone(), drain_state.clone(), key);
                 }
@@ -2431,6 +2579,18 @@ async fn handle_socket_message(
                 let outcome = reset_chat_session(app.clone(), state.clone(), payload.clone()).await;
                 (Err(outcome), Vec::new())
             }
+            // Earlier conversations on this surface, and switching back.
+            "sessions" => (
+                Err(list_chat_sessions(&app, &state, &payload).await),
+                Vec::new(),
+            ),
+            "session" => (
+                Err(
+                    switch_chat_session(&app, &state, &payload, words.first().map(String::as_str))
+                        .await,
+                ),
+                Vec::new(),
+            ),
             "help" => (Err(help_text(&app.catalog)), Vec::new()),
             _ => (
                 Err(app.catalog.render(
@@ -2536,7 +2696,7 @@ async fn joined_discord_thread(
     let Some(thread_id) = thread_id else {
         return false;
     };
-    let thread_prefix = format!("discord:thread:{thread_id}:");
+    let thread_prefix = format!("{}:thread:{thread_id}:", app.session_prefix);
     // Gateway events run concurrently. Only a mention received before this
     // message may open a short wait for the first durable thread session.
     // Otherwise an older bystander message could be admitted retroactively.
@@ -2640,7 +2800,7 @@ async fn chat_session_key(app: &GatewayApp, payload: &Value) -> String {
         .pointer("/author/id")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    chat_session_key_for_surface(
+    app.session_key(
         author_id,
         &parent,
         thread.as_deref(),
@@ -2649,17 +2809,18 @@ async fn chat_session_key(app: &GatewayApp, payload: &Value) -> String {
 }
 
 fn chat_session_key_for_surface(
+    prefix: &str,
     author_id: &str,
     parent: &str,
     thread: Option<&str>,
     is_dm: bool,
+    shared_threads: bool,
 ) -> String {
-    if let Some(thread) = thread {
-        format!("discord:thread:{thread}:{author_id}")
-    } else if is_dm {
-        format!("discord:dm:{author_id}")
-    } else {
-        format!("discord:channel:{parent}:{author_id}")
+    match thread {
+        Some(thread) if shared_threads => format!("{prefix}:thread:{thread}:shared"),
+        Some(thread) => format!("{prefix}:thread:{thread}:{author_id}"),
+        None if is_dm => format!("{prefix}:dm:{author_id}"),
+        None => format!("{prefix}:channel:{parent}:{author_id}"),
     }
 }
 
@@ -2688,6 +2849,129 @@ async fn reset_chat_session(
         Some(_) => app.catalog.text("reset.done"),
         None => app.catalog.render("reset.nothing", &[("session", &key)]),
     }
+}
+
+/// This surface's conversations, newest first (they share one key; each
+/// `/new` adds one).
+async fn surface_sessions(
+    state: &ServerState,
+    key: &str,
+) -> Result<Vec<agentos::session::SessionSummary>, String> {
+    let mut sessions: Vec<_> = state
+        .store
+        .list_sessions()
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|s| s.title == key)
+        .collect();
+    sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at_ms));
+    sessions.truncate(10);
+    Ok(sessions)
+}
+
+/// The person's first words in a conversation, without the context the
+/// gateway wraps around them.
+fn session_preview(messages: &[agentos_core::message::Message]) -> String {
+    let first = messages
+        .iter()
+        .find(|m| m.role == agentos_core::message::Role::User)
+        .map(|m| m.text())
+        .unwrap_or_default();
+    let mut text = first.as_str();
+    for wrapper in ["</persona>", "</task-contract>", "</conversation-memory>"] {
+        if let Some((_, rest)) = text.rsplit_once(wrapper) {
+            text = rest;
+        }
+    }
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let short: String = line.chars().take(60).collect();
+    if short.is_empty() {
+        "(empty)".into()
+    } else if short.len() < line.len() {
+        format!("{short}…")
+    } else {
+        short
+    }
+}
+
+/// `/sessions`: numbered list of this surface's conversations.
+async fn list_chat_sessions(app: &GatewayApp, state: &ServerState, payload: &Value) -> String {
+    let key = chat_session_key(app, payload).await;
+    let sessions = match surface_sessions(state, &key).await {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            return app
+                .catalog
+                .render("chat.internal_error", &[("error", &error)]);
+        }
+    };
+    if sessions.is_empty() {
+        return "No conversations here yet.".into();
+    }
+    let current = chat_sessions()
+        .lock()
+        .expect("chat sessions")
+        .get(&key)
+        .copied();
+    let mut out = String::from("Conversations here, newest first:\n");
+    for (index, session) in sessions.iter().enumerate() {
+        let preview = match state.store.load_messages(session.id).await {
+            Ok(messages) => session_preview(&messages),
+            Err(_) => "(unreadable)".into(),
+        };
+        let updated = chrono::DateTime::from_timestamp_millis(session.updated_at_ms as i64)
+            .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
+            .unwrap_or_default();
+        let marker = if Some(session.id) == current || (current.is_none() && index == 0) {
+            " (current)"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "{}. {updated}, {} messages: {preview}{marker}\n",
+            index + 1,
+            session.message_count
+        ));
+    }
+    out.push_str("Switch with `/session <number>`, start another with `/new`.");
+    out
+}
+
+/// `/session <number>`: continue an earlier conversation of this surface.
+async fn switch_chat_session(
+    app: &GatewayApp,
+    state: &ServerState,
+    payload: &Value,
+    choice: Option<&str>,
+) -> String {
+    let Some(number) = choice
+        .and_then(|c| c.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+    else {
+        return "Usage: `/session <number>` with a number from `/sessions`.".into();
+    };
+    let key = chat_session_key(app, payload).await;
+    let sessions = match surface_sessions(state, &key).await {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            return app
+                .catalog
+                .render("chat.internal_error", &[("error", &error)]);
+        }
+    };
+    let Some(chosen) = sessions.get(number - 1) else {
+        return format!("There is no conversation {number} here; `/sessions` lists them.");
+    };
+    chat_sessions()
+        .lock()
+        .expect("chat sessions")
+        .insert(key, chosen.id);
+    let preview = match state.store.load_messages(chosen.id).await {
+        Ok(messages) => session_preview(&messages),
+        Err(_) => String::new(),
+    };
+    format!("Switched to conversation {number}: {preview}")
 }
 
 /// Attachment handling (§13 metadata + §13 media): images board the
@@ -2847,6 +3131,67 @@ fn chat_sessions()
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// A running chat turn's steer queue, plus the messages pushed into it so
+/// ones the model never saw can be re-queued durably when the turn ends.
+struct ActiveSteer {
+    queue: Arc<agentos::SteerQueue>,
+    sent: Vec<(String, String, String)>,
+}
+
+fn chat_steers() -> &'static std::sync::Mutex<std::collections::HashMap<String, ActiveSteer>> {
+    static STEERS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, ActiveSteer>>,
+    > = std::sync::OnceLock::new();
+    STEERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Hands a message to the conversation's running turn. `false` when no
+/// turn is running there or it already ended.
+/// `spoken` is what the model sees; `text` is kept to re-queue the message
+/// as a normal follow-up if the turn ends before reading it.
+fn steer_running_turn(
+    session_key: &str,
+    message_id: &str,
+    payload: &str,
+    text: &str,
+    spoken: &str,
+) -> bool {
+    let mut steers = chat_steers().lock().expect("chat steers");
+    let Some(active) = steers.get_mut(session_key) else {
+        return false;
+    };
+    if !active.queue.push(spoken) {
+        return false;
+    }
+    active
+        .sent
+        .push((message_id.to_owned(), payload.to_owned(), text.to_owned()));
+    true
+}
+
+/// Ends the turn's steering: messages that arrived after its last model
+/// request become ordinary queued follow-ups, in order.
+async fn close_steer(state: &ServerState, session_key: &str) {
+    let leftovers = {
+        let mut steers = chat_steers().lock().expect("chat steers");
+        let Some(active) = steers.remove(session_key) else {
+            return;
+        };
+        let unseen = active.queue.close().len();
+        let skip = active.sent.len().saturating_sub(unseen);
+        active.sent.into_iter().skip(skip).collect::<Vec<_>>()
+    };
+    for (message_id, payload, text) in leftovers {
+        if let Err(error) = state
+            .executions
+            .enqueue_gateway_message(session_key, &message_id, &payload, &text)
+            .await
+        {
+            tracing::warn!(%error, %message_id, "steered message could not be re-queued");
+        }
+    }
+}
+
 /// Mention-triggered agent conversation ("chat like Hermes"): the
 /// message text runs through the deployment's configured agent in a
 /// session bound to the Discord surface; typing stays alive while the
@@ -2982,8 +3327,10 @@ async fn run_discord_chat(
         app.note_mention(thread_id);
     }
     let surface = thread_id.clone().unwrap_or_else(|| parent_channel.clone());
+    // Delivery dedup is per bot; memory is shared by every bot.
+    let ingress_installation = installation_id;
     let memory_scope = MemoryScope {
-        installation_id,
+        installation_id: app.memory_installation_id.clone(),
         principal_id: principal.clone(),
         guild_id: guild_id.clone(),
     };
@@ -2996,7 +3343,7 @@ async fn run_discord_chat(
     const DONE: &str = "✅";
     react(&app, &raw_channel, &message_id, true, ACK).await;
 
-    let session_key = chat_session_key_for_surface(
+    let session_key = app.session_key(
         &author_id,
         &parent_channel,
         thread_id.as_deref(),
@@ -3073,7 +3420,7 @@ async fn run_discord_chat(
         let _ = deliver_chat_chunks(&app, &surface, &message_id, &raw_channel, &reply).await;
         let _ = state
             .executions
-            .complete_gateway_ingress("discord", &memory_scope.installation_id, &message_id)
+            .complete_gateway_ingress("discord", &ingress_installation, &message_id)
             .await;
         return;
     }
@@ -3145,11 +3492,30 @@ async fn run_discord_chat(
             tracing::warn!(%error, "discord memory event write failed");
         }
     }
+    // In a shared thread several people talk in one conversation, so each
+    // message names who wrote it.
+    let spoken = if app.settings.shared_thread_sessions && thread_id.is_some() {
+        let name = payload
+            .pointer("/author/global_name")
+            .and_then(Value::as_str)
+            .or_else(|| payload.pointer("/author/username").and_then(Value::as_str))
+            .unwrap_or(&author_id);
+        format!("[{name}] {text}")
+    } else {
+        text.clone()
+    };
     let prompt = match recalled_context {
         Some(context) => {
-            format!("<conversation-memory>\n{context}\n</conversation-memory>\n\n{text}")
+            format!("<conversation-memory>\n{context}\n</conversation-memory>\n\n{spoken}")
         }
-        None => text.clone(),
+        None => spoken.clone(),
+    };
+    let prompt = match &app.persona {
+        Some(persona) => format!(
+            "<persona>\nIn this conversation you speak as the persona below; it replaces any \
+             other persona in your instructions.\n{persona}\n</persona>\n\n{prompt}"
+        ),
+        None => prompt,
     };
     let prompt = match &expected_artifact {
         Some(path) => format!(
@@ -3187,6 +3553,8 @@ async fn run_discord_chat(
         user_id: Some(author_id.clone()),
         conversation: Some(surface.clone()),
     });
+    let steer = Arc::new(agentos::SteerQueue::default());
+    let tool_policy = tool_policy.with_steer(steer.clone());
 
     let outcome = state
         .runtime
@@ -3214,6 +3582,13 @@ async fn run_discord_chat(
             // Discord redelivered an already-answered message: silence.
         }
         Ok(crate::supervisor::Submission::Created(entry)) => {
+            chat_steers().lock().expect("chat steers").insert(
+                session_key.clone(),
+                ActiveSteer {
+                    queue: steer.clone(),
+                    sent: Vec::new(),
+                },
+            );
             let generation = match state
                 .executions
                 .begin_gateway_turn(&session_key, &message_id)
@@ -3257,6 +3632,7 @@ async fn run_discord_chat(
                                     .await;
                             }
                             let _ = state.executions.finish_gateway_message(&message_id).await;
+                            close_steer(&state, &session_key).await;
                             schedule_next_discord_chat(
                                 app.clone(),
                                 state.clone(),
@@ -3266,7 +3642,7 @@ async fn run_discord_chat(
                                 .executions
                                 .complete_gateway_ingress(
                                     "discord",
-                                    &memory_scope.installation_id,
+                                    &ingress_installation,
                                     &message_id,
                                 )
                                 .await;
@@ -3358,6 +3734,7 @@ async fn run_discord_chat(
             if let Err(error) = state.executions.finish_gateway_message(&message_id).await {
                 tracing::warn!(%error, "discord inbox completion failed");
             }
+            close_steer(&state, &session_key).await;
             schedule_next_discord_chat(app.clone(), state.clone(), session_key.clone());
         }
         Err(error) if error.code == "session_busy" => {
@@ -3365,31 +3742,41 @@ async fn run_discord_chat(
             let busy_mode = crate::runtime_control::BusyInputMode::parse(
                 app.settings.busy_input_mode.as_deref(),
             );
-            match state
-                .executions
-                .enqueue_gateway_message(&session_key, &message_id, &payload_json, &text)
-                .await
+            if busy_mode == crate::runtime_control::BusyInputMode::Steer
+                && steer_running_turn(&session_key, &message_id, &payload_json, &text, &spoken)
             {
-                Ok(true) => {
-                    if busy_mode == crate::runtime_control::BusyInputMode::Interrupt {
-                        if let Err(error) =
-                            state.runtime.interrupt_session(&session.to_string()).await
-                        {
-                            tracing::warn!(%error, "discord interrupt-on-input failed");
+                react(&app, &raw_channel, &message_id, false, ACK).await;
+                react(&app, &raw_channel, &message_id, true, "↪️").await;
+                send_chat_reply(&app, &surface, app.catalog.text("chat.busy.steer")).await;
+            } else {
+                match state
+                    .executions
+                    .enqueue_gateway_message(&session_key, &message_id, &payload_json, &text)
+                    .await
+                {
+                    Ok(true) => {
+                        if busy_mode == crate::runtime_control::BusyInputMode::Interrupt {
+                            if let Err(error) =
+                                state.runtime.interrupt_session(&session.to_string()).await
+                            {
+                                tracing::warn!(%error, "discord interrupt-on-input failed");
+                            }
                         }
+                        let notice = app.catalog.text(match busy_mode {
+                            crate::runtime_control::BusyInputMode::Queue => "chat.busy.queue",
+                            crate::runtime_control::BusyInputMode::Interrupt => {
+                                "chat.busy.interrupt"
+                            }
+                            crate::runtime_control::BusyInputMode::Steer => "chat.busy.steer",
+                        });
+                        send_chat_reply(&app, &surface, notice).await;
                     }
-                    let notice = app.catalog.text(match busy_mode {
-                        crate::runtime_control::BusyInputMode::Queue => "chat.busy.queue",
-                        crate::runtime_control::BusyInputMode::Interrupt => "chat.busy.interrupt",
-                        crate::runtime_control::BusyInputMode::Steer => "chat.busy.steer",
-                    });
-                    send_chat_reply(&app, &surface, notice).await;
-                }
-                Ok(false) => {}
-                Err(queue_error) => {
-                    tracing::warn!(%queue_error, "discord durable queue write failed");
-                    send_chat_reply(&app, &surface, app.catalog.text("chat.busy.queue_failed"))
-                        .await;
+                    Ok(false) => {}
+                    Err(queue_error) => {
+                        tracing::warn!(%queue_error, "discord durable queue write failed");
+                        send_chat_reply(&app, &surface, app.catalog.text("chat.busy.queue_failed"))
+                            .await;
+                    }
                 }
             }
         }
@@ -3405,7 +3792,7 @@ async fn run_discord_chat(
     }
     if let Err(error) = state
         .executions
-        .complete_gateway_ingress("discord", &memory_scope.installation_id, &message_id)
+        .complete_gateway_ingress("discord", &ingress_installation, &message_id)
         .await
     {
         tracing::warn!(%error, "discord ingress completion failed");
@@ -5061,8 +5448,32 @@ mod tests {
     #[test]
     fn created_thread_becomes_the_turns_session_and_delivery_scope() {
         assert_eq!(
-            chat_session_key_for_surface("4242", "agentos-hq", Some("landing-page"), false),
+            chat_session_key_for_surface(
+                "discord",
+                "4242",
+                "agentos-hq",
+                Some("landing-page"),
+                false,
+                false
+            ),
             "discord:thread:landing-page:4242"
+        );
+        assert_eq!(
+            chat_session_key_for_surface(
+                "discord",
+                "4242",
+                "agentos-hq",
+                Some("landing-page"),
+                false,
+                true
+            ),
+            "discord:thread:landing-page:shared",
+            "a shared thread has one conversation for everyone in it"
+        );
+        assert_eq!(
+            chat_session_key_for_surface("discord:77", "4242", "agentos-hq", None, true, true),
+            "discord:77:dm:4242",
+            "an extra bot keeps its own conversations"
         );
         assert_eq!(
             discord_task_thread_name(&en(), "  create   landing page\nwith one index.html  "),

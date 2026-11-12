@@ -26,7 +26,7 @@ ARG AGENTOS_VERSION
 COPY . .
 RUN AGENTOS_VERSION="${AGENTOS_VERSION}" cargo build --release --locked --package agentos-cli --bin agentos
 
-FROM debian:trixie-slim AS runtime
+FROM debian:trixie-slim AS base
 # git and bash back the agent's own git and shell tools inside its workspace.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates libssl3t64 git bash curl \
@@ -36,6 +36,28 @@ RUN useradd --system --uid 10001 --user-group --home-dir /home/agentos --create-
     && mkdir -p /workspace \
     && chown agentos:agentos /workspace
 COPY --from=builder /app/target/release/agentos /usr/local/bin/agentos
+
+# `agentos worker` with the coding agents it hands tasks to (`--target worker`). opencode uses the
+# model key the server already has; Claude Code needs ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN.
+FROM base AS worker
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends nodejs npm openssh-client \
+    && rm -rf /var/lib/apt/lists/* \
+    && npm install -g --omit=dev opencode-ai@1.19.5 @anthropic-ai/claude-code@2.1.322 \
+    && npm cache clean --force
+COPY deploy/worker/opencode.json /etc/agentos-worker/opencode.json
+COPY deploy/worker/entrypoint.sh /usr/local/bin/agentos-worker-entrypoint
+ENV OPENCODE_CONFIG=/etc/agentos-worker/opencode.json \
+    DISABLE_AUTOUPDATER=1
+USER 10001:10001
+WORKDIR /home/agentos
+EXPOSE 4097
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
+    CMD ["curl", "-fsS", "http://127.0.0.1:4097/health"]
+ENTRYPOINT ["agentos-worker-entrypoint"]
+
+# `agentos serve`, the default target.
+FROM base AS runtime
 # Identity packages (SOUL.md + avatar), selected with `identity.package` in the config.
 COPY identities /usr/share/agentos/identities
 USER 10001:10001

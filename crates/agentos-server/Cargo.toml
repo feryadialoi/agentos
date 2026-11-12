@@ -39,6 +39,7 @@ tracing.workspace = true
 uuid.workspace = true
 sqlx.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+reqwest.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
@@ -49,7 +50,6 @@ tracing-subscriber.workspace = true
 tokio-tungstenite = "0.28"
 http = "1"
 tempfile.workspace = true
-reqwest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-stream.workspace = true
 uuid.workspace = true

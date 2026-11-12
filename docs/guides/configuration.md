@@ -95,12 +95,19 @@ requires the bot-user mention like other chat messages.
 
 Discord chat accepts `server.gateway.discord.busy_input_mode` with three
 policies: `queue` (the safe default, durable FIFO follow-ups), `interrupt`
-(cancel the active turn and run the new message next), and `steer` (persist the
-message for the next safe model boundary; AgentOS never mutates a running tool
-call). `/stop` is a deterministic control command: it cancels the active turn,
-invalidates pending approvals, and clears queued follow-ups for that
-conversation. Follow-ups still queued when the server restarts run when it
-comes back.
+(cancel the active turn and run the new message next), and `steer` (the message
+joins the running turn: the model reads it with the next batch of tool results,
+and a running tool call is never interrupted; a message that arrives after the
+turn's last model request runs next as a queued follow-up). `/stop` is a
+deterministic control command: it cancels the active turn, invalidates pending
+approvals, and clears queued follow-ups for that conversation. Follow-ups still
+queued when the server restarts run when it comes back.
+
+Each surface (a thread, a DM, or a person in a channel) keeps its
+conversations. Typed in chat, `/new` starts a fresh one, `/sessions` lists the
+last ten with their first words, and `/session <number>` switches back to one.
+`shared_thread_sessions: true` gives each thread one conversation for everyone
+in it instead of one per person; each message then carries its author's name.
 
 ### Discord safety: approvals, tool limits, peer bots
 
@@ -117,8 +124,18 @@ comes back.
   `.env`, `.env.*`, `*.key` and `*.pem`, and `grep` skips them. The shell tool
   refuses commands that name those files before any approval is asked.
 
+- **`extra_bots`.** More bots served by the same process, each speaking as its
+  own identity package. They share the allowlists, bindings and tool limits of
+  the main bot, keep their own conversations, share memory about people, and
+  are peers of each other: each is bound as the `peer` principal, which has no
+  tools unless `principal_tools.peer` grants some, and must @mention the other.
+
 ```jsonc
 "server": { "gateway": { "discord": {
+  "extra_bots": [
+    { "application_id": "333333333333333333", "bot_token_env": "AGENTOS_NOVA_BOT_TOKEN",
+      "identity_package": "/usr/share/agentos/identities/nova" }
+  ],
   "user_bindings": [
     { "user_id": "510040047555444746", "principal": "operator" },
     { "user_id": "111111111111111111", "principal": "member" },
@@ -143,31 +160,44 @@ worker. `agentos serve` always registers `reminder_set`, `reminder_list` and
 posted back into the Discord conversation they were set from, mentioning the
 person, when they fall due.
 
-### Coding worker (`agentos worker`)
+### Coding workers (`agentos worker`)
 
-`agentos worker` runs on a machine with Claude Code or opencode installed and
-serves four MCP tools: `coding_start`, `coding_status`, `coding_result` and
-`coding_list`. Each job runs in a new git worktree of an allowlisted repository
-on branch `agentos/<job>`. Nothing is merged or pushed.
+`agentos worker` runs on a machine with Claude Code or opencode installed. Each
+job runs in a new git worktree of an allowlisted repository on branch
+`agentos/<job>`; when the agent ends, the worker commits what it changed to
+that branch. Nothing is merged or pushed. `scratch` is always available: an
+empty repository per job, for work outside any project. Job records survive a
+worker restart.
 
 ```sh
 export AGENTOS_WORKER_TOKEN=$(openssl rand -hex 24)
 agentos worker --repo agentos=/Users/me/Project/agentos --listen 127.0.0.1:4097
 ```
 
-The deployed AgentOS adds it as an HTTP MCP server. `${VAR}` in a header value
-reads the environment, so the token stays out of the file:
+Flags: `--default-agent claude|opencode`, `--fetch` (fetch `origin`'s HEAD before
+each job and start from it, for clones nobody updates), `--max-jobs`,
+`--max-minutes`, `--claude-cmd`, `--opencode-cmd`.
+
+`coding.workers` lists the workers AgentOS may use, in order of preference.
+The agent gets `coding_workers`, `coding_start`, `coding_status`,
+`coding_result`, `coding_diff` and `coding_list`; job ids are `<worker>:<id>`.
+A task that names no worker goes to the first listed worker that answers and
+has the repository, so an offline laptop is skipped. When a job started from
+Discord ends, AgentOS posts the outcome in that conversation, mentioning the
+person. Starting a job is an external-process action and asks for approval
+under the default permission policy.
 
 ```jsonc
-"mcp": { "servers": { "worker": {
-  "type": "http",
-  "url": "http://127.0.0.1:4097/mcp",
-  "headers": { "Authorization": "Bearer ${AGENTOS_WORKER_TOKEN}" }
-} } }
+"coding": { "workers": [
+  { "name": "server", "url": "http://worker:4097/mcp", "token_env": "AGENTOS_WORKER_TOKEN" },
+  { "name": "mac", "url": "http://mac-relay:4098/mcp", "token_env": "AGENTOS_MAC_WORKER_TOKEN" }
+] }
 ```
 
-The worker listens on loopback. To reach it from a VPS, forward the port over
-SSH or Tailscale rather than binding it publicly.
+On the VPS, `deploy/docker-compose.yml` runs the `worker` container (opencode
+with the server's model key; Claude Code when `ANTHROPIC_API_KEY` or
+`CLAUDE_CODE_OAUTH_TOKEN` is set) and `mac-relay`, which serves the Mac's
+reverse SSH tunnel. `deploy/mac/README.md` sets up the Mac side.
 
 ### Discord quiet hours
 

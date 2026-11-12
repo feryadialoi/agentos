@@ -43,6 +43,17 @@
         }
       ]
     },
+    "coding": {
+      "description": "Coding workers (`agentos worker`) the agent hands coding tasks to.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CodingSection"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "context": {
       "anyOf": [
         {
@@ -443,6 +454,41 @@
       },
       "additionalProperties": false
     },
+    "CodingSection": {
+      "description": "Where coding tasks run: one or more `agentos worker` endpoints, tried\nin the order listed when a task names no worker.",
+      "type": "object",
+      "properties": {
+        "workers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CodingWorkerEntry"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "CodingWorkerEntry": {
+      "description": "One `agentos worker` endpoint.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Short name the agent and people use for it, such as `server` or `mac`.",
+          "type": "string",
+          "default": ""
+        },
+        "token_env": {
+          "description": "Environment variable holding the worker's bearer token.",
+          "type": "string",
+          "default": ""
+        },
+        "url": {
+          "description": "The worker's MCP endpoint, such as `http://worker:4097/mcp`.",
+          "type": "string",
+          "default": ""
+        }
+      },
+      "additionalProperties": false
+    },
     "ContextSection": {
       "type": "object",
       "properties": {
@@ -469,6 +515,42 @@
           "format": "uint64",
           "default": null,
           "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "ExtraBot": {
+      "description": "A further Discord bot served by the same process.",
+      "type": "object",
+      "properties": {
+        "application_id": {
+          "description": "The bot's application (and user) id.",
+          "type": "string",
+          "default": ""
+        },
+        "bot_token": {
+          "description": "Bot token. Prefer `bot_token_env`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "bot_token_env": {
+          "description": "Environment variable holding the bot token.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "identity_package": {
+          "description": "Identity package directory (`SOUL.md` + avatar) the bot speaks as.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         }
       },
       "additionalProperties": false
@@ -521,6 +603,16 @@
           "default": null,
           "items": {
             "type": "string"
+          }
+        },
+        "extra_bots": {
+          "description": "More bots served by this same process, each with its own\npersona. They share the allowlists, bindings and tool limits\nabove, keep separate conversations, and treat each other as\npeer bots.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/ExtraBot"
           }
         },
         "guild_allowlist": {
@@ -593,6 +685,14 @@
               "type": "null"
             }
           ]
+        },
+        "shared_thread_sessions": {
+          "description": "One conversation per Discord thread shared by everyone in it,\ninstead of one per person (default `false`). Each message is\nprefixed with its author's name so the agent can tell them apart.",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
         },
         "studio_base_url": {
           "description": "Agent Studio base URL for deep links in messages.",

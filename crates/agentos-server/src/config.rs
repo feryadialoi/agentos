@@ -124,6 +124,16 @@ pub struct GatewaySettings {
     pub discord: Option<DiscordGatewaySettings>,
 }
 
+/// A further bot the gateway runs next to the main one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExtraBotSettings {
+    pub application_id: String,
+    /// `None` when neither an inline token nor its variable is set; the
+    /// bot is then skipped with a warning.
+    pub bot_token: Option<String>,
+    pub identity_package: Option<std::path::PathBuf>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiscordGatewaySettings {
     pub application_id: Option<String>,
@@ -138,6 +148,10 @@ pub struct DiscordGatewaySettings {
     pub principal_tools: std::collections::BTreeMap<String, Vec<String>>,
     /// Bot user ids handled like people when they @mention this bot.
     pub peer_bots: Vec<String>,
+    /// One conversation per thread for everyone in it.
+    pub shared_thread_sessions: bool,
+    /// Further bots served by this process, each with its own persona.
+    pub extra_bots: Vec<ExtraBotSettings>,
     pub studio_base_url: Option<String>,
     pub notify_channel: Option<String>,
     /// Legacy channel scope entries. Chat still requires an explicit mention.
@@ -256,6 +270,23 @@ impl ServerSettings {
                         .collect(),
                     principal_tools: discord.principal_tools.clone().unwrap_or_default(),
                     peer_bots: discord.peer_bots.clone().unwrap_or_default(),
+                    shared_thread_sessions: discord.shared_thread_sessions.unwrap_or(false),
+                    extra_bots: discord
+                        .extra_bots
+                        .clone()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|bot| ExtraBotSettings {
+                            bot_token: bot.bot_token.clone().or_else(|| {
+                                bot.bot_token_env
+                                    .as_deref()
+                                    .and_then(|name| std::env::var(name).ok())
+                                    .filter(|token| !token.is_empty())
+                            }),
+                            application_id: bot.application_id,
+                            identity_package: bot.identity_package.map(Into::into),
+                        })
+                        .collect(),
                     studio_base_url: discord.studio_base_url.clone(),
                     notify_channel: discord.notify_channel.clone(),
                     chat_channels: discord.chat_channels.clone().unwrap_or_default(),

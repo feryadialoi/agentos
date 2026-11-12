@@ -193,6 +193,8 @@ fn gateway_settings(signer: &SigningKey, templates: &[(&str, &str)]) -> ServerSe
                 user_bindings: vec![("".to_owned(), "4242".to_owned(), "operator-A".to_owned())],
                 principal_tools: Default::default(),
                 peer_bots: Vec::new(),
+                shared_thread_sessions: false,
+                extra_bots: Vec::new(),
                 studio_base_url: None,
                 transport: None,
                 notify_channel: None,

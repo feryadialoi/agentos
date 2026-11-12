@@ -149,6 +149,8 @@ async fn configured_gateway_settings_health_audit_and_test_message() {
         ],
         principal_tools: Default::default(),
         peer_bots: Vec::new(),
+        shared_thread_sessions: false,
+        extra_bots: Vec::new(),
         studio_base_url: Some("http://studio.local".into()),
         notify_channel: Some("chan-notify".into()),
         chat_channels: vec!["chan-chat".into()],

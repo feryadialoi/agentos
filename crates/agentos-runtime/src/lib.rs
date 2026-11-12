@@ -14,7 +14,7 @@ pub use compaction::{
     droppable_prefix, pairing_is_intact, resume_safe_tail,
 };
 pub use error::AgentError;
-pub use executor::{ExecutionConfig, Executor, RunResult, RunToolPolicy};
+pub use executor::{ExecutionConfig, Executor, RunResult, RunToolPolicy, SteerQueue};
 
 /// Re-export of the session abstraction for embedders of the runtime.
 pub use agentos_session::{RunSummary, SessionStore};

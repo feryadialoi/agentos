@@ -11,7 +11,7 @@ use agentos_core::permission::{ApprovalHandler, Decision, PermissionPolicy, Perm
 use agentos_core::provider::{ModelStream, Provider, ProviderError};
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 use agentos_provider::{MockProvider, MockTurn};
-use agentos_runtime::{AgentError, Executor, RunToolPolicy};
+use agentos_runtime::{AgentError, Executor, RunToolPolicy, SteerQueue};
 use agentos_tools::{ReadFileTool, ToolRegistry, WriteFileTool};
 use tokio_util::sync::CancellationToken;
 
@@ -2358,4 +2358,96 @@ async fn provider_establishment_failure_maps_to_typed_error() {
 
     let summary = recorded_run_state(store).await;
     assert_eq!(summary.state, agentos_core::state::AgentState::Failed);
+}
+
+#[tokio::test]
+async fn steered_messages_join_the_running_turn_after_tool_results() {
+    /// First request asks for a tool; every later one answers. Records
+    /// the text of each request's last message.
+    struct SteerProvider(Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl Provider for SteerProvider {
+        fn name(&self) -> &str {
+            "steer"
+        }
+
+        async fn complete_stream(
+            &self,
+            request: ModelRequest,
+        ) -> Result<ModelStream, ProviderError> {
+            let mut seen = self.0.lock().expect("capture lock");
+            seen.push(
+                request
+                    .messages
+                    .last()
+                    .map(Message::text)
+                    .unwrap_or_default(),
+            );
+            let content = if seen.len() == 1 {
+                vec![ContentBlock::ToolUse {
+                    id: "call-1".into(),
+                    name: "read_file".into(),
+                    input: serde_json::json!({ "path": "README.md" }),
+                }]
+            } else {
+                vec![ContentBlock::Text {
+                    text: "done".into(),
+                }]
+            };
+            let stop_reason = if seen.len() == 1 {
+                StopReason::ToolUse
+            } else {
+                StopReason::EndTurn
+            };
+            let response = ModelResponse {
+                content,
+                stop_reason,
+                usage: Usage::default(),
+            };
+            Ok(Box::pin(futures::stream::iter([Ok(
+                ProviderEvent::Completed(Box::new(response)),
+            )])))
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("README.md"), "hello").expect("fixture");
+    let mut registry = ToolRegistry::new();
+    registry
+        .register(Arc::new(ReadFileTool::new(dir.path()).expect("read tool")))
+        .expect("register read");
+    let provider = Arc::new(SteerProvider(Mutex::new(Vec::new())));
+    let executor = executor_with(
+        provider.clone(),
+        Arc::new(registry),
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        dir.path(),
+    );
+    let steer = Arc::new(SteerQueue::default());
+    // Arrives while the first request is being answered.
+    assert!(steer.push("use the other file instead"));
+
+    let result = executor
+        .run_with_images_and_policy(
+            "read the file",
+            Vec::new(),
+            CancellationToken::new(),
+            None,
+            None,
+            RunToolPolicy::default().with_steer(steer.clone()),
+        )
+        .await
+        .expect("run");
+
+    assert_eq!(result.text(), "done");
+    let seen = provider.0.lock().expect("capture lock").clone();
+    assert_eq!(seen.len(), 2);
+    assert!(
+        seen[1].contains("use the other file instead"),
+        "the second request carries the steered message: {seen:?}"
+    );
+    assert!(steer.close().is_empty(), "nothing is left to re-queue");
+    assert!(!steer.push("too late"), "a closed queue refuses messages");
 }

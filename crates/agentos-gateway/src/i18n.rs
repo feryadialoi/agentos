@@ -175,11 +175,11 @@ const EN: &[(&str, &str)] = &[
     ),
     (
         "usage.unknown_message_command",
-        "unknown message command `{command}` \u{2014} sent as plain text, only /status, /tasks and /help are available; full commands like /mcp go through Discord's slash picker (type `/`, then choose the command from the popup)",
+        "unknown message command `{command}` \u{2014} sent as plain text, only /status, /tasks, /new, /sessions, /session <number> and /help are available; full commands like /mcp go through Discord's slash picker (type `/`, then choose the command from the popup)",
     ),
     (
         "help.text",
-        "Commands: /status, /workflows, /workflow <id>, /workflow-cancel <id>, /approvals [workflow], /mcp [list], /mcp show|tools|reconnect|toggle|login|logout <name>, /skills [name] [page], /skill <name> [request], /help. MCP state changes (reconnect, toggle, login, logout) need the operator principal; toggles confirm through a button. Turns have no time limit: send /stop or `stop` in the task's thread (mention me in a channel) to cancel one.",
+        "Commands: /status, /workflows, /workflow <id>, /workflow-cancel <id>, /approvals [workflow], /mcp [list], /mcp show|tools|reconnect|toggle|login|logout <name>, /skills [name] [page], /skill <name> [request], /help. Typed in chat: /new starts a fresh conversation, /sessions lists earlier ones and /session <number> switches back. MCP state changes (reconnect, toggle, login, logout) need the operator principal; toggles confirm through a button. Turns have no time limit: send /stop or `stop` in the task's thread (mention me in a channel) to cancel one.",
     ),
     ("autocomplete.workflow", "{workflow} \u{2014} {goal}"),
     // /status.
@@ -642,7 +642,7 @@ const EN: &[(&str, &str)] = &[
     ),
     (
         "chat.busy.steer",
-        "Got it. I\u{2019}ll apply that at the next safe step, after the current tool action finishes.",
+        "Got it. I\u{2019}ll take that into account at my next step, without restarting the current task.",
     ),
     (
         "chat.busy.queue_failed",

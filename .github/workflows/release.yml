@@ -140,11 +140,25 @@ jobs:
           context: .
           platforms: linux/amd64
           push: true
+          target: runtime
           build-args: AGENTOS_VERSION=${{ steps.plain.outputs.version }}
           tags: |
             ghcr.io/feryadialoi/agentos:${{ needs.version.outputs.tag }}
             ghcr.io/feryadialoi/agentos:${{ env.SHA }}
             ghcr.io/feryadialoi/agentos:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      # The coding worker: the same binary plus opencode and Claude Code. Shares the build cache.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          target: worker
+          build-args: AGENTOS_VERSION=${{ steps.plain.outputs.version }}
+          tags: |
+            ghcr.io/feryadialoi/agentos-worker:${{ needs.version.outputs.tag }}
+            ghcr.io/feryadialoi/agentos-worker:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -181,8 +195,10 @@ jobs:
             git checkout --quiet --detach "$SHA"
             echo "$GH_TOKEN" | docker login ghcr.io -u "$GH_USER" --password-stdin
             export AGENTOS_IMAGE="ghcr.io/feryadialoi/agentos:$TAG"
+            export AGENTOS_WORKER_IMAGE="ghcr.io/feryadialoi/agentos-worker:$TAG"
             compose="docker compose -f deploy/docker-compose.yml"
-            $compose pull agentos
-            $compose up -d --no-build --remove-orphans --wait --wait-timeout 300 agentos
+            mkdir -p deploy/tunnel
+            $compose pull agentos worker mac-relay
+            $compose up -d --no-build --remove-orphans --wait --wait-timeout 300 agentos worker mac-relay
             docker logout ghcr.io
             docker image prune -f

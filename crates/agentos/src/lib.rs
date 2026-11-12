@@ -42,7 +42,7 @@ use std::sync::Arc;
 
 pub use agentos_core::permission::ApprovalHandler;
 pub use agentos_core::prelude::*;
-pub use agentos_runtime::{AgentError, ExecutionConfig, RunResult, RunToolPolicy};
+pub use agentos_runtime::{AgentError, ExecutionConfig, RunResult, RunToolPolicy, SteerQueue};
 pub use agentos_session::{RunSummary, SessionError, SessionStore, SessionSummary};
 pub use agentos_tools::ToolRegistry;
 

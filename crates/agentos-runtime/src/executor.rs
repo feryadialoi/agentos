@@ -38,6 +38,47 @@ pub struct RunToolPolicy {
     pub workspace: Option<std::path::PathBuf>,
     /// Who this run acts for; handed to every tool as `ToolContext::caller`.
     pub caller: Option<agentos_core::tool::ToolCaller>,
+    /// Messages the person sent while this run works. They join the
+    /// conversation after the next batch of tool results, so the model
+    /// sees them at its next request without the run restarting.
+    pub steer: Option<std::sync::Arc<SteerQueue>>,
+}
+
+/// Messages waiting to join a running turn ("steer"). Once the run has
+/// ended the queue is closed: `push` refuses, and whatever arrived after
+/// the last model request is handed back by `close` for the caller to
+/// run as a normal follow-up.
+#[derive(Debug, Default)]
+pub struct SteerQueue {
+    inner: std::sync::Mutex<(bool, Vec<String>)>,
+}
+
+impl SteerQueue {
+    /// Adds a message; `false` when the run already ended.
+    pub fn push(&self, text: impl Into<String>) -> bool {
+        let mut inner = self.inner.lock().expect("steer queue");
+        if inner.0 {
+            return false;
+        }
+        inner.1.push(text.into());
+        true
+    }
+
+    /// Takes the waiting messages (none once closed).
+    pub fn drain(&self) -> Vec<String> {
+        let mut inner = self.inner.lock().expect("steer queue");
+        if inner.0 {
+            return Vec::new();
+        }
+        std::mem::take(&mut inner.1)
+    }
+
+    /// Closes the queue and returns messages no model request has seen.
+    pub fn close(&self) -> Vec<String> {
+        let mut inner = self.inner.lock().expect("steer queue");
+        inner.0 = true;
+        std::mem::take(&mut inner.1)
+    }
 }
 
 impl RunToolPolicy {
@@ -46,6 +87,7 @@ impl RunToolPolicy {
             allowed_tools: Some(names.into_iter().map(Into::into).collect()),
             workspace: None,
             caller: None,
+            steer: None,
         }
     }
 
@@ -56,6 +98,11 @@ impl RunToolPolicy {
 
     pub fn with_caller(mut self, caller: agentos_core::tool::ToolCaller) -> Self {
         self.caller = Some(caller);
+        self
+    }
+
+    pub fn with_steer(mut self, steer: std::sync::Arc<SteerQueue>) -> Self {
+        self.steer = Some(steer);
         self
     }
 
@@ -967,7 +1014,16 @@ impl Executor {
                 )
                 .await?;
             *tool_calls_total += tool_uses.len() as u32;
-            let results_message = Message::tool_results(results);
+            let mut results_message = Message::tool_results(results);
+            // Steer: messages the person sent meanwhile ride along with the
+            // tool results, so the next request already sees them.
+            if let Some(steer) = &tool_policy.steer {
+                for text in steer.drain() {
+                    results_message.content.push(ContentBlock::Text {
+                        text: format!("<message-while-working>\n{text}\n</message-while-working>"),
+                    });
+                }
+            }
             if let Some(handle) = session {
                 handle.persist(&results_message).await;
             }

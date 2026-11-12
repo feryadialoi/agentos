@@ -5,3 +5,4 @@
 .idea
 .agentos/
 agentos.jsonc
+deploy/tunnel/

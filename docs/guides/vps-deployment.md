@@ -50,6 +50,24 @@ come from GateOS's VPS setup.
 4. Stop `agentos serve` on the Mac before the first deploy. Both would read the same Discord bot,
    and both would answer every message.
 
+5. Coding worker. The `worker` container clones the deployed checkout's `.git` (mounted
+   read-only; `deploy/` with its secrets stays out) and fetches it before each job, so jobs start
+   from the released main. `deploy/.env` holds its settings:
+
+   ```bash
+   cd ~/agentos/deploy && mkdir -p tunnel
+   cat >> .env <<ENV
+   AGENTOS_WORKER_TOKEN=$(openssl rand -hex 32)
+   AGENTOS_MAC_WORKER_TOKEN=<value of ~/.config/agentos/worker.token on the Mac>
+   AGENTOS_TUNNEL_UID=$(id -u)
+   ENV
+   ```
+
+   `AGENTOS_WORKER_REPOS` (`name=source` pairs, default `agentos=/srv/agentos.git`) adds other
+   repositories by URL or mounted path. List both workers under `coding.workers` in
+   `agentos.jsonc` (see `docs/guides/configuration.md`); the `agentos` service reads both tokens
+   from `.env`. The Mac side is `deploy/mac/README.md`.
+
 ## Operating it
 
 ```bash

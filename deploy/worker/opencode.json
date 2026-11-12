@@ -1,0 +1,22 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "go": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "OpenCode Go",
+      "options": {
+        "baseURL": "https://opencode.ai/zen/go/v1",
+        "apiKey": "{env:AGENTOS_OPENCODE_GO_API_KEY}"
+      },
+      "models": {
+        "glm-5.3": { "name": "GLM 5.3" },
+        "glm-5.3-flash": { "name": "GLM 5.3 Flash" }
+      }
+    }
+  },
+  "model": "go/glm-5.3",
+  "small_model": "go/glm-5.3-flash",
+  "permission": { "edit": "allow", "bash": "allow", "webfetch": "allow" },
+  "autoupdate": false,
+  "share": "disabled"
+}

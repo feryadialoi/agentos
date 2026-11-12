@@ -825,7 +825,9 @@ async fn build_agent_builder(
              file and shell tools for tasks that need them. Substantial coding work in a real\n\
              repository belongs to a dedicated coding agent: when coding-worker tools are\n\
              available, hand the task over with a clear brief and report the result instead of\n\
-             editing large codebases yourself. Load listed skills only through the load_skill\n\
+             editing large codebases yourself. Coding jobs run in the background; tell the person\n\
+             the job id and that they will be told here when it ends, then stop instead of polling.\n\
+             Load listed skills only through the load_skill\n\
              tool; never probe ~/.claude, ~/.codex, ~/.agents, or other agent configuration\n\
              directories with shell commands. Never read or reveal configuration files, keys or\n\
              tokens.",
@@ -1051,6 +1053,48 @@ async fn serve(
     for tool in agentos_server::reminders::reminder_tools(reminders.clone()) {
         builder = builder.with_tool(tool);
     }
+    // Coding handoff: tasks go to `agentos worker` endpoints, and the
+    // server announces finished jobs in the conversation that started them.
+    let coding_workers: Vec<agentos_server::coding::CodingWorker> = config_file
+        .as_ref()
+        .and_then(|config| config.coding.as_ref())
+        .map(|coding| {
+            coding
+                .workers
+                .iter()
+                .map(|entry| agentos_server::coding::CodingWorker {
+                    name: entry.name.clone(),
+                    url: entry.url.clone(),
+                    token: std::env::var(&entry.token_env)
+                        .ok()
+                        .filter(|t| !t.is_empty()),
+                    token_env: entry.token_env.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let coding = if coding_workers.is_empty() {
+        None
+    } else {
+        for worker in coding_workers.iter().filter(|w| w.token.is_none()) {
+            eprintln!(
+                "warning: coding worker {} has no token: {} is not set",
+                worker.name, worker.token_env
+            );
+        }
+        let router = Arc::new(
+            agentos_server::coding::CodingRouter::open(
+                coding_workers,
+                &resolved.workspace.join(".agentos").join("coding.sqlite3"),
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("opening coding watches: {error}"))?,
+        );
+        for tool in agentos_server::coding::coding_tools(router.clone()) {
+            builder = builder.with_tool(tool);
+        }
+        Some(router)
+    };
     let agent = builder.build().context("building agent")?;
 
     let settings = {
@@ -1113,6 +1157,9 @@ async fn serve(
         server_config = server_config.with_memory(memory);
     }
     server_config = server_config.with_reminders(reminders);
+    if let Some(coding) = coding {
+        server_config = server_config.with_coding(coding);
+    }
     let state = ServerState::start(
         server_config
             .with_skill_roots(skill_roots_for_server(&resolved))

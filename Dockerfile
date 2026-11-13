@@ -24,7 +24,11 @@ FROM dependencies AS builder
 # CI passes the release version so `agentos --version` names it.
 ARG AGENTOS_VERSION
 COPY . .
-RUN AGENTOS_VERSION="${AGENTOS_VERSION}" cargo build --release --locked --package agentos-cli --bin agentos
+# The binary moves out and target/ goes in the same step, so this layer holds only the binary.
+# Left in, target/ (several GB, new every release) made exporting the build cache take minutes.
+RUN AGENTOS_VERSION="${AGENTOS_VERSION}" cargo build --release --locked --package agentos-cli --bin agentos \
+    && mv target/release/agentos /usr/local/bin/agentos \
+    && rm -rf target
 
 FROM debian:trixie-slim AS base
 # git and bash back the agent's own git and shell tools inside its workspace.
@@ -35,7 +39,7 @@ RUN useradd --system --uid 10001 --user-group --home-dir /home/agentos --create-
         --shell /bin/bash agentos \
     && mkdir -p /workspace \
     && chown agentos:agentos /workspace
-COPY --from=builder /app/target/release/agentos /usr/local/bin/agentos
+COPY --from=builder /usr/local/bin/agentos /usr/local/bin/agentos
 
 # `agentos worker` with the coding agents it hands tasks to (`--target worker`). opencode uses the
 # model key the server already has; Claude Code needs ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN.

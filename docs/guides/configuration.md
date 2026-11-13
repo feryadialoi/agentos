@@ -127,8 +127,13 @@ in it instead of one per person; each message then carries its author's name.
 - **`extra_bots`.** More bots served by the same process, each speaking as its
   own identity package. They share the allowlists, bindings and tool limits of
   the main bot, keep their own conversations and their own memory (the
-  knowledge base, which is not scoped per bot, stays shared), and are peers of each other: each is bound as the `peer` principal, which has no
-  tools unless `principal_tools.peer` grants some, and must @mention the other.
+  knowledge base, which is not scoped per bot, stays shared), and are peers of
+  each other: each is bound as the `peer` principal, which has no tools unless
+  `principal_tools.peer` grants some, and must @mention the other. Each bot is
+  told the names of the others. Whatever a bot queues or schedules (permission
+  cards, reminders, coding job notices) is posted by that bot. In a thread
+  several bots have joined, a message without a mention goes only to the bots
+  the last bot-mentioning message there addressed.
 
 ```jsonc
 "server": { "gateway": { "discord": {

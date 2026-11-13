@@ -80,16 +80,23 @@ async fn fake_rest(deliveries: DeliveryLog, aux: AuxLog) -> String {
     let messages_route = axum::routing::post(
         async move |axum::extract::State(capture): axum::extract::State<Capture>,
                     axum::extract::Path(channel_id): axum::extract::Path<String>,
+                    headers: axum::http::HeaderMap,
                     axum::Json(payload): axum::Json<Value>| {
             let (deliveries, counter) = capture;
             let id = format!(
                 "m-{}",
                 counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             );
+            // Which bot posted it: its token is in the authorization header.
+            let auth = headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
             deliveries
                 .lock()
                 .expect("deliveries")
-                .push(json!({ "channel_id": channel_id, "payload": payload }));
+                .push(json!({ "channel_id": channel_id, "payload": payload, "auth": auth }));
             axum::Json(json!({ "id": id }))
         },
     );
@@ -771,12 +778,15 @@ async fn fake_gateway_socket_for(port: u16, bots: usize, events: Vec<(String, Va
             ))
             .await
             .expect("ready");
+            // Spaced out so each message is handled before the next arrives,
+            // the way a person types them.
             for (sequence, (kind, payload)) in (2..).zip(events) {
                 ws.send(WsMessage::from(
                     json!({ "op": 0, "s": sequence, "t": kind, "d": payload }).to_string(),
                 ))
                 .await
                 .expect("dispatch");
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
             }
             tokio::time::sleep(std::time::Duration::from_secs(10)).await;
         });
@@ -814,7 +824,8 @@ async fn every_mentioned_bot_answers_the_same_message() {
                 guild_allowlist: Vec::new(),
                 // Ids no other test uses: chat sessions are cached per
                 // process, keyed by surface and user.
-                channel_allowlist: vec!["chan-both".to_owned()],
+                // chan-1 is the parent of the fake REST's thr-* threads.
+                channel_allowlist: vec!["chan-both".to_owned(), "chan-1".to_owned()],
                 user_bindings: vec![("".to_owned(), "4343".to_owned(), "operator-B".to_owned())],
                 principal_tools: Default::default(),
                 peer_bots: Vec::new(),
@@ -843,9 +854,133 @@ async fn every_mentioned_bot_answers_the_same_message() {
         .name("server")
         .workspace(root.path())
         .model("mock/text")
+        .with_mock_provider(
+            (0..7)
+                .map(|turn| MockTurn::Text(format!("answer {turn}")))
+                .collect(),
+        )
+        .with_session_store(store.clone())
+        .build()
+        .expect("agent");
+    let db_path = root.path().join(".agentos").join("executions.sqlite3");
+    let server_state = ServerState::start(ServerConfig::new(
+        agent,
+        store,
+        db_path,
+        settings,
+        Vec::new(),
+    ))
+    .await
+    .expect("state");
+
+    tokio::spawn(fake_gateway_socket_for(
+        gateway_port,
+        2,
+        vec![
+            message_event("hi <@app-1> <@app-2>", "4343", "both-1", "chan-both"),
+            // In a thread both bots join, then the person turns to app-2,
+            // then follows up without a mention.
+            message_event("hi <@app-1> <@app-2>", "4343", "thr-both-1", "thr-both"),
+            message_event("just you <@app-2>", "4343", "thr-both-2", "thr-both"),
+            message_event("and a follow-up", "4343", "thr-both-3", "thr-both"),
+        ],
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(9000)).await;
+
+    let answered = deliveries.lock().expect("deliveries");
+    let replies = |id: &str| -> Vec<String> {
+        answered
+            .iter()
+            .filter(|d| d["payload"]["message_reference"]["message_id"] == id)
+            .map(|d| d["auth"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        replies("both-1").len(),
+        2,
+        "each mentioned bot answers once: {answered:?}"
+    );
+    assert_eq!(
+        replies("thr-both-1").len(),
+        2,
+        "both bots join the thread: {answered:?}"
+    );
+    for id in ["thr-both-2", "thr-both-3"] {
+        let from = replies(id);
+        assert_eq!(from.len(), 1, "only app-2 answers {id}: {answered:?}");
+        assert!(
+            from[0].contains("bot-token-2"),
+            "{id} answered by app-2: {from:?}"
+        );
+    }
+    drop(server_state);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the guard serializes process-wide env vars
+async fn an_extra_bots_permission_card_is_posted_by_that_bot() {
+    init_tracing();
+    let _guard = transport_lock();
+    let deliveries: DeliveryLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let aux: AuxLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rest_base = fake_rest(deliveries.clone(), aux.clone()).await;
+    let gateway_port = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind")
+        .local_addr()
+        .expect("addr")
+        .port();
+    unsafe { std::env::set_var("AGENTOS_DISCORD_API_URL", &rest_base) };
+    unsafe {
+        std::env::set_var(
+            "AGENTOS_DISCORD_GATEWAY_URL",
+            format!("ws://127.0.0.1:{gateway_port}"),
+        )
+    };
+
+    let settings = ServerSettings {
+        gateway: GatewaySettings {
+            discord: Some(agentos_server::DiscordGatewaySettings {
+                application_id: Some("app-1".into()),
+                public_key: None,
+                bot_token: Some("bot-token".into()),
+                guild_allowlist: Vec::new(),
+                // Ids no other test uses: chat sessions are cached per process.
+                channel_allowlist: vec!["chan-card".to_owned()],
+                user_bindings: vec![("".to_owned(), "4444".to_owned(), "operator-C".to_owned())],
+                principal_tools: Default::default(),
+                peer_bots: Vec::new(),
+                shared_thread_sessions: false,
+                extra_bots: vec![agentos_server::config::ExtraBotSettings {
+                    application_id: "app-2".into(),
+                    bot_token: Some("bot-token-2".into()),
+                    identity_package: None,
+                }],
+                studio_base_url: None,
+                notify_channel: None,
+                transport: Some("ws".into()),
+                chat_channels: Vec::new(),
+                busy_input_mode: None,
+                quiet_hours: None,
+                locale: None,
+                templates: Default::default(),
+            }),
+        },
+        ..Default::default()
+    };
+
+    let root = tempfile::tempdir().expect("workspace");
+    let store: Arc<MemoryStore> = Arc::new(MemoryStore::new());
+    let agent = agentos::Agent::builder()
+        .name("server")
+        .workspace(root.path())
+        .model("mock/text")
+        // Built-in tools on, so `shell` exists and, as an external process,
+        // asks for approval under the default policy.
+        .with_default_tools()
         .with_mock_provider(vec![
-            MockTurn::Text("first bot".into()),
-            MockTurn::Text("second bot".into()),
+            MockTurn::ToolUses(vec![("shell".into(), json!({ "command": "pwd" }))]),
+            MockTurn::Text("done".into()),
         ])
         .with_session_store(store.clone())
         .build()
@@ -864,20 +999,34 @@ async fn every_mentioned_bot_answers_the_same_message() {
     tokio::spawn(fake_gateway_socket_for(
         gateway_port,
         2,
-        vec![message_event(
-            "hi <@app-1> <@app-2>",
-            "4343",
-            "both-1",
-            "chan-both",
-        )],
+        vec![message_event("<@app-2> pwd", "4444", "card-1", "chan-card")],
     ));
-    tokio::time::sleep(std::time::Duration::from_millis(4000)).await;
+    // The card goes through the outbox worker, which wakes on enqueue; its
+    // poll is 15 s, so a card that waited for the poll would miss this.
+    for _ in 0..50 {
+        let has_card = deliveries
+            .lock()
+            .expect("deliveries")
+            .iter()
+            .any(|d| d["payload"]["components"].is_array());
+        if has_card {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 
     let answered = deliveries.lock().expect("deliveries");
-    let replies = answered
+    let cards: Vec<&Value> = answered
         .iter()
-        .filter(|d| d["payload"]["message_reference"]["message_id"] == "both-1")
-        .count();
-    assert_eq!(replies, 2, "each mentioned bot answers once: {answered:?}");
+        .filter(|d| d["payload"]["components"].is_array())
+        .collect();
+    assert_eq!(cards.len(), 1, "one permission card: {answered:?}");
+    assert!(
+        cards[0]["auth"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("bot-token-2"),
+        "the card comes from the bot whose turn asked: {cards:?}"
+    );
     drop(server_state);
 }

@@ -310,25 +310,31 @@ impl ServerState {
         if let Some(app) = gateway_app {
             let app: Arc<crate::gateway::GatewayApp> = Arc::new(app);
             let _ = state.gateway.set(app.clone());
+            // Every bot, so what one bot queues or schedules is posted by
+            // that bot, not by the main one.
+            let bots = Arc::new(crate::gateway::BotRouter {
+                main: app.clone(),
+                extras: crate::gateway::GatewayApp::extra_bots(&state, &app.outbox)
+                    .into_iter()
+                    .map(Arc::new)
+                    .collect(),
+            });
             // Outbound queue worker (ADR 0038): rows left `pending` by a
             // previous process are sent on its first pass, and rows held
             // through a quiet window that ended while it was down go out
-            // as a digest.
-            crate::outbox::spawn_worker(
-                app.outbox.clone(),
-                app.delivery.clone(),
-                state.shutdown.clone(),
-            );
+            // as a digest. One worker drains the shared queue and sends
+            // each row through the bot named in its address.
+            crate::outbox::spawn_worker(app.outbox.clone(), bots.clone(), state.shutdown.clone());
             if app.settings.notify_channel.is_some() {
                 tokio::spawn(crate::gateway::run_notifier(app.clone(), state.clone()));
             }
             if let Some(reminders) = config.reminders.clone() {
-                let api = app.api.clone();
+                let bots = bots.clone();
                 tokio::spawn(crate::reminders::run_dispatcher(
                     reminders,
                     state.shutdown.clone(),
-                    move |conversation, payload| {
-                        let api = api.clone();
+                    move |bot, conversation, payload| {
+                        let api = bots.app(&bot).api.clone();
                         async move {
                             match api.create_message(&conversation, &payload).await {
                                 Ok(_) => true,
@@ -342,12 +348,12 @@ impl ServerState {
                 ));
             }
             if let Some(coding) = config.coding.clone() {
-                let api = app.api.clone();
+                let bots = bots.clone();
                 tokio::spawn(crate::coding::run_watcher(
                     coding,
                     state.shutdown.clone(),
-                    move |conversation, payload| {
-                        let api = api.clone();
+                    move |bot, conversation, payload| {
+                        let api = bots.app(&bot).api.clone();
                         async move {
                             match api.create_message(&conversation, &payload).await {
                                 Ok(_) => true,
@@ -361,15 +367,14 @@ impl ServerState {
                 ));
             }
             crate::gateway::spawn_discord_socket(app, state.clone(), state.shutdown.clone());
-            // Extra persona bots: their own sockets and conversations; the
-            // main bot's workers deliver queued notices for all of them.
-            for extra in crate::gateway::GatewayApp::extra_bots(&state) {
+            // Extra persona bots: their own sockets and conversations.
+            for extra in &bots.extras {
                 tracing::info!(
                     application_id = extra.settings.application_id.as_deref().unwrap_or("-"),
                     "starting extra discord bot"
                 );
                 crate::gateway::spawn_discord_socket(
-                    Arc::new(extra),
+                    extra.clone(),
                     state.clone(),
                     state.shutdown.clone(),
                 );

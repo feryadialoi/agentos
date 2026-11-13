@@ -78,6 +78,91 @@ pub struct GatewayApp {
     /// Start of this bot's conversation keys: `discord` for the main bot,
     /// `discord:<application id>` for an extra one.
     pub session_prefix: String,
+    /// The other bots this process serves, as `(application id, display
+    /// name)`, so each bot knows who else is in the server.
+    pub siblings: Vec<(String, String)>,
+}
+
+/// Every bot of this process, so work queued or scheduled by one bot is
+/// posted by that same bot: outbox rows (permission cards, notices) carry
+/// the bot in their conversation address; reminders and coding notices
+/// store it.
+pub struct BotRouter {
+    pub main: Arc<GatewayApp>,
+    pub extras: Vec<Arc<GatewayApp>>,
+}
+
+impl BotRouter {
+    /// The bot with this application id; the main bot for an empty or
+    /// unknown id (rows written before bots were recorded).
+    pub fn app(&self, bot: &str) -> &Arc<GatewayApp> {
+        self.extras
+            .iter()
+            .find(|app| app.settings.application_id.as_deref() == Some(bot))
+            .unwrap_or(&self.main)
+    }
+}
+
+#[async_trait::async_trait]
+impl MessageAdapter for BotRouter {
+    async fn acknowledge(
+        &self,
+        interaction: &gw::domain::InteractionId,
+    ) -> Result<(), gw::error::GatewayError> {
+        self.main.delivery.acknowledge(interaction).await
+    }
+
+    async fn send(
+        &self,
+        message: gw::domain::OutboundMessage,
+    ) -> Result<gw::domain::DeliveryReceipt, gw::error::GatewayError> {
+        let app = self.app(&message.conversation.installation_id).clone();
+        app.delivery.send(message).await
+    }
+
+    async fn update(
+        &self,
+        message: gw::domain::OutboundMessage,
+    ) -> Result<gw::domain::DeliveryReceipt, gw::error::GatewayError> {
+        let app = self.app(&message.conversation.installation_id).clone();
+        app.delivery.update(message).await
+    }
+}
+
+/// Every bot this process serves, as `(application id, display name)`.
+fn bot_roster(state: &ServerState) -> Vec<(String, String)> {
+    let Some(main) = &state.settings.gateway.discord else {
+        return Vec::new();
+    };
+    let mut roster: Vec<(String, String)> = main
+        .application_id
+        .iter()
+        .map(|id| {
+            (
+                id.clone(),
+                state.identity.active_identity().display_name.clone(),
+            )
+        })
+        .collect();
+    for bot in &main.extra_bots {
+        roster.push((
+            bot.application_id.clone(),
+            extra_bot_identity(bot)
+                .active_identity()
+                .display_name
+                .clone(),
+        ));
+    }
+    roster
+}
+
+fn extra_bot_identity(
+    bot: &crate::config::ExtraBotSettings,
+) -> Arc<dyn agentos_identity::IdentityService> {
+    match &bot.identity_package {
+        Some(dir) => Arc::new(agentos_identity::FileIdentityService::load(dir)),
+        None => Arc::new(agentos_identity::FileIdentityService::unconfigured()),
+    }
 }
 
 impl GatewayApp {
@@ -135,12 +220,15 @@ impl GatewayApp {
             state.identity.clone(),
             None,
             "discord".into(),
+            None,
         )
     }
 
     /// The extra bots of the configuration, each with its own token,
-    /// identity and conversations. Bots without a token are skipped.
-    pub fn extra_bots(state: &Arc<ServerState>) -> Vec<Self> {
+    /// identity and conversations. Bots without a token are skipped. They
+    /// queue into `outbox`, the main bot's, so its one worker wakes for
+    /// their messages too.
+    pub fn extra_bots(state: &Arc<ServerState>, outbox: &Arc<crate::outbox::Outbox>) -> Vec<Self> {
         let Some(main) = state.settings.gateway.discord.clone() else {
             return Vec::new();
         };
@@ -164,16 +252,20 @@ impl GatewayApp {
                     config.peer_bots.push(sibling.clone());
                 }
             }
-            let identity: Arc<dyn agentos_identity::IdentityService> = match &bot.identity_package {
-                Some(dir) => Arc::new(agentos_identity::FileIdentityService::load(dir)),
-                None => Arc::new(agentos_identity::FileIdentityService::unconfigured()),
-            };
+            let identity = extra_bot_identity(bot);
             let persona = agentos_identity::persona_prompt_guarded(
                 identity.active_identity(),
                 &identity.load_status(),
             );
             let prefix = format!("discord:{}", bot.application_id);
-            if let Some(app) = Self::build(state, config, identity, Some(persona), prefix) {
+            if let Some(app) = Self::build(
+                state,
+                config,
+                identity,
+                Some(persona),
+                prefix,
+                Some(outbox.clone()),
+            ) {
                 apps.push(app);
             }
         }
@@ -186,6 +278,7 @@ impl GatewayApp {
         identity_service: Arc<dyn agentos_identity::IdentityService>,
         persona: Option<String>,
         session_prefix: String,
+        shared_outbox: Option<Arc<crate::outbox::Outbox>>,
     ) -> Option<Self> {
         // Sibling bots of this process talk to each other as the `peer`
         // principal, which has no tools unless `principal_tools` grants some.
@@ -311,19 +404,25 @@ impl GatewayApp {
             });
         let delivery: Arc<dyn MessageAdapter> =
             Arc::new(discord::DiscordAdapter::new(api.clone(), identity.clone()));
+        let siblings = bot_roster(state)
+            .into_iter()
+            .filter(|(id, _)| Some(id) != config.application_id.as_ref())
+            .collect();
 
         Some(Self {
             core,
             verifier,
             delivery,
-            outbox: Arc::new(
-                crate::outbox::Outbox::new(
-                    state.executions.clone(),
-                    crate::outbox::OutboxPolicy::default(),
+            outbox: shared_outbox.unwrap_or_else(|| {
+                Arc::new(
+                    crate::outbox::Outbox::new(
+                        state.executions.clone(),
+                        crate::outbox::OutboxPolicy::default(),
+                    )
+                    .with_quiet_hours(config.quiet_hours)
+                    .with_catalog(catalog.clone()),
                 )
-                .with_quiet_hours(config.quiet_hours)
-                .with_catalog(catalog.clone()),
-            ),
+            }),
             api,
             identity,
             confirmations,
@@ -336,6 +435,7 @@ impl GatewayApp {
             catalog,
             persona,
             session_prefix,
+            siblings,
         })
     }
 
@@ -2434,6 +2534,16 @@ async fn handle_socket_message(
     if peer_bot && !mentioned {
         return; // peers never get mention-free thread follow-ups or commands
     }
+    // Several bots can sit in one thread. A message that mentions bots
+    // decides who the thread is talking to; a follow-up without a mention
+    // goes only to those bots, never to every bot that joined.
+    let channel_id = payload
+        .get("channel_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !mentioned && !is_addressee(channel_id, &bot_id, &content, &app.siblings) {
+        return;
+    }
     let is_dm = payload.get("guild_id").is_none();
     // A leading user mention precedes the command when the message was
     // typed with the bot pinged; Discord delivers it as raw `<@id>`
@@ -3478,6 +3588,8 @@ async fn run_discord_chat(
             tracing::warn!(%error, "discord memory event write failed");
         }
     }
+    // The model reads mentions as names, not raw ids.
+    let text = named_mentions(&text, &payload);
     // In a shared thread several people talk in one conversation, so each
     // message names who wrote it.
     let spoken = if app.settings.shared_thread_sessions && thread_id.is_some() {
@@ -3501,6 +3613,10 @@ async fn run_discord_chat(
             "<persona>\nIn this conversation you speak as the persona below; it replaces any \
              other persona in your instructions.\n{persona}\n</persona>\n\n{prompt}"
         ),
+        None => prompt,
+    };
+    let prompt = match siblings_prompt(&app.siblings) {
+        Some(bots) => format!("{bots}\n\n{prompt}"),
         None => prompt,
     };
     let prompt = match &expected_artifact {
@@ -3821,6 +3937,58 @@ fn schedule_next_discord_chat(
         };
         Box::pin(run_discord_chat(app, state, payload, next.input_text)).await;
     });
+}
+
+/// The bots the last bot-mentioning message in each channel or thread
+/// addressed. Shared by every bot of the process; lost on restart, after
+/// which a follow-up goes to every bot that joined, as before.
+fn last_addressed() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<String>>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(Default::default)
+}
+
+/// Whether a message that does not mention `me` is still for `me`.
+/// A message that mentions some of the bots records them as the channel's
+/// addressees (and is not for `me`, since it does not mention `me`); one
+/// that mentions none is for `me` unless an earlier message addressed only
+/// other bots.
+fn is_addressee(channel: &str, me: &str, content: &str, siblings: &[(String, String)]) -> bool {
+    let mentions =
+        |id: &str| content.contains(&format!("<@{id}>")) || content.contains(&format!("<@!{id}>"));
+    let addressed: Vec<String> = siblings
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .chain(std::iter::once(me))
+        .filter(|id| mentions(id))
+        .map(str::to_owned)
+        .collect();
+    let mut map = last_addressed().lock().expect("last addressed");
+    if !addressed.is_empty() {
+        map.insert(channel.to_owned(), addressed);
+        return false;
+    }
+    map.get(channel)
+        .is_none_or(|bots| bots.iter().any(|bot| bot == me))
+}
+
+/// The prompt block that tells a bot which other bots share the server.
+fn siblings_prompt(siblings: &[(String, String)]) -> Option<String> {
+    if siblings.is_empty() {
+        return None;
+    }
+    let list = siblings
+        .iter()
+        .map(|(id, name)| format!("{name} (mention: <@{id}>)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "<bots>\nOther AI bots in this Discord server, run by the same AgentOS: {list}. \
+         Each has its own memory and conversations and only sees messages that mention it. \
+         In messages, @Name refers to one of them. Mention a bot only when the person asks \
+         you to involve it, and never in a reply to that same bot.\n</bots>"
+    ))
 }
 
 /// Replaces `<@id>` and `<@!id>` with `@name` from the message's own
@@ -5501,6 +5669,52 @@ mod tests {
             "Hi ＠Luna ＠zorp <＠33>",
             "known mentions read as names in a thread title"
         );
+    }
+
+    #[test]
+    fn a_follow_up_goes_to_the_bots_the_thread_last_addressed() {
+        let siblings = |me: &str| -> Vec<(String, String)> {
+            ["orbi", "zorp", "luna"]
+                .into_iter()
+                .filter(|id| *id != me)
+                .map(|id| (id.to_owned(), id.to_owned()))
+                .collect()
+        };
+        let thread = "thr-addressee-test";
+        // Nobody addressed yet: every joined bot answers, as before.
+        assert!(is_addressee(thread, "zorp", "hello", &siblings("zorp")));
+        // "@Orbi say hi" seen by Zorp and Luna: not for them.
+        assert!(!is_addressee(
+            thread,
+            "zorp",
+            "<@orbi> say hi",
+            &siblings("zorp")
+        ));
+        assert!(!is_addressee(
+            thread,
+            "luna",
+            "<@orbi> say hi",
+            &siblings("luna")
+        ));
+        // The follow-up "pwd" stays with Orbi.
+        assert!(!is_addressee(thread, "zorp", "pwd", &siblings("zorp")));
+        assert!(is_addressee(thread, "orbi", "pwd", &siblings("orbi")));
+        // Addressing Zorp and Luna moves the thread to them.
+        assert!(!is_addressee(
+            thread,
+            "orbi",
+            "<@zorp> <@!luna> hi",
+            &siblings("orbi")
+        ));
+        assert!(is_addressee(thread, "luna", "and now?", &siblings("luna")));
+        assert!(!is_addressee(thread, "orbi", "and now?", &siblings("orbi")));
+    }
+
+    #[test]
+    fn each_bot_is_told_who_else_is_in_the_server() {
+        assert_eq!(siblings_prompt(&[]), None);
+        let block = siblings_prompt(&[("22".into(), "Zorp".into())]).expect("block");
+        assert!(block.contains("Zorp (mention: <@22>)"), "{block}");
     }
 
     #[test]

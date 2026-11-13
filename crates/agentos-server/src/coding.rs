@@ -36,6 +36,10 @@ CREATE TABLE IF NOT EXISTS coding_watches (
 );
 ";
 
+/// Added after the first release: the bot that started the job posts its
+/// outcome. Empty means the main bot (rows written before the column).
+const ADD_BOT: &str = "ALTER TABLE coding_watches ADD COLUMN bot TEXT NOT NULL DEFAULT ''";
+
 /// One configured worker endpoint.
 #[derive(Debug, Clone)]
 pub struct CodingWorker {
@@ -83,6 +87,7 @@ impl CodingRouter {
             .execute(&pool)
             .await
             .map_err(|e| e.to_string())?;
+        crate::reminders::add_column(&pool, ADD_BOT).await?;
         Ok(Self {
             workers,
             client: reqwest::Client::new(),
@@ -241,15 +246,22 @@ impl CodingRouter {
         Err(format!("no worker can take this job: {}", tried.join("; ")))
     }
 
-    async fn watch(&self, job: &str, user: &str, conversation: &str) -> Result<(), String> {
+    async fn watch(
+        &self,
+        job: &str,
+        user: &str,
+        bot: &str,
+        conversation: &str,
+    ) -> Result<(), String> {
         let now = now_ms();
         sqlx::query(
             "INSERT OR REPLACE INTO coding_watches \
-             (job, user_id, conversation, state, created_ms, seen_ms) \
-             VALUES (?, ?, ?, 'watching', ?, ?)",
+             (job, user_id, bot, conversation, state, created_ms, seen_ms) \
+             VALUES (?, ?, ?, ?, 'watching', ?, ?)",
         )
         .bind(job)
         .bind(user)
+        .bind(bot)
         .bind(conversation)
         .bind(now)
         .bind(now)
@@ -259,9 +271,9 @@ impl CodingRouter {
         Ok(())
     }
 
-    async fn watching(&self) -> Result<Vec<(String, String, String, i64)>, String> {
+    async fn watching(&self) -> Result<Vec<(String, String, String, String, i64)>, String> {
         sqlx::query_as(
-            "SELECT job, user_id, conversation, seen_ms FROM coding_watches \
+            "SELECT job, user_id, bot, conversation, seen_ms FROM coding_watches \
              WHERE state = 'watching' ORDER BY created_ms LIMIT 50",
         )
         .fetch_all(&self.pool)
@@ -282,10 +294,10 @@ impl CodingRouter {
         Ok(())
     }
 
-    /// One watcher pass: returns `(job, conversation, message)` for every
-    /// watched job that ended (or was lost); the caller posts them and
-    /// confirms with [`CodingRouter::delivered`].
-    pub async fn finished(&self) -> Vec<(String, String, Value)> {
+    /// One watcher pass: returns `(job, bot, conversation, message)` for
+    /// every watched job that ended (or was lost); the caller posts them
+    /// through that bot and confirms with [`CodingRouter::delivered`].
+    pub async fn finished(&self) -> Vec<(String, String, String, Value)> {
         let mut out = Vec::new();
         let rows = match self.watching().await {
             Ok(rows) => rows,
@@ -294,7 +306,7 @@ impl CodingRouter {
                 return out;
             }
         };
-        for (job, user, conversation, seen_ms) in rows {
+        for (job, user, bot, conversation, seen_ms) in rows {
             let Some((worker_name, id)) = job.split_once(':') else {
                 let _ = self.set_watch(&job, Some("lost")).await;
                 continue;
@@ -361,6 +373,7 @@ impl CodingRouter {
             };
             out.push((
                 job,
+                bot,
                 conversation,
                 json!({ "content": text, "allowed_mentions": { "users": [user] } }),
             ));
@@ -382,19 +395,20 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
-/// Posts finished-job notices until shutdown. `post` delivers one message
-/// to a conversation and reports whether the platform accepted it.
+/// Posts finished-job notices until shutdown. `post(bot, conversation,
+/// payload)` delivers one message through the bot that started the job and
+/// reports whether the platform accepted it.
 pub async fn run_watcher<F, Fut>(
     router: Arc<CodingRouter>,
     shutdown: tokio_util::sync::CancellationToken,
     post: F,
 ) where
-    F: Fn(String, Value) -> Fut,
+    F: Fn(String, String, Value) -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
     loop {
-        for (job, conversation, payload) in router.finished().await {
-            if post(conversation, payload).await {
+        for (job, bot, conversation, payload) in router.finished().await {
+            if post(bot, conversation, payload).await {
                 router.delivered(&job).await;
             }
         }
@@ -602,7 +616,8 @@ impl Tool for CodingTool {
                     caller.and_then(|c| c.conversation.as_deref()),
                 ) {
                     (Some(user), Some(conversation)) => {
-                        router.watch(&job, user, conversation).await.is_ok()
+                        let bot = caller.map(|c| c.installation_id.as_str()).unwrap_or("");
+                        router.watch(&job, user, bot, conversation).await.is_ok()
                     }
                     _ => false,
                 };
@@ -725,7 +740,7 @@ mod tests {
             cancellation: Default::default(),
             approval: None,
             caller: Some(agentos_core::tool::ToolCaller {
-                installation_id: "-".into(),
+                installation_id: "zorp".into(),
                 principal_id: "operator".into(),
                 guild_id: None,
                 user_id: Some("42".into()),
@@ -740,8 +755,9 @@ mod tests {
 
         let finished = router.finished().await;
         assert_eq!(finished.len(), 1);
-        let (job, conversation, payload) = &finished[0];
+        let (job, bot, conversation, payload) = &finished[0];
         assert_eq!(job, "server:j1");
+        assert_eq!(bot, "zorp", "the bot that started the job reports it");
         assert_eq!(conversation, "chan");
         assert!(payload["content"].as_str().unwrap().contains("<@42>"));
         router.delivered(job).await;
@@ -757,7 +773,7 @@ mod tests {
         )
         .await
         .unwrap();
-        router.watch("server:j1", "42", "chan").await.unwrap();
+        router.watch("server:j1", "42", "", "chan").await.unwrap();
         assert!(router.finished().await.is_empty());
         assert_eq!(router.watching().await.unwrap().len(), 1);
     }

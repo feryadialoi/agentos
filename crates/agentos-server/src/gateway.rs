@@ -2651,7 +2651,7 @@ async fn handle_socket_message(
         },
         conversation: conversation.clone(),
         command,
-        idempotency_key: format!("discord:msg:{message_id}"),
+        idempotency_key: format!("{}:msg:{message_id}", app.session_prefix),
         correlation_id: message_id.clone(),
     };
 
@@ -3295,7 +3295,7 @@ async fn run_discord_chat(
             .start_thread_from_message(
                 &parent_channel,
                 &message_id,
-                &discord_task_thread_name(&app.catalog, &text),
+                &discord_task_thread_name(&app.catalog, &named_mentions(&text, &payload)),
             )
             .await;
         match created {
@@ -3570,7 +3570,9 @@ async fn run_discord_chat(
             tool_policy,
             required_files: expected_artifact.iter().cloned().collect(),
             principal: format!("gateway:{author_id}"),
-            idempotency_key: Some(format!("discord:chat:{message_id}")),
+            // Per bot: several bots answer the same message, and a shared
+            // key would replay the first bot's turn for the others.
+            idempotency_key: Some(format!("{}:chat:{message_id}", app.session_prefix)),
             request_hash: message_id.clone(),
         })
         .await;
@@ -3833,6 +3835,31 @@ fn schedule_next_discord_chat(
         };
         Box::pin(run_discord_chat(app, state, payload, next.input_text)).await;
     });
+}
+
+/// Replaces `<@id>` and `<@!id>` with `@name` from the message's own
+/// `mentions` list, so a thread title shows names instead of raw ids.
+fn named_mentions(text: &str, payload: &Value) -> String {
+    let mut named = text.to_owned();
+    for user in payload
+        .get("mentions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(id) = user.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let name = user
+            .get("global_name")
+            .and_then(Value::as_str)
+            .or_else(|| user.get("username").and_then(Value::as_str))
+            .unwrap_or(id);
+        named = named
+            .replace(&format!("<@{id}>"), &format!("@{name}"))
+            .replace(&format!("<@!{id}>"), &format!("@{name}"));
+    }
+    named
 }
 
 fn discord_task_thread_name(catalog: &gw::Catalog, text: &str) -> String {
@@ -5478,6 +5505,15 @@ mod tests {
         assert_eq!(
             discord_task_thread_name(&en(), "  create   landing page\nwith one index.html  "),
             "create landing page with one index.html"
+        );
+        let payload = json!({ "mentions": [
+            { "id": "11", "username": "luna", "global_name": "Luna" },
+            { "id": "22", "username": "zorp", "global_name": null },
+        ] });
+        assert_eq!(
+            discord_task_thread_name(&en(), &named_mentions("Hi <@11> <@!22> <@33>", &payload)),
+            "Hi ＠Luna ＠zorp <＠33>",
+            "known mentions read as names in a thread title"
         );
     }
 

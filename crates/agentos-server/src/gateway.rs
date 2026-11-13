@@ -78,9 +78,6 @@ pub struct GatewayApp {
     /// Start of this bot's conversation keys: `discord` for the main bot,
     /// `discord:<application id>` for an extra one.
     pub session_prefix: String,
-    /// Installation id memory is scoped to: the main bot's for every bot,
-    /// so personas share what they know about a person.
-    pub memory_installation_id: String,
 }
 
 impl GatewayApp {
@@ -132,14 +129,12 @@ impl GatewayApp {
                 config.peer_bots.push(bot.application_id.clone());
             }
         }
-        let memory_installation_id = config.application_id.clone().unwrap_or_else(|| "-".into());
         Self::build(
             state,
             config,
             state.identity.clone(),
             None,
             "discord".into(),
-            memory_installation_id,
         )
     }
 
@@ -149,7 +144,6 @@ impl GatewayApp {
         let Some(main) = state.settings.gateway.discord.clone() else {
             return Vec::new();
         };
-        let memory_installation_id = main.application_id.clone().unwrap_or_else(|| "-".into());
         let mut siblings: Vec<String> = main.application_id.iter().cloned().collect();
         siblings.extend(main.extra_bots.iter().map(|b| b.application_id.clone()));
         let mut apps = Vec::new();
@@ -179,14 +173,7 @@ impl GatewayApp {
                 &identity.load_status(),
             );
             let prefix = format!("discord:{}", bot.application_id);
-            if let Some(app) = Self::build(
-                state,
-                config,
-                identity,
-                Some(persona),
-                prefix,
-                memory_installation_id.clone(),
-            ) {
+            if let Some(app) = Self::build(state, config, identity, Some(persona), prefix) {
                 apps.push(app);
             }
         }
@@ -199,7 +186,6 @@ impl GatewayApp {
         identity_service: Arc<dyn agentos_identity::IdentityService>,
         persona: Option<String>,
         session_prefix: String,
-        memory_installation_id: String,
     ) -> Option<Self> {
         // Sibling bots of this process talk to each other as the `peer`
         // principal, which has no tools unless `principal_tools` grants some.
@@ -350,7 +336,6 @@ impl GatewayApp {
             catalog,
             persona,
             session_prefix,
-            memory_installation_id,
         })
     }
 
@@ -3327,10 +3312,11 @@ async fn run_discord_chat(
         app.note_mention(thread_id);
     }
     let surface = thread_id.clone().unwrap_or_else(|| parent_channel.clone());
-    // Delivery dedup is per bot; memory is shared by every bot.
+    // Delivery dedup and memory are both per bot: each persona keeps its
+    // own memory. Knowledge-base documents are not bot-scoped and stay shared.
     let ingress_installation = installation_id;
     let memory_scope = MemoryScope {
-        installation_id: app.memory_installation_id.clone(),
+        installation_id: ingress_installation.clone(),
         principal_id: principal.clone(),
         guild_id: guild_id.clone(),
     };

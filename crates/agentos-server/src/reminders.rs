@@ -28,6 +28,10 @@ CREATE TABLE IF NOT EXISTS reminders (
 CREATE INDEX IF NOT EXISTS reminders_due ON reminders (state, due_ms);
 ";
 
+/// Added after the first release: the bot that set the reminder posts it.
+/// Empty means the main bot (rows written before the column existed).
+const ADD_BOT: &str = "ALTER TABLE reminders ADD COLUMN bot TEXT NOT NULL DEFAULT ''";
+
 /// How often the dispatcher looks for due reminders.
 const TICK: std::time::Duration = std::time::Duration::from_secs(20);
 /// The furthest ahead a reminder may be set.
@@ -40,6 +44,8 @@ const MAX_OPEN_PER_USER: i64 = 50;
 pub struct Reminder {
     pub id: i64,
     pub user_id: String,
+    /// Application id of the bot that set it; empty for the main bot.
+    pub bot: String,
     pub conversation: String,
     pub text: String,
     pub due_ms: i64,
@@ -72,12 +78,14 @@ impl ReminderStore {
             .execute(&pool)
             .await
             .map_err(|e| e.to_string())?;
+        add_column(&pool, ADD_BOT).await?;
         Ok(Self { pool })
     }
 
     pub async fn add(
         &self,
         user_id: &str,
+        bot: &str,
         conversation: &str,
         text: &str,
         due_ms: i64,
@@ -95,10 +103,11 @@ impl ReminderStore {
             ));
         }
         let row: (i64,) = sqlx::query_as(
-            "INSERT INTO reminders (user_id, conversation, text, due_ms, state, created_ms) \
-             VALUES (?, ?, ?, ?, 'pending', ?) RETURNING id",
+            "INSERT INTO reminders (user_id, bot, conversation, text, due_ms, state, created_ms) \
+             VALUES (?, ?, ?, ?, ?, 'pending', ?) RETURNING id",
         )
         .bind(user_id)
+        .bind(bot)
         .bind(conversation)
         .bind(text)
         .bind(due_ms)
@@ -111,8 +120,8 @@ impl ReminderStore {
 
     /// A user's pending reminders, soonest first.
     pub async fn pending_for(&self, user_id: &str) -> Result<Vec<Reminder>, String> {
-        let rows: Vec<(i64, String, String, String, i64)> = sqlx::query_as(
-            "SELECT id, user_id, conversation, text, due_ms FROM reminders \
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT id, user_id, bot, conversation, text, due_ms FROM reminders \
              WHERE user_id = ? AND state = 'pending' ORDER BY due_ms",
         )
         .bind(user_id)
@@ -124,8 +133,8 @@ impl ReminderStore {
 
     /// Every pending reminder due at or before `now_ms`.
     pub async fn due(&self, now_ms: i64) -> Result<Vec<Reminder>, String> {
-        let rows: Vec<(i64, String, String, String, i64)> = sqlx::query_as(
-            "SELECT id, user_id, conversation, text, due_ms FROM reminders \
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT id, user_id, bot, conversation, text, due_ms FROM reminders \
              WHERE state = 'pending' AND due_ms <= ? ORDER BY due_ms LIMIT 50",
         )
         .bind(now_ms)
@@ -159,17 +168,28 @@ impl ReminderStore {
     }
 }
 
+type Row = (i64, String, String, String, String, i64);
+
 impl Reminder {
-    fn from_row(
-        (id, user_id, conversation, text, due_ms): (i64, String, String, String, i64),
-    ) -> Self {
+    fn from_row((id, user_id, bot, conversation, text, due_ms): Row) -> Self {
         Self {
             id,
             user_id,
+            bot,
             conversation,
             text,
             due_ms,
         }
+    }
+}
+
+/// Runs an `ALTER TABLE ... ADD COLUMN` once: a column that already exists
+/// is the expected outcome on every start after the first.
+pub(crate) async fn add_column(pool: &SqlitePool, statement: &'static str) -> Result<(), String> {
+    match sqlx::query(statement).execute(pool).await {
+        Ok(_) => Ok(()),
+        Err(error) if error.to_string().contains("duplicate column") => Ok(()),
+        Err(error) => Err(error.to_string()),
     }
 }
 
@@ -226,13 +246,21 @@ fn due_from(input: &Value, now: i64) -> Result<i64, ToolError> {
 }
 
 /// Who and where a reminder belongs to: only chat turns carry both.
-fn chat_caller(ctx: &ToolContext) -> Result<(String, String), ToolError> {
+/// Returns `(user, bot, conversation)`; the bot is the installation the
+/// turn came through.
+fn chat_caller(ctx: &ToolContext) -> Result<(String, String, String), ToolError> {
     let caller = ctx.caller.as_ref();
     match (
         caller.and_then(|c| c.user_id.clone()),
         caller.and_then(|c| c.conversation.clone()),
     ) {
-        (Some(user), Some(conversation)) => Ok((user, conversation)),
+        (Some(user), Some(conversation)) => Ok((
+            user,
+            caller
+                .map(|c| c.installation_id.clone())
+                .unwrap_or_default(),
+            conversation,
+        )),
         _ => Err(ToolError::Execution(
             "reminders are only available in chat conversations".into(),
         )),
@@ -294,7 +322,7 @@ impl Tool for SetTool {
         SideEffect::ReadOnly
     }
     async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let (user, conversation) = chat_caller(ctx)?;
+        let (user, bot, conversation) = chat_caller(ctx)?;
         let text = input
             .get("text")
             .and_then(Value::as_str)
@@ -310,7 +338,7 @@ impl Tool for SetTool {
         let due = due_from(input, now)?;
         let id = self
             .store
-            .add(&user, &conversation, text, due)
+            .add(&user, &bot, &conversation, text, due)
             .await
             .map_err(ToolError::Execution)?;
         Ok(ToolOutput::text(format!(
@@ -341,7 +369,7 @@ impl Tool for ListTool {
         SideEffect::ReadOnly
     }
     async fn execute(&self, _input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let (user, _) = chat_caller(ctx)?;
+        let (user, _, _) = chat_caller(ctx)?;
         let pending = self
             .store
             .pending_for(&user)
@@ -383,7 +411,7 @@ impl Tool for CancelTool {
         SideEffect::ReadOnly
     }
     async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let (user, _) = chat_caller(ctx)?;
+        let (user, _, _) = chat_caller(ctx)?;
         let id = input
             .get("id")
             .and_then(Value::as_i64)
@@ -401,14 +429,15 @@ impl Tool for CancelTool {
     }
 }
 
-/// Posts due reminders until shutdown. `post` delivers one message to a
-/// conversation and reports whether the platform accepted it.
+/// Posts due reminders until shutdown. `post(bot, conversation, payload)`
+/// delivers one message through the bot that set the reminder and reports
+/// whether the platform accepted it.
 pub async fn run_dispatcher<F, Fut>(
     store: Arc<ReminderStore>,
     shutdown: tokio_util::sync::CancellationToken,
     post: F,
 ) where
-    F: Fn(String, Value) -> Fut,
+    F: Fn(String, String, Value) -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
     loop {
@@ -419,7 +448,7 @@ pub async fn run_dispatcher<F, Fut>(
                         "content": format!("⏰ <@{}> {}", reminder.user_id, reminder.text),
                         "allowed_mentions": { "users": [reminder.user_id] },
                     });
-                    if post(reminder.conversation.clone(), payload).await {
+                    if post(reminder.bot.clone(), reminder.conversation.clone(), payload).await {
                         if let Err(error) = store.mark_sent(reminder.id).await {
                             tracing::warn!(%error, id = reminder.id, "reminder sent but not marked");
                         }
@@ -466,9 +495,15 @@ mod tests {
         let store = ReminderStore::open(&dir.path().join("r.sqlite3"))
             .await
             .unwrap();
-        let soon = store.add("u1", "chan", "stretch", 1_000).await.unwrap();
-        let later = store.add("u1", "chan", "call mum", 9_000).await.unwrap();
-        store.add("u2", "chan", "not yours", 1_000).await.unwrap();
+        let soon = store.add("u1", "", "chan", "stretch", 1_000).await.unwrap();
+        let later = store
+            .add("u1", "", "chan", "call mum", 9_000)
+            .await
+            .unwrap();
+        store
+            .add("u2", "zorp", "chan", "not yours", 1_000)
+            .await
+            .unwrap();
 
         assert_eq!(store.pending_for("u1").await.unwrap().len(), 2);
         assert!(
@@ -479,6 +514,10 @@ mod tests {
 
         let due = store.due(5_000).await.unwrap();
         assert_eq!(due.len(), 2);
+        assert!(
+            due.iter().any(|r| r.bot == "zorp"),
+            "a reminder remembers the bot that set it"
+        );
         assert!(due.iter().any(|r| r.id == soon));
         store.mark_sent(soon).await.unwrap();
         assert_eq!(store.due(5_000).await.unwrap().len(), 1);

@@ -146,9 +146,11 @@ jobs:
             ghcr.io/feryadialoi/agentos:${{ needs.version.outputs.tag }}
             ghcr.io/feryadialoi/agentos:${{ env.SHA }}
             ghcr.io/feryadialoi/agentos:latest
+          # Reads only: the worker build below exports the cache once for both images.
           cache-from: type=gha
-          cache-to: type=gha,mode=max
-      # The coding worker: the same binary plus opencode and Claude Code. Shares the build cache.
+      # The coding worker: the same binary plus opencode and Claude Code. It reuses the layers the
+      # runtime build just made, and its stages cover everything both images share, so it alone
+      # writes the cache (mode=max keeps the dependency layer for the next release).
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .

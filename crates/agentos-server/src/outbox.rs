@@ -690,7 +690,14 @@ mod tests {
 
     #[tokio::test]
     async fn transient_failure_then_success_is_delivered_on_attempt_two() {
-        let (outbox, _dir) = outbox(fast_policy()).await;
+        // `drain` claims every due row, so a retry that comes due before the
+        // drain ends is attempted in the same drain. A 20 ms backoff did on a
+        // slow CI runner; 500 ms keeps the retry for the next drain.
+        let policy = OutboxPolicy {
+            base: Duration::from_millis(500),
+            ..fast_policy()
+        };
+        let (outbox, _dir) = outbox(policy).await;
         let adapter = ScriptedAdapter::failing(vec![server_error()]);
         let id = outbox
             .enqueue("attention", &message())

@@ -749,3 +749,135 @@ async fn socket_chat_requires_channel_mention_and_joins_threads() {
     }
     drop(server_state);
 }
+
+/// Fake gateway socket for several bots: every connection gets the same
+/// events, the way Discord shows one message to every bot in the channel.
+async fn fake_gateway_socket_for(port: u16, bots: usize, events: Vec<(String, Value)>) {
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.expect("bind");
+    for _ in 0..bots {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let events = events.clone();
+        tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::accept_async(stream).await.expect("ws");
+            ws.send(WsMessage::from(
+                json!({ "op": 10, "d": { "heartbeat_interval": 5000 } }).to_string(),
+            ))
+            .await
+            .expect("hello");
+            let _identified = ws.next().await.expect("identify");
+            ws.send(WsMessage::from(
+                json!({ "op": 0, "t": "READY", "s": 1, "d": { "session_id": "s", "resume_gateway_url": "" } })
+                    .to_string(),
+            ))
+            .await
+            .expect("ready");
+            for (sequence, (kind, payload)) in (2..).zip(events) {
+                ws.send(WsMessage::from(
+                    json!({ "op": 0, "s": sequence, "t": kind, "d": payload }).to_string(),
+                ))
+                .await
+                .expect("dispatch");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        });
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the guard serializes process-wide env vars
+async fn every_mentioned_bot_answers_the_same_message() {
+    init_tracing();
+    let _guard = transport_lock();
+    let deliveries: DeliveryLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let aux: AuxLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rest_base = fake_rest(deliveries.clone(), aux.clone()).await;
+    let gateway_port = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind")
+        .local_addr()
+        .expect("addr")
+        .port();
+    unsafe { std::env::set_var("AGENTOS_DISCORD_API_URL", &rest_base) };
+    unsafe {
+        std::env::set_var(
+            "AGENTOS_DISCORD_GATEWAY_URL",
+            format!("ws://127.0.0.1:{gateway_port}"),
+        )
+    };
+
+    let settings = ServerSettings {
+        gateway: GatewaySettings {
+            discord: Some(agentos_server::DiscordGatewaySettings {
+                application_id: Some("app-1".into()),
+                public_key: None,
+                bot_token: Some("bot-token".into()),
+                guild_allowlist: Vec::new(),
+                // Ids no other test uses: chat sessions are cached per
+                // process, keyed by surface and user.
+                channel_allowlist: vec!["chan-both".to_owned()],
+                user_bindings: vec![("".to_owned(), "4343".to_owned(), "operator-B".to_owned())],
+                principal_tools: Default::default(),
+                peer_bots: Vec::new(),
+                shared_thread_sessions: false,
+                extra_bots: vec![agentos_server::config::ExtraBotSettings {
+                    application_id: "app-2".into(),
+                    bot_token: Some("bot-token-2".into()),
+                    identity_package: None,
+                }],
+                studio_base_url: None,
+                notify_channel: None,
+                transport: Some("ws".into()),
+                chat_channels: Vec::new(),
+                busy_input_mode: None,
+                quiet_hours: None,
+                locale: None,
+                templates: Default::default(),
+            }),
+        },
+        ..Default::default()
+    };
+
+    let root = tempfile::tempdir().expect("workspace");
+    let store: Arc<MemoryStore> = Arc::new(MemoryStore::new());
+    let agent = agentos::Agent::builder()
+        .name("server")
+        .workspace(root.path())
+        .model("mock/text")
+        .with_mock_provider(vec![
+            MockTurn::Text("first bot".into()),
+            MockTurn::Text("second bot".into()),
+        ])
+        .with_session_store(store.clone())
+        .build()
+        .expect("agent");
+    let db_path = root.path().join(".agentos").join("executions.sqlite3");
+    let server_state = ServerState::start(ServerConfig::new(
+        agent,
+        store,
+        db_path,
+        settings,
+        Vec::new(),
+    ))
+    .await
+    .expect("state");
+
+    tokio::spawn(fake_gateway_socket_for(
+        gateway_port,
+        2,
+        vec![message_event(
+            "hi <@app-1> <@app-2>",
+            "4343",
+            "both-1",
+            "chan-both",
+        )],
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(4000)).await;
+
+    let answered = deliveries.lock().expect("deliveries");
+    let replies = answered
+        .iter()
+        .filter(|d| d["payload"]["message_reference"]["message_id"] == "both-1")
+        .count();
+    assert_eq!(replies, 2, "each mentioned bot answers once: {answered:?}");
+    drop(server_state);
+}

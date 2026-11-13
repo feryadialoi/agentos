@@ -184,9 +184,12 @@ impl Harness {
                 .broker
                 .pending_permission_ids(&entry.spec.id)
                 .await;
-            // The broker registers the ask just before persisting its row, so
-            // a request counts as arrived once both exist.
-            if let Some(id) = pending.into_iter().find(|id| !seen.contains(id)) {
+            // The broker registers the ask, persists its row, then moves the
+            // run to WaitingPermission, so a request counts as arrived once
+            // all three are visible.
+            let waiting = entry.status_async().await.status
+                == agentos_server::api::RunStatus::WaitingPermission;
+            if let Some(id) = pending.into_iter().find(|id| waiting && !seen.contains(id)) {
                 let row = self
                     .state
                     .executions

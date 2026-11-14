@@ -112,10 +112,11 @@ pub async fn run(
     handler: EventHandler,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), GatewayError> {
-    let mut url = config
+    let identify_url = config
         .gateway_url
         .clone()
         .unwrap_or_else(|| DEFAULT_GATEWAY_URL.to_owned());
+    let mut url = identify_url.clone();
     let mut session: Option<(String /* resume url */, String /* session id */)> = None;
     let mut _last_sequence: Option<i64> = None;
 
@@ -160,14 +161,26 @@ pub async fn run(
                 tracing::warn!(%error, "discord gateway socket dying; reconnecting")
             }
         }
-        if let Some(resume_url) = session
-            .as_ref()
-            .map(|(url, _)| url)
-            .filter(|url| !url.is_empty())
-        {
-            url = resume_url.clone();
-        }
+        url = reconnect_url(&identify_url, &session);
         sleep_before_reconnect().await;
+    }
+}
+
+/// Where the next connection goes. A live session resumes on Discord's
+/// `resume_gateway_url`, which arrives without the version and encoding
+/// query, so it is added here. Without it, Discord accepted the connection
+/// but sent no MESSAGE_CREATE. With no session left (a non-resumable
+/// invalid session), the new IDENTIFY goes back to the normal gateway URL.
+fn reconnect_url(identify_url: &str, session: &Option<(String, String)>) -> String {
+    match session {
+        Some((resume, id)) if !resume.is_empty() && !id.is_empty() => {
+            if resume.contains('?') {
+                resume.clone()
+            } else {
+                format!("{}/?v=10&encoding=json", resume.trim_end_matches('/'))
+            }
+        }
+        _ => identify_url.to_owned(),
     }
 }
 
@@ -471,6 +484,41 @@ mod tests {
         .expect("dispatch");
         // Keep the socket open briefly so the client observes both.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+
+    #[test]
+    fn a_resume_keeps_the_gateway_version_and_a_new_identify_uses_the_normal_url() {
+        let session = |url: &str| Some((url.to_owned(), "sess-7".to_owned()));
+        assert_eq!(
+            reconnect_url(
+                DEFAULT_GATEWAY_URL,
+                &session("wss://gateway-us-east1-b.discord.gg")
+            ),
+            "wss://gateway-us-east1-b.discord.gg/?v=10&encoding=json"
+        );
+        assert_eq!(
+            reconnect_url(
+                DEFAULT_GATEWAY_URL,
+                &session("wss://gateway-us-east1-b.discord.gg/")
+            ),
+            "wss://gateway-us-east1-b.discord.gg/?v=10&encoding=json"
+        );
+        assert_eq!(
+            reconnect_url(
+                DEFAULT_GATEWAY_URL,
+                &session("wss://resume.example/?v=10&encoding=json")
+            ),
+            "wss://resume.example/?v=10&encoding=json"
+        );
+        // Discord dropped the session: identify again where the first connection went.
+        assert_eq!(
+            reconnect_url(DEFAULT_GATEWAY_URL, &None),
+            DEFAULT_GATEWAY_URL
+        );
+        assert_eq!(
+            reconnect_url(DEFAULT_GATEWAY_URL, &session("")),
+            DEFAULT_GATEWAY_URL
+        );
     }
 
     #[tokio::test]

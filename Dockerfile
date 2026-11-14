@@ -24,8 +24,8 @@ FROM dependencies AS builder
 # CI passes the release version so `agentos --version` names it.
 ARG AGENTOS_VERSION
 COPY . .
-# The binary moves out and target/ goes in the same step, so this layer holds only the binary.
-# Left in, target/ (several GB, new every release) made exporting the build cache take minutes.
+# Local builds only (docker compose). The release skips this stage. The binary moves out and
+# target/ goes in the same step, so this layer holds only the binary.
 RUN AGENTOS_VERSION="${AGENTOS_VERSION}" cargo build --release --locked --package agentos-cli --bin agentos \
     && mv target/release/agentos /usr/local/bin/agentos \
     && rm -rf target
@@ -39,7 +39,6 @@ RUN useradd --system --uid 10001 --user-group --home-dir /home/agentos --create-
         --shell /bin/bash agentos \
     && mkdir -p /workspace \
     && chown agentos:agentos /workspace
-COPY --from=builder /usr/local/bin/agentos /usr/local/bin/agentos
 
 # `agentos worker` with the coding agents it hands tasks to (`--target worker`). opencode uses the
 # model key the server already has; Claude Code needs ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN.
@@ -51,6 +50,9 @@ RUN apt-get update \
     && npm cache clean --force
 COPY deploy/worker/opencode.json /etc/agentos-worker/opencode.json
 COPY deploy/worker/entrypoint.sh /usr/local/bin/agentos-worker-entrypoint
+# The binary comes last in both images: it is new every release, so the apt and npm layers above
+# stay cached. The release overrides `builder` with the binary its build job already compiled.
+COPY --from=builder /usr/local/bin/agentos /usr/local/bin/agentos
 ENV OPENCODE_CONFIG=/etc/agentos-worker/opencode.json \
     DISABLE_AUTOUPDATER=1
 USER 10001:10001
@@ -64,6 +66,7 @@ ENTRYPOINT ["agentos-worker-entrypoint"]
 FROM base AS runtime
 # Identity packages (SOUL.md + avatar), selected with `identity.package` in the config.
 COPY identities /usr/share/agentos/identities
+COPY --from=builder /usr/local/bin/agentos /usr/local/bin/agentos
 USER 10001:10001
 # The config file and every database (sessions, local memory) live in the workspace volume.
 WORKDIR /workspace

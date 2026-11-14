@@ -112,11 +112,12 @@ jobs:
           done
           exit 1
 
-  # The server image, tagged with the release version and the commit.
+  # The server image, tagged with the release version and the commit. It packages the Linux binary
+  # the build job already compiled instead of compiling it again inside Docker.
   image:
-    needs: version
+    needs: [version, build]
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 20
     permissions:
       contents: read
       packages: write
@@ -124,45 +125,53 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.SHA }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agentos-linux-x86_64
+          path: dist
+      # Laid out like the Dockerfile's `builder` stage, which this directory replaces.
+      - name: Unpack the binary
+        run: |
+          mkdir -p prebuilt/usr/local/bin
+          tar -xzf dist/agentos-linux-x86_64.tar.gz -C prebuilt/usr/local/bin agentos
+          strip prebuilt/usr/local/bin/agentos
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      # The binaries report the version without the tag's leading "v"; the image does the same.
-      - id: plain
-        env:
-          TAG: ${{ needs.version.outputs.tag }}
-        run: echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64
           push: true
           target: runtime
-          build-args: AGENTOS_VERSION=${{ steps.plain.outputs.version }}
+          build-contexts: builder=prebuilt
           tags: |
             ghcr.io/feryadialoi/agentos:${{ needs.version.outputs.tag }}
             ghcr.io/feryadialoi/agentos:${{ env.SHA }}
             ghcr.io/feryadialoi/agentos:latest
-          # Reads only: the worker build below exports the cache once for both images.
-          cache-from: type=gha
-      # The coding worker: the same binary plus opencode and Claude Code. It reuses the layers the
-      # runtime build just made, and its stages cover everything both images share, so it alone
-      # writes the cache (mode=max keeps the dependency layer for the next release).
+          # The cache is the previous release's image itself (inline metadata), so there is no
+          # separate cache export: only the new binary layer is pushed.
+          cache-from: type=registry,ref=ghcr.io/feryadialoi/agentos:latest
+          cache-to: type=inline
+      # The coding worker: the same binary plus opencode and Claude Code.
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64
           push: true
           target: worker
-          build-args: AGENTOS_VERSION=${{ steps.plain.outputs.version }}
+          build-contexts: builder=prebuilt
           tags: |
             ghcr.io/feryadialoi/agentos-worker:${{ needs.version.outputs.tag }}
             ghcr.io/feryadialoi/agentos-worker:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=registry,ref=ghcr.io/feryadialoi/agentos-worker:latest
+          cache-to: type=inline
+      # The binary was built on Ubuntu and runs on Debian: prove it starts there before deploying.
+      - name: Smoke test
+        run: docker run --rm "ghcr.io/feryadialoi/agentos:${{ needs.version.outputs.tag }}" --version
 
   # Updates the VPS once the release is published, so the server only runs released versions.
   # One-time VPS setup is in docs/guides/vps-deployment.md.

@@ -210,6 +210,29 @@ impl PermissionBroker {
         }
     }
 
+    /// Denies a pending request whose card could never be shown, so nobody
+    /// can answer it: the run stops waiting now instead of holding its run
+    /// slot until the timeout. Recorded as `undeliverable`, so a late click
+    /// is refused as expired. `false` when it was no longer pending.
+    pub async fn deny_undeliverable(&self, execution_id: &str, permission_id: &str) -> bool {
+        let grip = self.pending.lock().await.get(permission_id).cloned();
+        let Some(grip) = grip.filter(|grip| grip.execution_id == execution_id) else {
+            return false;
+        };
+        let Some(sender) = grip.claim() else {
+            return false;
+        };
+        if sender.send(PermissionOutcome::Denied).is_err() {
+            return false;
+        }
+        let _ = self
+            .store
+            .resolve_permission_request(permission_id, "undeliverable", now_ms(), Some("outbox"))
+            .await;
+        self.pending.lock().await.remove(permission_id);
+        true
+    }
+
     /// Applies a client decision (API).
     ///
     /// Atomic and idempotent: the first decision wins; a repeating caller
@@ -675,5 +698,56 @@ mod tests {
 
         restarted.clear_session("session-1").await;
         assert!(!covered(&broker(&store), &shell("ls")).await);
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_card_went_dead_is_denied_without_waiting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(
+            ExecutionStore::open(&dir.path().join("db.sqlite3"))
+                .await
+                .expect("store"),
+        );
+        let broker = Arc::new(PermissionBroker::new(
+            store.clone(),
+            Arc::new(ExecutionRegistry::default()),
+            PermissionSettings {
+                timeout: std::time::Duration::from_secs(3600),
+            },
+        ));
+        let handler = broker.scoped(
+            "exec-1".into(),
+            "session-1".into(),
+            CancellationToken::new(),
+        );
+        let ask = tokio::spawn(async move { handler.request_approval(&shell("ls")).await });
+        let permission_id = loop {
+            if let Some(id) = broker.pending_permission_ids("exec-1").await.pop() {
+                break id;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert!(
+            !broker
+                .deny_undeliverable("exec-other", &permission_id)
+                .await
+        );
+        assert!(broker.deny_undeliverable("exec-1", &permission_id).await);
+        let approved = tokio::time::timeout(std::time::Duration::from_secs(5), ask)
+            .await
+            .expect("resolved long before the timeout")
+            .expect("ask");
+        assert!(!approved);
+        let row = store
+            .get_permission("exec-1", &permission_id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(row.state, "undeliverable");
+        // A click that arrives later finds it expired.
+        let late = broker
+            .decide("exec-1", &permission_id, Decision::AllowOnce)
+            .await;
+        assert_eq!(late.expect_err("refused").code, "permission_expired");
     }
 }

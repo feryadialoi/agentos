@@ -318,6 +318,7 @@ pub struct PermissionRow {
     pub input_json: String,
     pub side_effect: String,
     /// pending | allowed_once | allowed_session | denied | timeout | cancelled
+    /// | undeliverable (its card never reached anyone)
     pub state: String,
     pub created_ms: u64,
     pub decided_ms: Option<u64>,

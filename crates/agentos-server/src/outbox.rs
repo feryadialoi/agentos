@@ -105,7 +105,13 @@ pub struct Outbox {
     clock: Arc<dyn Clock>,
     /// Digest wording (ADR 0039); English unless the gateway sets one.
     catalog: Arc<agentos_gateway::Catalog>,
+    /// Run once if the row with this id goes `dead` (see
+    /// [`Outbox::enqueue_watched`]); dropped when it is delivered.
+    dead_hooks: std::sync::Mutex<std::collections::HashMap<i64, DeadHook>>,
 }
+
+/// What a watched row does when it can no longer be delivered.
+pub type DeadHook = Box<dyn FnOnce() + Send>;
 
 pub(crate) fn severity_name(severity: Severity) -> &'static str {
     match severity {
@@ -124,6 +130,7 @@ impl Outbox {
             quiet: None,
             clock: Arc::new(SystemClock),
             catalog: Arc::default(),
+            dead_hooks: Default::default(),
         }
     }
 
@@ -186,6 +193,40 @@ impl Outbox {
         let id = self.store.enqueue_outbox(&row).await?;
         self.wake();
         Ok(id)
+    }
+
+    /// [`Outbox::enqueue`], plus `on_dead` runs once if the row goes
+    /// `dead`. Hooks live in memory: whatever waits on them (a pending
+    /// permission request) does not outlive the process either.
+    pub async fn enqueue_watched(
+        &self,
+        kind: &str,
+        message: &OutboundMessage,
+        on_dead: DeadHook,
+    ) -> Result<i64, String> {
+        let id = self.enqueue(kind, message).await?;
+        self.dead_hooks
+            .lock()
+            .expect("dead hooks")
+            .insert(id, on_dead);
+        // The worker may already have given up on the row before the hook
+        // was registered.
+        if let Ok(Some(row)) = self.store.get_outbox(id).await {
+            match row.state.as_str() {
+                "dead" => self.settle_hook(id, true),
+                "delivered" => self.settle_hook(id, false),
+                _ => {}
+            }
+        }
+        Ok(id)
+    }
+
+    /// Runs (`dead`) or drops a row's hook, at most once.
+    fn settle_hook(&self, id: i64, dead: bool) {
+        let hook = self.dead_hooks.lock().expect("dead hooks").remove(&id);
+        if let Some(hook) = hook.filter(|_| dead) {
+            hook();
+        }
     }
 
     /// Outside quiet hours, folds every `held` row into digest messages
@@ -312,10 +353,14 @@ impl Outbox {
                 if let Err(error) = self.store.fail_outbox(row.id, &reason, None).await {
                     tracing::error!(%error, id = row.id, "gateway outbox state write failed");
                 }
+                self.settle_hook(row.id, true);
                 return;
             }
         };
         let result = adapter.send(message).await;
+        // The row's final word for its hook: `Some(false)` delivered,
+        // `Some(true)` dead, `None` rescheduled.
+        let mut settled = Some(false);
         let write = match result {
             Ok(receipt) => {
                 let message_id = Some(receipt.message_id.as_str()).filter(|id| !id.is_empty());
@@ -323,6 +368,7 @@ impl Outbox {
             }
             Err(error) => {
                 let next = self.next_attempt(&error, row.attempts);
+                settled = next.is_none().then_some(true);
                 match next {
                     Some(_) => tracing::debug!(
                         %error,
@@ -343,6 +389,11 @@ impl Outbox {
                     .await
             }
         };
+        // After the state write, so a hook registered meanwhile is either
+        // taken here or sees the final state in `enqueue_watched`.
+        if let Some(dead) = settled {
+            self.settle_hook(row.id, dead);
+        }
         if let Err(error) = write {
             tracing::error!(%error, id = row.id, "gateway outbox state write failed");
         }
@@ -776,6 +827,46 @@ mod tests {
             .expect("row");
         assert_eq!((row.state.as_str(), row.attempts), ("dead", 1));
         assert!(row.last_error.expect("error").contains("403"));
+    }
+
+    #[tokio::test]
+    async fn a_watched_row_runs_its_hook_only_when_it_goes_dead() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let (outbox, _dir) = outbox(fast_policy()).await;
+        let fired = Arc::new(AtomicU32::new(0));
+        let hook = |fired: &Arc<AtomicU32>, value: u32| -> super::DeadHook {
+            let fired = fired.clone();
+            Box::new(move || {
+                fired.fetch_add(value, Ordering::SeqCst);
+            })
+        };
+
+        let delivered = outbox
+            .enqueue_watched("permission", &message(), hook(&fired, 10))
+            .await
+            .expect("enqueue");
+        settle(&outbox, &ScriptedAdapter::failing(Vec::new()), delivered).await;
+        assert_eq!(
+            fired.load(Ordering::SeqCst),
+            0,
+            "a delivered card is answerable"
+        );
+
+        let rejected = ScriptedAdapter::failing(vec![GatewayError::Rejected {
+            status: 400,
+            detail: "discord rest status 400 Bad Request".into(),
+        }]);
+        let dead = outbox
+            .enqueue_watched("permission", &message(), hook(&fired, 1))
+            .await
+            .expect("enqueue");
+        assert_eq!(settle(&outbox, &rejected, dead).await.state, "dead");
+        assert_eq!(
+            fired.load(Ordering::SeqCst),
+            1,
+            "the dead card's hook ran once"
+        );
+        assert!(outbox.dead_hooks.lock().expect("hooks").is_empty());
     }
 
     #[tokio::test]

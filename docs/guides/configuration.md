@@ -589,6 +589,7 @@ it is out of date.
 | `chat.restarted` | none | none |
 | `chat.command_failed` | `{error}` | none |
 | `chat.permission_expired` | none | none |
+| `chat.permission_undeliverable` | none | none |
 | `chat.run_failed` | `{detail}` | none |
 | `chat.run_failed.no_detail` | none | none |
 | `chat.run_no_output` | none | none |

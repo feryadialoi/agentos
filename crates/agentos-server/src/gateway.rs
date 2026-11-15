@@ -1705,6 +1705,7 @@ async fn send_permission_notices(
     execution_id: &str,
     requester: Option<&str>,
     pending: &[PermissionNotice],
+    broker: &Arc<crate::broker::PermissionBroker>,
 ) -> Vec<String> {
     if pending.is_empty() {
         return Vec::new();
@@ -1793,12 +1794,53 @@ async fn send_permission_notices(
         // Queued, not sent inline: the card is never edited through a
         // stored message id (clicks update it via the interaction
         // response), so nothing here needs the provider id back.
-        match app.outbox.enqueue("permission", &message).await {
+        // A card that never reaches Discord can never be answered: deny it
+        // then, instead of letting the run hold its slot until the timeout.
+        let on_dead: crate::outbox::DeadHook = {
+            let broker = broker.clone();
+            let execution_id = execution_id.to_owned();
+            let permission_id = notice.id.clone();
+            Box::new(move || {
+                tokio::spawn(async move {
+                    undeliverable_permissions()
+                        .lock()
+                        .expect("undeliverable permissions")
+                        .insert(permission_id.clone());
+                    if !broker
+                        .deny_undeliverable(&execution_id, &permission_id)
+                        .await
+                    {
+                        take_undeliverable(&permission_id);
+                    }
+                });
+            })
+        };
+        match app
+            .outbox
+            .enqueue_watched("permission", &message, on_dead)
+            .await
+        {
             Ok(_id) => delivered.push(notice.id.clone()),
             Err(error) => tracing::warn!(%error, "permission notice enqueue failed"),
         }
     }
     delivered
+}
+
+/// Permission requests denied because their card went dead in the
+/// outbox; the chat turn waiting on one ends with its own reply.
+fn undeliverable_permissions() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(Default::default)
+}
+
+/// Whether this denial was for an undeliverable card (forgotten after).
+fn take_undeliverable(permission_id: &str) -> bool {
+    undeliverable_permissions()
+        .lock()
+        .expect("undeliverable permissions")
+        .remove(permission_id)
 }
 
 /// Discord rejects a message whose embed title is longer than this.
@@ -4367,6 +4409,7 @@ async fn chat_terminal(
                     &entry.spec.id,
                     gateway_requester(&entry.spec.principal),
                     &unseen,
+                    &state.supervisor.broker,
                 )
                 .await,
             );
@@ -4429,6 +4472,7 @@ async fn chat_terminal(
                             &entry.spec.id,
                             gateway_requester(&entry.spec.principal),
                             &unseen,
+                            &state.supervisor.broker,
                         )
                         .await,
                     );
@@ -4440,6 +4484,14 @@ async fn chat_terminal(
                     clear_chat_progress(app, surface, progress_message.as_deref()).await;
                     entry.cancel.cancel();
                     return Err(catalog.text("chat.permission_expired"));
+                }
+                crate::events::ExecutionEvent::PermissionDecided {
+                    permission_id,
+                    outcome: crate::events::PermissionOutcome::Denied,
+                } if take_undeliverable(permission_id) => {
+                    clear_chat_progress(app, surface, progress_message.as_deref()).await;
+                    entry.cancel.cancel();
+                    return Err(catalog.text("chat.permission_undeliverable"));
                 }
                 crate::events::ExecutionEvent::PermissionDecided {
                     outcome: crate::events::PermissionOutcome::Allowed,

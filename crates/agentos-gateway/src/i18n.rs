@@ -657,6 +657,10 @@ const EN: &[(&str, &str)] = &[
         "chat.permission_expired",
         "that tool approval expired, so I stopped this turn safely \u{2014} nothing is still running in the background",
     ),
+    (
+        "chat.permission_undeliverable",
+        "I couldn't post the approval card for a tool I needed, so I stopped this turn safely. Nothing is still running in the background.",
+    ),
     ("chat.run_failed", "run failed: {detail}"),
     ("chat.run_failed.no_detail", "run failed without detail"),
     ("chat.run_no_output", "run ended without output"),

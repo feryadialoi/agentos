@@ -78,6 +78,36 @@ pub trait DiscordApi: Send + Sync {
         ))
     }
 
+    /// `PATCH /webhooks/{application_id}/{token}/messages/@original`:
+    /// delivers the answer to a deferred interaction by editing its
+    /// original response (the placeholder of a deferred command, or the
+    /// message a deferred component sits on). Default refuses.
+    async fn edit_original_interaction_response(
+        &self,
+        application_id: &str,
+        token: &str,
+        payload: &Value,
+    ) -> Result<Value, GatewayError> {
+        let _ = (application_id, token, payload);
+        Err(GatewayError::Delivery(
+            "interaction follow-ups unsupported by this DiscordApi".into(),
+        ))
+    }
+
+    /// `POST /webhooks/{application_id}/{token}`: a follow-up message to
+    /// an interaction (ephemeral when `flags` carries 64). Default refuses.
+    async fn create_followup_message(
+        &self,
+        application_id: &str,
+        token: &str,
+        payload: &Value,
+    ) -> Result<Value, GatewayError> {
+        let _ = (application_id, token, payload);
+        Err(GatewayError::Delivery(
+            "interaction follow-ups unsupported by this DiscordApi".into(),
+        ))
+    }
+
     /// Best-effort guild-scoped slash-command registration so
     /// commands exist without serving a public interactions URL.
     /// Default refuses (same reasoning as `interaction_callback`).
@@ -217,6 +247,9 @@ impl HttpDiscordApi {
                 "agentos-gateway (discord) v{}",
                 env!("CARGO_PKG_VERSION")
             ))
+            // One hung request must not block the outbox worker every bot shares.
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(60))
             .build()
             .expect("static client configuration");
         Self {
@@ -229,6 +262,14 @@ impl HttpDiscordApi {
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into();
         self
+    }
+
+    /// The same client without the bot token, for interaction webhooks.
+    fn interaction_webhook(&self) -> Self {
+        Self {
+            bot_token: None,
+            ..self.clone()
+        }
     }
 
     async fn call(
@@ -357,6 +398,20 @@ fn redact_url(url: &str) -> String {
     url.split('?').next().unwrap_or(url).to_owned()
 }
 
+/// Message text comes from a model, so it may contain `@everyone`,
+/// `@here` or a role mention. Unless the caller chose its own
+/// `allowed_mentions`, only user mentions notify anyone: a bot can still
+/// address a person or a sibling bot, and can never ping a whole server.
+fn with_safe_mentions(payload: &Value) -> Value {
+    let mut payload = payload.clone();
+    if let Some(fields) = payload.as_object_mut() {
+        fields
+            .entry("allowed_mentions")
+            .or_insert_with(|| json!({ "parse": ["users"] }));
+    }
+    payload
+}
+
 #[async_trait]
 impl DiscordApi for HttpDiscordApi {
     async fn create_message(
@@ -367,7 +422,7 @@ impl DiscordApi for HttpDiscordApi {
         self.call(
             reqwest::Method::POST,
             format!("{}/channels/{channel_id}/messages", self.base_url),
-            payload.clone(),
+            with_safe_mentions(payload),
         )
         .await
     }
@@ -417,7 +472,7 @@ impl DiscordApi for HttpDiscordApi {
                 "{}/channels/{channel_id}/messages/{message_id}",
                 self.base_url
             ),
-            payload.clone(),
+            with_safe_mentions(payload),
         )
         .await
     }
@@ -440,6 +495,41 @@ impl DiscordApi for HttpDiscordApi {
             payload.clone(),
         )
         .await
+    }
+
+    /// Interaction webhooks authenticate by the interaction token in the
+    /// path, so the bot token is not sent.
+    async fn edit_original_interaction_response(
+        &self,
+        application_id: &str,
+        token: &str,
+        payload: &Value,
+    ) -> Result<Value, GatewayError> {
+        self.interaction_webhook()
+            .call(
+                reqwest::Method::PATCH,
+                format!(
+                    "{}/webhooks/{application_id}/{token}/messages/@original",
+                    self.base_url
+                ),
+                with_safe_mentions(payload),
+            )
+            .await
+    }
+
+    async fn create_followup_message(
+        &self,
+        application_id: &str,
+        token: &str,
+        payload: &Value,
+    ) -> Result<Value, GatewayError> {
+        self.interaction_webhook()
+            .call(
+                reqwest::Method::POST,
+                format!("{}/webhooks/{application_id}/{token}", self.base_url),
+                with_safe_mentions(payload),
+            )
+            .await
     }
 
     /// `PUT /applications/{app}/guilds/{guild}/commands` — guild-scoped
@@ -656,6 +746,16 @@ mod tests {
             .await
     }
 
+    #[test]
+    fn a_message_only_notifies_users_unless_the_caller_says_otherwise() {
+        let defaulted = super::with_safe_mentions(&json!({ "content": "@everyone hi <@&7>" }));
+        assert_eq!(defaulted["allowed_mentions"], json!({ "parse": ["users"] }));
+        assert_eq!(defaulted["content"], "@everyone hi <@&7>");
+
+        let explicit = json!({ "content": "hi", "allowed_mentions": { "parse": [] } });
+        assert_eq!(super::with_safe_mentions(&explicit), explicit);
+    }
+
     #[tokio::test]
     async fn rate_limit_carries_the_body_retry_after() {
         let base = stand_in(|| {
@@ -688,6 +788,56 @@ mod tests {
             }
             other => panic!("expected a structured rate limit, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn deferred_answers_go_to_the_interaction_webhook_without_the_bot_token() {
+        type Seen = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+        let seen: Seen = Default::default();
+        let record = |seen: Seen, method: &'static str| {
+            move |uri: axum::http::Uri, headers: HeaderMap, body: String| async move {
+                seen.lock().unwrap().push(format!(
+                    "{method} {uri} auth={} {body}",
+                    headers.contains_key("authorization")
+                ));
+                axum::Json(json!({ "id": "m" }))
+            }
+        };
+        let router = axum::Router::new()
+            .route(
+                "/webhooks/{app}/{token}/messages/@original",
+                axum::routing::patch(record(seen.clone(), "PATCH")),
+            )
+            .route(
+                "/webhooks/{app}/{token}",
+                axum::routing::post(record(seen.clone(), "POST")),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("serve");
+        });
+        let api =
+            HttpDiscordApi::new(Some("secret".into())).with_base_url(format!("http://{addr}"));
+        api.edit_original_interaction_response("app", "tok", &json!({ "content": "done" }))
+            .await
+            .expect("edit");
+        api.create_followup_message("app", "tok", &json!({ "content": "no", "flags": 64 }))
+            .await
+            .expect("follow-up");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(
+            seen[0].starts_with("PATCH /webhooks/app/tok/messages/@original auth=false"),
+            "{seen:?}"
+        );
+        assert!(
+            seen[1].starts_with("POST /webhooks/app/tok auth=false"),
+            "{seen:?}"
+        );
+        assert!(seen[1].contains("\"flags\":64"), "{seen:?}");
     }
 
     #[tokio::test]

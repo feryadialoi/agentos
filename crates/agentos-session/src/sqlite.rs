@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS runs (
     started_at_ms INTEGER NOT NULL,
     finished_at_ms INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS ix_sessions_title_updated
+    ON sessions (title, updated_at_ms DESC, created_at_ms DESC);
 "#;
 
 /// SQLite-backed [`SessionStore`].
@@ -229,6 +231,22 @@ impl SessionStore for SqliteSessionStore {
                 })
             })
             .collect()
+    }
+
+    async fn latest_session_with_title(
+        &self,
+        title: &str,
+    ) -> Result<Option<SessionId>, SessionError> {
+        let id: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM sessions WHERE title = ? \
+             ORDER BY updated_at_ms DESC, created_at_ms DESC LIMIT 1",
+        )
+        .bind(title)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Self::store_error)?;
+        id.map(|id| uuid_from_text(id).map(SessionId::from_uuid))
+            .transpose()
     }
 
     async fn append_message(

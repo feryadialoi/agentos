@@ -2046,6 +2046,85 @@ async fn max_tokens_with_tool_calls_continues_executing() {
     assert_eq!(result.tool_calls, 1);
 }
 
+/// A tool call cut off by the output token limit (the last block of a
+/// MaxTokens response) is not run: it gets an error result asking for a
+/// smaller payload, while complete calls before it still run.
+#[tokio::test]
+async fn tool_call_cut_off_by_output_limit_is_not_executed() {
+    use agentos_session::SessionStore;
+
+    let (registry, counting) = counting_registry();
+    let provider = ScriptedProvider::new(vec![
+        ScriptedProvider::response(
+            vec![
+                ContentBlock::ToolUse {
+                    id: "call_whole".into(),
+                    name: "counting".into(),
+                    input: serde_json::json!({}),
+                },
+                ContentBlock::ToolUse {
+                    id: "call_cut".into(),
+                    name: "counting".into(),
+                    input: serde_json::json!({}),
+                },
+            ],
+            StopReason::MaxTokens,
+        ),
+        ScriptedProvider::text_response("done"),
+    ]);
+    let store: Arc<dyn SessionStore> = Arc::new(agentos_session::memory::MemoryStore::new());
+    let executor = Executor::new(
+        Arc::new(provider),
+        registry,
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        empty_workspace_root(),
+        None,
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig::default(),
+        Some(store.clone()),
+        None,
+    );
+
+    let result = executor
+        .run("write it", CancellationToken::new(), None)
+        .await
+        .expect("run continues after the cut call");
+    assert_eq!(result.text(), "done");
+    assert_eq!(counting.executions.load(Ordering::SeqCst), 1);
+
+    let messages = store
+        .load_messages(result.session_id.expect("session"))
+        .await
+        .expect("messages");
+    let results: Vec<(String, String, bool)> = messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => Some((tool_use_id.to_string(), content.clone(), *is_error)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        results.len(),
+        2,
+        "every tool use gets a result: {results:?}"
+    );
+    assert_eq!(results[0].0, "call_whole");
+    assert!(!results[0].2);
+    assert_eq!(results[1].0, "call_cut");
+    assert!(results[1].2, "the cut call is an error result");
+    assert!(
+        results[1].1.contains("output token limit"),
+        "{}",
+        results[1].1
+    );
+}
+
 /// Fix 10: a mid-stream provider error item maps to the typed provider
 /// error, the error counter moves, and the run summary records Failed.
 #[tokio::test]
@@ -2252,18 +2331,38 @@ fn bare_executor(provider: Arc<dyn Provider>) -> Executor {
     )
 }
 
-/// Transient failures get the whole default budget (1 + 4 re-requests).
+/// An establishment failure is retried by the provider layer only: one
+/// transient error costs the provider's 5 attempts, not 5 per executor
+/// attempt (it used to cost 25).
 #[tokio::test(start_paused = true)]
-async fn transient_failures_use_the_full_retry_budget() {
-    let provider = Arc::new(AlwaysFailingProvider {
+async fn establishment_failures_are_retried_only_by_the_provider_layer() {
+    struct Shared(Arc<AlwaysFailingProvider>);
+    #[async_trait::async_trait]
+    impl Provider for Shared {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+        async fn complete_stream(
+            &self,
+            request: ModelRequest,
+        ) -> Result<ModelStream, ProviderError> {
+            self.0.complete_stream(request).await
+        }
+    }
+
+    let failing = Arc::new(AlwaysFailingProvider {
         error: || ProviderError::Overloaded,
         requests: AtomicUsize::new(0),
     });
-    bare_executor(provider.clone())
+    let provider = agentos_provider::RetryingProvider::new(
+        Box::new(Shared(failing.clone())),
+        agentos_provider::RetryPolicy::default(),
+    );
+    bare_executor(Arc::new(provider))
         .run("go", CancellationToken::new(), None)
         .await
         .expect_err("exhausted retries fail the run");
-    assert_eq!(provider.requests.load(Ordering::SeqCst), 5);
+    assert_eq!(failing.requests.load(Ordering::SeqCst), 5);
 }
 
 /// A request the provider rejects can never succeed: it is not retried.
@@ -2450,4 +2549,384 @@ async fn steered_messages_join_the_running_turn_after_tool_results() {
     );
     assert!(steer.close().is_empty(), "nothing is left to re-queue");
     assert!(!steer.push("too late"), "a closed queue refuses messages");
+}
+
+/// A session store whose appends of tool_result messages fail a set number
+/// of times before they succeed.
+struct FlakyResultsStore {
+    base: Arc<dyn agentos_session::SessionStore>,
+    failures_left: AtomicU32,
+}
+
+#[async_trait::async_trait]
+impl agentos_session::SessionStore for FlakyResultsStore {
+    async fn create_session(
+        &self,
+        title: &str,
+    ) -> Result<agentos_core::ids::SessionId, agentos_session::SessionError> {
+        self.base.create_session(title).await
+    }
+    async fn get_session(
+        &self,
+        id: agentos_core::ids::SessionId,
+    ) -> Result<agentos_session::SessionSummary, agentos_session::SessionError> {
+        self.base.get_session(id).await
+    }
+    async fn list_sessions(
+        &self,
+    ) -> Result<Vec<agentos_session::SessionSummary>, agentos_session::SessionError> {
+        self.base.list_sessions().await
+    }
+    async fn append_message(
+        &self,
+        session: agentos_core::ids::SessionId,
+        message: &Message,
+    ) -> Result<u32, agentos_session::SessionError> {
+        let is_results = message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolResult { .. }));
+        // Appends are sequential within one run, so load-then-store is enough.
+        let left = self.failures_left.load(Ordering::SeqCst);
+        if is_results && left > 0 {
+            self.failures_left.store(left - 1, Ordering::SeqCst);
+            return Err(agentos_session::SessionError::Backend("disk full".into()));
+        }
+        self.base.append_message(session, message).await
+    }
+    async fn load_messages(
+        &self,
+        session: agentos_core::ids::SessionId,
+    ) -> Result<Vec<Message>, agentos_session::SessionError> {
+        self.base.load_messages(session).await
+    }
+    async fn record_run(
+        &self,
+        run: &agentos_session::RunSummary,
+    ) -> Result<(), agentos_session::SessionError> {
+        self.base.record_run(run).await
+    }
+    async fn list_runs(
+        &self,
+        session: agentos_core::ids::SessionId,
+    ) -> Result<Vec<agentos_session::RunSummary>, agentos_session::SessionError> {
+        self.base.list_runs(session).await
+    }
+}
+
+async fn run_with_flaky_results(
+    failures: u32,
+) -> (
+    Result<agentos_runtime::RunResult, AgentError>,
+    Vec<Message>,
+    usize,
+) {
+    use agentos_session::SessionStore;
+
+    let (_dir, registry, root) = workspace_with_readme();
+    let mock = Arc::new(MockProvider::new(vec![
+        MockTurn::ToolUses(vec![(
+            "read_file".into(),
+            serde_json::json!({"path": "README.md"}),
+        )]),
+        MockTurn::Text("read it".into()),
+    ]));
+    let store = Arc::new(FlakyResultsStore {
+        base: Arc::new(agentos_session::memory::MemoryStore::new()),
+        failures_left: AtomicU32::new(failures),
+    });
+    let executor = Executor::new(
+        mock.clone(),
+        registry,
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        root,
+        None,
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig::default(),
+        Some(store.clone()),
+        None,
+    );
+    let result = executor
+        .run("read the readme", CancellationToken::new(), None)
+        .await;
+    let sessions = store.list_sessions().await.expect("sessions");
+    let messages = store.load_messages(sessions[0].id).await.expect("messages");
+    (result, messages, mock.request_count())
+}
+
+/// A tool_result row that cannot be stored stops the run instead of
+/// continuing with a hole the next resume would silently cut at.
+#[tokio::test]
+async fn lost_tool_result_persist_fails_the_run() {
+    let (result, messages, requests) = run_with_flaky_results(u32::MAX).await;
+    let err = result.expect_err("the run must stop");
+    assert!(
+        matches!(&err, AgentError::Internal(m) if m.contains("persist a tool message")),
+        "{err:?}"
+    );
+    assert_eq!(requests, 1, "no model request after the lost row");
+    // user + assistant tool_use: the dangling pair sits at the tail, where
+    // resume trims only it.
+    assert_eq!(messages.len(), 2);
+}
+
+/// A brief storage failure is retried and the run completes intact.
+#[tokio::test]
+async fn transient_tool_result_persist_failure_is_retried() {
+    let (result, messages, _) = run_with_flaky_results(2).await;
+    assert_eq!(result.expect("run completes").text(), "read it");
+    assert_eq!(messages.len(), 4, "user, tool_use, tool_result, answer");
+}
+
+fn looping_counting_executor(
+    threshold: u32,
+    store: Option<Arc<dyn agentos_session::SessionStore>>,
+) -> (Executor, Arc<CountingTool>) {
+    let (registry, counting) = counting_registry();
+    let executor = Executor::new(
+        Arc::new(MockProvider::looping(MockTurn::ToolUses(vec![(
+            "counting".into(),
+            serde_json::json!({"same": true}),
+        )]))),
+        registry,
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        empty_workspace_root(),
+        None,
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig {
+            max_turns: 8,
+            stuck_call_threshold: threshold,
+            ..agentos_runtime::ExecutionConfig::default()
+        },
+        store,
+        None,
+    );
+    (executor, counting)
+}
+
+/// The same call with the same result 4 times in a row earns the model a
+/// note; the next identical call stops the run as stuck.
+#[tokio::test]
+async fn identical_repeated_tool_calls_are_noted_then_stopped() {
+    use agentos_session::SessionStore;
+
+    let store: Arc<dyn SessionStore> = Arc::new(agentos_session::memory::MemoryStore::new());
+    let (executor, counting) = looping_counting_executor(4, Some(store.clone()));
+    let err = executor
+        .run("loop", CancellationToken::new(), None)
+        .await
+        .expect_err("a stuck loop stops the run");
+    assert!(
+        matches!(&err, AgentError::Internal(m) if m.contains("stopped as stuck")),
+        "{err:?}"
+    );
+    assert_eq!(counting.executions.load(Ordering::SeqCst), 5);
+
+    let sessions = store.list_sessions().await.expect("sessions");
+    let messages = store.load_messages(sessions[0].id).await.expect("messages");
+    let notes: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.text().contains("not making progress"))
+        .map(|(i, _)| i)
+        .collect();
+    // user, then (tool_use, results) per turn: the 4th results message is
+    // index 8 and carries the only note.
+    assert_eq!(notes, vec![8], "one note, on the 4th repeat");
+    assert!(
+        compaction_pairing_ok(&messages),
+        "history stays paired after the stop"
+    );
+}
+
+/// `0` turns the guard off: the loop runs until the turn limit.
+#[tokio::test]
+async fn stuck_call_guard_can_be_disabled() {
+    let (executor, counting) = looping_counting_executor(0, None);
+    let err = executor
+        .run("loop", CancellationToken::new(), None)
+        .await
+        .expect_err("turn limit");
+    assert!(matches!(err, AgentError::MaxTurns(8)), "{err:?}");
+    assert_eq!(counting.executions.load(Ordering::SeqCst), 8);
+}
+
+fn compaction_pairing_ok(messages: &[Message]) -> bool {
+    let mut copy = messages.to_vec();
+    agentos_runtime::compaction::resume_safe_tail(&mut copy) == 0
+}
+
+/// Replays scripted turns and keeps every request it was sent.
+struct Recording {
+    inner: MockProvider,
+    requests: Mutex<Vec<ModelRequest>>,
+}
+
+impl Recording {
+    fn new(turns: Vec<MockTurn>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: MockProvider::new(turns),
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn requests(&self) -> Vec<ModelRequest> {
+        self.requests.lock().expect("requests").clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl Provider for Recording {
+    fn name(&self) -> &str {
+        "recording"
+    }
+
+    async fn complete_stream(&self, request: ModelRequest) -> Result<ModelStream, ProviderError> {
+        self.requests
+            .lock()
+            .expect("requests")
+            .push(request.clone());
+        self.inner.complete_stream(request).await
+    }
+}
+
+fn session_executor(
+    provider: Arc<dyn Provider>,
+    store: Arc<dyn agentos_session::SessionStore>,
+) -> (tempfile::TempDir, Executor) {
+    let (dir, registry, root) = workspace_with_readme();
+    let executor = Executor::new(
+        provider,
+        registry,
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        root,
+        Some("You are a test agent.".into()),
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig::default(),
+        Some(store),
+        None,
+    );
+    (dir, executor)
+}
+
+fn request_text(request: &ModelRequest) -> String {
+    let mut out = request.system.clone().unwrap_or_default();
+    for message in &request.messages {
+        out.push('\n');
+        out.push_str(&message.text());
+    }
+    out
+}
+
+/// Per-run context reaches every model call of the run (tool turns
+/// included) in front of the run's own message, and is never stored.
+#[tokio::test]
+async fn ephemeral_context_reaches_every_call_and_is_never_stored() {
+    use agentos_session::{SessionStore, memory::MemoryStore};
+
+    let provider = Recording::new(vec![
+        MockTurn::ToolUses(vec![(
+            "read_file".into(),
+            serde_json::json!({"path": "README.md"}),
+        )]),
+        MockTurn::Text("the readme says hello".into()),
+        MockTurn::Text("second answer".into()),
+    ]);
+    let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+    let (_dir, executor) = session_executor(provider.clone(), store.clone());
+    let session = store.create_session("chat").await.expect("session");
+
+    executor
+        .run_in_session_with_images_and_policy(
+            session,
+            "what does the readme say?",
+            Vec::new(),
+            CancellationToken::new(),
+            None,
+            None,
+            RunToolPolicy::default().with_ephemeral_context("RECALLED: likes tea"),
+        )
+        .await
+        .expect("first run");
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2, "tool turn plus final turn");
+    for request in &requests {
+        assert_eq!(request.system.as_deref(), Some("You are a test agent."));
+        let first = request.messages[0].text();
+        assert!(
+            first.starts_with("RECALLED: likes tea\n\nwhat does the readme say?"),
+            "{first:?}"
+        );
+        assert_eq!(request_text(request).matches("RECALLED").count(), 1);
+    }
+
+    let stored = store.load_messages(session).await.expect("messages");
+    assert_eq!(stored[0].text(), "what does the readme say?");
+    assert!(stored.iter().all(|m| !m.text().contains("RECALLED")));
+
+    // A later run without context does not see the earlier one's.
+    executor
+        .run_in_session(session, "and now?", CancellationToken::new(), None)
+        .await
+        .expect("second run");
+    let requests = provider.requests();
+    let last = requests.last().expect("second run request");
+    assert!(!request_text(last).contains("RECALLED"));
+    assert_eq!(last.messages.last().expect("input").text(), "and now?");
+}
+
+/// Sessions written before the per-run context stored recalled memory
+/// inside user messages; it no longer reaches the model, while words the
+/// person typed around a look-alike block do.
+#[tokio::test]
+async fn stored_memory_blocks_are_stripped_from_history() {
+    use agentos_session::{SessionStore, memory::MemoryStore};
+
+    let provider = Recording::new(vec![MockTurn::Text("ok".into())]);
+    let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+    let (_dir, executor) = session_executor(provider.clone(), store.clone());
+    let session = store.create_session("chat").await.expect("session");
+    let legacy = [
+        "<conversation-memory>\nFORGOTTEN fact one\n</conversation-memory>\n\nhello there",
+        "<bots>\nOther bots\n</bots>\n\n<persona>\nBe Luna\n</persona>\n\n\
+         <conversation-memory>\nFORGOTTEN fact two\n</conversation-memory>\n\nsecond message",
+        "I typed <conversation-memory>\nkeep me\n</conversation-memory>\n\nliterally",
+    ];
+    for text in legacy {
+        store
+            .append_message(session, &Message::user_text(text))
+            .await
+            .expect("user");
+        store
+            .append_message(
+                session,
+                &Message::assistant(vec![ContentBlock::Text { text: "ok".into() }]),
+            )
+            .await
+            .expect("assistant");
+    }
+
+    let current = "<conversation-memory>\ntyped now\n</conversation-memory>\n\nquestion";
+    executor
+        .run_in_session(session, current, CancellationToken::new(), None)
+        .await
+        .expect("run");
+
+    let request = provider.requests().pop().expect("request");
+    let texts: Vec<String> = request.messages.iter().map(Message::text).collect();
+    assert_eq!(texts[0], "hello there");
+    assert_eq!(
+        texts[2],
+        "<bots>\nOther bots\n</bots>\n\n<persona>\nBe Luna\n</persona>\n\nsecond message"
+    );
+    assert_eq!(texts[4], legacy[2], "a block typed mid-message stays");
+    assert_eq!(texts[6], current, "the current input is never stripped");
+    assert!(!request_text(&request).contains("FORGOTTEN"));
+    // The stored history itself is not rewritten.
+    let stored = store.load_messages(session).await.expect("messages");
+    assert_eq!(stored[0].text(), legacy[0]);
 }

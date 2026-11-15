@@ -49,7 +49,7 @@ configured AND the acknowledgment is explicit:
       "heartbeatSeconds": 15
     },
     "permissions": {
-      "timeoutSeconds": 86400           // unanswered approvals ⇒ deny (default 24 h)
+      "timeoutSeconds": 900             // unanswered approvals ⇒ deny (default 15 min)
     }
   }
 }

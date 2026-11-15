@@ -172,25 +172,60 @@ job runs in a new git worktree of an allowlisted repository on branch
 `agentos/<job>`; when the agent ends, the worker commits what it changed to
 that branch. Nothing is merged or pushed. `scratch` is always available: an
 empty repository per job, for work outside any project. Job records survive a
-worker restart.
+worker restart; a job that was running when the worker stopped is reported
+failed, and its leftover agent processes are killed.
 
 ```sh
 export AGENTOS_WORKER_TOKEN=$(openssl rand -hex 24)
 agentos worker --repo agentos=/Users/me/Project/agentos --listen 127.0.0.1:4097
 ```
 
-Flags: `--default-agent claude|opencode`, `--fetch` (fetch `origin`'s HEAD before
-each job and start from it, for clones nobody updates), `--max-jobs`,
-`--max-minutes`, `--claude-cmd`, `--opencode-cmd`.
+A job that names no `base` starts from `origin/<default branch>` after a
+`git fetch`, or from HEAD when the repository has no `origin`; the start
+message names the base. The worker records the agent's session id, so
+`coding_reply` continues the same session in the same worktree and commits
+again when it ends. `coding_cancel` stops a running job: its process group gets
+SIGTERM, then SIGKILL after 5 seconds, nothing is committed, and the worktree
+keeps what the agent changed. Agent output streams to
+`<data-dir>/jobs/<job>.log`, and `coding_status` shows its tail while the job
+runs.
+
+The coding agent runs in its own process group with a cleared environment:
+PATH, HOME, USER, LANG, LC_*, TERM, TMPDIR, SHELL, XDG_* and its own model
+credentials (Claude Code: `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`,
+`ANTHROPIC_BASE_URL`; opencode: `OPENCODE_CONFIG` and provider keys). The
+worker token never reaches it. Claude Code runs with `acceptEdits` plus an
+allowlist of build, test and local git commands (cargo, npm, pnpm, yarn, make,
+go, pytest, python, node, git status/diff/add/commit/log/show, ls, cat, rg and
+similar); `git push` is not on it. Tool calls it was refused are listed in the
+job's status.
+
+Flags:
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--default-agent` | `claude` | `claude` or `opencode` |
+| `--fetch` | off | start from whatever `origin`'s HEAD is, even a detached commit |
+| `--max-jobs` | 2 | jobs running at once |
+| `--max-minutes` | 60 | a job is stopped after this long |
+| `--claude-cmd` | `claude -p --permission-mode acceptEdits --output-format stream-json --verbose` | must print `stream-json` |
+| `--claude-allowed-tools` | the allowlist above | comma separated Claude Code permission rules; empty passes none |
+| `--opencode-cmd` | `opencode run --format json` | must print `--format json` |
+| `--pass-env NAME` | none | another variable the agent may see (repeatable) |
+| `--pass-ssh-agent` | off | pass `SSH_AUTH_SOCK` to the agent |
+| `--retention-days` | 7 | then a finished job's worktree is removed; a branch with commits stays, an empty one is deleted |
 
 `coding.workers` lists the workers AgentOS may use, in order of preference.
 The agent gets `coding_workers`, `coding_start`, `coding_status`,
-`coding_result`, `coding_diff` and `coding_list`; job ids are `<worker>:<id>`.
+`coding_result`, `coding_diff`, `coding_list`, `coding_reply` and
+`coding_cancel`; job ids are `<worker>:<id>`.
 A task that names no worker goes to the first listed worker that answers and
 has the repository, so an offline laptop is skipped. When a job started from
 Discord ends, AgentOS posts the outcome in that conversation, mentioning the
-person. Starting a job is an external-process action and asks for approval
-under the default permission policy.
+person: the state and exit code, the commits and diff stat (the branch is named
+only when it holds commits) and the agent's last words. A reply re-arms that
+notice. Starting, replying to and cancelling a job are external-process actions
+and ask for approval under the default permission policy.
 
 ```jsonc
 "coding": { "workers": [
@@ -227,8 +262,12 @@ flowchart LR
   sock -. "reverse SSH tunnel" .- ssh
 ```
 
-A watcher polls started jobs every 30 seconds and posts the outcome to Discord
-when a job ends.
+A watcher polls started jobs every 30 seconds, asking workers concurrently, and
+posts the outcome to Discord when a job ends. A notice that cannot be posted is
+retried with a growing delay and, after 8 attempts, given up; `coding_list`
+names such jobs. A job whose worker stays unreachable for 6 hours is reported
+lost, then checked every 10 minutes, and its real outcome is posted when the
+worker returns.
 
 ### Discord quiet hours
 
@@ -539,6 +578,20 @@ it is out of date.
 | `permission.summary.call.no_arguments` | `{tool}` | none |
 | `permission.summary.call` | `{tool}`, `{arguments}` | none |
 | `permission.redacted` | none | none |
+| `question.card.title` | none | none |
+| `question.card.body` | `{question}`, `{minutes}` | none |
+| `question.button.answer` | none | 80 chars |
+| `question.modal.title` | none | 45 chars |
+| `question.modal.label` | none | 45 chars |
+| `question.answered.title` | none | none |
+| `question.answered.body` | `{question}`, `{user}`, `{answer}` | none |
+| `question.expired.title` | none | none |
+| `question.expired.body` | `{question}` | none |
+| `question.withdrawn.title` | none | none |
+| `question.withdrawn.body` | `{question}` | none |
+| `question.refused.answered` | none | none |
+| `question.refused.not_requester` | none | none |
+| `question.refused.empty` | none | none |
 | `chat.identity_unverified` | none | none |
 | `chat.internal_error` | `{error}` | none |
 | `chat.output_dir_failed` | `{error}` | none |
@@ -547,8 +600,10 @@ it is out of date.
 | `chat.busy.interrupt` | none | none |
 | `chat.busy.steer` | none | none |
 | `chat.busy.queue_failed` | none | none |
+| `chat.restarted` | none | none |
 | `chat.command_failed` | `{error}` | none |
 | `chat.permission_expired` | none | none |
+| `chat.permission_undeliverable` | none | none |
 | `chat.run_failed` | `{detail}` | none |
 | `chat.run_failed.no_detail` | none | none |
 | `chat.run_no_output` | none | none |
@@ -567,6 +622,7 @@ it is out of date.
 | `progress.adjusting` | none | none |
 | `progress.compacting` | none | none |
 | `progress.waiting_approval` | `{request}` | none |
+| `progress.waiting_answer` | none | none |
 | `progress.tool.command` | none | none |
 | `progress.tool.read` | none | none |
 | `progress.tool.read.path` | `{path}` | none |
@@ -817,10 +873,20 @@ keyword search. Nothing to set up.
 {
   "memory": {
     "backend": "local",                // default; "memoryos" or "off"
-    "db": ".agentos/memory.sqlite3"    // local only, relative to the workspace
+    "db": ".agentos/memory.sqlite3",   // local only, relative to the workspace
+    "recall_timeout_ms": 1500,         // default; any backend
+    "message_retention_days": 180,     // local only, default; 0 keeps forever
+    "forgotten_fact_retention_days": 30 // local only, default; 0 keeps forever
   }
 }
 ```
+
+The local backend deletes recorded messages older than
+`message_retention_days`, and facts that were forgotten or replaced more than
+`forgotten_fact_retention_days` ago. Facts still in use are never deleted.
+`agentos serve` runs this at start and then once a day in the background, a
+few hundred rows per statement, so turns are not held up. MemoryOS manages
+its own retention, and these keys do nothing there.
 
 Point it at a MemoryOS server for fact reconciliation, semantic recall with
 reranking, quarantine and history:
@@ -831,23 +897,40 @@ reranking, quarantine and history:
     "backend": "memoryos",
     "url": "http://localhost:8080",
     "api_key_env": "MEMORYOS_API_KEY", // default
-    "scope": "agent:agentos",          // default; each person gets <scope>.<app>.<principal>[.<guild>]
+    "scope": "agent:agentos",          // default; each person gets <scope>.<app>.<principal>.<guild or _>.<user>
     "timeout_ms": 5000                 // default, per request
   }
 }
 ```
 
-The Discord gateway records each message and the agent's answer, and adds
-recalled facts and earlier messages to the prompt as untrusted context. The
-agent gets `memory_remember`, `memory_recall` and `memory_forget`, scoped to
-the person it is talking to. Runs with no person behind them (CLI, TUI, HTTP
-API) get an error from these tools instead of a guessed scope.
+Memory is per bot and per Discord user: each bot keeps its own memory, and
+inside it each person (or peer bot) has their own. The Discord gateway
+records each message and the agent's answer in the background, and adds
+recalled facts and earlier messages to the prompt as untrusted context.
+That context, like the persona and the list of sibling bots, is sent with
+the current turn only and never saved in the conversation, so a forgotten
+fact stops reaching the model at once. Recalled messages come only from the same channel or thread; facts are
+recalled across the guild. The agent gets `memory_remember`, `memory_recall`
+and `memory_forget`, scoped to the person it is talking to. Runs with no
+person behind them (CLI, TUI, HTTP API) get an error from these tools
+instead of a guessed scope.
 
-If MemoryOS cannot be reached at startup, or the API key variable is not set,
-the server starts without memory and prints why. It does not switch to the
-local backend on its own. A `user:` scope needs a MemoryOS key with `user`
-trust; with an agent key, facts saved there wait for admin approval. Design:
-ADR 0040.
+Memory written before it was per user is kept as legacy memory: it is still
+recalled for everyone with the same role on the same bot and guild, as
+before, until it expires or is forgotten. New memory never goes there, and
+only the `owner` role can forget or replace a legacy fact.
+
+A turn waits at most `recall_timeout_ms` for recalled memory, then runs
+without it. After 3 failures or timeouts in a row, memory pauses for 60
+seconds (or the server's `Retry-After`), then tries again with one call.
+Rejected credentials (HTTP 401 or 403) pause it at once and log an error.
+
+If the API key variable is not set or `url` is missing, the server starts
+without memory and prints why. It does not switch to the local backend on
+its own. A MemoryOS server that is down at startup only prints a warning:
+memory stays paused until the server answers. A `user:` scope needs a
+MemoryOS key with `user` trust; with an agent key, facts saved there wait
+for admin approval. Design: ADR 0040.
 
 ## CLI
 

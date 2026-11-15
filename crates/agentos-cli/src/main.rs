@@ -827,6 +827,13 @@ async fn build_agent_builder(
              available, hand the task over with a clear brief and report the result instead of\n\
              editing large codebases yourself. Coding jobs run in the background; tell the person\n\
              the job id and that they will be told here when it ends, then stop instead of polling.\n\
+             When the person asks how a job is going, coding_status shows its progress. When the\n\
+             coding agent asked a question or the person wants changes, pass their words on with\n\
+             coding_reply: it continues the same session on the same branch. coding_cancel stops\n\
+             a job the person no longer wants.\n\
+             When a request is ambiguous and a wrong guess would be costly (it would waste much\n\
+             work or do something hard to undo), ask with ask_user and wait for the answer;\n\
+             otherwise proceed on a reasonable assumption and say what you assumed.\n\
              Load listed skills only through the load_skill\n\
              tool; never probe ~/.claude, ~/.codex, ~/.agents, or other agent configuration\n\
              directories with shell commands. Never read or reveal configuration files, keys or\n\
@@ -1020,11 +1027,13 @@ async fn serve(
     }
 
     let config_file = agentos::Config::load(&resolved.workspace).ok();
+    let retention_stop = tokio_util::sync::CancellationToken::new();
     let memory = open_memory(
         &resolved.workspace,
         config_file
             .as_ref()
             .and_then(|config| config.memory.as_ref()),
+        &retention_stop,
     )
     .await;
 
@@ -1053,6 +1062,12 @@ async fn serve(
     for tool in agentos_server::reminders::reminder_tools(reminders.clone()) {
         builder = builder.with_tool(tool);
     }
+    // Clarifying questions: the agent asks the person in chat and waits;
+    // the server posts the card and records the answer.
+    let questions = Arc::new(agentos_server::questions::QuestionBoard::new());
+    builder = builder.with_tool(Arc::new(agentos_server::questions::AskUserTool::new(
+        questions.clone(),
+    )));
     // Coding handoff: tasks go to `agentos worker` endpoints, and the
     // server announces finished jobs in the conversation that started them.
     let coding_workers: Vec<agentos_server::coding::CodingWorker> = config_file
@@ -1156,7 +1171,9 @@ async fn serve(
     if let Some(memory) = memory {
         server_config = server_config.with_memory(memory);
     }
-    server_config = server_config.with_reminders(reminders);
+    server_config = server_config
+        .with_reminders(reminders)
+        .with_questions(questions);
     if let Some(coding) = coding {
         server_config = server_config.with_coding(coding);
     }
@@ -1187,6 +1204,7 @@ async fn serve(
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
+            retention_stop.cancel();
             state.shutdown().await;
         })
         .await
@@ -1209,12 +1227,17 @@ look something up and memory_forget when they ask you to forget a fact or it tur
 Do not save secrets or the task at hand.\n";
 
 /// Builds conversational memory from the `memory` block (v0.15, ADR 0040).
-/// Absent means standalone `LocalMemory`. A backend that cannot start
-/// leaves the server running without memory; it never falls back to
-/// another backend silently.
+/// Absent means standalone `LocalMemory`. A misconfigured backend (no URL,
+/// no key, a local database that cannot open) leaves the server running
+/// without memory; it never falls back to another backend silently. A
+/// MemoryOS server that is down at startup is only a warning: the client
+/// is built anyway and the circuit breaker in `GuardedMemory` handles the
+/// outage. Every backend is wrapped in `GuardedMemory`. The local backend
+/// also starts its retention task, which stops when `retention_stop` fires.
 async fn open_memory(
     workspace: &std::path::Path,
     section: Option<&agentos::config::MemorySection>,
+    retention_stop: &tokio_util::sync::CancellationToken,
 ) -> Option<Arc<dyn agentos_memory::Memory>> {
     use agentos::config::MemoryBackend;
     let backend = section
@@ -1228,7 +1251,26 @@ async fn open_memory(
                 .unwrap_or(".agentos/memory.sqlite3");
             agentos_memory::LocalMemory::open(&workspace.join(db))
                 .await
-                .map(|memory| Arc::new(memory) as Arc<dyn agentos_memory::Memory>)
+                .map(|memory| {
+                    let memory = Arc::new(memory);
+                    let defaults = agentos_memory::Retention::default();
+                    let retention = agentos_memory::Retention {
+                        message_days: section
+                            .and_then(|section| section.message_retention_days)
+                            .unwrap_or(defaults.message_days),
+                        forgotten_fact_days: section
+                            .and_then(|section| section.forgotten_fact_retention_days)
+                            .unwrap_or(defaults.forgotten_fact_days),
+                    };
+                    if !retention.is_off() {
+                        tokio::spawn(run_memory_retention(
+                            memory.clone(),
+                            retention,
+                            retention_stop.clone(),
+                        ));
+                    }
+                    memory as Arc<dyn agentos_memory::Memory>
+                })
                 .map_err(|error| error.to_string())
         }
         MemoryBackend::Memoryos => {
@@ -1240,17 +1282,24 @@ async fn open_memory(
                 (None, _) => Err("memory.url is required for the memoryos backend".into()),
                 (_, Err(_)) => Err(format!("{key_env} is not set")),
                 (Some(url), Ok(api_key)) => {
-                    agentos_memory::MemoryOsMemory::connect(agentos_memory::MemoryOsConfig {
+                    match agentos_memory::MemoryOsMemory::new(agentos_memory::MemoryOsConfig {
                         url,
                         api_key,
                         scope: section.scope.unwrap_or_else(|| "agent:agentos".into()),
                         timeout: std::time::Duration::from_millis(
                             section.timeout_ms.unwrap_or(5_000),
                         ),
-                    })
-                    .await
-                    .map(|memory| Arc::new(memory) as Arc<dyn agentos_memory::Memory>)
-                    .map_err(|error| error.to_string())
+                    }) {
+                        Ok(memory) => {
+                            if let Err(error) = memory.ready().await {
+                                eprintln!(
+                                    "warning: memory: {error}; memory pauses until it answers"
+                                );
+                            }
+                            Ok(Arc::new(memory) as Arc<dyn agentos_memory::Memory>)
+                        }
+                        Err(error) => Err(error.to_string()),
+                    }
                 }
             }
         }
@@ -1258,11 +1307,47 @@ async fn open_memory(
     match opened {
         Ok(memory) => {
             eprintln!("memory: {} backend", memory.backend());
-            Some(memory)
+            let mut guard = agentos_memory::GuardConfig::default();
+            if let Some(ms) = section.and_then(|section| section.recall_timeout_ms) {
+                guard.recall_timeout = std::time::Duration::from_millis(ms);
+            }
+            Some(Arc::new(agentos_memory::GuardedMemory::new(memory, guard)))
         }
         Err(error) => {
             eprintln!("warning: running without memory: {error}");
             None
+        }
+    }
+}
+
+/// Prunes local memory now and then once a day, off the turn path, until
+/// `stop` fires (a prune in progress is abandoned between statements).
+async fn run_memory_retention(
+    memory: Arc<agentos_memory::LocalMemory>,
+    retention: agentos_memory::Retention,
+    stop: tokio_util::sync::CancellationToken,
+) {
+    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    loop {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        tokio::select! {
+            () = stop.cancelled() => return,
+            pruned = memory.prune(retention, now_ms) => match pruned {
+                Ok(pruned) if pruned != agentos_memory::Pruned::default() => tracing::info!(
+                    messages = pruned.messages,
+                    facts = pruned.facts,
+                    "memory retention pruned rows"
+                ),
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "memory retention failed"),
+            },
+        }
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(DAY) => {}
         }
     }
 }

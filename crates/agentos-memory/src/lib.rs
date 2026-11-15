@@ -7,21 +7,34 @@
 //! Two backends sit behind one [`Memory`] trait: [`LocalMemory`] (SQLite with
 //! FTS5, the zero-setup default) and [`MemoryOsMemory`] (a MemoryOS server).
 
+mod guard;
 mod local;
 mod memoryos;
 mod model;
 mod tool;
 
-pub use local::LocalMemory;
+pub use guard::{Breaker, BreakerState, Failure, GuardConfig, GuardedMemory};
+pub use local::{LocalMemory, PRUNE_BATCH, Pruned, Retention};
 pub use memoryos::{MemoryOsConfig, MemoryOsMemory};
-pub use model::{MemoryError, MemoryScope, NewFact, Recalled, Remembered, Turn};
-pub use tool::{MemoryForgetTool, MemoryRecallTool, MemoryRememberTool, memory_tools, render};
+pub use model::{
+    LEGACY_OWNER_PRINCIPAL, MAX_RECALL_ITEM_CHARS, MAX_RECALL_PACKET_CHARS, MAX_RECORDED_CHARS,
+    MemoryError, MemoryHealth, MemoryScope, NewFact, Recalled, Remembered, Turn, clip_chars,
+};
+pub use tool::{
+    MemoryForgetTool, MemoryRecallTool, MemoryRememberTool, memory_tools, recall_packet, render,
+};
 
 /// Memory persistence and retrieval boundary. Callers see only this trait.
 #[async_trait::async_trait]
 pub trait Memory: Send + Sync {
     /// Short backend name for logs and status (`local`, `memoryos`).
     fn backend(&self) -> &'static str;
+
+    /// Current availability. Plain backends are always `ok`;
+    /// [`GuardedMemory`] reports its circuit breaker.
+    fn health(&self) -> MemoryHealth {
+        MemoryHealth::ok()
+    }
 
     /// Keeps one conversation message as evidence.
     async fn record(&self, scope: &MemoryScope, turn: &Turn) -> Result<(), MemoryError>;

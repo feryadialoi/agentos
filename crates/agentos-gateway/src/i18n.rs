@@ -618,6 +618,39 @@ const EN: &[(&str, &str)] = &[
         "Call `{tool}` with: `{arguments}`",
     ),
     ("permission.redacted", "[redacted]"),
+    // Clarifying question cards (`ask_user`).
+    ("question.card.title", "A question for you"),
+    (
+        "question.card.body",
+        "{question}\n\nOnly the person asked, or an operator, can answer. Unanswered, it expires in {minutes} min.",
+    ),
+    ("question.button.answer", "Answer"),
+    ("question.modal.title", "Your answer"),
+    ("question.modal.label", "Answer"),
+    ("question.answered.title", "Answered"),
+    ("question.answered.body", "{question}\n\n{user}: {answer}"),
+    ("question.expired.title", "Question expired"),
+    (
+        "question.expired.body",
+        "{question}\n\nNobody answered in time, so I continued without an answer.",
+    ),
+    ("question.withdrawn.title", "Question withdrawn"),
+    (
+        "question.withdrawn.body",
+        "{question}\n\nThe turn stopped before anyone answered.",
+    ),
+    (
+        "question.refused.answered",
+        "This question was already answered.",
+    ),
+    (
+        "question.refused.not_requester",
+        "Only the person who was asked, or an operator, can answer this question.",
+    ),
+    (
+        "question.refused.empty",
+        "The answer was empty, so nothing was sent. Please try again.",
+    ),
     // Chat turns.
     (
         "chat.identity_unverified",
@@ -648,10 +681,18 @@ const EN: &[(&str, &str)] = &[
         "chat.busy.queue_failed",
         "I couldn't safely queue that message. Please try again after the current task finishes.",
     ),
+    (
+        "chat.restarted",
+        "I was restarted while working on your last message, so I stopped. Nothing is still running in the background. Please send it again.",
+    ),
     ("chat.command_failed", "command failed: {error}"),
     (
         "chat.permission_expired",
         "that tool approval expired, so I stopped this turn safely \u{2014} nothing is still running in the background",
+    ),
+    (
+        "chat.permission_undeliverable",
+        "I couldn't post the approval card for a tool I needed, so I stopped this turn safely. Nothing is still running in the background.",
     ),
     ("chat.run_failed", "run failed: {detail}"),
     ("chat.run_failed.no_detail", "run failed without detail"),
@@ -696,6 +737,7 @@ const EN: &[(&str, &str)] = &[
         "progress.waiting_approval",
         "Waiting for approval: {request}\u{2026}",
     ),
+    ("progress.waiting_answer", "Waiting for your answer\u{2026}"),
     ("progress.tool.command", "Running command\u{2026}"),
     ("progress.tool.read", "Reading file\u{2026}"),
     ("progress.tool.read.path", "Reading `{path}`\u{2026}"),
@@ -879,7 +921,13 @@ pub fn max_chars(id: &str) -> Option<usize> {
         Some(DISCORD_DESCRIPTION_LIMIT)
     } else if id.contains(".button.") {
         Some(DISCORD_BUTTON_LABEL_LIMIT)
-    } else if id == "approval.reject.modal.title" || id == "approval.reject.modal.label" {
+    } else if matches!(
+        id,
+        "approval.reject.modal.title"
+            | "approval.reject.modal.label"
+            | "question.modal.title"
+            | "question.modal.label"
+    ) {
         Some(DISCORD_MODAL_TEXT_LIMIT)
     } else if id == "approval.reject.modal.placeholder" {
         Some(DISCORD_PLACEHOLDER_LIMIT)

@@ -259,7 +259,9 @@ impl Clone for HttpConn {
 pub struct Client {
     /// stdio-only state; empty on HTTP connections.
     child: Arc<StdMutex<Option<Child>>>,
-    stdin: Mutex<Option<ChildStdin>>,
+    /// Shared so a cancellation notice can still be written after the
+    /// request future that owned the call was dropped.
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     /// Pending map of the current child. Each spawn gets its own, so a
     /// dying reader can only ever drain the requests sent to its own
     /// process, never ones already written to the replacement.
@@ -319,7 +321,7 @@ impl Client {
     ) -> Result<(Arc<Client>, Vec<Value>), McpError> {
         let client = Arc::new(Self {
             child: Arc::new(StdMutex::new(None)),
-            stdin: Mutex::new(None),
+            stdin: Arc::new(Mutex::new(None)),
             pending: StdMutex::new(Arc::new(Mutex::new(Pending::new()))),
             reader: StdMutex::new(None),
             next_id: AtomicU64::new(1),
@@ -434,7 +436,7 @@ impl Client {
         config.headers.extend(options.headers.clone());
         let client = Arc::new(Self {
             child: Arc::new(StdMutex::new(None)),
-            stdin: Mutex::new(None),
+            stdin: Arc::new(Mutex::new(None)),
             pending: StdMutex::new(Arc::new(Mutex::new(Pending::new()))),
             reader: StdMutex::new(None),
             next_id: AtomicU64::new(1),
@@ -866,10 +868,25 @@ impl Client {
         Err(McpError::Closed)
     }
 
-    /// stdio request path: register a pending channel, write the line,
-    /// await the reply through the multiplexer.
+    /// stdio request path with the cancellation notice: a caller that
+    /// drops this future before the reply tells the server to stop. A
+    /// timeout needs no notice, it kills the child.
     async fn request_stdio(&self, method: &str, params: Value) -> Result<Value, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let mut notice = CancelOnDrop::new(self, id, method);
+        let result = self.request_stdio_with_id(id, method, params).await;
+        notice.armed = false;
+        result
+    }
+
+    /// Register a pending channel, write the line, await the reply through
+    /// the multiplexer.
+    async fn request_stdio_with_id(
+        &self,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, McpError> {
         let message = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -948,13 +965,27 @@ impl Client {
         params: Value,
     ) -> Result<Value, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        // A dropped future or an expired deadline abandons only this POST;
+        // the server keeps working unless it is told to stop.
+        let mut notice = CancelOnDrop::new(self, id, method);
         let message = json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params,
         });
+        let result = self.request_http_message(conn, id, method, message).await;
+        notice.armed &= matches!(result, Err(McpError::Timeout));
+        result
+    }
 
+    async fn request_http_message(
+        &self,
+        conn: &HttpConn,
+        id: u64,
+        method: &str,
+        message: Value,
+    ) -> Result<Value, McpError> {
         // The whole send+decode is bounded by the same per-request deadline
         // as stdio. Expiry abandons this POST only (dropping the future
         // closes just its own stream): one slow call says nothing about the
@@ -1206,27 +1237,61 @@ impl Client {
         conn: &HttpConn,
         body: &Value,
     ) -> Result<reqwest::RequestBuilder, McpError> {
-        let mut request = conn
-            .http
-            .post(&conn.url)
-            .header("Accept", "application/json, text/event-stream");
-        for (key, value) in &conn.headers {
-            request = request.header(key.as_str(), value.as_str());
-        }
-        if let Some(oauth) = &self.oauth {
-            let token = oauth.bearer().await?;
-            request = request.header("Authorization", format!("Bearer {token}"));
-        }
-        let request = match self
+        let session = self
             .session_id
             .lock()
             .expect("session lock poisoned")
-            .clone()
-        {
-            Some(session) => request.header("Mcp-Session-Id", session),
-            None => request,
+            .clone();
+        build_post(conn, self.oauth.as_deref(), session, body).await
+    }
+
+    /// Tells the server to stop working on request `id` (MCP
+    /// `notifications/cancelled`). Best effort and fire-and-forget: it runs
+    /// from a drop path, so it spawns the send and never waits for it.
+    fn send_cancelled(&self, id: u64) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
         };
-        Ok(request.json(body))
+        let message = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {
+                "requestId": id,
+                "reason": "the client stopped waiting for this request",
+            },
+        });
+        let http = self
+            .http
+            .read()
+            .expect("http lock")
+            .as_ref()
+            .map(HttpConn::clone);
+        match http {
+            Some(conn) => {
+                let oauth = self.oauth.clone();
+                let session = self
+                    .session_id
+                    .lock()
+                    .expect("session lock poisoned")
+                    .clone();
+                runtime.spawn(async move {
+                    if let Ok(request) =
+                        build_post(&conn, oauth.as_deref(), session, &message).await
+                    {
+                        let _ = request.send().await;
+                    }
+                });
+            }
+            None => {
+                let stdin = self.stdin.clone();
+                runtime.spawn(async move {
+                    if let Some(stdin) = stdin.lock().await.as_mut() {
+                        let _ = stdin.write_all(format!("{message}\n").as_bytes()).await;
+                        let _ = stdin.flush().await;
+                    }
+                });
+            }
+        }
     }
 
     /// Best-effort SIGKILL of the server child, safe to call repeatedly.
@@ -1315,6 +1380,61 @@ impl Drop for Client {
 }
 
 /// The stored deadline for an optional override (`0` = the default).
+/// Assembles a POST with the transport's static headers, the OAuth bearer
+/// (when the connection has one), and the captured session id.
+async fn build_post(
+    conn: &HttpConn,
+    oauth: Option<&crate::oauth::OAuthRuntime>,
+    session: Option<String>,
+    body: &Value,
+) -> Result<reqwest::RequestBuilder, McpError> {
+    let mut request = conn
+        .http
+        .post(&conn.url)
+        .header("Accept", "application/json, text/event-stream");
+    for (key, value) in &conn.headers {
+        request = request.header(key.as_str(), value.as_str());
+    }
+    if let Some(oauth) = oauth {
+        let token = oauth.bearer().await?;
+        request = request.header("Authorization", format!("Bearer {token}"));
+    }
+    let request = match session {
+        Some(session) => request.header("Mcp-Session-Id", session),
+        None => request,
+    };
+    Ok(request.json(body))
+}
+
+/// Sends `notifications/cancelled` for its request when dropped while
+/// armed, that is when the caller stopped waiting before the reply came
+/// (the executor or the tool adapter dropped the call on cancel or
+/// timeout). The spec forbids cancelling `initialize`, so that request is
+/// never armed.
+struct CancelOnDrop<'a> {
+    client: &'a Client,
+    id: u64,
+    armed: bool,
+}
+
+impl<'a> CancelOnDrop<'a> {
+    fn new(client: &'a Client, id: u64, method: &str) -> Self {
+        Self {
+            client,
+            id,
+            armed: method != "initialize",
+        }
+    }
+}
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.client.send_cancelled(self.id);
+        }
+    }
+}
+
 fn timeout_millis(timeout: Option<Duration>) -> u64 {
     timeout.map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }

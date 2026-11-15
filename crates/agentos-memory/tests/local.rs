@@ -4,11 +4,18 @@ use agentos_core::tool::{ToolCaller, ToolContext};
 use agentos_memory::{LocalMemory, Memory, MemoryScope, NewFact, Recalled, Turn, memory_tools};
 use serde_json::json;
 
+/// One person per principal: the user id follows the principal name.
 fn scope(principal: &str) -> MemoryScope {
+    user_scope(principal, principal)
+}
+
+fn user_scope(principal: &str, user: &str) -> MemoryScope {
     MemoryScope {
         installation_id: "app".into(),
         principal_id: principal.into(),
         guild_id: Some("guild".into()),
+        user_id: user.into(),
+        conversation: Some("channel".into()),
     }
 }
 
@@ -230,12 +237,20 @@ async fn tools_write_to_the_caller_scope_and_fail_closed_without_one() {
         installation_id: "app".into(),
         principal_id: "alice".into(),
         guild_id: Some("guild".into()),
-        user_id: None,
-        conversation: None,
+        user_id: Some("alice".into()),
+        conversation: Some("channel".into()),
     };
     let input = json!({ "subject": "alice", "kind": "prefers", "value": "Alice prefers tea" });
 
     let error = remember.execute(&input, &ctx(None)).await.unwrap_err();
+    assert!(error.to_string().contains("no caller identity"), "{error}");
+    // A caller with no user id fails closed the same way.
+    let mut anonymous = alice.clone();
+    anonymous.user_id = None;
+    let error = remember
+        .execute(&input, &ctx(Some(anonymous)))
+        .await
+        .unwrap_err();
     assert!(error.to_string().contains("no caller identity"), "{error}");
 
     let saved = remember
@@ -260,4 +275,211 @@ async fn tools_write_to_the_caller_scope_and_fail_closed_without_one() {
             .unwrap()
             .is_empty()
     );
+    // Same role, another user: the tool scope follows the caller's user id.
+    let mut bob = alice_caller_as("bob");
+    bob.principal_id = "alice".into();
+    let found = recall
+        .execute(&json!({ "query": "tea" }), &ctx(Some(bob)))
+        .await
+        .unwrap();
+    assert_eq!(found.content, "Nothing remembered matches.");
+}
+
+fn alice_caller_as(user: &str) -> ToolCaller {
+    ToolCaller {
+        installation_id: "app".into(),
+        principal_id: "alice".into(),
+        guild_id: Some("guild".into()),
+        user_id: Some(user.into()),
+        conversation: Some("channel".into()),
+    }
+}
+
+#[tokio::test]
+async fn users_with_the_same_role_never_see_or_change_each_others_memory() {
+    let memory = LocalMemory::in_memory().await.unwrap();
+    let (xena, yuri) = (user_scope("member", "xena"), user_scope("member", "yuri"));
+    memory
+        .record(&xena, &turn("m1", "my coffee is a double espresso"))
+        .await
+        .unwrap();
+    let saved = memory
+        .remember(&xena, &fact("xena", "prefers", "Xena drinks espresso"))
+        .await
+        .unwrap();
+
+    assert!(
+        memory
+            .recall(&yuri, "espresso coffee", 18)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!memory.forget(&yuri, &saved.id).await.unwrap());
+    let mut replace = fact("xena", "prefers", "Xena drinks tea");
+    replace.supersedes = Some(saved.id.clone());
+    assert!(matches!(
+        memory.remember(&yuri, &replace).await,
+        Err(agentos_memory::MemoryError::UnknownFact(_))
+    ));
+    // Yuri saving the same words gets a fact of his own, not Xena's id.
+    let own = memory
+        .remember(&yuri, &fact("xena", "prefers", "Xena drinks espresso"))
+        .await
+        .unwrap();
+    assert_eq!(own.status, "active");
+    assert_ne!(own.id, saved.id);
+
+    assert_eq!(
+        values(&memory.recall(&xena, "espresso", 18).await.unwrap()),
+        vec![
+            "fact:Xena drinks espresso",
+            "message:my coffee is a double espresso"
+        ]
+    );
+    assert!(memory.remember(&xena, &replace).await.is_ok());
+}
+
+#[tokio::test]
+async fn bots_never_see_each_others_memory() {
+    let memory = LocalMemory::in_memory().await.unwrap();
+    let bot_a = user_scope("member", "xena");
+    let mut bot_b = bot_a.clone();
+    bot_b.installation_id = "other-app".into();
+    memory
+        .remember(&bot_a, &fact("xena", "prefers", "Xena drinks espresso"))
+        .await
+        .unwrap();
+    memory
+        .record(&bot_a, &turn("m1", "espresso again"))
+        .await
+        .unwrap();
+    assert!(
+        memory
+            .recall(&bot_b, "espresso", 18)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn messages_stay_in_their_channel_or_thread_and_facts_do_not() {
+    let memory = LocalMemory::in_memory().await.unwrap();
+    let in_channel = user_scope("member", "xena");
+    memory
+        .record(&in_channel, &turn("m1", "the espresso machine is broken"))
+        .await
+        .unwrap();
+    let mut threaded = turn("m2", "espresso order placed in the thread");
+    threaded.thread_id = Some("thread".into());
+    memory.record(&in_channel, &threaded).await.unwrap();
+    memory
+        .remember(
+            &in_channel,
+            &fact("xena", "prefers", "Xena drinks espresso"),
+        )
+        .await
+        .unwrap();
+
+    let mut elsewhere = in_channel.clone();
+    elsewhere.conversation = Some("other-channel".into());
+    assert_eq!(
+        values(&memory.recall(&elsewhere, "espresso", 18).await.unwrap()),
+        vec!["fact:Xena drinks espresso"]
+    );
+    let mut in_thread = in_channel.clone();
+    in_thread.conversation = Some("thread".into());
+    assert_eq!(
+        values(&memory.recall(&in_thread, "espresso", 18).await.unwrap()),
+        vec![
+            "fact:Xena drinks espresso",
+            "message:espresso order placed in the thread"
+        ]
+    );
+    assert_eq!(
+        values(&memory.recall(&in_channel, "espresso", 18).await.unwrap()),
+        vec![
+            "fact:Xena drinks espresso",
+            "message:the espresso machine is broken"
+        ]
+    );
+
+    // A DM is its own guild-less scope: nothing from the guild reaches it.
+    let mut dm = in_channel.clone();
+    dm.guild_id = None;
+    dm.conversation = Some("dm".into());
+    let mut said = turn("m3", "espresso in a DM");
+    said.channel_id = "dm".into();
+    memory.record(&dm, &said).await.unwrap();
+    assert_eq!(
+        values(&memory.recall(&dm, "espresso", 18).await.unwrap()),
+        vec!["message:espresso in a DM"]
+    );
+}
+
+#[tokio::test]
+async fn a_scope_without_a_user_fails_closed() {
+    let memory = LocalMemory::in_memory().await.unwrap();
+    let anonymous = user_scope("member", " ");
+    assert!(memory.recall(&anonymous, "anything", 5).await.is_err());
+    assert!(memory.record(&anonymous, &turn("m1", "x")).await.is_err());
+    assert!(
+        memory
+            .remember(&anonymous, &fact("a", "b", "c"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn recorded_messages_are_capped_on_a_char_boundary() {
+    let memory = LocalMemory::in_memory().await.unwrap();
+    let xena = user_scope("member", "xena");
+    let long = format!(
+        "kopi {}",
+        "é".repeat(agentos_memory::MAX_RECORDED_CHARS * 2)
+    );
+    memory.record(&xena, &turn("m1", &long)).await.unwrap();
+    let found = memory.recall(&xena, "kopi", 5).await.unwrap();
+    let [Recalled::Message { content, .. }] = &found[..] else {
+        panic!("{found:?}");
+    };
+    assert_eq!(content.chars().count(), agentos_memory::MAX_RECORDED_CHARS);
+    assert!(content.ends_with('…'));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_saves_of_one_fact_store_one_row() {
+    let dir = std::env::temp_dir().join(format!("agentos-memory-{}", uuid::Uuid::now_v7()));
+    let memory = Arc::new(
+        LocalMemory::open(&dir.join("memory.sqlite3"))
+            .await
+            .unwrap(),
+    );
+    let xena = user_scope("member", "xena");
+    let saves = (0..8).map(|_| {
+        let memory = memory.clone();
+        let xena = xena.clone();
+        tokio::spawn(async move {
+            memory
+                .remember(&xena, &fact("xena", "prefers", "Xena drinks espresso"))
+                .await
+        })
+    });
+    let mut statuses = Vec::new();
+    for save in saves.collect::<Vec<_>>() {
+        statuses.push(save.await.unwrap().unwrap().status);
+    }
+    assert_eq!(
+        statuses.iter().filter(|s| *s == "active").count(),
+        1,
+        "{statuses:?}"
+    );
+    assert_eq!(
+        values(&memory.recall(&xena, "espresso", 18).await.unwrap()),
+        vec!["fact:Xena drinks espresso"]
+    );
+    drop(memory);
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -42,6 +42,11 @@ pub struct RunToolPolicy {
     /// conversation after the next batch of tool results, so the model
     /// sees them at its next request without the run restarting.
     pub steer: Option<std::sync::Arc<SteerQueue>>,
+    /// Context for this run only (recalled memory, persona): every model
+    /// request of the run carries it as a leading block of this run's user
+    /// message, but it is never written to the session store and never
+    /// part of the history compaction sees.
+    pub ephemeral_context: Option<String>,
 }
 
 /// Messages waiting to join a running turn ("steer"). Once the run has
@@ -88,6 +93,7 @@ impl RunToolPolicy {
             workspace: None,
             caller: None,
             steer: None,
+            ephemeral_context: None,
         }
     }
 
@@ -103,6 +109,14 @@ impl RunToolPolicy {
 
     pub fn with_steer(mut self, steer: std::sync::Arc<SteerQueue>) -> Self {
         self.steer = Some(steer);
+        self
+    }
+
+    /// Sets the per-run context (see [`RunToolPolicy::ephemeral_context`]);
+    /// empty text sets none.
+    pub fn with_ephemeral_context(mut self, context: impl Into<String>) -> Self {
+        let context = context.into();
+        self.ephemeral_context = (!context.trim().is_empty()).then_some(context);
         self
     }
 
@@ -142,6 +156,11 @@ pub struct ExecutionConfig {
     /// display-only. `0` disables. Establishment failures are retried by
     /// [`agentos_provider::retry::RetryingProvider`] instead.
     pub midstream_retry_attempts: u32,
+    /// Stuck-loop guard: after this many consecutive calls of one tool with
+    /// byte-identical arguments and an identical result, the model gets a
+    /// note that the call is not making progress; one more identical call
+    /// stops the run. `0` disables.
+    pub stuck_call_threshold: u32,
 }
 
 impl Default for ExecutionConfig {
@@ -155,6 +174,63 @@ impl Default for ExecutionConfig {
             compaction_threshold: None,
             compact_keep_last: 8,
             midstream_retry_attempts: 4,
+            stuck_call_threshold: 4,
+        }
+    }
+}
+
+/// Consecutive identical tool calls (same tool, byte-identical arguments,
+/// identical result) seen in one run.
+#[derive(Default)]
+struct RepeatTracker {
+    last: Option<(String, String, String, bool)>,
+    count: u32,
+    nudged: bool,
+}
+
+/// What the stuck-loop guard decided for one call.
+enum Repeat {
+    Fine,
+    Nudge(u32),
+    Stop(u32),
+}
+
+impl RepeatTracker {
+    fn observe(
+        &mut self,
+        threshold: u32,
+        name: &str,
+        input: &serde_json::Value,
+        result: &ContentBlock,
+    ) -> Repeat {
+        let ContentBlock::ToolResult {
+            content, is_error, ..
+        } = result
+        else {
+            return Repeat::Fine;
+        };
+        let key = (
+            name.to_owned(),
+            input.to_string(),
+            content.clone(),
+            *is_error,
+        );
+        if self.last.as_ref() == Some(&key) {
+            self.count += 1;
+        } else {
+            *self = Self {
+                last: Some(key),
+                count: 1,
+                nudged: false,
+            };
+        }
+        if threshold == 0 || self.count < threshold {
+            Repeat::Fine
+        } else if !self.nudged {
+            self.nudged = true;
+            Repeat::Nudge(self.count)
+        } else {
+            Repeat::Stop(self.count)
         }
     }
 }
@@ -267,6 +343,33 @@ impl SessionHandle {
         }
     }
 
+    /// Appends a tool_use or tool_result message, retrying briefly, and
+    /// fails the run when the row still cannot be written. Losing one of
+    /// these rows breaks tool pairing in the stored history, and the next
+    /// resume (`resume_safe_tail`) would then drop every message after the
+    /// hole without a word.
+    async fn persist_required(&self, message: &Message) -> Result<(), AgentError> {
+        const ATTEMPTS: u32 = 3;
+        let mut attempt = 1;
+        loop {
+            match self.store.append_message(self.id, message).await {
+                Ok(_) => return Ok(()),
+                Err(e) if attempt < ATTEMPTS => {
+                    tracing::warn!(session = %self.id, attempt, error = %e, "retrying tool message persist");
+                    tokio::time::sleep(Duration::from_millis(100) * attempt).await;
+                    attempt += 1;
+                }
+                Err(e) => {
+                    tracing::error!(session = %self.id, error = %e, "failed to persist tool message");
+                    return Err(AgentError::Internal(format!(
+                        "could not persist a tool message after {ATTEMPTS} attempts ({e}); \
+                         the run stopped so the stored conversation stays resumable"
+                    )));
+                }
+            }
+        }
+    }
+
     async fn record(&self, run: &AgentRunSummary) {
         let summary = self.to_summary(run);
         if let Err(_e) = self.store.record_run(&summary).await {}
@@ -350,6 +453,100 @@ fn estimate_message(message: &Message) -> u64 {
         }
     }
     total
+}
+
+/// The request's copy of the conversation. `context` leads the text of
+/// this run's user message (`anchor`), so the history before it and the
+/// system prompt stay byte-identical across turns (provider prefix
+/// caching) and no message is added or reordered. If compaction has
+/// removed that message, the context joins the system prompt of this
+/// request instead.
+fn request_view(
+    messages: &[Message],
+    system: Option<&String>,
+    anchor: Option<agentos_core::ids::MessageId>,
+    context: Option<&str>,
+) -> (Option<String>, Vec<Message>) {
+    let mut messages = messages.to_vec();
+    let Some(context) = context else {
+        return (system.cloned(), messages);
+    };
+    if let Some(message) = anchor.and_then(|id| messages.iter_mut().find(|m| m.id == id)) {
+        let first_text = message.content.iter_mut().find_map(|block| match block {
+            ContentBlock::Text { text } => Some(text),
+            _ => None,
+        });
+        match first_text {
+            Some(text) => *text = format!("{context}\n\n{text}"),
+            None => message.content.insert(
+                0,
+                ContentBlock::Text {
+                    text: context.to_owned(),
+                },
+            ),
+        }
+        return (system.cloned(), messages);
+    }
+    let system = match system {
+        Some(system) => format!("{system}\n\n{context}"),
+        None => context.to_owned(),
+    };
+    (Some(system), messages)
+}
+
+const MEMORY_OPEN: &str = "<conversation-memory>\n";
+const MEMORY_CLOSE: &str = "\n</conversation-memory>\n\n";
+/// Blocks the gateway used to store ahead of a memory block.
+const LEADING_BLOCKS: [(&str, &str); 3] = [
+    ("<task-contract>\n", "</task-contract>\n\n"),
+    ("<bots>\n", "</bots>\n\n"),
+    ("<persona>\n", "</persona>\n\n"),
+];
+
+/// `text` without the recalled-memory block that gateway turns stored in
+/// front of the person's words before memory moved to the per-run context.
+/// Only a block where the gateway put it counts: at the very start, or
+/// right after the gateway's own leading blocks, and it ends at the first
+/// closing tag. Words typed after it are never removed.
+fn strip_stored_memory_block(text: &str) -> Option<String> {
+    let start = if text.starts_with(MEMORY_OPEN) {
+        0
+    } else {
+        if !LEADING_BLOCKS
+            .iter()
+            .any(|(open, _)| text.starts_with(open))
+        {
+            return None;
+        }
+        LEADING_BLOCKS
+            .iter()
+            .filter_map(|(_, close)| {
+                text.find(&format!("{close}{MEMORY_OPEN}"))
+                    .map(|at| at + close.len())
+            })
+            .min()?
+    };
+    let body = start + MEMORY_OPEN.len();
+    let end = body + text[body..].find(MEMORY_CLOSE)? + MEMORY_CLOSE.len();
+    Some(format!("{}{}", &text[..start], &text[end..]))
+}
+
+/// Removes stored memory blocks from the first text of each user message.
+fn strip_stored_memory_blocks(history: &mut [Message]) {
+    for message in history
+        .iter_mut()
+        .filter(|m| m.role == agentos_core::message::Role::User)
+    {
+        if let Some(ContentBlock::Text { text }) = message
+            .content
+            .iter_mut()
+            .find(|block| matches!(block, ContentBlock::Text { .. }))
+        {
+            if let Some(stripped) = strip_stored_memory_block(text) {
+                *text = stripped;
+            }
+        }
+    }
 }
 
 /// Executes the model-tool-model loop.
@@ -579,6 +776,7 @@ impl Executor {
                 "dropped tail messages from an interrupted run to restore tool-use pairing"
             );
         }
+        strip_stored_memory_blocks(&mut history);
         self.drive(
             Some(SessionHandle {
                 store,
@@ -778,6 +976,9 @@ impl Executor {
         approval_override: Option<Arc<dyn ApprovalHandler>>,
         tool_policy: &RunToolPolicy,
     ) -> Result<(), AgentError> {
+        let mut repeats = RepeatTracker::default();
+        // This run's user message: the last one when the loop starts.
+        let anchor = messages.last().map(|message| message.id);
         loop {
             if cancel.is_cancelled() {
                 return Err(AgentError::Cancelled);
@@ -873,10 +1074,16 @@ impl Executor {
                 .into_iter()
                 .filter(|definition| tool_policy.allows(&definition.name))
                 .collect();
+            let (system, request_messages) = request_view(
+                messages,
+                self.system.as_ref(),
+                anchor,
+                tool_policy.ephemeral_context.as_deref(),
+            );
             let request = ModelRequest {
                 model: self.model.clone(),
-                system: self.system.clone(),
-                messages: messages.clone(),
+                system,
+                messages: request_messages,
                 tools,
                 max_output_tokens: self.config.max_output_tokens,
                 temperature: self.config.temperature,
@@ -902,17 +1109,14 @@ impl Executor {
                     _ = cancel.cancelled() => return Err(AgentError::Cancelled),
                     established = self.provider.complete_stream(request.clone()) => established,
                 };
+                // An establishment error is final here: the provider layer
+                // (`RetryingProvider`) already spent its own retry budget on
+                // it, honoring `retry_after`. Retrying again would multiply
+                // the attempts (5 x 5 requests for one 429).
                 let mut stream = match established {
                     Ok(stream) => stream,
                     Err(e) => {
                         metrics.provider_error();
-                        if e.is_retryable() && attempt <= self.config.midstream_retry_attempts {
-                            warn_midstream_retry(self.provider.as_ref(), attempt, &e);
-                            midstream_wait(&cancel, attempt).await?;
-                            // Retry means a NEW stream: continue the outer
-                            // attempt loop, never poll the dead stream.
-                            continue;
-                        }
                         return Err(AgentError::from(e));
                     }
                 };
@@ -969,14 +1173,32 @@ impl Executor {
             usage.add(&response.usage);
             agentos_core::metrics::global()
                 .tokens(response.usage.input_tokens, response.usage.output_tokens);
-            let tool_uses = response.tool_uses();
+            let mut tool_uses = response.tool_uses();
+            // A tool call that is the last block of a response cut by the
+            // output token limit has incomplete arguments (providers close
+            // the truncated JSON so it parses). Running it would act on a
+            // truncated payload, for example write half a file and report
+            // success, so it is answered with an error result instead.
+            let cut_off_call = match response.content.last() {
+                Some(ContentBlock::ToolUse { id, name, .. })
+                    if response.stop_reason == StopReason::MaxTokens =>
+                {
+                    tool_uses.pop();
+                    Some((id.clone(), name.clone()))
+                }
+                _ => None,
+            };
             let assistant_message = Message::assistant(response.content);
             if let Some(handle) = session {
-                handle.persist(&assistant_message).await;
+                if tool_uses.is_empty() && cut_off_call.is_none() {
+                    handle.persist(&assistant_message).await;
+                } else {
+                    handle.persist_required(&assistant_message).await?;
+                }
             }
             messages.push(assistant_message);
 
-            if tool_uses.is_empty() {
+            if tool_uses.is_empty() && cut_off_call.is_none() {
                 // Truncation semantics (reliability hardening): a final
                 // text-only response cut off by the output token limit is
                 // never returned as silent success — the run fails with a
@@ -1000,7 +1222,7 @@ impl Executor {
 
             // Model requested tool calls: approve, execute, feed results back.
             transition(state, events, run_id, AgentState::WaitingForTool).await?;
-            let results = self
+            let mut results = self
                 .process_tool_calls(
                     &tool_uses,
                     seen_call_ids,
@@ -1014,7 +1236,50 @@ impl Executor {
                 )
                 .await?;
             *tool_calls_total += tool_uses.len() as u32;
+            // The cut-off call is the last tool use, so its result goes last
+            // and every tool use still gets its result in order.
+            if let Some((id, name)) = cut_off_call {
+                *tool_calls_total += 1;
+                seen_call_ids.insert(id.clone());
+                tracing::warn!(tool = %name, call_id = %id, "tool call cut off by the output token limit was not run");
+                results.push(ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    content: format!(
+                        "This `{name}` call was not run: your response hit the output token limit \
+                         ({} tokens) before its arguments were complete. Retry with a smaller \
+                         payload, for example write a large file in several parts.",
+                        self.config.max_output_tokens
+                    ),
+                    is_error: true,
+                });
+            }
+            // Stuck-loop guard: the same call returning the same result again
+            // and again is not progress. Note it once, stop on the next.
+            let mut stuck_note = None;
+            let mut stuck_stop = None;
+            for ((_, name, input), result) in tool_uses.iter().zip(&results) {
+                match repeats.observe(self.config.stuck_call_threshold, name, input, result) {
+                    Repeat::Fine => {}
+                    Repeat::Nudge(count) => {
+                        stuck_note = Some(format!(
+                            "<system-note>\n`{name}` was called {count} times in a row with the same \
+                             arguments and returned the same result each time, so repeating it is \
+                             not making progress. Change the approach or answer with what you have. \
+                             One more identical call stops this run.\n</system-note>"
+                        ));
+                    }
+                    Repeat::Stop(count) => {
+                        stuck_stop = Some(format!(
+                            "tool `{name}` was called {count} times in a row with identical \
+                             arguments and an identical result; the run stopped as stuck"
+                        ));
+                    }
+                }
+            }
             let mut results_message = Message::tool_results(results);
+            if let Some(text) = stuck_note {
+                results_message.content.push(ContentBlock::Text { text });
+            }
             // Steer: messages the person sent meanwhile ride along with the
             // tool results, so the next request already sees them.
             if let Some(steer) = &tool_policy.steer {
@@ -1025,9 +1290,14 @@ impl Executor {
                 }
             }
             if let Some(handle) = session {
-                handle.persist(&results_message).await;
+                handle.persist_required(&results_message).await?;
             }
             messages.push(results_message);
+            // Stopped only after the results are stored, so the history
+            // stays paired and resumable.
+            if let Some(reason) = stuck_stop {
+                return Err(AgentError::Internal(reason));
+            }
             emit(
                 events,
                 AgentEvent::TurnCompleted {

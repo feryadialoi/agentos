@@ -60,6 +60,12 @@ CREATE TABLE IF NOT EXISTS permission_requests (
     decided_by TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_perm_execution ON permission_requests(execution_id);
+CREATE TABLE IF NOT EXISTS permission_grants (
+    session_id TEXT NOT NULL,
+    grant_key TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    PRIMARY KEY (session_id, grant_key)
+);
 CREATE TABLE IF NOT EXISTS audit_log (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     ts_ms INTEGER NOT NULL,
@@ -81,12 +87,13 @@ CREATE TABLE IF NOT EXISTS gateway_ingress (
 CREATE TABLE IF NOT EXISTS gateway_inbox (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     conversation_key TEXT NOT NULL,
-    message_id TEXT NOT NULL UNIQUE,
+    message_id TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     input_text TEXT NOT NULL,
     state TEXT NOT NULL,
     created_ms INTEGER NOT NULL,
-    claimed_ms INTEGER
+    claimed_ms INTEGER,
+    UNIQUE (conversation_key, message_id)
 );
 CREATE INDEX IF NOT EXISTS ix_gateway_inbox_ready
     ON gateway_inbox(conversation_key, state, seq);
@@ -96,7 +103,19 @@ CREATE TABLE IF NOT EXISTS gateway_turns (
     execution_id TEXT,
     source_message_id TEXT NOT NULL,
     status TEXT NOT NULL,
-    updated_ms INTEGER NOT NULL
+    updated_ms INTEGER NOT NULL,
+    channel_id TEXT
+);
+-- Turns a restart cut off, kept until the person has been told. They live
+-- outside gateway_turns because that table holds one row per conversation:
+-- a new message would start the next turn there and erase the record.
+CREATE TABLE IF NOT EXISTS gateway_interrupted_turns (
+    conversation_key TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    source_message_id TEXT NOT NULL,
+    channel_id TEXT,
+    interrupted_ms INTEGER NOT NULL,
+    PRIMARY KEY (conversation_key, generation)
 );
 CREATE TABLE IF NOT EXISTS gateway_deliveries (
     idempotency_key TEXT PRIMARY KEY,
@@ -243,6 +262,26 @@ pub struct GatewayInboxRow {
     pub input_text: String,
 }
 
+/// The outcome of one outbox worker claim.
+#[derive(Debug, Clone)]
+pub enum OutboxClaim {
+    /// The row is `sending` and this attempt is counted.
+    Send(Box<OutboxRow>),
+    /// The row (by id) was already at the attempt cap and is `dead` now.
+    GivenUp(i64),
+}
+
+/// A Discord turn that was in flight when the process stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterruptedTurn {
+    pub conversation_key: String,
+    pub generation: u64,
+    pub source_message_id: String,
+    /// Where the turn was answering. `None` for a turn begun by a release
+    /// that did not record it.
+    pub channel_id: Option<String>,
+}
+
 /// A durable execution record.
 #[derive(Debug, Clone)]
 pub struct ExecutionRow {
@@ -299,6 +338,7 @@ pub struct PermissionRow {
     pub input_json: String,
     pub side_effect: String,
     /// pending | allowed_once | allowed_session | denied | timeout | cancelled
+    /// | undeliverable (its card never reached anyone)
     pub state: String,
     pub created_ms: u64,
     pub decided_ms: Option<u64>,
@@ -339,16 +379,9 @@ impl ExecutionStore {
             .execute(&pool)
             .await
             .map_err(|e| e.to_string())?;
-        // A process cannot still own an ingress or inbox claim after it has
-        // restarted. Make abandoned work eligible for Discord redelivery.
-        sqlx::query("DELETE FROM gateway_ingress WHERE state = 'processing'")
-            .execute(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        sqlx::query("UPDATE gateway_inbox SET state = 'queued' WHERE state = 'claimed'")
-            .execute(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
+        migrate_inbox(&pool).await?;
+        migrate_turns(&pool).await?;
+        recover_gateway(&pool).await?;
         migrate_outbox(&pool).await?;
         recover_outbox(&pool).await?;
         Ok(Self { pool })
@@ -364,14 +397,9 @@ impl ExecutionStore {
             .execute(&pool)
             .await
             .map_err(|e| e.to_string())?;
-        sqlx::query("DELETE FROM gateway_ingress WHERE state = 'processing'")
-            .execute(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        sqlx::query("UPDATE gateway_inbox SET state = 'queued' WHERE state = 'claimed'")
-            .execute(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
+        migrate_inbox(&pool).await?;
+        migrate_turns(&pool).await?;
+        recover_gateway(&pool).await?;
         migrate_outbox(&pool).await?;
         recover_outbox(&pool).await?;
         Ok(Self { pool })
@@ -509,6 +537,55 @@ impl ExecutionStore {
         .await
         .map_err(|error| error.to_string())?;
         Ok(claimed.map(outbox_row))
+    }
+
+    /// What the worker claims: like [`Self::claim_due_outbox`], except that
+    /// a due row already at `max_attempts` is made `dead` instead of being
+    /// claimed. A row is only due at the cap when the process stopped
+    /// during each of its sends (a failed send at the cap makes it dead),
+    /// so a row that takes the process down with it is not picked up again
+    /// after every restart, and stored attempts never pass the cap.
+    pub async fn claim_outbox_within(
+        &self,
+        now_ms: u64,
+        max_attempts: u32,
+    ) -> Result<Option<OutboxClaim>, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let due: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT id, attempts FROM gateway_outbox \
+             WHERE state = 'pending' AND next_attempt_ms <= ? \
+             ORDER BY next_attempt_ms, id LIMIT 1",
+        )
+        .bind(now_ms as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        let Some((id, attempts)) = due else {
+            return Ok(None);
+        };
+        if attempts >= i64::from(max_attempts) {
+            sqlx::query(
+                "UPDATE gateway_outbox SET state = 'dead', next_attempt_ms = ?, \
+                 last_error = 'the process stopped during every send attempt' \
+                 WHERE id = ? AND state = 'pending'",
+            )
+            .bind(now_ms as i64)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|error| error.to_string())?;
+            return Ok(Some(OutboxClaim::GivenUp(id)));
+        }
+        let claimed = sqlx::query_as::<_, OutboxTuple>(concat!(
+            "UPDATE gateway_outbox SET state = 'sending', attempts = attempts + 1 \
+             WHERE id = ? AND state = 'pending' RETURNING ",
+            outbox_columns!()
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(claimed.map(|row| OutboxClaim::Send(Box::new(outbox_row(row)))))
     }
 
     /// The earliest `next_attempt_ms` among `pending` rows.
@@ -724,6 +801,12 @@ impl ExecutionStore {
     }
 
     /// Persists a follow-up while its conversation has an active turn.
+    ///
+    /// The key is `(conversation_key, message_id)`: two bots that were both
+    /// mentioned in one Discord message each queue their own row. Returns
+    /// `true` for a new row. A row this conversation had already claimed
+    /// (its turn found the session busy again) goes back to `queued` at its
+    /// original position and returns `false`.
     pub async fn enqueue_gateway_message(
         &self,
         conversation_key: &str,
@@ -732,6 +815,18 @@ impl ExecutionStore {
         input_text: &str,
     ) -> Result<bool, String> {
         let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let requeued = sqlx::query(
+            "UPDATE gateway_inbox SET state = 'queued', claimed_ms = NULL \
+             WHERE conversation_key = ? AND message_id = ? AND state = 'claimed'",
+        )
+        .bind(conversation_key)
+        .bind(message_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        if requeued.rows_affected() > 0 {
+            return Ok(false);
+        }
         let result = sqlx::query(
             "INSERT OR IGNORE INTO gateway_inbox \
              (conversation_key, message_id, payload_json, input_text, state, created_ms) \
@@ -748,6 +843,91 @@ impl ExecutionStore {
         Ok(result.rows_affected() == 1)
     }
 
+    /// Records a message handed to the conversation's running turn as
+    /// `steered`, so it is not lost if that turn never answers it (see
+    /// [`ExecutionStore::settle_steered_gateway_message`] and the restart
+    /// recovery). A row claimed from the inbox becomes `steered` in place.
+    /// `false` when the message already has a row in another state.
+    pub async fn steer_gateway_message(
+        &self,
+        conversation_key: &str,
+        message_id: &str,
+        payload_json: &str,
+        input_text: &str,
+    ) -> Result<bool, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let claimed = sqlx::query(
+            "UPDATE gateway_inbox SET state = 'steered' \
+             WHERE conversation_key = ? AND message_id = ? AND state = 'claimed'",
+        )
+        .bind(conversation_key)
+        .bind(message_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        if claimed.rows_affected() > 0 {
+            return Ok(true);
+        }
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO gateway_inbox \
+             (conversation_key, message_id, payload_json, input_text, state, created_ms) \
+             VALUES (?, ?, ?, ?, 'steered', ?)",
+        )
+        .bind(conversation_key)
+        .bind(message_id)
+        .bind(payload_json)
+        .bind(input_text)
+        .bind(now_ms() as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Settles a `steered` row when its turn ends: `done` when the turn
+    /// completed after the model read it, otherwise back to `queued` to run
+    /// as a normal follow-up. `false` when no `steered` row was there
+    /// (`/stop` cancelled it, or it was never recorded).
+    pub async fn settle_steered_gateway_message(
+        &self,
+        conversation_key: &str,
+        message_id: &str,
+        answered: bool,
+    ) -> Result<bool, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let result = sqlx::query(
+            "UPDATE gateway_inbox SET state = ?, claimed_ms = NULL \
+             WHERE conversation_key = ? AND message_id = ? AND state = 'steered'",
+        )
+        .bind(if answered { "done" } else { "queued" })
+        .bind(conversation_key)
+        .bind(message_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Removes a `steered` row whose turn ended before it could take the
+    /// message; the caller queues it the ordinary way instead.
+    pub async fn drop_steered_gateway_message(
+        &self,
+        conversation_key: &str,
+        message_id: &str,
+    ) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        sqlx::query(
+            "DELETE FROM gateway_inbox \
+             WHERE conversation_key = ? AND message_id = ? AND state = 'steered'",
+        )
+        .bind(conversation_key)
+        .bind(message_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
     /// Conversations that still hold queued follow-ups, oldest first.
     pub async fn queued_gateway_conversations(&self) -> Result<Vec<String>, String> {
         let rows: Vec<(String,)> = sqlx::query_as(
@@ -758,6 +938,30 @@ impl ExecutionStore {
         .await
         .map_err(|error| error.to_string())?;
         Ok(rows.into_iter().map(|(key,)| key).collect())
+    }
+
+    /// Whether a new message must wait behind follow-ups already queued in
+    /// its conversation. A message claimed from the inbox is the queue's
+    /// head being run now, so it never waits behind the rest.
+    pub async fn gateway_queue_ahead(
+        &self,
+        conversation_key: &str,
+        message_id: &str,
+    ) -> Result<bool, String> {
+        let ahead: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM gateway_inbox \
+                            WHERE conversation_key = ? AND state = 'queued') \
+                AND NOT EXISTS (SELECT 1 FROM gateway_inbox \
+                            WHERE conversation_key = ? AND message_id = ? \
+                              AND state = 'claimed')",
+        )
+        .bind(conversation_key)
+        .bind(conversation_key)
+        .bind(message_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(ahead)
     }
 
     /// Atomically claims the oldest queued follow-up for one conversation.
@@ -797,22 +1001,34 @@ impl ExecutionStore {
         }))
     }
 
-    pub async fn finish_gateway_message(&self, message_id: &str) -> Result<(), String> {
+    /// Marks one conversation's row for a message done. Another bot's row
+    /// for the same Discord message belongs to its own conversation and
+    /// stays as it is.
+    pub async fn finish_gateway_message(
+        &self,
+        conversation_key: &str,
+        message_id: &str,
+    ) -> Result<(), String> {
         let _guard = agentos_session::sqlite::global_write_lock().lock().await;
-        sqlx::query("UPDATE gateway_inbox SET state = 'done' WHERE message_id = ?")
-            .bind(message_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|error| error.to_string())?;
+        sqlx::query(
+            "UPDATE gateway_inbox SET state = 'done' \
+             WHERE conversation_key = ? AND message_id = ?",
+        )
+        .bind(conversation_key)
+        .bind(message_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
         Ok(())
     }
 
-    /// Cancels only messages that have not started yet.
+    /// Cancels messages that have not started yet, and steered ones: the
+    /// turn they were handed to is the one being stopped.
     pub async fn cancel_gateway_queue(&self, conversation_key: &str) -> Result<u64, String> {
         let _guard = agentos_session::sqlite::global_write_lock().lock().await;
         let result = sqlx::query(
             "UPDATE gateway_inbox SET state = 'cancelled' \
-             WHERE conversation_key = ? AND state = 'queued'",
+             WHERE conversation_key = ? AND state IN ('queued', 'steered')",
         )
         .bind(conversation_key)
         .execute(&self.pool)
@@ -822,24 +1038,28 @@ impl ExecutionStore {
     }
 
     /// Advances the durable generation for a conversation turn.
+    /// `channel_id` is where the turn answers, kept so a restart can tell
+    /// the person there that the turn was cut off.
     pub async fn begin_gateway_turn(
         &self,
         conversation_key: &str,
         source_message_id: &str,
+        channel_id: &str,
     ) -> Result<u64, String> {
         let _guard = agentos_session::sqlite::global_write_lock().lock().await;
         sqlx::query(
             "INSERT INTO gateway_turns \
-             (conversation_key, generation, source_message_id, status, updated_ms) \
-             VALUES (?, 1, ?, 'starting', ?) \
+             (conversation_key, generation, source_message_id, status, updated_ms, channel_id) \
+             VALUES (?, 1, ?, 'starting', ?, ?) \
              ON CONFLICT(conversation_key) DO UPDATE SET \
              generation = gateway_turns.generation + 1, execution_id = NULL, \
              source_message_id = excluded.source_message_id, status = 'starting', \
-             updated_ms = excluded.updated_ms",
+             updated_ms = excluded.updated_ms, channel_id = excluded.channel_id",
         )
         .bind(conversation_key)
         .bind(source_message_id)
         .bind(now_ms() as i64)
+        .bind(channel_id)
         .execute(&self.pool)
         .await
         .map_err(|error| error.to_string())?;
@@ -850,6 +1070,28 @@ impl ExecutionStore {
                 .await
                 .map_err(|error| error.to_string())?;
         Ok(generation as u64)
+    }
+
+    /// Turns a restart cut off and nobody has been told about yet.
+    pub async fn interrupted_gateway_turns(&self) -> Result<Vec<InterruptedTurn>, String> {
+        let rows: Vec<(String, i64, String, Option<String>)> = sqlx::query_as(
+            "SELECT conversation_key, generation, source_message_id, channel_id \
+             FROM gateway_interrupted_turns ORDER BY interrupted_ms, conversation_key",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(conversation_key, generation, source_message_id, channel_id)| InterruptedTurn {
+                    conversation_key,
+                    generation: generation as u64,
+                    source_message_id,
+                    channel_id,
+                },
+            )
+            .collect())
     }
 
     pub async fn bind_gateway_execution(
@@ -886,6 +1128,18 @@ impl ExecutionStore {
         )
         .bind(status)
         .bind(now_ms() as i64)
+        .bind(conversation_key)
+        .bind(generation as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        // Closing an interrupted turn (the person was told) drops its record.
+        // A later turn of the same conversation has another generation and
+        // leaves it alone.
+        sqlx::query(
+            "DELETE FROM gateway_interrupted_turns \
+             WHERE conversation_key = ? AND generation = ?",
+        )
         .bind(conversation_key)
         .bind(generation as i64)
         .execute(&self.pool)
@@ -1316,6 +1570,64 @@ impl ExecutionStore {
         Ok(())
     }
 
+    /// Records an "Always allow" grant for a session. `grant_key` is the
+    /// broker's key (tool, plus the exact request for a built-in tool).
+    pub async fn insert_permission_grant(
+        &self,
+        session_id: &str,
+        grant_key: &str,
+    ) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        sqlx::query(
+            "INSERT OR IGNORE INTO permission_grants (session_id, grant_key, created_ms) \
+             VALUES (?, ?, ?)",
+        )
+        .bind(session_id)
+        .bind(grant_key)
+        .bind(now_ms() as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn has_permission_grant(
+        &self,
+        session_id: &str,
+        grant_key: &str,
+    ) -> Result<bool, String> {
+        let found: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM permission_grants WHERE session_id = ? AND grant_key = ?",
+        )
+        .bind(session_id)
+        .bind(grant_key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(found.is_some())
+    }
+
+    /// Removes one grant, or every grant of the session when `grant_key`
+    /// is `None`.
+    pub async fn delete_permission_grants(
+        &self,
+        session_id: &str,
+        grant_key: Option<&str>,
+    ) -> Result<u64, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let result = sqlx::query(
+            "DELETE FROM permission_grants \
+             WHERE session_id = ? AND (? IS NULL OR grant_key = ?)",
+        )
+        .bind(session_id)
+        .bind(grant_key)
+        .bind(grant_key)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(result.rows_affected())
+    }
+
     pub async fn get_permission(
         &self,
         execution_id: &str,
@@ -1415,6 +1727,17 @@ impl ExecutionStore {
     /// `execution.failed` event per row.
     pub async fn recover_interrupted(&self) -> Result<Vec<String>, String> {
         let now = now_ms();
+        // A permission request the dead process was waiting on can never be
+        // answered: its run is failed below and its card answers "expired".
+        // Left `pending`, the row would list as an open approval forever.
+        sqlx::query(
+            "UPDATE permission_requests SET state = 'cancelled', decided_ms = ? \
+             WHERE state = 'pending'",
+        )
+        .bind(now as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
         let rows: Vec<(String, i64)> = sqlx::query_as(
             "SELECT id, COALESCE((SELECT MAX(seq) FROM execution_events e \
                WHERE e.execution_id = executions.id), 0) \
@@ -1671,6 +1994,101 @@ async fn migrate_outbox(pool: &SqlitePool) -> Result<(), String> {
     Ok(())
 }
 
+/// `gateway_turns.channel_id` (where the turn answers) came after the table.
+async fn migrate_turns(pool: &SqlitePool) -> Result<(), String> {
+    let present: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('gateway_turns') WHERE name = 'channel_id'",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    if present == 0 {
+        sqlx::query("ALTER TABLE gateway_turns ADD COLUMN channel_id TEXT")
+            .execute(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// What a restart does to gateway work the dead process still held.
+///
+/// - A turn that was `starting` or `running` becomes `interrupted`. It is
+///   never run again: its tools may already have had side effects. The
+///   gateway tells the person at boot (`interrupted_gateway_turns`).
+/// - A claimed inbox message whose turn had started is `interrupted` too.
+/// - A claimed inbox message whose turn never started goes back to
+///   `queued`: nothing ran, so running it is safe.
+/// - A `steered` message was handed to a turn that never finished, so it
+///   was never answered: it goes back to `queued` as a normal follow-up.
+/// - `processing` ingress rows are dropped so a redelivery is accepted.
+async fn recover_gateway(pool: &SqlitePool) -> Result<(), String> {
+    for statement in [
+        "DELETE FROM gateway_ingress WHERE state = 'processing'",
+        "INSERT OR IGNORE INTO gateway_interrupted_turns \
+           (conversation_key, generation, source_message_id, channel_id, interrupted_ms) \
+         SELECT conversation_key, generation, source_message_id, channel_id, updated_ms \
+         FROM gateway_turns WHERE status IN ('starting', 'running')",
+        "UPDATE gateway_turns SET status = 'interrupted' WHERE status IN ('starting', 'running')",
+        "UPDATE gateway_inbox SET state = 'interrupted' WHERE state = 'claimed' AND EXISTS ( \
+           SELECT 1 FROM gateway_turns t \
+           WHERE t.conversation_key = gateway_inbox.conversation_key \
+             AND t.source_message_id = gateway_inbox.message_id)",
+        "UPDATE gateway_inbox SET state = 'queued' WHERE state = 'claimed'",
+        "UPDATE gateway_inbox SET state = 'queued' WHERE state = 'steered'",
+    ] {
+        sqlx::query(statement)
+            .execute(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Databases created before the inbox was keyed per conversation have
+/// `message_id` UNIQUE on its own, which let one bot's row stand in for
+/// every bot mentioned in the same message. SQLite cannot drop a column
+/// constraint, so the table is rebuilt with every row and `seq` kept.
+async fn migrate_inbox(pool: &SqlitePool) -> Result<(), String> {
+    let ddl: Option<String> = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'gateway_inbox'",
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    if !ddl.is_some_and(|ddl| ddl.contains("message_id TEXT NOT NULL UNIQUE")) {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    for statement in [
+        "CREATE TABLE gateway_inbox_rebuilt (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_key TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            input_text TEXT NOT NULL,
+            state TEXT NOT NULL,
+            created_ms INTEGER NOT NULL,
+            claimed_ms INTEGER,
+            UNIQUE (conversation_key, message_id)
+        )",
+        "INSERT INTO gateway_inbox_rebuilt \
+         (seq, conversation_key, message_id, payload_json, input_text, state, created_ms, claimed_ms) \
+         SELECT seq, conversation_key, message_id, payload_json, input_text, state, created_ms, claimed_ms \
+         FROM gateway_inbox",
+        "DROP TABLE gateway_inbox",
+        "ALTER TABLE gateway_inbox_rebuilt RENAME TO gateway_inbox",
+        "CREATE INDEX IF NOT EXISTS ix_gateway_inbox_ready \
+         ON gateway_inbox(conversation_key, state, seq)",
+    ] {
+        sqlx::query(statement)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().await.map_err(|e| e.to_string())
+}
+
 /// A restarted process cannot still be sending: a `sending` row becomes
 /// `pending` again (the send may have landed, so delivery is at least
 /// once, ADR 0038).
@@ -1807,6 +2225,304 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_bots_queue_and_finish_the_same_message_independently() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExecutionStore::open(&dir.path().join("inbox.sqlite3"))
+            .await
+            .expect("store");
+        // "@A @B ..." while both bots are busy: one Discord message, two conversations.
+        for bot in ["discord:a:chan", "discord:b:chan"] {
+            assert!(
+                store
+                    .enqueue_gateway_message(bot, "m1", "{}", "hello")
+                    .await
+                    .expect("enqueue"),
+                "{bot} gets its own row"
+            );
+        }
+        let claimed = store
+            .claim_next_gateway_message("discord:a:chan")
+            .await
+            .expect("claim a")
+            .expect("row for a");
+        store
+            .finish_gateway_message("discord:a:chan", &claimed.message_id)
+            .await
+            .expect("finish a");
+        let for_b = store
+            .claim_next_gateway_message("discord:b:chan")
+            .await
+            .expect("claim b");
+        assert_eq!(
+            for_b.map(|row| row.message_id).as_deref(),
+            Some("m1"),
+            "bot A finishing m1 must not finish bot B's row"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_message_waits_behind_queued_ones_but_the_queue_head_does_not() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExecutionStore::open(&dir.path().join("inbox.sqlite3"))
+            .await
+            .expect("store");
+        assert!(!store.gateway_queue_ahead("c", "new").await.expect("check"));
+        for id in ["b1", "b2"] {
+            store
+                .enqueue_gateway_message("c", id, "{}", id)
+                .await
+                .expect("enqueue");
+        }
+        assert!(store.gateway_queue_ahead("c", "new").await.expect("check"));
+        assert!(
+            !store
+                .gateway_queue_ahead("other", "new")
+                .await
+                .expect("check"),
+            "another conversation's queue is not in the way"
+        );
+        // b1 claimed from the inbox runs even though b2 is still queued.
+        let head = store
+            .claim_next_gateway_message("c")
+            .await
+            .expect("claim")
+            .expect("row");
+        assert_eq!(head.message_id, "b1");
+        assert!(!store.gateway_queue_ahead("c", "b1").await.expect("check"));
+        assert!(store.gateway_queue_ahead("c", "new").await.expect("check"));
+    }
+
+    #[tokio::test]
+    async fn a_claimed_message_that_finds_the_session_busy_goes_back_in_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExecutionStore::open(&dir.path().join("inbox.sqlite3"))
+            .await
+            .expect("store");
+        for id in ["m1", "m2"] {
+            store
+                .enqueue_gateway_message("conversation", id, "{}", id)
+                .await
+                .expect("enqueue");
+        }
+        let first = store
+            .claim_next_gateway_message("conversation")
+            .await
+            .expect("claim")
+            .expect("row");
+        assert_eq!(first.message_id, "m1");
+        // Another turn took the session first, so m1 is queued again.
+        assert!(
+            !store
+                .enqueue_gateway_message("conversation", "m1", "{}", "m1")
+                .await
+                .expect("requeue"),
+            "a requeue is not a new message"
+        );
+        let again = store
+            .claim_next_gateway_message("conversation")
+            .await
+            .expect("claim again")
+            .expect("row");
+        assert_eq!(again.message_id, "m1", "m1 keeps its place ahead of m2");
+    }
+
+    #[tokio::test]
+    async fn a_restart_cancels_permission_requests_nobody_can_answer_any_more() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExecutionStore::open(&dir.path().join("perm.sqlite3"))
+            .await
+            .expect("store");
+        let request = |id: &str, state: &str| super::PermissionRow {
+            id: id.into(),
+            execution_id: "execution".into(),
+            session_id: "session".into(),
+            tool: "shell".into(),
+            input_json: "{}".into(),
+            side_effect: "external_process".into(),
+            state: state.into(),
+            created_ms: 1,
+            decided_ms: None,
+        };
+        store
+            .insert_permission_request(&request("waiting", "pending"))
+            .await
+            .expect("pending row");
+        store
+            .insert_permission_request(&request("decided", "allowed_once"))
+            .await
+            .expect("decided row");
+
+        store.recover_interrupted().await.expect("recover");
+
+        for (id, expected) in [("waiting", "cancelled"), ("decided", "allowed_once")] {
+            let row = store
+                .get_permission("execution", id)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(row.state, expected, "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_interrupts_started_turns_and_requeues_only_unstarted_messages() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("restart.sqlite3");
+        {
+            let store = ExecutionStore::open(&path).await.expect("store");
+            // "started": claimed from the inbox and its turn began.
+            // "unstarted": claimed, but the process died before the turn began.
+            // "direct": a turn begun straight from a message, never queued.
+            for (conversation, message) in [("started", "m1"), ("unstarted", "m2")] {
+                store
+                    .enqueue_gateway_message(conversation, message, "{}", message)
+                    .await
+                    .expect("enqueue");
+                store
+                    .claim_next_gateway_message(conversation)
+                    .await
+                    .expect("claim")
+                    .expect("row");
+            }
+            let generation = store
+                .begin_gateway_turn("started", "m1", "chan-1")
+                .await
+                .expect("begin");
+            store
+                .bind_gateway_execution("started", generation, "execution")
+                .await
+                .expect("bind");
+            store
+                .begin_gateway_turn("direct", "m3", "chan-3")
+                .await
+                .expect("begin direct");
+            let done = store
+                .begin_gateway_turn("finished", "m4", "chan-4")
+                .await
+                .expect("begin finished");
+            store
+                .finish_gateway_turn("finished", done, "completed")
+                .await
+                .expect("finish");
+            store.pool.close().await;
+        }
+
+        let store = ExecutionStore::open(&path).await.expect("reopen");
+        let mut interrupted = store
+            .interrupted_gateway_turns()
+            .await
+            .expect("interrupted turns");
+        interrupted.sort_by(|a, b| a.conversation_key.cmp(&b.conversation_key));
+        let seen: Vec<(&str, &str, Option<&str>)> = interrupted
+            .iter()
+            .map(|turn| {
+                (
+                    turn.conversation_key.as_str(),
+                    turn.source_message_id.as_str(),
+                    turn.channel_id.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("direct", "m3", Some("chan-3")),
+                ("started", "m1", Some("chan-1")),
+            ],
+            "running and starting turns are reported; a completed one is not"
+        );
+        assert!(
+            store
+                .claim_next_gateway_message("started")
+                .await
+                .expect("claim started")
+                .is_none(),
+            "a message whose turn had started is not run again"
+        );
+        assert_eq!(
+            store
+                .claim_next_gateway_message("unstarted")
+                .await
+                .expect("claim unstarted")
+                .map(|row| row.message_id)
+                .as_deref(),
+            Some("m2"),
+            "a message whose turn never started runs after the restart"
+        );
+
+        // Once the person has been told, the turn is closed for good.
+        for turn in &interrupted {
+            store
+                .finish_gateway_turn(&turn.conversation_key, turn.generation, "failed")
+                .await
+                .expect("close");
+        }
+        store.pool.close().await;
+        let store = ExecutionStore::open(&path).await.expect("third open");
+        assert!(
+            store
+                .interrupted_gateway_turns()
+                .await
+                .expect("interrupted turns")
+                .is_empty(),
+            "the notice is not repeated on the next restart"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_inbox_with_the_old_unique_message_id_is_rebuilt_with_its_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("old.sqlite3");
+        {
+            let store = ExecutionStore::open(&path).await.expect("store");
+            // Put the table back into the shape older releases created.
+            for statement in [
+                "DROP TABLE gateway_inbox",
+                "CREATE TABLE gateway_inbox (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    conversation_key TEXT NOT NULL,
+                    message_id TEXT NOT NULL UNIQUE,
+                    payload_json TEXT NOT NULL,
+                    input_text TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    created_ms INTEGER NOT NULL,
+                    claimed_ms INTEGER
+                )",
+                "INSERT INTO gateway_inbox \
+                 (seq, conversation_key, message_id, payload_json, input_text, state, created_ms) \
+                 VALUES (7, 'discord:a:chan', 'm1', '{}', 'kept', 'queued', 1)",
+            ] {
+                sqlx::query(statement)
+                    .execute(&store.pool)
+                    .await
+                    .expect("old schema");
+            }
+            store.pool.close().await;
+        }
+        let store = ExecutionStore::open(&path).await.expect("reopen");
+        assert!(
+            store
+                .enqueue_gateway_message("discord:b:chan", "m1", "{}", "second bot")
+                .await
+                .expect("enqueue"),
+            "the rebuilt table accepts the same message for another conversation"
+        );
+        let kept = store
+            .claim_next_gateway_message("discord:a:chan")
+            .await
+            .expect("claim")
+            .expect("old row survives");
+        assert_eq!(kept.input_text, "kept");
+        let next_seq: i64 =
+            sqlx::query_scalar("SELECT seq FROM gateway_inbox WHERE conversation_key = ?")
+                .bind("discord:b:chan")
+                .fetch_one(&store.pool)
+                .await
+                .expect("seq");
+        assert!(next_seq > 7, "new rows continue after the old seq");
+    }
+
+    #[tokio::test]
     async fn gateway_ingress_queue_turns_and_delivery_are_idempotent() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = ExecutionStore::open(&dir.path().join("gateway.sqlite3"))
@@ -1863,7 +2579,7 @@ mod tests {
             .expect("queued row");
         assert_eq!(first.message_id, "m2", "inbox is FIFO");
         store
-            .finish_gateway_message(&first.message_id)
+            .finish_gateway_message("conversation", &first.message_id)
             .await
             .expect("finish message");
         assert_eq!(
@@ -1882,7 +2598,7 @@ mod tests {
         );
 
         let generation = store
-            .begin_gateway_turn("conversation", "m2")
+            .begin_gateway_turn("conversation", "m2", "channel")
             .await
             .expect("begin turn");
         assert_eq!(generation, 1);

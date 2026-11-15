@@ -971,8 +971,38 @@
           ],
           "default": null
         },
+        "forgotten_fact_retention_days": {
+          "description": "`local`: facts forgotten or superseded more than this many days ago\nare deleted (default 30; 0 keeps them forever). Active facts are\nnever deleted.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "message_retention_days": {
+          "description": "`local`: recorded messages older than this many days are deleted\n(default 180; 0 keeps them forever). MemoryOS manages its own.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "recall_timeout_ms": {
+          "description": "How long a chat turn waits for recalled memory before it runs\nwithout it, in milliseconds (default 1500). Any backend.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
         "scope": {
-          "description": "`memoryos`: base scope (default `agent:agentos`). Each caller gets\n`<scope>.<installation>.<principal>[.<guild>]`.",
+          "description": "`memoryos`: base scope (default `agent:agentos`). Each person gets\n`<scope>.<installation>.<principal>.<guild or _>.<user>`.",
           "type": [
             "string",
             "null"
@@ -1259,6 +1289,16 @@
     "ServerPermissionsSection": {
       "type": "object",
       "properties": {
+        "question_timeout_seconds": {
+          "description": "Seconds an `ask_user` question waits for an answer before the\nmodel is told nobody answered (default 900).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
         "timeout_seconds": {
           "description": "Headless approval timeout seconds; default deny (default 300).",
           "type": [

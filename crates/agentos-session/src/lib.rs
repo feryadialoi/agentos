@@ -78,6 +78,22 @@ pub trait SessionStore: Send + Sync {
     /// Lists sessions, most recently updated first.
     async fn list_sessions(&self) -> Result<Vec<SessionSummary>, SessionError>;
 
+    /// The most recently updated session whose title is exactly `title`.
+    ///
+    /// The default scans [`SessionStore::list_sessions`]; the bundled
+    /// stores answer from an index without counting messages.
+    async fn latest_session_with_title(
+        &self,
+        title: &str,
+    ) -> Result<Option<SessionId>, SessionError> {
+        Ok(self
+            .list_sessions()
+            .await?
+            .into_iter()
+            .find(|session| session.title == title)
+            .map(|session| session.id))
+    }
+
     /// Appends a message to the session, returning its sequence number.
     async fn append_message(
         &self,

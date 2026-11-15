@@ -378,6 +378,9 @@ pub struct ServerEventsSection {
 pub struct ServerPermissionsSection {
     /// Headless approval timeout seconds; default deny (default 300).
     pub timeout_seconds: Option<u64>,
+    /// Seconds an `ask_user` question waits for an answer before the
+    /// model is told nobody answered (default 900).
+    pub question_timeout_seconds: Option<u64>,
 }
 
 /// Message Gateway settings (v0.13 §3). The Discord adapter is the
@@ -651,11 +654,21 @@ pub struct MemorySection {
     pub url: Option<String>,
     /// `memoryos`: environment variable holding the API key.
     pub api_key_env: Option<String>,
-    /// `memoryos`: base scope (default `agent:agentos`). Each caller gets
-    /// `<scope>.<installation>.<principal>[.<guild>]`.
+    /// `memoryos`: base scope (default `agent:agentos`). Each person gets
+    /// `<scope>.<installation>.<principal>.<guild or _>.<user>`.
     pub scope: Option<String>,
     /// `memoryos`: per-request timeout in milliseconds (default 5000).
     pub timeout_ms: Option<u64>,
+    /// How long a chat turn waits for recalled memory before it runs
+    /// without it, in milliseconds (default 1500). Any backend.
+    pub recall_timeout_ms: Option<u64>,
+    /// `local`: recorded messages older than this many days are deleted
+    /// (default 180; 0 keeps them forever). MemoryOS manages its own.
+    pub message_retention_days: Option<u32>,
+    /// `local`: facts forgotten or superseded more than this many days ago
+    /// are deleted (default 30; 0 keeps them forever). Active facts are
+    /// never deleted.
+    pub forgotten_fact_retention_days: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]

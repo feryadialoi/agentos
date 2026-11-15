@@ -57,12 +57,20 @@ pub struct PermissionSettings {
     /// An unapproved permission request is **denied** after this long.
     /// There is no implicit auto-approval when no client is connected.
     pub timeout: std::time::Duration,
+    /// An unanswered `ask_user` question expires after this long and the
+    /// tool tells the model nobody answered.
+    pub question_timeout: std::time::Duration,
 }
 
 impl Default for PermissionSettings {
     fn default() -> Self {
         Self {
-            timeout: std::time::Duration::from_secs(24 * 60 * 60),
+            // An unanswered request holds one of the global run slots, so
+            // the default is short: four ignored cards must not stall every
+            // other conversation for a day.
+            timeout: std::time::Duration::from_secs(15 * 60),
+            // A pending question holds the run slot the same way.
+            question_timeout: std::time::Duration::from_secs(15 * 60),
         }
     }
 }
@@ -246,6 +254,10 @@ impl ServerSettings {
             if let Some(timeout) = permissions.timeout_seconds {
                 settings.permissions.timeout = std::time::Duration::from_secs(timeout.max(1));
             }
+            if let Some(timeout) = permissions.question_timeout_seconds {
+                settings.permissions.question_timeout =
+                    std::time::Duration::from_secs(timeout.max(1));
+            }
         }
         if let Some(gateway) = &section.gateway {
             if let Some(discord) = &gateway.discord {
@@ -285,6 +297,19 @@ impl ServerSettings {
                             }),
                             application_id: bot.application_id,
                             identity_package: bot.identity_package.map(Into::into),
+                        })
+                        // A bot that cannot connect is left out of the roster
+                        // entirely. Kept in it, the other bots would treat it
+                        // as a peer and a thread addressed to it would go quiet.
+                        .filter(|bot| {
+                            let usable = bot.bot_token.is_some();
+                            if !usable {
+                                tracing::warn!(
+                                    application_id = %bot.application_id,
+                                    "extra discord bot has no token; left out"
+                                );
+                            }
+                            usable
                         })
                         .collect(),
                     studio_base_url: discord.studio_base_url.clone(),
@@ -333,6 +358,9 @@ impl ServerSettings {
             discord
                 .message_catalog()
                 .map_err(SettingsError::GatewayMessages)?;
+            if let Some(conflict) = discord.bot_conflict() {
+                return Err(SettingsError::GatewayBots(conflict));
+            }
         }
         if self.is_loopback_bind() {
             return Ok(());
@@ -378,12 +406,83 @@ pub enum SettingsError {
     RemoteWithoutAcknowledgment,
     #[error("server.gateway.discord: {0}")]
     GatewayMessages(agentos_gateway::CatalogError),
+    #[error("server.gateway.discord: {0}")]
+    GatewayBots(String),
+}
+
+impl DiscordGatewaySettings {
+    /// Two bots that share an application id or a token cannot run side by
+    /// side: one id means the wrong token posts a bot's messages, and one
+    /// token means two sockets that both answer. Names the application ids
+    /// involved, never a token.
+    pub fn bot_conflict(&self) -> Option<String> {
+        let main_id = self.application_id.as_deref();
+        let mut seen: Vec<(&str, Option<&str>)> = main_id
+            .map(|id| (id, self.bot_token.as_deref()))
+            .into_iter()
+            .collect();
+        for bot in &self.extra_bots {
+            let id = bot.application_id.as_str();
+            let token = bot.bot_token.as_deref();
+            if seen.iter().any(|(other, _)| *other == id) {
+                return Some(format!("application id {id} is configured for two bots"));
+            }
+            if let Some((other, _)) = seen
+                .iter()
+                .find(|(_, other)| token.is_some() && *other == token)
+            {
+                return Some(format!("bots {other} and {id} use the same bot token"));
+            }
+            seen.push((id, token));
+        }
+        None
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::ServerSettings;
     use agentos::config::{ServerExecutionSection, ServerSection};
+
+    #[test]
+    fn bots_sharing_an_id_or_a_token_are_refused() {
+        use super::{DiscordGatewaySettings, ExtraBotSettings};
+        let extra = |id: &str, token: &str| ExtraBotSettings {
+            application_id: id.into(),
+            bot_token: Some(token.into()),
+            identity_package: None,
+        };
+        let roster = |extra_bots| DiscordGatewaySettings {
+            application_id: Some("main".into()),
+            bot_token: Some("token-main".into()),
+            extra_bots,
+            ..Default::default()
+        };
+        assert_eq!(
+            roster(vec![extra("a", "token-a"), extra("b", "token-b")]).bot_conflict(),
+            None
+        );
+        let same_id = roster(vec![extra("a", "token-a"), extra("a", "token-b")]).bot_conflict();
+        assert!(
+            same_id
+                .as_deref()
+                .is_some_and(|m| m.contains("application id a"))
+        );
+        let main_id = roster(vec![extra("main", "token-a")]).bot_conflict();
+        assert!(
+            main_id
+                .as_deref()
+                .is_some_and(|m| m.contains("application id main"))
+        );
+        let same_token = roster(vec![extra("a", "token-main")])
+            .bot_conflict()
+            .expect("shared token");
+        assert!(same_token.contains("main") && same_token.contains(" a "));
+        assert!(
+            !same_token.contains("token-main"),
+            "a token is never printed"
+        );
+    }
 
     #[test]
     fn zero_limits_clamp_to_usable_minimums() {

@@ -170,6 +170,11 @@ impl Tool for ShellTool {
         let pid = child
             .id()
             .ok_or_else(|| ToolError::Execution("child process already exited".into()))?;
+        // From here on, every exit that does not see the child finish kills
+        // its process group: the select below on cancel or timeout, and an
+        // outer caller dropping this future first (the executor races its
+        // own cancel and timeout against it).
+        let mut group = GroupGuard { pid, armed: true };
 
         let stdout = child
             .stdout
@@ -191,17 +196,15 @@ impl Tool for ShellTool {
             (out, err, status)
         };
 
+        // On cancel or timeout, returning drops `group`, which kills the
+        // process group.
         let (out, err, status) = tokio::select! {
-            _ = ctx.cancellation.cancelled() => {
-                kill_group(pid);
-                return Err(ToolError::Cancelled);
-            }
-            _ = tokio::time::sleep(timeout) => {
-                kill_group(pid);
-                return Err(ToolError::Timeout(timeout));
-            }
+            _ = ctx.cancellation.cancelled() => return Err(ToolError::Cancelled),
+            _ = tokio::time::sleep(timeout) => return Err(ToolError::Timeout(timeout)),
             result = run => result,
         };
+        // The child was reaped: its pid may be reused, so never signal it.
+        group.armed = false;
 
         // Dropping `run` above drops the child handle; tokio's orphan reaper
         // collects the killed process, so no zombie remains.
@@ -337,6 +340,22 @@ async fn read_capped<R: AsyncRead + Unpin>(reader: R, cap: usize) -> std::io::Re
     let mut buf = Vec::new();
     reader.take((cap + 1) as u64).read_to_end(&mut buf).await?;
     Ok(buf)
+}
+
+/// Kills the command's process group when dropped while armed. The child
+/// is not `kill_on_drop`, and even that would reach only the group leader,
+/// so without this guard a dropped tool future leaves the tree running.
+struct GroupGuard {
+    pid: u32,
+    armed: bool,
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            kill_group(self.pid);
+        }
+    }
 }
 
 /// Kills the entire process group spawned by the tool.

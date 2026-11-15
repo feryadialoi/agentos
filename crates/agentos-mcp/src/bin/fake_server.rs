@@ -16,6 +16,8 @@
 //!
 //! Environment switches:
 //! - `FAKE_MCP_LIST_ALL=1`: `tools/list` also announces `die`, `rich`.
+//! - `FAKE_MCP_CANCEL_LOG=<path>`: appends the params of every
+//!   `notifications/cancelled` it receives to the file, one JSON line each.
 //! - `FAKE_MCP_REQUIRE_FILE=<path>`: exits at startup unless the file
 //!   exists, standing in for a server that is down until an operator fixes
 //!   something.
@@ -90,6 +92,9 @@ fn main() {
                 json!({ "tools": tools })
             }
             _ => {
+                if method == "notifications/cancelled" {
+                    record_cancellation(&value);
+                }
                 if method.starts_with("notifications/") {
                     continue;
                 }
@@ -111,6 +116,22 @@ fn main() {
         if let Some(id) = id {
             say(&out, &json!({"jsonrpc": "2.0", "id": id, "result": result}));
         }
+    }
+}
+
+/// Appends the params of a received `notifications/cancelled` as one JSON
+/// line to `FAKE_MCP_CANCEL_LOG`, when that variable is set.
+fn record_cancellation(value: &Value) {
+    let Ok(path) = std::env::var("FAKE_MCP_CANCEL_LOG") else {
+        return;
+    };
+    let params = value.get("params").cloned().unwrap_or(Value::Null);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{params}");
     }
 }
 

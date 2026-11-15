@@ -4,7 +4,10 @@ use std::str::FromStr;
 use sqlx::Row;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
-use crate::{Memory, MemoryError, MemoryScope, NewFact, Recalled, Remembered, Turn};
+use crate::{
+    MAX_RECORDED_CHARS, Memory, MemoryError, MemoryScope, NewFact, Recalled, Remembered, Turn,
+    clip_chars,
+};
 
 const MAX_VALUE_CHARS: usize = 2_000;
 
@@ -81,6 +84,86 @@ CREATE TRIGGER IF NOT EXISTS memory_facts_au AFTER UPDATE ON memory_facts BEGIN
 END;
 "#;
 
+/// Adds the per-user column to databases created before memory was per
+/// user (`CREATE TABLE IF NOT EXISTS` never alters a table). Existing rows
+/// keep `user_id` NULL: they are legacy rows, shared by every user of the
+/// same bot, role and guild until they expire or are forgotten. New rows
+/// always carry a user id.
+async fn migrate_user_id(pool: &SqlitePool) -> Result<(), MemoryError> {
+    for (check, alter) in [
+        (
+            "SELECT COUNT(*) FROM pragma_table_info('memory_messages') WHERE name = 'user_id'",
+            "ALTER TABLE memory_messages ADD COLUMN user_id TEXT",
+        ),
+        (
+            "SELECT COUNT(*) FROM pragma_table_info('memory_facts') WHERE name = 'user_id'",
+            "ALTER TABLE memory_facts ADD COLUMN user_id TEXT",
+        ),
+    ] {
+        let present: i64 = sqlx::query_scalar(check)
+            .fetch_one(pool)
+            .await
+            .map_err(backend)?;
+        if present == 0 {
+            sqlx::query(alter).execute(pool).await.map_err(backend)?;
+        }
+    }
+    sqlx::raw_sql(
+        "CREATE INDEX IF NOT EXISTS ix_memory_facts_user
+             ON memory_facts (installation_id, principal_id, guild_id, user_id, status);
+         CREATE INDEX IF NOT EXISTS ix_memory_messages_user
+             ON memory_messages (installation_id, principal_id, guild_id, user_id);",
+    )
+    .execute(pool)
+    .await
+    .map_err(backend)?;
+    Ok(())
+}
+
+/// Rows deleted per statement by [`LocalMemory::prune`].
+pub const PRUNE_BATCH: i64 = 500;
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// How long [`LocalMemory::prune`] keeps rows. A window of 0 keeps them
+/// forever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retention {
+    /// Recorded messages older than this many days are deleted.
+    pub message_days: u32,
+    /// Facts forgotten or superseded more than this many days ago are
+    /// deleted.
+    pub forgotten_fact_days: u32,
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            message_days: 180,
+            forgotten_fact_days: 30,
+        }
+    }
+}
+
+impl Retention {
+    /// True when both windows are 0.
+    pub fn is_off(&self) -> bool {
+        self.message_days == 0 && self.forgotten_fact_days == 0
+    }
+}
+
+/// Rows one [`LocalMemory::prune`] deleted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Pruned {
+    pub messages: u64,
+    pub facts: u64,
+}
+
+/// Rows older than this (milliseconds), or `None` when the window is off.
+fn cutoff(now_ms: u64, days: u32) -> Option<i64> {
+    (days > 0).then(|| now_ms.saturating_sub(u64::from(days) * DAY_MS) as i64)
+}
+
 /// Standalone memory: one SQLite file with FTS5 keyword search. Needs no
 /// setup and works whichever session store the deployment uses.
 pub struct LocalMemory {
@@ -122,7 +205,67 @@ impl LocalMemory {
             .execute(&pool)
             .await
             .map_err(backend)?;
+        migrate_user_id(&pool).await?;
+        // Retention deletes by age; without this each batch scans the table.
+        sqlx::raw_sql(
+            "CREATE INDEX IF NOT EXISTS ix_memory_messages_time
+                 ON memory_messages (occurred_at_ms);",
+        )
+        .execute(&pool)
+        .await
+        .map_err(backend)?;
         Ok(Self { pool })
+    }
+
+    /// Deletes recorded messages older than `retention.message_days` and
+    /// facts forgotten or superseded more than
+    /// `retention.forgotten_fact_days` ago, as of `now_ms`. Active facts are
+    /// never deleted, expired or not. A window of 0 keeps everything.
+    /// Deletes run in batches of [`PRUNE_BATCH`] rows, each its own short
+    /// transaction, so the write lock is never held for long; the FTS
+    /// triggers remove the matching index rows.
+    pub async fn prune(&self, retention: Retention, now_ms: u64) -> Result<Pruned, MemoryError> {
+        let mut pruned = Pruned::default();
+        if let Some(cutoff) = cutoff(now_ms, retention.message_days) {
+            pruned.messages = self
+                .delete_in_batches(
+                    "DELETE FROM memory_messages WHERE rowid IN
+                       (SELECT rowid FROM memory_messages WHERE occurred_at_ms < ?1 LIMIT ?2)",
+                    cutoff,
+                )
+                .await?;
+        }
+        if let Some(cutoff) = cutoff(now_ms, retention.forgotten_fact_days) {
+            pruned.facts = self
+                .delete_in_batches(
+                    "DELETE FROM memory_facts WHERE rowid IN
+                       (SELECT rowid FROM memory_facts
+                         WHERE status IN ('forgotten', 'superseded') AND updated_at_ms < ?1
+                         LIMIT ?2)",
+                    cutoff,
+                )
+                .await?;
+        }
+        Ok(pruned)
+    }
+
+    async fn delete_in_batches(&self, sql: &'static str, cutoff: i64) -> Result<u64, MemoryError> {
+        let mut total = 0;
+        loop {
+            let deleted = sqlx::query(sql)
+                .bind(cutoff)
+                .bind(PRUNE_BATCH)
+                .execute(&self.pool)
+                .await
+                .map_err(backend)?
+                .rows_affected();
+            total += deleted;
+            if deleted < PRUNE_BATCH as u64 {
+                return Ok(total);
+            }
+            // Let turns' writes in between batches.
+            tokio::task::yield_now().await;
+        }
     }
 
     async fn recall_facts(
@@ -137,12 +280,15 @@ impl LocalMemory {
         let guild = guild(scope);
         let now = now_ms() as i64;
         let mut rows = Vec::new();
+        // The caller's own facts plus legacy (user-less) facts of the same
+        // bot, role and guild.
         if let Some(query) = query {
             rows = sqlx::query(
                 "SELECT f.id, f.subject, f.kind, f.value FROM memory_facts_fts
                  JOIN memory_facts f ON f.rowid = memory_facts_fts.rowid
                  WHERE memory_facts_fts MATCH ?1
                    AND f.installation_id = ?2 AND f.principal_id = ?3 AND f.guild_id = ?4
+                   AND (f.user_id = ?7 OR f.user_id IS NULL)
                    AND f.status = 'active'
                    AND (f.expires_at_ms IS NULL OR f.expires_at_ms > ?5)
                  ORDER BY bm25(memory_facts_fts) LIMIT ?6",
@@ -153,6 +299,7 @@ impl LocalMemory {
             .bind(&guild)
             .bind(now)
             .bind(i64::from(limit))
+            .bind(&scope.user_id)
             .fetch_all(&self.pool)
             .await
             .map_err(backend)?;
@@ -160,6 +307,7 @@ impl LocalMemory {
         let core = sqlx::query(
             "SELECT id, subject, kind, value FROM memory_facts
              WHERE installation_id = ?1 AND principal_id = ?2 AND guild_id = ?3
+               AND (user_id = ?6 OR user_id IS NULL)
                AND status = 'active'
                AND (expires_at_ms IS NULL OR expires_at_ms > ?4)
              ORDER BY importance DESC, updated_at_ms DESC LIMIT ?5",
@@ -169,6 +317,7 @@ impl LocalMemory {
         .bind(&guild)
         .bind(now)
         .bind(i64::from(limit))
+        .bind(&scope.user_id)
         .fetch_all(&self.pool)
         .await
         .map_err(backend)?;
@@ -200,6 +349,11 @@ impl LocalMemory {
         query: &str,
         limit: u32,
     ) -> Result<Vec<Recalled>, MemoryError> {
+        // Verbatim messages stay in the conversation (channel or thread)
+        // they were said in; facts are the guild-wide layer.
+        let Some(conversation) = &scope.conversation else {
+            return Ok(Vec::new());
+        };
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -208,6 +362,8 @@ impl LocalMemory {
              JOIN memory_messages m ON m.rowid = memory_messages_fts.rowid
              WHERE memory_messages_fts MATCH ?1
                AND m.installation_id = ?2 AND m.principal_id = ?3 AND m.guild_id = ?4
+               AND (m.user_id = ?6 OR m.user_id IS NULL)
+               AND COALESCE(m.thread_id, m.channel_id) = ?7
              ORDER BY bm25(memory_messages_fts) LIMIT ?5",
         )
         .bind(query)
@@ -215,6 +371,8 @@ impl LocalMemory {
         .bind(&scope.principal_id)
         .bind(guild(scope))
         .bind(i64::from(limit))
+        .bind(&scope.user_id)
+        .bind(conversation)
         .fetch_all(&self.pool)
         .await
         .map_err(backend)?;
@@ -241,13 +399,16 @@ impl Memory for LocalMemory {
     }
 
     async fn record(&self, scope: &MemoryScope, turn: &Turn) -> Result<(), MemoryError> {
+        scope.check()?;
+        // An edit replaces the content only for the same user's row.
         sqlx::query(
             "INSERT INTO memory_messages
              (id, installation_id, principal_id, guild_id, session_id, channel_id, thread_id,
-              author_id, role, content, reply_to_id, occurred_at_ms)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+              author_id, role, content, reply_to_id, occurred_at_ms, user_id)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
              ON CONFLICT (installation_id, principal_id, guild_id, id)
-             DO UPDATE SET content = excluded.content",
+             DO UPDATE SET content = excluded.content
+             WHERE memory_messages.user_id = excluded.user_id",
         )
         .bind(&turn.id)
         .bind(&scope.installation_id)
@@ -258,9 +419,10 @@ impl Memory for LocalMemory {
         .bind(&turn.thread_id)
         .bind(&turn.author_id)
         .bind(&turn.role)
-        .bind(&turn.content)
+        .bind(clip_chars(&turn.content, MAX_RECORDED_CHARS))
         .bind(&turn.reply_to_id)
         .bind(turn.occurred_at_ms as i64)
+        .bind(&scope.user_id)
         .execute(&self.pool)
         .await
         .map_err(backend)?;
@@ -273,6 +435,7 @@ impl Memory for LocalMemory {
         query: &str,
         limit: u32,
     ) -> Result<Vec<Recalled>, MemoryError> {
+        scope.check()?;
         let limit = limit.min(100);
         let fts = fts_query(query);
         let messages = match &fts {
@@ -290,14 +453,25 @@ impl Memory for LocalMemory {
         scope: &MemoryScope,
         fact: &NewFact,
     ) -> Result<Remembered, MemoryError> {
+        scope.check()?;
         validate(fact)?;
         let guild = guild(scope);
         let now = now_ms() as i64;
-        let mut transaction = self.pool.begin().await.map_err(backend)?;
+        // IMMEDIATE takes the write lock up front, so two saves of the same
+        // fact cannot both pass the duplicate check, and a reader never has
+        // to upgrade to a writer mid-transaction (which fails with BUSY).
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(backend)?;
         if fact.supersedes.is_none() {
+            // Only the caller's own facts count as a repeat: a new write
+            // always lands in the per-user scope, never on a legacy row.
             let existing: Option<String> = sqlx::query_scalar(
                 "SELECT id FROM memory_facts
                  WHERE installation_id = ?1 AND principal_id = ?2 AND guild_id = ?3
+                   AND user_id = ?8
                    AND status = 'active'
                    AND (expires_at_ms IS NULL OR expires_at_ms > ?4)
                    AND lower(trim(subject)) = lower(trim(?5))
@@ -312,6 +486,7 @@ impl Memory for LocalMemory {
             .bind(&fact.subject)
             .bind(&fact.kind)
             .bind(&fact.value)
+            .bind(&scope.user_id)
             .fetch_optional(&mut *transaction)
             .await
             .map_err(backend)?;
@@ -326,13 +501,16 @@ impl Memory for LocalMemory {
             let updated = sqlx::query(
                 "UPDATE memory_facts SET status = 'superseded', updated_at_ms = ?5
                  WHERE id = ?1 AND installation_id = ?2 AND principal_id = ?3
-                   AND guild_id = ?4 AND status = 'active'",
+                   AND guild_id = ?4 AND status = 'active'
+                   AND (user_id = ?6 OR (user_id IS NULL AND ?7))",
             )
             .bind(previous)
             .bind(&scope.installation_id)
             .bind(&scope.principal_id)
             .bind(&guild)
             .bind(now)
+            .bind(&scope.user_id)
+            .bind(scope.may_edit_legacy())
             .execute(&mut *transaction)
             .await
             .map_err(backend)?;
@@ -344,8 +522,8 @@ impl Memory for LocalMemory {
         sqlx::query(
             "INSERT INTO memory_facts
              (id, installation_id, principal_id, guild_id, subject, kind, value, importance,
-              supersedes, expires_at_ms, created_at_ms, updated_at_ms)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11)",
+              supersedes, expires_at_ms, created_at_ms, updated_at_ms, user_id)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,?12)",
         )
         .bind(&id)
         .bind(&scope.installation_id)
@@ -358,6 +536,7 @@ impl Memory for LocalMemory {
         .bind(&fact.supersedes)
         .bind(fact.expires_at_ms.map(|v| v as i64))
         .bind(now)
+        .bind(&scope.user_id)
         .execute(&mut *transaction)
         .await
         .map_err(backend)?;
@@ -369,16 +548,22 @@ impl Memory for LocalMemory {
     }
 
     async fn forget(&self, scope: &MemoryScope, id: &str) -> Result<bool, MemoryError> {
+        scope.check()?;
+        // Own facts, or a legacy (user-less) fact when the caller is the
+        // owner: a legacy row has no user, so no one else can claim it.
         let result = sqlx::query(
             "UPDATE memory_facts SET status = 'forgotten', updated_at_ms = ?5
              WHERE id = ?1 AND installation_id = ?2 AND principal_id = ?3
-               AND guild_id = ?4 AND status = 'active'",
+               AND guild_id = ?4 AND status = 'active'
+               AND (user_id = ?6 OR (user_id IS NULL AND ?7))",
         )
         .bind(id)
         .bind(&scope.installation_id)
         .bind(&scope.principal_id)
         .bind(guild(scope))
         .bind(now_ms() as i64)
+        .bind(&scope.user_id)
+        .bind(scope.may_edit_legacy())
         .execute(&self.pool)
         .await
         .map_err(backend)?;
@@ -433,7 +618,267 @@ fn backend(error: impl std::fmt::Display) -> MemoryError {
 
 #[cfg(test)]
 mod tests {
-    use super::fts_query;
+    use super::*;
+
+    fn scope(principal: &str, user: &str) -> MemoryScope {
+        MemoryScope {
+            installation_id: "app".into(),
+            principal_id: principal.into(),
+            guild_id: Some("guild".into()),
+            user_id: user.into(),
+            conversation: Some("channel".into()),
+        }
+    }
+
+    fn fact(value: &str, supersedes: Option<String>) -> NewFact {
+        NewFact {
+            subject: "team".into(),
+            kind: "uses".into(),
+            value: value.into(),
+            importance: 0.5,
+            expires_at_ms: None,
+            supersedes,
+        }
+    }
+
+    /// A database written before memory was per user (`MIGRATION` alone
+    /// is that shape), with one legacy message and two legacy facts.
+    async fn old_database() -> SqlitePool {
+        let options = SqliteConnectOptions::from_str("sqlite::memory:").unwrap();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::raw_sql(MIGRATION).execute(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO memory_messages
+               (id, installation_id, principal_id, guild_id, session_id, channel_id,
+                author_id, role, content, occurred_at_ms)
+               VALUES ('m0', 'app', 'member', 'guild', 's', 'channel', 'x', 'user',
+                       'we deploy with kamal', 1);
+             INSERT INTO memory_facts
+               (id, installation_id, principal_id, guild_id, subject, kind, value,
+                importance, created_at_ms, updated_at_ms)
+               VALUES ('legacy-member', 'app', 'member', 'guild', 'team', 'uses',
+                       'The team deploys with kamal', 0.5, 1, 1),
+                      ('legacy-owner', 'app', 'owner', 'guild', 'team', 'uses',
+                       'The team deploys with kamal', 0.5, 1, 1),
+                      ('legacy-owner-2', 'app', 'owner', 'guild', 'team', 'uses',
+                       'The team hosts on hetzner', 0.5, 1, 1);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool
+    }
+
+    fn ids(items: &[Recalled]) -> Vec<String> {
+        items
+            .iter()
+            .map(|item| match item {
+                Recalled::Fact { id, .. } | Recalled::Message { id, .. } => id.clone(),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn migration_keeps_old_rows_as_shared_read_only_legacy() {
+        let pool = old_database().await;
+        let memory = LocalMemory::from_pool(pool.clone()).await.unwrap();
+        // Idempotent: opening the migrated database again changes nothing.
+        let memory_again = LocalMemory::from_pool(pool.clone()).await.unwrap();
+        let (rows, legacy): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE user_id IS NULL) FROM memory_facts",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((rows, legacy), (3, 3));
+
+        // Every member still recalls the member legacy rows, as before.
+        for user in ["xena", "yuri"] {
+            assert_eq!(
+                ids(&memory
+                    .recall(&scope("member", user), "kamal", 18)
+                    .await
+                    .unwrap()),
+                vec!["legacy-member", "m0"]
+            );
+        }
+        // Another role does not.
+        assert_eq!(
+            ids(&memory_again
+                .recall(&scope("peer", "xena"), "kamal", 18)
+                .await
+                .unwrap()),
+            Vec::<String>::new()
+        );
+
+        // A member cannot forget or supersede a legacy fact.
+        let xena = scope("member", "xena");
+        assert!(!memory.forget(&xena, "legacy-member").await.unwrap());
+        assert!(matches!(
+            memory
+                .remember(&xena, &fact("kamal 2", Some("legacy-member".into())))
+                .await,
+            Err(MemoryError::UnknownFact(_))
+        ));
+        // The same words saved by a member become a new per-user row.
+        let saved = memory
+            .remember(&xena, &fact("The team deploys with kamal", None))
+            .await
+            .unwrap();
+        assert_eq!(saved.status, "active");
+        let owner: Option<String> =
+            sqlx::query_scalar("SELECT user_id FROM memory_facts WHERE id = ?1")
+                .bind(&saved.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(owner.as_deref(), Some("xena"));
+
+        // The owner principal may forget or supersede its legacy facts.
+        let olivia = scope("owner", "olivia");
+        let replaced = memory
+            .remember(
+                &olivia,
+                &fact("The team deploys with k8s", Some("legacy-owner".into())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replaced.status, "active");
+        assert!(memory.forget(&olivia, &replaced.id).await.unwrap());
+        assert!(memory.forget(&olivia, "legacy-owner-2").await.unwrap());
+    }
+
+    async fn fts_hits(pool: &SqlitePool, table: &str, word: &str) -> i64 {
+        let sql = match table {
+            "memory_messages_fts" => {
+                "SELECT COUNT(*) FROM memory_messages_fts WHERE memory_messages_fts MATCH ?1"
+            }
+            _ => "SELECT COUNT(*) FROM memory_facts_fts WHERE memory_facts_fts MATCH ?1",
+        };
+        sqlx::query_scalar(sql)
+            .bind(word.to_owned())
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn count(pool: &SqlitePool, sql: &'static str) -> i64 {
+        sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn prune_deletes_old_messages_and_stale_facts_with_their_index_rows() {
+        let memory = LocalMemory::in_memory().await.unwrap();
+        let pool = memory.pool.clone();
+        let now = now_ms();
+        let day = DAY_MS;
+        // More than two batches of old messages, plus one recent message.
+        sqlx::query(
+            "INSERT INTO memory_messages
+               (id, installation_id, principal_id, guild_id, session_id, channel_id,
+                author_id, role, content, occurred_at_ms, user_id)
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+             SELECT 'old' || i, 'app', 'member', 'guild', 's', 'channel', 'x', 'user',
+                    'ancient walrus ' || i, ?1, 'xena' FROM n",
+        )
+        .bind((now - 181 * day) as i64)
+        .bind(PRUNE_BATCH * 2 + 1)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let xena = scope("member", "xena");
+        let mut recent = Turn {
+            id: "new".into(),
+            session_id: "s".into(),
+            channel_id: "channel".into(),
+            thread_id: None,
+            author_id: "x".into(),
+            role: "user".into(),
+            content: "recent walrus".into(),
+            reply_to_id: None,
+            occurred_at_ms: now - 100 * day,
+        };
+        memory.record(&xena, &recent).await.unwrap();
+
+        let kept = memory
+            .remember(&xena, &fact("kept otter", None))
+            .await
+            .unwrap();
+        let old = memory
+            .remember(&xena, &fact("stale heron", None))
+            .await
+            .unwrap();
+        memory
+            .remember(&xena, &fact("newer heron", Some(old.id.clone())))
+            .await
+            .unwrap();
+        let gone = memory
+            .remember(&xena, &fact("dropped crane", None))
+            .await
+            .unwrap();
+        assert!(memory.forget(&xena, &gone.id).await.unwrap());
+
+        // 29 days after the facts changed: only messages go.
+        let pruned = memory
+            .prune(Retention::default(), now + 29 * day)
+            .await
+            .unwrap();
+        assert_eq!(
+            pruned,
+            Pruned {
+                messages: (PRUNE_BATCH * 2 + 1) as u64,
+                facts: 0
+            }
+        );
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM memory_messages").await,
+            1
+        );
+        assert_eq!(fts_hits(&pool, "memory_messages_fts", "ancient").await, 0);
+        assert_eq!(fts_hits(&pool, "memory_messages_fts", "recent").await, 1);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM memory_facts").await, 4);
+
+        // 31 days later: superseded and forgotten facts go, active stay.
+        let pruned = memory
+            .prune(Retention::default(), now + 31 * day)
+            .await
+            .unwrap();
+        assert_eq!(pruned.facts, 2);
+        let left: Vec<String> = sqlx::query_scalar("SELECT value FROM memory_facts ORDER BY value")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, vec!["kept otter", "newer heron"]);
+        assert_eq!(fts_hits(&pool, "memory_facts_fts", "stale").await, 0);
+        assert_eq!(fts_hits(&pool, "memory_facts_fts", "dropped").await, 0);
+        assert_eq!(fts_hits(&pool, "memory_facts_fts", "otter").await, 1);
+        assert!(
+            ids(&memory.recall(&xena, "otter", 18).await.unwrap()).contains(&kept.id),
+            "active facts stay recallable"
+        );
+
+        // A window of 0 keeps everything, however old.
+        recent.id = "newer".into();
+        recent.occurred_at_ms = 1;
+        memory.record(&xena, &recent).await.unwrap();
+        let off = Retention {
+            message_days: 0,
+            forgotten_fact_days: 0,
+        };
+        assert!(off.is_off());
+        assert_eq!(
+            memory.prune(off, now + 3650 * day).await.unwrap(),
+            Pruned::default()
+        );
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM memory_messages").await,
+            2
+        );
+    }
 
     #[test]
     fn fts_query_quotes_words_and_drops_syntax() {

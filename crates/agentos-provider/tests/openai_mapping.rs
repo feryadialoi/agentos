@@ -419,7 +419,9 @@ data: [DONE]
 
     let (events, errors) = feed_frames(frames);
     assert!(errors.is_empty(), "unexpected errors: {errors:?}");
-    let uses = completed_from(events).tool_uses();
+    let completed = completed_from(events);
+    assert_eq!(completed.stop_reason, StopReason::ToolUse);
+    let uses = completed.tool_uses();
     assert_eq!(uses.len(), 1);
     assert_eq!(uses[0].2, serde_json::json!({"path": "x.txt"}));
 }
@@ -442,7 +444,13 @@ data: [DONE]
         errors.is_empty(),
         "recovered truncation must complete: {errors:?}"
     );
-    let uses = completed_from(events).tool_uses();
+    let completed = completed_from(events);
+    assert_eq!(
+        completed.stop_reason,
+        StopReason::MaxTokens,
+        "cut arguments are reported as an output limit stop so the call is not run"
+    );
+    let uses = completed.tool_uses();
     assert_eq!(uses.len(), 1);
     assert_eq!(
         uses[0].2,

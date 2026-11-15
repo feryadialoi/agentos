@@ -41,6 +41,8 @@ CREATE TABLE IF NOT EXISTS runs (
 );
 CREATE INDEX IF NOT EXISTS ix_runs_session_started
     ON runs (session_id, started_at_ms DESC);
+CREATE INDEX IF NOT EXISTS ix_sessions_title_updated
+    ON sessions (title, updated_at_ms DESC, created_at_ms DESC);
 "#;
 
 /// PostgreSQL-backed [`SessionStore`].
@@ -135,6 +137,21 @@ impl SessionStore for PostgresSessionStore {
                 })
             })
             .collect()
+    }
+
+    async fn latest_session_with_title(
+        &self,
+        title: &str,
+    ) -> Result<Option<SessionId>, SessionError> {
+        let id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM sessions WHERE title=$1
+             ORDER BY updated_at_ms DESC, created_at_ms DESC LIMIT 1",
+        )
+        .bind(title)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(backend)?;
+        Ok(id.map(SessionId::from_uuid))
     }
 
     async fn append_message(

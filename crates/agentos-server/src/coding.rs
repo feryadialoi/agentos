@@ -22,6 +22,17 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePo
 const TICK: Duration = Duration::from_secs(30);
 /// A job whose worker stays unreachable this long is reported lost.
 const GIVE_UP_MS: i64 = 6 * 3_600_000;
+/// How often a job reported lost is checked again, so its real outcome is
+/// announced when its worker returns.
+const LOST_RECHECK_MS: i64 = 10 * 60_000;
+/// Failed deliveries of one notice before it is given up as `dead`.
+const MAX_ATTEMPTS: i64 = 8;
+/// Longest wait between two delivery attempts of one notice.
+const MAX_BACKOFF_MS: i64 = 3_600_000;
+/// Status calls the watcher makes at the same time.
+const POLL_CONCURRENCY: usize = 8;
+/// Longest notice posted to chat (Discord accepts 2000 characters).
+const NOTICE_CAP: usize = 1900;
 const PING_TIMEOUT: Duration = Duration::from_secs(4);
 const CALL_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -39,6 +50,31 @@ CREATE TABLE IF NOT EXISTS coding_watches (
 /// Added after the first release: the bot that started the job posts its
 /// outcome. Empty means the main bot (rows written before the column).
 const ADD_BOT: &str = "ALTER TABLE coding_watches ADD COLUMN bot TEXT NOT NULL DEFAULT ''";
+/// Failed deliveries of the current notice, and when the row is next due.
+const ADD_ATTEMPTS: &str =
+    "ALTER TABLE coding_watches ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0";
+const ADD_NEXT: &str = "ALTER TABLE coding_watches ADD COLUMN next_ms INTEGER NOT NULL DEFAULT 0";
+
+/// A finished-job message for the person who started the job.
+#[derive(Debug, Clone)]
+pub struct Notice {
+    pub job: String,
+    pub bot: String,
+    pub conversation: String,
+    pub payload: Value,
+    /// The notice says the job was lost; it keeps being checked afterwards.
+    lost: bool,
+}
+
+/// A watched job as the watcher reads it.
+struct Watch {
+    job: String,
+    user: String,
+    bot: String,
+    conversation: String,
+    seen_ms: i64,
+    state: String,
+}
 
 /// One configured worker endpoint.
 #[derive(Debug, Clone)]
@@ -88,6 +124,8 @@ impl CodingRouter {
             .await
             .map_err(|e| e.to_string())?;
         crate::reminders::add_column(&pool, ADD_BOT).await?;
+        crate::reminders::add_column(&pool, ADD_ATTEMPTS).await?;
+        crate::reminders::add_column(&pool, ADD_NEXT).await?;
         Ok(Self {
             workers,
             client: reqwest::Client::new(),
@@ -271,14 +309,30 @@ impl CodingRouter {
         Ok(())
     }
 
-    async fn watching(&self) -> Result<Vec<(String, String, String, String, i64)>, String> {
-        sqlx::query_as(
-            "SELECT job, user_id, bot, conversation, seen_ms FROM coding_watches \
-             WHERE state = 'watching' ORDER BY created_ms LIMIT 50",
+    /// Watches due now: jobs still watched and jobs reported lost, minus
+    /// those waiting out a delivery backoff, so undeliverable rows cannot
+    /// crowd out newer jobs.
+    async fn watching(&self) -> Result<Vec<Watch>, String> {
+        let rows: Vec<(String, String, String, String, i64, String)> = sqlx::query_as(
+            "SELECT job, user_id, bot, conversation, seen_ms, state FROM coding_watches \
+             WHERE state IN ('watching', 'lost') AND next_ms <= ? \
+             ORDER BY next_ms, created_ms LIMIT 50",
         )
+        .bind(now_ms())
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|(job, user, bot, conversation, seen_ms, state)| Watch {
+                job,
+                user,
+                bot,
+                conversation,
+                seen_ms,
+                state,
+            })
+            .collect())
     }
 
     async fn set_watch(&self, job: &str, state: Option<&str>) -> Result<(), String> {
@@ -294,98 +348,265 @@ impl CodingRouter {
         Ok(())
     }
 
-    /// One watcher pass: returns `(job, bot, conversation, message)` for
-    /// every watched job that ended (or was lost); the caller posts them
-    /// through that bot and confirms with [`CodingRouter::delivered`].
-    pub async fn finished(&self) -> Vec<(String, String, String, Value)> {
-        let mut out = Vec::new();
+    /// Watches a job again after a reply, keeping who started it.
+    async fn rearm(&self, job: &str) -> Result<bool, String> {
+        let done = sqlx::query(
+            "UPDATE coding_watches SET state = 'watching', attempts = 0, next_ms = 0, \
+             seen_ms = ? WHERE job = ?",
+        )
+        .bind(now_ms())
+        .bind(job)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    async fn delay(&self, job: &str, until_ms: i64) {
+        let _ = sqlx::query("UPDATE coding_watches SET next_ms = ? WHERE job = ?")
+            .bind(until_ms)
+            .bind(job)
+            .execute(&self.pool)
+            .await;
+    }
+
+    /// Jobs whose notice could not be delivered and was given up.
+    async fn dead(&self) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT job FROM coding_watches WHERE state = 'dead' ORDER BY created_ms DESC LIMIT 20",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default()
+    }
+
+    /// One watcher pass: a notice for every watched job that ended (or was
+    /// lost). Workers are asked concurrently. The caller posts each notice
+    /// through its bot and reports back with [`CodingRouter::delivered`] or
+    /// [`CodingRouter::undelivered`].
+    pub async fn finished(&self) -> Vec<Notice> {
+        use futures::StreamExt as _;
         let rows = match self.watching().await {
             Ok(rows) => rows,
             Err(error) => {
                 tracing::warn!(%error, "coding watch read failed");
-                return out;
+                return Vec::new();
             }
         };
-        for (job, user, bot, conversation, seen_ms) in rows {
-            let Some((worker_name, id)) = job.split_once(':') else {
-                let _ = self.set_watch(&job, Some("lost")).await;
-                continue;
-            };
-            let Ok(worker) = self.worker(worker_name) else {
-                let _ = self.set_watch(&job, Some("lost")).await;
-                continue;
-            };
-            let text = match self
-                .call(worker, "coding_status", json!({ "job": id }))
-                .await
-            {
-                Ok(reply) => {
-                    let state = reply
-                        .structured
-                        .as_ref()
-                        .and_then(|s| s.get("state"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    match state.as_deref() {
-                        Some("running") => {
-                            let _ = self.set_watch(&job, None).await;
-                            continue;
-                        }
-                        Some(state) => {
-                            let branch = reply
-                                .structured
-                                .as_ref()
-                                .and_then(|s| s.get("branch"))
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_owned();
-                            let mark = if state == "succeeded" {
-                                "✅"
-                            } else {
-                                "⚠️"
-                            };
-                            format!(
-                                "{mark} <@{user}> coding job `{job}` {}: branch `{branch}`. \
-                                 Ask me for its result or diff.",
-                                state.replace('_', " ")
-                            )
-                        }
-                        None if reply.is_error && reply.text.starts_with("no job") => format!(
-                            "⚠️ <@{user}> coding job `{job}` is gone: worker {worker_name} \
-                             no longer knows it."
-                        ),
-                        None => {
-                            let _ = self.set_watch(&job, None).await;
-                            continue;
-                        }
-                    }
-                }
-                Err(error) => {
-                    if now_ms() - seen_ms < GIVE_UP_MS {
-                        tracing::debug!(%error, %job, "coding worker unreachable; retrying later");
-                        continue;
-                    }
-                    format!(
-                        "⚠️ <@{user}> lost track of coding job `{job}`: worker {worker_name} \
-                         has been unreachable for hours ({error})."
-                    )
-                }
-            };
-            out.push((
-                job,
-                bot,
-                conversation,
-                json!({ "content": text, "allowed_mentions": { "users": [user] } }),
-            ));
-        }
-        out
+        futures::stream::iter(rows)
+            .map(|row| self.check(row))
+            .buffer_unordered(POLL_CONCURRENCY)
+            .filter_map(|notice| async move { notice })
+            .collect()
+            .await
     }
 
-    pub async fn delivered(&self, job: &str) {
-        if let Err(error) = self.set_watch(job, Some("notified")).await {
-            tracing::warn!(%error, %job, "coding watch update failed");
+    /// Asks a watched job's worker about it; a notice when there is news.
+    async fn check(&self, row: Watch) -> Option<Notice> {
+        let Watch {
+            job,
+            user,
+            bot,
+            conversation,
+            seen_ms,
+            state: watch_state,
+        } = row;
+        let was_lost = watch_state == "lost";
+        let Some(worker) = job
+            .split_once(':')
+            .and_then(|(name, _)| self.worker(name).ok())
+        else {
+            let _ = self.set_watch(&job, Some("gone")).await;
+            return None;
+        };
+        let id = job.split_once(':').map(|(_, id)| id).unwrap_or_default();
+        let mut lost = false;
+        let text = match self
+            .call(worker, "coding_status", json!({ "job": id }))
+            .await
+        {
+            Ok(reply) => {
+                let structured = reply.structured.clone().unwrap_or(Value::Null);
+                match structured.get("state").and_then(Value::as_str) {
+                    Some("running") => {
+                        let _ = self.set_watch(&job, None).await;
+                        if was_lost {
+                            // Back from being lost: tell the person when it ends.
+                            let _ = self.rearm(&job).await;
+                        }
+                        return None;
+                    }
+                    Some(_) => outcome_notice(&user, &job, &structured, was_lost),
+                    None if reply.is_error && reply.text.starts_with("no job") => format!(
+                        "⚠️ <@{user}> coding job `{job}` is gone: worker {} no longer knows it.",
+                        worker.name
+                    ),
+                    None => {
+                        let _ = self.set_watch(&job, None).await;
+                        return None;
+                    }
+                }
+            }
+            Err(error) => {
+                if was_lost {
+                    self.delay(&job, now_ms() + LOST_RECHECK_MS).await;
+                    return None;
+                }
+                if now_ms() - seen_ms < GIVE_UP_MS {
+                    tracing::debug!(%error, %job, "coding worker unreachable; retrying later");
+                    return None;
+                }
+                lost = true;
+                format!(
+                    "⚠️ <@{user}> lost track of coding job `{job}`: worker {} has been \
+                     unreachable for hours ({error}). I will say here if it comes back.",
+                    worker.name
+                )
+            }
+        };
+        Some(Notice {
+            job,
+            bot,
+            conversation,
+            payload: json!({ "content": text, "allowed_mentions": { "users": [user] } }),
+            lost,
+        })
+    }
+
+    /// The notice reached the person. A lost-job notice keeps the job
+    /// checked, so its real outcome is announced if the worker returns.
+    pub async fn delivered(&self, notice: &Notice) {
+        let (state, next) = if notice.lost {
+            ("lost", now_ms() + LOST_RECHECK_MS)
+        } else {
+            ("notified", 0)
+        };
+        let done = sqlx::query(
+            "UPDATE coding_watches SET state = ?, attempts = 0, next_ms = ? WHERE job = ?",
+        )
+        .bind(state)
+        .bind(next)
+        .bind(&notice.job)
+        .execute(&self.pool)
+        .await;
+        if let Err(error) = done {
+            tracing::warn!(%error, job = %notice.job, "coding watch update failed");
         }
     }
+
+    /// The notice could not be posted: try again later with a growing
+    /// delay, and give up into the `dead` state after [`MAX_ATTEMPTS`].
+    pub async fn undelivered(&self, notice: &Notice) {
+        let attempts: i64 = sqlx::query_scalar(
+            "UPDATE coding_watches SET attempts = attempts + 1 WHERE job = ? RETURNING attempts",
+        )
+        .bind(&notice.job)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap_or(MAX_ATTEMPTS);
+        if attempts >= MAX_ATTEMPTS {
+            tracing::warn!(job = %notice.job, attempts, "coding notice undeliverable; giving up");
+            let _ = self.set_watch(&notice.job, Some("dead")).await;
+            return;
+        }
+        let backoff = (TICK.as_millis() as i64)
+            .saturating_mul(1 << attempts.min(16))
+            .min(MAX_BACKOFF_MS);
+        self.delay(&notice.job, now_ms() + backoff).await;
+    }
+}
+
+/// The message for a job that ended: its state and exit status, what was
+/// committed (the branch only when it holds commits), the change summary
+/// and the agent's last words.
+fn outcome_notice(user: &str, job: &str, status: &Value, update: bool) -> String {
+    let state = status
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("ended");
+    let mark = if state == "succeeded" {
+        "✅"
+    } else {
+        "⚠️"
+    };
+    let prefix = if update { "update: " } else { "" };
+    let mut text = format!(
+        "{mark} <@{user}> {prefix}coding job `{job}` {}",
+        state.replace('_', " ")
+    );
+    if let Some(code) = status.get("exit_code").and_then(Value::as_i64) {
+        text.push_str(&format!(" (exit {code})"));
+    }
+    let branch = status
+        .get("branch")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    // Workers before `commits` existed report only whether they committed.
+    let commits = status.get("commits").and_then(Value::as_u64).unwrap_or(
+        if status.get("committed").and_then(Value::as_bool) == Some(true) {
+            1
+        } else {
+            0
+        },
+    );
+    if commits > 0 {
+        text.push_str(&format!(
+            ": {commits} commit{} on branch `{branch}`.",
+            if commits == 1 { "" } else { "s" }
+        ));
+    } else {
+        text.push_str(": nothing was committed.");
+    }
+    if let Some(denied) = status
+        .get("denied")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)
+    {
+        text.push_str(&format!(" The agent was refused {denied} tool call(s)."));
+    }
+    let stat = status
+        .get("diff_stat")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim_end();
+    if commits > 0 && !stat.is_empty() {
+        text.push_str(&format!("\n```\n{}\n```", cap_end(stat, 600)));
+    }
+    if let Some(last) = status
+        .get("final")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let quoted = cap_end(last, 700)
+            .lines()
+            .map(|line| format!("> {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        text.push('\n');
+        text.push_str(&quoted);
+    }
+    text.push_str("\nAsk me for its result or diff, or tell me what to reply to the agent.");
+    cap_start(&text, NOTICE_CAP)
+}
+
+/// The last `cap` characters of `text`.
+fn cap_end(text: &str, cap: usize) -> String {
+    let count = text.chars().count();
+    if count <= cap {
+        return text.to_owned();
+    }
+    let tail: String = text.chars().skip(count - cap).collect();
+    format!("...{tail}")
+}
+
+/// The first `cap` characters of `text`.
+fn cap_start(text: &str, cap: usize) -> String {
+    if text.chars().count() <= cap {
+        return text.to_owned();
+    }
+    let head: String = text.chars().take(cap).collect();
+    format!("{head}...")
 }
 
 fn now_ms() -> i64 {
@@ -407,9 +628,17 @@ pub async fn run_watcher<F, Fut>(
     Fut: std::future::Future<Output = bool>,
 {
     loop {
-        for (job, bot, conversation, payload) in router.finished().await {
-            if post(bot, conversation, payload).await {
-                router.delivered(&job).await;
+        for notice in router.finished().await {
+            let posted = post(
+                notice.bot.clone(),
+                notice.conversation.clone(),
+                notice.payload.clone(),
+            )
+            .await;
+            if posted {
+                router.delivered(&notice).await;
+            } else {
+                router.undelivered(&notice).await;
             }
         }
         tokio::select! {
@@ -489,6 +718,24 @@ pub fn coding_tools(router: Arc<CodingRouter>) -> Vec<Arc<dyn Tool>> {
         Arc::new(CodingTool {
             router: router.clone(),
             kind: Kind::Forward("coding_diff"),
+            schema: job.clone(),
+        }),
+        Arc::new(CodingTool {
+            router: router.clone(),
+            kind: Kind::Reply,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "job": { "type": "string", "description": "Job id as worker:id." },
+                    "message": { "type": "string", "description": "The person's answer or follow-up for the coding agent, complete enough to act on." }
+                },
+                "required": ["job", "message"],
+                "additionalProperties": false
+            }),
+        }),
+        Arc::new(CodingTool {
+            router: router.clone(),
+            kind: Kind::Forward("coding_cancel"),
             schema: job,
         }),
         Arc::new(CodingTool {
@@ -504,6 +751,7 @@ enum Kind {
     Workers,
     Start,
     Forward(&'static str),
+    Reply,
     List,
 }
 
@@ -520,6 +768,7 @@ impl Tool for CodingTool {
             Kind::Workers => "coding_workers",
             Kind::Start => "coding_start",
             Kind::Forward(name) => name,
+            Kind::Reply => "coding_reply",
             Kind::List => "coding_list",
         }
     }
@@ -536,12 +785,22 @@ impl Tool for CodingTool {
                  Returns the job id (worker:id)."
             }
             Kind::Forward("coding_status") => {
-                "State of a coding job and the last lines of its output."
+                "State of a coding job, how long it has run and the last lines of its output, \
+                 also while it is still running."
             }
             Kind::Forward("coding_result") => {
                 "Final output of a finished coding job, its branch and changed files."
             }
+            Kind::Forward("coding_cancel") => {
+                "Stops a running coding job. Nothing is committed; the agent's session stays \
+                 and coding_reply can continue it."
+            }
             Kind::Forward(_) => "The patch a finished coding job made, capped at 60 KB.",
+            Kind::Reply => {
+                "Sends the person's answer or follow-up to the coding agent of a job that is not \
+                 running. The agent continues the same session on the same branch; the person \
+                 is told here when it ends."
+            }
             Kind::List => "Lists recent coding jobs on every online worker.",
         }
     }
@@ -552,7 +811,9 @@ impl Tool for CodingTool {
 
     fn side_effect(&self) -> SideEffect {
         match self.kind {
-            Kind::Start => SideEffect::ExternalProcess,
+            Kind::Start | Kind::Reply | Kind::Forward("coding_cancel") => {
+                SideEffect::ExternalProcess
+            }
             _ => SideEffect::ReadOnly,
         }
     }
@@ -610,17 +871,7 @@ impl Tool for CodingTool {
                         ))
                     })?;
                 let job = format!("{}:{id}", worker.name);
-                let caller = ctx.caller.as_ref();
-                let watched = match (
-                    caller.and_then(|c| c.user_id.as_deref()),
-                    caller.and_then(|c| c.conversation.as_deref()),
-                ) {
-                    (Some(user), Some(conversation)) => {
-                        let bot = caller.map(|c| c.installation_id.as_str()).unwrap_or("");
-                        router.watch(&job, user, bot, conversation).await.is_ok()
-                    }
-                    _ => false,
-                };
+                let watched = watch_caller(router, &job, ctx).await;
                 Ok(ToolOutput {
                     content: format!(
                         "Started coding job {job} on worker {}. {}{}",
@@ -644,6 +895,41 @@ impl Tool for CodingTool {
                     .map_err(ToolError::Execution)?;
                 reply_output(reply)
             }
+            Kind::Reply => {
+                let (worker_name, id) = split_job(input)?;
+                let message = input
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ToolError::InvalidInput("`message` is required".into()))?;
+                let worker = router.worker(&worker_name).map_err(ToolError::Execution)?;
+                let reply = router
+                    .call(
+                        worker,
+                        "coding_reply",
+                        json!({ "job": id, "message": message }),
+                    )
+                    .await
+                    .map_err(ToolError::Execution)?;
+                if reply.is_error {
+                    return Err(ToolError::Execution(reply.text));
+                }
+                // Watch it again, so the person hears when the follow-up ends.
+                let job = format!("{worker_name}:{id}");
+                let watched = watch_caller(router, &job, ctx).await
+                    || router.rearm(&job).await.unwrap_or(false);
+                Ok(ToolOutput {
+                    content: format!(
+                        "{}{}",
+                        reply.text,
+                        if watched {
+                            " The person will be told here when it ends."
+                        } else {
+                            ""
+                        }
+                    ),
+                    metadata: reply.structured,
+                })
+            }
             Kind::List => {
                 let mut out = String::new();
                 for worker in &router.workers {
@@ -658,9 +944,32 @@ impl Tool for CodingTool {
                         Err(error) => out.push_str(&format!("[{}] {error}\n", worker.name)),
                     }
                 }
+                let dead = router.dead().await;
+                if !dead.is_empty() {
+                    out.push_str(&format!(
+                        "Finished-job notices that could not be posted: {}\n",
+                        dead.join(", ")
+                    ));
+                }
                 Ok(ToolOutput::text(out))
             }
         }
+    }
+}
+
+/// Watches `job` for the person who called the tool, when the call came
+/// from a conversation; reports whether it is watched.
+async fn watch_caller(router: &CodingRouter, job: &str, ctx: &ToolContext) -> bool {
+    let caller = ctx.caller.as_ref();
+    match (
+        caller.and_then(|c| c.user_id.as_deref()),
+        caller.and_then(|c| c.conversation.as_deref()),
+    ) {
+        (Some(user), Some(conversation)) => {
+            let bot = caller.map(|c| c.installation_id.as_str()).unwrap_or("");
+            router.watch(job, user, bot, conversation).await.is_ok()
+        }
+        _ => false,
     }
 }
 
@@ -680,10 +989,22 @@ mod tests {
 
     /// A worker stand-in answering ping, tools/list and coding_status.
     async fn fake_worker(state: &'static str) -> String {
+        fake_worker_with(state, Default::default()).await
+    }
+
+    /// A worker stand-in that answers HTTP 503 while `down` is set.
+    async fn fake_worker_with(
+        state: &'static str,
+        down: Arc<std::sync::atomic::AtomicBool>,
+    ) -> String {
         use axum::Json;
+        use axum::response::IntoResponse as _;
         let app = axum::Router::new().route(
             "/mcp",
             axum::routing::post(move |Json(request): Json<Value>| async move {
+                if down.load(std::sync::atomic::Ordering::SeqCst) {
+                    return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
                 let method = request["method"].as_str().unwrap_or_default().to_owned();
                 let result = match method.as_str() {
                     "tools/list" => json!({ "tools": [{ "name": "coding_start",
@@ -693,6 +1014,10 @@ mod tests {
                             "content": [{ "type": "text", "text": "Started job j1" }],
                             "structuredContent": { "job": "j1", "state": "running", "branch": "agentos/j1" }
                         }),
+                        Some("coding_reply") => json!({
+                            "content": [{ "type": "text", "text": "Job j1 continues (turn 2)" }],
+                            "structuredContent": { "job": "j1", "state": "running", "branch": "agentos/j1" }
+                        }),
                         _ => json!({
                             "content": [{ "type": "text", "text": "job j1" }],
                             "structuredContent": { "job": "j1", "state": state, "branch": "agentos/j1" }
@@ -700,7 +1025,7 @@ mod tests {
                     },
                     _ => json!({}),
                 };
-                Json(json!({ "jsonrpc": "2.0", "id": 1, "result": result }))
+                Json(json!({ "jsonrpc": "2.0", "id": 1, "result": result })).into_response()
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -755,13 +1080,147 @@ mod tests {
 
         let finished = router.finished().await;
         assert_eq!(finished.len(), 1);
-        let (job, bot, conversation, payload) = &finished[0];
-        assert_eq!(job, "server:j1");
-        assert_eq!(bot, "zorp", "the bot that started the job reports it");
-        assert_eq!(conversation, "chan");
-        assert!(payload["content"].as_str().unwrap().contains("<@42>"));
-        router.delivered(job).await;
+        let notice = &finished[0];
+        assert_eq!(notice.job, "server:j1");
+        assert_eq!(
+            notice.bot, "zorp",
+            "the bot that started the job reports it"
+        );
+        assert_eq!(notice.conversation, "chan");
+        assert!(
+            notice.payload["content"]
+                .as_str()
+                .unwrap()
+                .contains("<@42>")
+        );
+        router.delivered(notice).await;
         assert!(router.finished().await.is_empty(), "a notice is sent once");
+
+        // A follow-up re-arms the watch, so its end is announced too.
+        let reply = tools.iter().find(|t| t.name() == "coding_reply").unwrap();
+        let out = reply
+            .execute(&json!({ "job": "server:j1", "message": "use blue" }), &ctx)
+            .await
+            .unwrap();
+        assert!(out.content.contains("told here"), "{}", out.content);
+        assert_eq!(router.finished().await.len(), 1);
+    }
+
+    #[test]
+    fn notices_say_what_was_committed_and_what_the_agent_said() {
+        let committed = outcome_notice(
+            "42",
+            "server:j1",
+            &json!({
+                "state": "succeeded", "exit_code": 0, "branch": "agentos/j1", "commits": 2,
+                "diff_stat": " a.rs | 3 ++-\n 1 file changed", "final": "Done. Tests pass.",
+                "denied": 1
+            }),
+            false,
+        );
+        assert!(committed.contains("succeeded (exit 0): 2 commits on branch `agentos/j1`"));
+        assert!(committed.contains("a.rs | 3"), "{committed}");
+        assert!(committed.contains("> Done. Tests pass."), "{committed}");
+        assert!(committed.contains("refused 1 tool call"), "{committed}");
+
+        let empty = outcome_notice(
+            "42",
+            "server:j1",
+            &json!({ "state": "failed", "exit_code": 1, "branch": "agentos/j1", "commits": 0,
+                     "final": "x".repeat(5000) }),
+            false,
+        );
+        assert!(empty.contains("failed (exit 1): nothing was committed."));
+        assert!(
+            !empty.contains("agentos/j1"),
+            "no branch without commits: {empty}"
+        );
+        assert!(
+            empty.chars().count() <= NOTICE_CAP + 3,
+            "fits a Discord message"
+        );
+    }
+
+    #[tokio::test]
+    async fn undeliverable_notices_back_off_give_up_and_do_not_starve_newer_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let router = CodingRouter::open(
+            vec![worker("server", fake_worker("succeeded").await)],
+            &dir.path().join("coding.sqlite3"),
+        )
+        .await
+        .unwrap();
+        for n in 0..50 {
+            router
+                .watch(&format!("server:old{n}"), "42", "", "chan")
+                .await
+                .unwrap();
+        }
+        let notices = router.finished().await;
+        assert_eq!(notices.len(), 50);
+        for notice in &notices {
+            router.undelivered(notice).await;
+        }
+        router.watch("server:new", "42", "", "chan").await.unwrap();
+        let notices = router.finished().await;
+        assert_eq!(notices.len(), 1, "rows waiting out a backoff step aside");
+        assert_eq!(notices[0].job, "server:new");
+
+        let old = notices[0].clone();
+        for _ in 0..MAX_ATTEMPTS {
+            router.undelivered(&old).await;
+        }
+        assert_eq!(router.dead().await, ["server:new"]);
+    }
+
+    #[tokio::test]
+    async fn a_lost_job_is_announced_again_when_its_worker_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let router = CodingRouter::open(
+            vec![worker(
+                "mac",
+                fake_worker_with("succeeded", down.clone()).await,
+            )],
+            &dir.path().join("coding.sqlite3"),
+        )
+        .await
+        .unwrap();
+        router.watch("mac:j1", "42", "", "chan").await.unwrap();
+        assert!(
+            router.finished().await.is_empty(),
+            "unreachable for a while"
+        );
+        sqlx::query("UPDATE coding_watches SET seen_ms = 0")
+            .execute(&router.pool)
+            .await
+            .unwrap();
+        let lost = router.finished().await;
+        assert!(
+            lost[0].payload["content"]
+                .as_str()
+                .unwrap()
+                .contains("lost track")
+        );
+        router.delivered(&lost[0]).await;
+
+        down.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            router.finished().await.is_empty(),
+            "rechecked after a pause"
+        );
+        sqlx::query("UPDATE coding_watches SET next_ms = 0")
+            .execute(&router.pool)
+            .await
+            .unwrap();
+        let back = router.finished().await;
+        let text = back[0].payload["content"].as_str().unwrap();
+        assert!(
+            text.contains("update:") && text.contains("succeeded"),
+            "{text}"
+        );
+        router.delivered(&back[0]).await;
+        assert!(router.finished().await.is_empty());
     }
 
     #[tokio::test]

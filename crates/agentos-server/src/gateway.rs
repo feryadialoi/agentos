@@ -4018,13 +4018,24 @@ async fn run_discord_chat(
             }
         }
         Err(error) => {
-            send_chat_reply(
-                &app,
-                &surface,
-                app.catalog
-                    .render("chat.command_failed", &[("error", &error)]),
+            let held = hold_until_restart(
+                &state,
+                &error,
+                &session_key,
+                &message_id,
+                &payload.to_string(),
+                &text,
             )
             .await;
+            if !held {
+                send_chat_reply(
+                    &app,
+                    &surface,
+                    app.catalog
+                        .render("chat.command_failed", &[("error", &error)]),
+                )
+                .await;
+            }
         }
     }
     if let Err(error) = state
@@ -4033,6 +4044,33 @@ async fn run_discord_chat(
         .await
     {
         tracing::warn!(%error, "discord ingress completion failed");
+    }
+}
+
+/// A message refused because the server is shutting down waits in the
+/// inbox as `queued`, and the boot drain runs it after the restart,
+/// instead of being answered with an error and lost. `true` when held.
+async fn hold_until_restart(
+    state: &ServerState,
+    error: &crate::api::ApiError,
+    conversation_key: &str,
+    message_id: &str,
+    payload_json: &str,
+    text: &str,
+) -> bool {
+    if error.code != "shutting_down" && !state.is_shutting_down() {
+        return false;
+    }
+    match state
+        .executions
+        .enqueue_gateway_message(conversation_key, message_id, payload_json, text)
+        .await
+    {
+        Ok(_) => true,
+        Err(queue_error) => {
+            tracing::warn!(%queue_error, %message_id, "message could not be kept for the restart");
+            false
+        }
     }
 }
 
@@ -6192,5 +6230,60 @@ mod tests {
         );
         let unused: Vec<&&str> = ids.iter().filter(|id| !named.contains(**id)).collect();
         assert!(unused.is_empty(), "catalog ids no code renders: {unused:?}");
+    }
+
+    async fn test_state() -> (Arc<ServerState>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = agentos::Agent::builder()
+            .name("gateway-test")
+            .workspace(dir.path())
+            .model("mock/text")
+            .with_mock_provider(Vec::new())
+            .build()
+            .expect("agent");
+        let state = ServerState::start(crate::state::ServerConfig::new(
+            agent,
+            Arc::new(agentos::session::memory::MemoryStore::new()),
+            dir.path().join("executions.sqlite3"),
+            crate::config::ServerSettings::default(),
+            Vec::new(),
+        ))
+        .await
+        .expect("state");
+        (state, dir)
+    }
+
+    #[tokio::test]
+    async fn a_message_refused_during_shutdown_waits_for_the_restart() {
+        let (state, _dir) = test_state().await;
+        let other = crate::api::ApiError::internal("boom".to_owned());
+        assert!(!hold_until_restart(&state, &other, "conv", "m-1", "{}", "hi").await);
+        assert!(
+            state
+                .executions
+                .queued_gateway_conversations()
+                .await
+                .expect("queued")
+                .is_empty(),
+            "an ordinary failure is answered, not queued"
+        );
+
+        let stopping = crate::api::ApiError::shutting_down();
+        assert!(hold_until_restart(&state, &stopping, "conv", "m-2", "{}", "hi").await);
+        assert_eq!(
+            state
+                .executions
+                .queued_gateway_conversations()
+                .await
+                .expect("queued"),
+            vec!["conv".to_owned()]
+        );
+        let next = state
+            .executions
+            .claim_next_gateway_message("conv")
+            .await
+            .expect("claim")
+            .expect("row");
+        assert_eq!(next.message_id, "m-2");
     }
 }

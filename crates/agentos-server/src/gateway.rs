@@ -4929,22 +4929,64 @@ const CHAT_CHUNK_ATTEMPTS: u32 = 3;
 
 /// One Discord send with its bounded retry budget (200/400 ms back-off).
 async fn send_chat_chunk(app: &GatewayApp, surface: &str, payload: &Value) -> Result<(), String> {
+    // One nonce for every attempt: when a send reached Discord but its
+    // response was lost, the retry returns that message instead of posting
+    // the chunk twice.
+    let mut payload = payload.clone();
+    payload["nonce"] = json!(chat_nonce());
+    payload["enforce_nonce"] = json!(true);
+    retry_chat_send(|| app.api.create_message(surface, &payload)).await
+}
+
+/// The retry policy of one chat chunk, over any send.
+async fn retry_chat_send<F, Fut, T>(mut send: F) -> Result<(), String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, gw::GatewayError>>,
+{
     let mut last_error = None;
-    for attempt in 0..CHAT_CHUNK_ATTEMPTS {
-        match app.api.create_message(surface, payload).await {
+    let mut rate_limit_waits = 0;
+    let mut attempt = 0;
+    while attempt < CHAT_CHUNK_ATTEMPTS {
+        match send().await {
             Ok(_) => return Ok(()),
+            // Discord says exactly how long to wait. A long answer is
+            // several chunks in a row, so this is the normal case and does
+            // not use up an attempt.
+            Err(gw::GatewayError::RateLimited { retry_after })
+                if rate_limit_waits < CHAT_RATE_LIMIT_WAITS =>
+            {
+                rate_limit_waits += 1;
+                tokio::time::sleep(retry_after.min(CHAT_RATE_LIMIT_MAX_WAIT)).await;
+            }
+            // Discord refused the message itself: the same send cannot succeed.
+            Err(error) if error.is_permanent() => return Err(error.to_string()),
             Err(error) => {
                 last_error = Some(error.to_string());
-                if attempt + 1 < CHAT_CHUNK_ATTEMPTS {
-                    tokio::time::sleep(std::time::Duration::from_millis(
-                        200 * u64::from(attempt + 1),
-                    ))
-                    .await;
+                attempt += 1;
+                if attempt < CHAT_CHUNK_ATTEMPTS {
+                    tokio::time::sleep(std::time::Duration::from_millis(200 * u64::from(attempt)))
+                        .await;
                 }
             }
         }
     }
     Err(last_error.unwrap_or_else(|| "unknown Discord delivery error".into()))
+}
+
+/// Rate-limit waits one chunk may take before it counts as failed.
+const CHAT_RATE_LIMIT_WAITS: u32 = 5;
+/// The longest single wait honoured for a chat chunk.
+const CHAT_RATE_LIMIT_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// A message nonce unique within this process (Discord allows 25 characters).
+fn chat_nonce() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!(
+        "{:x}-{:x}",
+        crate::persist::now_ms(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
 }
 
 /// Discord message limit is 2000 chars; split with boundary discipline
@@ -5802,6 +5844,58 @@ mod tests {
         ));
         assert!(is_addressee(thread, "luna", "and now?", &siblings("luna")));
         assert!(!is_addressee(thread, "orbi", "and now?", &siblings("orbi")));
+    }
+
+    /// Runs `retry_chat_send` over a scripted list of results and returns
+    /// the outcome, the sends made and the time that passed.
+    async fn scripted_send(
+        script: Vec<Result<(), gw::GatewayError>>,
+    ) -> (Result<(), String>, usize, std::time::Duration) {
+        let script = std::sync::Mutex::new(script.into_iter());
+        let sends = std::sync::atomic::AtomicUsize::new(0);
+        let started = tokio::time::Instant::now();
+        let outcome = retry_chat_send(|| {
+            sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let next = script.lock().expect("script").next();
+            async move { next.expect("the script covers every send") }
+        })
+        .await;
+        (
+            outcome,
+            sends.load(std::sync::atomic::Ordering::Relaxed),
+            started.elapsed(),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limited_chunk_waits_as_long_as_discord_asks_and_then_lands() {
+        let limited = || {
+            Err(gw::GatewayError::RateLimited {
+                retry_after: std::time::Duration::from_secs(2),
+            })
+        };
+        // More rate limits than a chunk has ordinary attempts.
+        let (outcome, sends, elapsed) =
+            scripted_send(vec![limited(), limited(), limited(), limited(), Ok(())]).await;
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(sends, 5);
+        assert_eq!(elapsed, std::time::Duration::from_secs(8));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_chunk_is_not_sent_again_and_a_failing_one_stops_after_its_attempts() {
+        let (outcome, sends, _) = scripted_send(vec![Err(gw::GatewayError::Rejected {
+            status: 403,
+            detail: "Missing Permissions".into(),
+        })])
+        .await;
+        assert!(outcome.is_err());
+        assert_eq!(sends, 1, "a 4xx cannot succeed on a retry");
+
+        let down = || Err(gw::GatewayError::Delivery("502".into()));
+        let (outcome, sends, _) = scripted_send(vec![down(), down(), down()]).await;
+        assert!(outcome.is_err());
+        assert_eq!(sends, CHAT_CHUNK_ATTEMPTS as usize);
     }
 
     #[test]

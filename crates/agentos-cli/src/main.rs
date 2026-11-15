@@ -1024,11 +1024,13 @@ async fn serve(
     }
 
     let config_file = agentos::Config::load(&resolved.workspace).ok();
+    let retention_stop = tokio_util::sync::CancellationToken::new();
     let memory = open_memory(
         &resolved.workspace,
         config_file
             .as_ref()
             .and_then(|config| config.memory.as_ref()),
+        &retention_stop,
     )
     .await;
 
@@ -1191,6 +1193,7 @@ async fn serve(
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
+            retention_stop.cancel();
             state.shutdown().await;
         })
         .await
@@ -1218,10 +1221,12 @@ Do not save secrets or the task at hand.\n";
 /// without memory; it never falls back to another backend silently. A
 /// MemoryOS server that is down at startup is only a warning: the client
 /// is built anyway and the circuit breaker in `GuardedMemory` handles the
-/// outage. Every backend is wrapped in `GuardedMemory`.
+/// outage. Every backend is wrapped in `GuardedMemory`. The local backend
+/// also starts its retention task, which stops when `retention_stop` fires.
 async fn open_memory(
     workspace: &std::path::Path,
     section: Option<&agentos::config::MemorySection>,
+    retention_stop: &tokio_util::sync::CancellationToken,
 ) -> Option<Arc<dyn agentos_memory::Memory>> {
     use agentos::config::MemoryBackend;
     let backend = section
@@ -1235,7 +1240,26 @@ async fn open_memory(
                 .unwrap_or(".agentos/memory.sqlite3");
             agentos_memory::LocalMemory::open(&workspace.join(db))
                 .await
-                .map(|memory| Arc::new(memory) as Arc<dyn agentos_memory::Memory>)
+                .map(|memory| {
+                    let memory = Arc::new(memory);
+                    let defaults = agentos_memory::Retention::default();
+                    let retention = agentos_memory::Retention {
+                        message_days: section
+                            .and_then(|section| section.message_retention_days)
+                            .unwrap_or(defaults.message_days),
+                        forgotten_fact_days: section
+                            .and_then(|section| section.forgotten_fact_retention_days)
+                            .unwrap_or(defaults.forgotten_fact_days),
+                    };
+                    if !retention.is_off() {
+                        tokio::spawn(run_memory_retention(
+                            memory.clone(),
+                            retention,
+                            retention_stop.clone(),
+                        ));
+                    }
+                    memory as Arc<dyn agentos_memory::Memory>
+                })
                 .map_err(|error| error.to_string())
         }
         MemoryBackend::Memoryos => {
@@ -1281,6 +1305,38 @@ async fn open_memory(
         Err(error) => {
             eprintln!("warning: running without memory: {error}");
             None
+        }
+    }
+}
+
+/// Prunes local memory now and then once a day, off the turn path, until
+/// `stop` fires (a prune in progress is abandoned between statements).
+async fn run_memory_retention(
+    memory: Arc<agentos_memory::LocalMemory>,
+    retention: agentos_memory::Retention,
+    stop: tokio_util::sync::CancellationToken,
+) {
+    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    loop {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        tokio::select! {
+            () = stop.cancelled() => return,
+            pruned = memory.prune(retention, now_ms) => match pruned {
+                Ok(pruned) if pruned != agentos_memory::Pruned::default() => tracing::info!(
+                    messages = pruned.messages,
+                    facts = pruned.facts,
+                    "memory retention pruned rows"
+                ),
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "memory retention failed"),
+            },
+        }
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(DAY) => {}
         }
     }
 }

@@ -187,6 +187,27 @@ later in a message stays, and the current input is never stripped. Old
 `<persona>` and `<bots>` blocks are left in history; they repeat what the
 current turn's context says.
 
+## Local retention (2026-11-15)
+
+`LocalMemory` never deleted anything: `memory_messages` grew forever and
+superseded or forgotten facts stayed on disk.
+
+`LocalMemory::prune(retention, now_ms)` deletes recorded messages whose
+`occurred_at_ms` is older than `memory.message_retention_days` (default 180)
+and facts with status `forgotten` or `superseded` whose `updated_at_ms` (the
+time of that change) is older than `memory.forgotten_fact_retention_days`
+(default 30). Active facts are never deleted, even past `expires_at_ms`. A
+window of 0 turns that half off. Each `DELETE` takes at most 500 rows
+(`PRUNE_BATCH`) and runs as its own transaction, so the write lock is held
+briefly and turns' writes interleave. The existing FTS delete triggers remove
+the index rows. An index on `memory_messages (occurred_at_ms)` keeps each
+batch from scanning the table.
+
+`agentos serve` spawns the job when the local backend opens: once at start,
+then every 24 hours, off the turn path. Shutdown cancels it, abandoning a
+prune between statements. MemoryOS manages its own retention; nothing runs
+for that backend.
+
 ## Consequences
 
 - Memory now works on the default SQLite install.

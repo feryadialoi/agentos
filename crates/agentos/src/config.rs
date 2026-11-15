@@ -659,6 +659,13 @@ pub struct MemorySection {
     /// How long a chat turn waits for recalled memory before it runs
     /// without it, in milliseconds (default 1500). Any backend.
     pub recall_timeout_ms: Option<u64>,
+    /// `local`: recorded messages older than this many days are deleted
+    /// (default 180; 0 keeps them forever). MemoryOS manages its own.
+    pub message_retention_days: Option<u32>,
+    /// `local`: facts forgotten or superseded more than this many days ago
+    /// are deleted (default 30; 0 keeps them forever). Active facts are
+    /// never deleted.
+    pub forgotten_fact_retention_days: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]

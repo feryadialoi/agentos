@@ -14,7 +14,7 @@ mod model;
 mod tool;
 
 pub use guard::{Breaker, BreakerState, Failure, GuardConfig, GuardedMemory};
-pub use local::LocalMemory;
+pub use local::{LocalMemory, PRUNE_BATCH, Pruned, Retention};
 pub use memoryos::{MemoryOsConfig, MemoryOsMemory};
 pub use model::{
     LEGACY_OWNER_PRINCIPAL, MAX_RECALL_ITEM_CHARS, MAX_RECALL_PACKET_CHARS, MAX_RECORDED_CHARS,

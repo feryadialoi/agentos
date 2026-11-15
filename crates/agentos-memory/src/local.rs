@@ -120,6 +120,50 @@ async fn migrate_user_id(pool: &SqlitePool) -> Result<(), MemoryError> {
     Ok(())
 }
 
+/// Rows deleted per statement by [`LocalMemory::prune`].
+pub const PRUNE_BATCH: i64 = 500;
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// How long [`LocalMemory::prune`] keeps rows. A window of 0 keeps them
+/// forever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retention {
+    /// Recorded messages older than this many days are deleted.
+    pub message_days: u32,
+    /// Facts forgotten or superseded more than this many days ago are
+    /// deleted.
+    pub forgotten_fact_days: u32,
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            message_days: 180,
+            forgotten_fact_days: 30,
+        }
+    }
+}
+
+impl Retention {
+    /// True when both windows are 0.
+    pub fn is_off(&self) -> bool {
+        self.message_days == 0 && self.forgotten_fact_days == 0
+    }
+}
+
+/// Rows one [`LocalMemory::prune`] deleted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Pruned {
+    pub messages: u64,
+    pub facts: u64,
+}
+
+/// Rows older than this (milliseconds), or `None` when the window is off.
+fn cutoff(now_ms: u64, days: u32) -> Option<i64> {
+    (days > 0).then(|| now_ms.saturating_sub(u64::from(days) * DAY_MS) as i64)
+}
+
 /// Standalone memory: one SQLite file with FTS5 keyword search. Needs no
 /// setup and works whichever session store the deployment uses.
 pub struct LocalMemory {
@@ -162,7 +206,66 @@ impl LocalMemory {
             .await
             .map_err(backend)?;
         migrate_user_id(&pool).await?;
+        // Retention deletes by age; without this each batch scans the table.
+        sqlx::raw_sql(
+            "CREATE INDEX IF NOT EXISTS ix_memory_messages_time
+                 ON memory_messages (occurred_at_ms);",
+        )
+        .execute(&pool)
+        .await
+        .map_err(backend)?;
         Ok(Self { pool })
+    }
+
+    /// Deletes recorded messages older than `retention.message_days` and
+    /// facts forgotten or superseded more than
+    /// `retention.forgotten_fact_days` ago, as of `now_ms`. Active facts are
+    /// never deleted, expired or not. A window of 0 keeps everything.
+    /// Deletes run in batches of [`PRUNE_BATCH`] rows, each its own short
+    /// transaction, so the write lock is never held for long; the FTS
+    /// triggers remove the matching index rows.
+    pub async fn prune(&self, retention: Retention, now_ms: u64) -> Result<Pruned, MemoryError> {
+        let mut pruned = Pruned::default();
+        if let Some(cutoff) = cutoff(now_ms, retention.message_days) {
+            pruned.messages = self
+                .delete_in_batches(
+                    "DELETE FROM memory_messages WHERE rowid IN
+                       (SELECT rowid FROM memory_messages WHERE occurred_at_ms < ?1 LIMIT ?2)",
+                    cutoff,
+                )
+                .await?;
+        }
+        if let Some(cutoff) = cutoff(now_ms, retention.forgotten_fact_days) {
+            pruned.facts = self
+                .delete_in_batches(
+                    "DELETE FROM memory_facts WHERE rowid IN
+                       (SELECT rowid FROM memory_facts
+                         WHERE status IN ('forgotten', 'superseded') AND updated_at_ms < ?1
+                         LIMIT ?2)",
+                    cutoff,
+                )
+                .await?;
+        }
+        Ok(pruned)
+    }
+
+    async fn delete_in_batches(&self, sql: &'static str, cutoff: i64) -> Result<u64, MemoryError> {
+        let mut total = 0;
+        loop {
+            let deleted = sqlx::query(sql)
+                .bind(cutoff)
+                .bind(PRUNE_BATCH)
+                .execute(&self.pool)
+                .await
+                .map_err(backend)?
+                .rows_affected();
+            total += deleted;
+            if deleted < PRUNE_BATCH as u64 {
+                return Ok(total);
+            }
+            // Let turns' writes in between batches.
+            tokio::task::yield_now().await;
+        }
     }
 
     async fn recall_facts(
@@ -647,6 +750,134 @@ mod tests {
         assert_eq!(replaced.status, "active");
         assert!(memory.forget(&olivia, &replaced.id).await.unwrap());
         assert!(memory.forget(&olivia, "legacy-owner-2").await.unwrap());
+    }
+
+    async fn fts_hits(pool: &SqlitePool, table: &str, word: &str) -> i64 {
+        let sql = match table {
+            "memory_messages_fts" => {
+                "SELECT COUNT(*) FROM memory_messages_fts WHERE memory_messages_fts MATCH ?1"
+            }
+            _ => "SELECT COUNT(*) FROM memory_facts_fts WHERE memory_facts_fts MATCH ?1",
+        };
+        sqlx::query_scalar(sql)
+            .bind(word.to_owned())
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn count(pool: &SqlitePool, sql: &'static str) -> i64 {
+        sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn prune_deletes_old_messages_and_stale_facts_with_their_index_rows() {
+        let memory = LocalMemory::in_memory().await.unwrap();
+        let pool = memory.pool.clone();
+        let now = now_ms();
+        let day = DAY_MS;
+        // More than two batches of old messages, plus one recent message.
+        sqlx::query(
+            "INSERT INTO memory_messages
+               (id, installation_id, principal_id, guild_id, session_id, channel_id,
+                author_id, role, content, occurred_at_ms, user_id)
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+             SELECT 'old' || i, 'app', 'member', 'guild', 's', 'channel', 'x', 'user',
+                    'ancient walrus ' || i, ?1, 'xena' FROM n",
+        )
+        .bind((now - 181 * day) as i64)
+        .bind(PRUNE_BATCH * 2 + 1)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let xena = scope("member", "xena");
+        let mut recent = Turn {
+            id: "new".into(),
+            session_id: "s".into(),
+            channel_id: "channel".into(),
+            thread_id: None,
+            author_id: "x".into(),
+            role: "user".into(),
+            content: "recent walrus".into(),
+            reply_to_id: None,
+            occurred_at_ms: now - 100 * day,
+        };
+        memory.record(&xena, &recent).await.unwrap();
+
+        let kept = memory
+            .remember(&xena, &fact("kept otter", None))
+            .await
+            .unwrap();
+        let old = memory
+            .remember(&xena, &fact("stale heron", None))
+            .await
+            .unwrap();
+        memory
+            .remember(&xena, &fact("newer heron", Some(old.id.clone())))
+            .await
+            .unwrap();
+        let gone = memory
+            .remember(&xena, &fact("dropped crane", None))
+            .await
+            .unwrap();
+        assert!(memory.forget(&xena, &gone.id).await.unwrap());
+
+        // 29 days after the facts changed: only messages go.
+        let pruned = memory
+            .prune(Retention::default(), now + 29 * day)
+            .await
+            .unwrap();
+        assert_eq!(
+            pruned,
+            Pruned {
+                messages: (PRUNE_BATCH * 2 + 1) as u64,
+                facts: 0
+            }
+        );
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM memory_messages").await,
+            1
+        );
+        assert_eq!(fts_hits(&pool, "memory_messages_fts", "ancient").await, 0);
+        assert_eq!(fts_hits(&pool, "memory_messages_fts", "recent").await, 1);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM memory_facts").await, 4);
+
+        // 31 days later: superseded and forgotten facts go, active stay.
+        let pruned = memory
+            .prune(Retention::default(), now + 31 * day)
+            .await
+            .unwrap();
+        assert_eq!(pruned.facts, 2);
+        let left: Vec<String> = sqlx::query_scalar("SELECT value FROM memory_facts ORDER BY value")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, vec!["kept otter", "newer heron"]);
+        assert_eq!(fts_hits(&pool, "memory_facts_fts", "stale").await, 0);
+        assert_eq!(fts_hits(&pool, "memory_facts_fts", "dropped").await, 0);
+        assert_eq!(fts_hits(&pool, "memory_facts_fts", "otter").await, 1);
+        assert!(
+            ids(&memory.recall(&xena, "otter", 18).await.unwrap()).contains(&kept.id),
+            "active facts stay recallable"
+        );
+
+        // A window of 0 keeps everything, however old.
+        recent.id = "newer".into();
+        recent.occurred_at_ms = 1;
+        memory.record(&xena, &recent).await.unwrap();
+        let off = Retention {
+            message_days: 0,
+            forgotten_fact_days: 0,
+        };
+        assert!(off.is_off());
+        assert_eq!(
+            memory.prune(off, now + 3650 * day).await.unwrap(),
+            Pruned::default()
+        );
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM memory_messages").await,
+            2
+        );
     }
 
     #[test]

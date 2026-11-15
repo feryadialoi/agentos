@@ -859,10 +859,19 @@ keyword search. Nothing to set up.
   "memory": {
     "backend": "local",                // default; "memoryos" or "off"
     "db": ".agentos/memory.sqlite3",   // local only, relative to the workspace
-    "recall_timeout_ms": 1500          // default; any backend
+    "recall_timeout_ms": 1500,         // default; any backend
+    "message_retention_days": 180,     // local only, default; 0 keeps forever
+    "forgotten_fact_retention_days": 30 // local only, default; 0 keeps forever
   }
 }
 ```
+
+The local backend deletes recorded messages older than
+`message_retention_days`, and facts that were forgotten or replaced more than
+`forgotten_fact_retention_days` ago. Facts still in use are never deleted.
+`agentos serve` runs this at start and then once a day in the background, a
+few hundred rows per statement, so turns are not held up. MemoryOS manages
+its own retention, and these keys do nothing there.
 
 Point it at a MemoryOS server for fact reconciliation, semantic recall with
 reranking, quarantine and history:

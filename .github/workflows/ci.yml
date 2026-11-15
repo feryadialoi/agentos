@@ -39,6 +39,9 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    # The job takes about 5 minutes. A hung test once held main for 100 minutes, and runs on
+    # main queue behind each other, so nothing deployed. Without this the limit is 6 hours.
+    timeout-minutes: 20
     env:
       # Debug info made the workspace's test build about 13 GB, enough to fill the runner's disk
       # (the linker died with SIGBUS). Tests do not need it. Without it the build uses about

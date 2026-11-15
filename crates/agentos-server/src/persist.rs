@@ -1937,8 +1937,7 @@ async fn recover_gateway(pool: &SqlitePool) -> Result<(), String> {
         "UPDATE gateway_inbox SET state = 'interrupted' WHERE state = 'claimed' AND EXISTS ( \
            SELECT 1 FROM gateway_turns t \
            WHERE t.conversation_key = gateway_inbox.conversation_key \
-             AND t.source_message_id = gateway_inbox.message_id \
-             AND t.status = 'interrupted')",
+             AND t.source_message_id = gateway_inbox.message_id)",
         "UPDATE gateway_inbox SET state = 'queued' WHERE state = 'claimed'",
         "UPDATE gateway_inbox SET state = 'queued' WHERE state = 'steered'",
     ] {

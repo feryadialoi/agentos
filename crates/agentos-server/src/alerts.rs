@@ -1,10 +1,11 @@
 //! Owner alerts: the notify channel hears about a bot that stopped
 //! answering, without anyone polling `/api/v1/gateway/health`.
 //!
-//! Three conditions are watched once a minute:
+//! Four conditions are watched once a minute:
 //! - a bot whose socket Discord closed for good (bad token, disallowed intents);
 //! - a bot that has stayed disconnected for several minutes;
-//! - a model provider that fails every run (expired key, no credit, outage).
+//! - a model provider that fails every run (expired key, no credit, outage);
+//! - a primary model that is failing while a fallback model answers.
 //!
 //! Each condition is posted once when it starts and once when it clears.
 //! The state is in memory: after a restart a condition that still holds is
@@ -57,6 +58,18 @@ impl Tracker {
     /// Takes one observation and returns the messages to post: a line for
     /// each condition that just started and for each that just cleared.
     pub fn observe(&mut self, bots: &[BotStatus], provider: &ProviderWindow) -> Vec<String> {
+        self.observe_with_fallback(bots, provider, None)
+    }
+
+    /// Like [`Tracker::observe`], with the state of the model chain when
+    /// fallback models are configured: one line when a fallback starts
+    /// answering for the primary, one when the primary answers again.
+    pub fn observe_with_fallback(
+        &mut self,
+        bots: &[BotStatus],
+        provider: &ProviderWindow,
+        fallback: Option<&agentos::FallbackStatus>,
+    ) -> Vec<String> {
         // key -> (opening line, closing line)
         let mut current: BTreeMap<String, (String, String)> = BTreeMap::new();
         for bot in bots {
@@ -108,6 +121,26 @@ impl Tracker {
                 ),
             );
         }
+        if let Some((status, answering)) =
+            fallback.and_then(|status| Some((status, status.answering.as_deref()?)))
+        {
+            let primary = &status.primary;
+            let reason = match (&status.error_class, &status.last_error) {
+                (Some(class), Some(error)) => format!(" ({class}: {})", clip(error, 200)),
+                (Some(class), None) => format!(" ({class})"),
+                _ => String::new(),
+            };
+            current.insert(
+                "fallback".into(),
+                (
+                    format!(
+                        "The primary model {primary} is failing{reason}. Turns are answered \
+                         by the fallback model {answering}."
+                    ),
+                    format!("The primary model {primary} is answering again."),
+                ),
+            );
+        }
 
         let mut posts = Vec::new();
         let cleared: Vec<String> = self
@@ -155,6 +188,7 @@ pub fn bot_statuses(bots: &BotRouter) -> Vec<BotStatus> {
 pub async fn run_watchdog(
     bots: Arc<BotRouter>,
     executions: Arc<ExecutionStore>,
+    agent: agentos::Agent,
     channel: String,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
@@ -172,7 +206,10 @@ pub async fn run_watchdog(
                 ProviderWindow::default()
             }
         };
-        for text in tracker.observe(&bot_statuses(&bots), &provider) {
+        let fallback = agent.fallback_status();
+        let posts =
+            tracker.observe_with_fallback(&bot_statuses(&bots), &provider, fallback.as_ref());
+        for text in posts {
             post(&bots, &channel, &text).await;
         }
     }
@@ -240,6 +277,60 @@ mod tests {
             &healthy,
         );
         assert!(tracker.observe(&down, &healthy).is_empty());
+    }
+
+    #[test]
+    fn a_fallback_is_posted_when_it_starts_and_when_the_primary_recovers() {
+        let mut tracker = Tracker::default();
+        let bots = [bot("orbi", true, None)];
+        // The fallback answers, so runs complete and none fail.
+        let runs = ProviderWindow {
+            failed: 0,
+            completed: 4,
+            last_error: None,
+        };
+        let healthy = agentos::FallbackStatus {
+            primary: "openai/gpt-5".into(),
+            ..Default::default()
+        };
+        let degraded = agentos::FallbackStatus {
+            primary: "openai/gpt-5".into(),
+            answering: Some("anthropic/claude-sonnet-4-5".into()),
+            error_class: Some("auth".into()),
+            last_error: Some("authentication failed: 402 Payment Required".into()),
+        };
+        assert!(
+            tracker
+                .observe_with_fallback(&bots, &runs, Some(&healthy))
+                .is_empty()
+        );
+
+        let posts = tracker.observe_with_fallback(&bots, &runs, Some(&degraded));
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert!(
+            posts[0].starts_with("⚠️ The primary model openai/gpt-5 is failing (auth: ")
+                && posts[0].contains("402 Payment Required")
+                && posts[0].contains("fallback model anthropic/claude-sonnet-4-5"),
+            "{posts:?}"
+        );
+        assert!(
+            !posts[0].contains("model provider failed"),
+            "the provider alert stays quiet while the fallback answers"
+        );
+        // Later turns answered by the fallback post nothing more.
+        for _ in 0..5 {
+            assert!(
+                tracker
+                    .observe_with_fallback(&bots, &runs, Some(&degraded))
+                    .is_empty()
+            );
+        }
+
+        let posts = tracker.observe_with_fallback(&bots, &runs, Some(&healthy));
+        assert_eq!(
+            posts,
+            vec!["✅ The primary model openai/gpt-5 is answering again.".to_owned()]
+        );
     }
 
     #[test]

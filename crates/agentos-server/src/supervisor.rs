@@ -712,6 +712,13 @@ async fn run_pump(
                 let Some(translation) = crate::events::translate(&event) else {
                     continue;
                 };
+                // The row keeps the model that answers, not only the one
+                // that was asked.
+                if let ExecutionEvent::ModelFallback { to, .. } = &translation {
+                    if let Err(message) = supervisor.store.set_model(&entry.spec.id, to).await {
+                        tracing::error!(execution = %entry.spec.id, %message, "recording the fallback model");
+                    }
+                }
                 publish(&entry, &writer_tx, translation).await;
             }
             stream.result().await
@@ -1105,6 +1112,125 @@ mod tests {
                 .error_class
                 .as_deref(),
             Some("execution_pump_panicked")
+        );
+    }
+
+    /// A provider whose account stopped working.
+    struct ExpiredProvider;
+
+    #[async_trait::async_trait]
+    impl agentos::prelude::Provider for ExpiredProvider {
+        fn name(&self) -> &str {
+            "expired"
+        }
+
+        async fn complete_stream(
+            &self,
+            _request: agentos_core::model::ModelRequest,
+        ) -> Result<agentos_core::provider::ModelStream, agentos::prelude::ProviderError> {
+            Err(agentos::prelude::ProviderError::Auth(
+                "402 Payment Required".into(),
+            ))
+        }
+    }
+
+    /// When a fallback answers, the execution row names the model that
+    /// answered and the durable log says why.
+    #[tokio::test]
+    async fn the_execution_records_the_fallback_model_that_answered() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db.sqlite3");
+        let session_store: Arc<dyn SessionStore> = Arc::new(
+            agentos::session::sqlite::SqliteSessionStore::open(&path)
+                .await
+                .expect("session store"),
+        );
+        let agent = Agent::builder()
+            .name("fallback-test")
+            .with_provider(Arc::new(ExpiredProvider))
+            .with_mock_provider(vec![agentos::MockTurn::Text("from the fallback".into())])
+            .model("expired/primary")
+            .fallback_models(["mock/backup"])
+            .with_session_store(session_store.clone())
+            .build()
+            .expect("agent");
+        let store = Arc::new(ExecutionStore::open(&path).await.expect("store"));
+        let supervisor = Supervisor::start(
+            ServerSettings::default(),
+            agent,
+            session_store.clone(),
+            store,
+            CancellationToken::new(),
+        )
+        .await;
+        let session = session_store
+            .create_session("fallback")
+            .await
+            .expect("session");
+
+        let submitted = supervisor
+            .submit(
+                session.to_string(),
+                "hello".into(),
+                None,
+                None,
+                "local",
+                None,
+                "hash",
+            )
+            .await;
+        let entry = match submitted {
+            Ok(Submission::Created(entry)) => entry,
+            _ => panic!("the run is accepted"),
+        };
+        let id = entry.spec.id.clone();
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !entry.status_async().await.status.is_terminal() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the run finishes");
+
+        let row = supervisor
+            .store
+            .get_execution(&id)
+            .await
+            .expect("store read")
+            .expect("row present");
+        assert_eq!(row.status, RunStatus::Completed, "{:?}", row.error_message);
+        assert_eq!(row.model.as_deref(), Some("mock/backup"));
+
+        let events = supervisor.store.load_events(&id, 0).await.expect("events");
+        let fallbacks: Vec<(String, String, String)> = events
+            .iter()
+            .filter_map(|stored| {
+                let envelope: crate::events::EventEnvelope =
+                    serde_json::from_str(&stored.event).ok()?;
+                match envelope.data.event {
+                    ExecutionEvent::ModelFallback {
+                        from,
+                        to,
+                        error_class,
+                    } => Some((from, to, error_class)),
+                    _ => None,
+                }
+            })
+            .collect();
+        assert_eq!(
+            fallbacks,
+            vec![(
+                "expired/primary".to_owned(),
+                "mock/backup".to_owned(),
+                "auth".to_owned()
+            )]
+        );
+        assert_eq!(
+            supervisor
+                .agent
+                .fallback_status()
+                .and_then(|status| status.answering),
+            Some("mock/backup".to_owned())
         );
     }
 

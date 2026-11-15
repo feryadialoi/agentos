@@ -1264,6 +1264,19 @@ impl ExecutionStore {
         Ok(())
     }
 
+    /// Records the model that actually answers an execution, when a
+    /// fallback took over from the one stored at submission.
+    pub async fn set_model(&self, id: &str, model: &str) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        sqlx::query("UPDATE executions SET model = ? WHERE id = ?")
+            .bind(model)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     /// Marks `waiting_permission` (transient overlay over running).
     pub async fn mark_waiting_permission(&self, id: &str) -> Result<(), String> {
         let _guard = agentos_session::sqlite::global_write_lock().lock().await;

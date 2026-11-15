@@ -364,6 +364,7 @@ impl ServerState {
                 tokio::spawn(crate::alerts::run_watchdog(
                     bots.clone(),
                     state.executions.clone(),
+                    state.agent.clone(),
                     channel,
                     state.shutdown.clone(),
                 ));

@@ -64,7 +64,12 @@ come from GateOS's VPS setup.
    ```
 
    `AGENTOS_WORKER_REPOS` (`name=source` pairs, default `agentos=/srv/agentos.git`) adds other
-   repositories by URL or mounted path. List both workers under `coding.workers` in
+   repositories by URL or mounted path. The coding agents see only their own model keys
+   (`AGENTOS_OPENCODE_GO_API_KEY`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`), never
+   `AGENTOS_WORKER_TOKEN`; opencode's web fetch is denied in `deploy/worker/opencode.json`. The
+   service runs with `init: true`, so processes a stopped agent leaves behind are reaped. Finished
+   worktrees are removed after 7 days (`--retention-days`); branches with commits stay in the
+   `worker-home` volume. List both workers under `coding.workers` in
    `agentos.jsonc` (see `docs/guides/configuration.md`); the `agentos` service reads both tokens
    from `.env`. The Mac side is `deploy/mac/README.md`.
 

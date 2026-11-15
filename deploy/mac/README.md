@@ -12,7 +12,8 @@ The script installs two launchd agents and creates two files in `~/.config/agent
 - `worker.token`: put the same value in the VPS `deploy/.env` as `AGENTOS_MAC_WORKER_TOKEN`.
 - `worker.repos`: the repositories jobs may use, one `name=/absolute/path` per line.
 
-`dev.feryadi.agentos-worker` runs `agentos worker` on `127.0.0.1:4097`.
+`dev.feryadi.agentos-worker` runs `agentos worker` on `127.0.0.1:4097`. Each job fetches `origin`
+and starts from its default branch, so the checkouts listed here need not be up to date.
 `dev.feryadi.agentos-tunnel` holds `ssh -R` from `deploy/tunnel/mac-worker.sock` on the VPS to
 that port; the `mac-relay` container serves the socket to AgentOS. Both restart on failure. Logs are
 in `~/Library/Logs/agentos/`.

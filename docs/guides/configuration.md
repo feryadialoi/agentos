@@ -172,25 +172,60 @@ job runs in a new git worktree of an allowlisted repository on branch
 `agentos/<job>`; when the agent ends, the worker commits what it changed to
 that branch. Nothing is merged or pushed. `scratch` is always available: an
 empty repository per job, for work outside any project. Job records survive a
-worker restart.
+worker restart; a job that was running when the worker stopped is reported
+failed, and its leftover agent processes are killed.
 
 ```sh
 export AGENTOS_WORKER_TOKEN=$(openssl rand -hex 24)
 agentos worker --repo agentos=/Users/me/Project/agentos --listen 127.0.0.1:4097
 ```
 
-Flags: `--default-agent claude|opencode`, `--fetch` (fetch `origin`'s HEAD before
-each job and start from it, for clones nobody updates), `--max-jobs`,
-`--max-minutes`, `--claude-cmd`, `--opencode-cmd`.
+A job that names no `base` starts from `origin/<default branch>` after a
+`git fetch`, or from HEAD when the repository has no `origin`; the start
+message names the base. The worker records the agent's session id, so
+`coding_reply` continues the same session in the same worktree and commits
+again when it ends. `coding_cancel` stops a running job: its process group gets
+SIGTERM, then SIGKILL after 5 seconds, nothing is committed, and the worktree
+keeps what the agent changed. Agent output streams to
+`<data-dir>/jobs/<job>.log`, and `coding_status` shows its tail while the job
+runs.
+
+The coding agent runs in its own process group with a cleared environment:
+PATH, HOME, USER, LANG, LC_*, TERM, TMPDIR, SHELL, XDG_* and its own model
+credentials (Claude Code: `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`,
+`ANTHROPIC_BASE_URL`; opencode: `OPENCODE_CONFIG` and provider keys). The
+worker token never reaches it. Claude Code runs with `acceptEdits` plus an
+allowlist of build, test and local git commands (cargo, npm, pnpm, yarn, make,
+go, pytest, python, node, git status/diff/add/commit/log/show, ls, cat, rg and
+similar); `git push` is not on it. Tool calls it was refused are listed in the
+job's status.
+
+Flags:
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--default-agent` | `claude` | `claude` or `opencode` |
+| `--fetch` | off | start from whatever `origin`'s HEAD is, even a detached commit |
+| `--max-jobs` | 2 | jobs running at once |
+| `--max-minutes` | 60 | a job is stopped after this long |
+| `--claude-cmd` | `claude -p --permission-mode acceptEdits --output-format stream-json --verbose` | must print `stream-json` |
+| `--claude-allowed-tools` | the allowlist above | comma separated Claude Code permission rules; empty passes none |
+| `--opencode-cmd` | `opencode run --format json` | must print `--format json` |
+| `--pass-env NAME` | none | another variable the agent may see (repeatable) |
+| `--pass-ssh-agent` | off | pass `SSH_AUTH_SOCK` to the agent |
+| `--retention-days` | 7 | then a finished job's worktree is removed; a branch with commits stays, an empty one is deleted |
 
 `coding.workers` lists the workers AgentOS may use, in order of preference.
 The agent gets `coding_workers`, `coding_start`, `coding_status`,
-`coding_result`, `coding_diff` and `coding_list`; job ids are `<worker>:<id>`.
+`coding_result`, `coding_diff`, `coding_list`, `coding_reply` and
+`coding_cancel`; job ids are `<worker>:<id>`.
 A task that names no worker goes to the first listed worker that answers and
 has the repository, so an offline laptop is skipped. When a job started from
 Discord ends, AgentOS posts the outcome in that conversation, mentioning the
-person. Starting a job is an external-process action and asks for approval
-under the default permission policy.
+person: the state and exit code, the commits and diff stat (the branch is named
+only when it holds commits) and the agent's last words. A reply re-arms that
+notice. Starting, replying to and cancelling a job are external-process actions
+and ask for approval under the default permission policy.
 
 ```jsonc
 "coding": { "workers": [
@@ -227,8 +262,12 @@ flowchart LR
   sock -. "reverse SSH tunnel" .- ssh
 ```
 
-A watcher polls started jobs every 30 seconds and posts the outcome to Discord
-when a job ends.
+A watcher polls started jobs every 30 seconds, asking workers concurrently, and
+posts the outcome to Discord when a job ends. A notice that cannot be posted is
+retried with a growing delay and, after 8 attempts, given up; `coding_list`
+names such jobs. A job whose worker stays unreachable for 6 hours is reported
+lost, then checked every 10 minutes, and its real outcome is posted when the
+worker returns.
 
 ### Discord quiet hours
 

@@ -827,6 +827,10 @@ async fn build_agent_builder(
              available, hand the task over with a clear brief and report the result instead of\n\
              editing large codebases yourself. Coding jobs run in the background; tell the person\n\
              the job id and that they will be told here when it ends, then stop instead of polling.\n\
+             When the person asks how a job is going, coding_status shows its progress. When the\n\
+             coding agent asked a question or the person wants changes, pass their words on with\n\
+             coding_reply: it continues the same session on the same branch. coding_cancel stops\n\
+             a job the person no longer wants.\n\
              Load listed skills only through the load_skill\n\
              tool; never probe ~/.claude, ~/.codex, ~/.agents, or other agent configuration\n\
              directories with shell commands. Never read or reveal configuration files, keys or\n\

@@ -320,9 +320,16 @@ optional. Without the block nothing is limited and nothing changes.
   limit is set.
 - **Days.** Daily limits reset at 00:00 UTC.
 - **When a limit is reached.** The check runs before a turn starts. A turn is
-  refused when the tokens already recorded for the day are at or over a limit,
-  so the turn that crosses a limit still finishes, and turns that run at the
-  same time are each admitted. A refused person gets one message a day per bot
+  refused when the tokens already recorded for the day, plus the tokens
+  reserved for turns still running, are at or over a limit. Each admitted turn
+  reserves an estimate against every limit that applies to it: the
+  `max_tokens_per_turn` cap when one is set, otherwise the bot's average turn
+  cost over the last 7 days, never less than 2000 tokens. The reservation is
+  replaced by the real cost when the turn ends, and released at once when the
+  turn never starts. Turns that start at the same time can therefore pass a
+  daily limit by at most one reservation, provided no turn costs more than was
+  reserved for it. Reservations are held in memory only. The turn that crosses
+  a limit still finishes. A refused person gets one message a day per bot
   saying the limit is reached and when it resets; later messages that day only
   get a 💤 reaction. `/stop` is never refused.
 - **Bots.** Turns started by a peer bot (`peer_bots`, `extra_bots`) count
@@ -333,10 +340,14 @@ optional. Without the block nothing is limited and nothing changes.
   `daily_tokens_per_user` unless `owner_exempt` is `false`. The per-bot and
   global limits apply to everyone.
 - **`max_tokens_per_turn`.** Applies to every execution the server runs, also
-  those started over HTTP. It is checked after each model response and the
-  tool calls that follow it; a run at or over the cap is cancelled, and in
-  Discord the person is told. The run stops before or during its next model
-  request, so it can exceed the cap by one response.
+  those started over HTTP. The runtime checks it before every model request:
+  a run whose tokens so far are at or over the cap sends no further request
+  and ends as cancelled with the reason `token_cap`, and in Discord the person
+  is told. The cost of a response is known only when it arrives, so the
+  response that crosses the cap is kept: a final answer still completes the
+  run, and a tool-call response still has its tool results stored before the
+  run stops. A run can therefore exceed the cap by one response, but never
+  sends a request once it is at the cap.
 - **Alerts.** With a `notify_channel`, the channel gets one message when a bot
   or the whole process passes 80% of its daily limit and one when it reaches
   the limit.

@@ -1985,6 +1985,25 @@ impl ExecutionStore {
         })
     }
 
+    /// The average tokens of one finished turn of `bot_id` from `first_day`
+    /// on; `None` while the ledger holds no turn of it in that time.
+    pub async fn usage_turn_average(
+        &self,
+        first_day: &str,
+        bot_id: &str,
+    ) -> Result<Option<u64>, String> {
+        let (tokens, turns): (i64, i64) = sqlx::query_as(
+            "SELECT COALESCE(SUM(input_tokens + output_tokens), 0), COALESCE(SUM(turns), 0) \
+             FROM gateway_usage WHERE bot_id = ? AND day >= ?",
+        )
+        .bind(bot_id)
+        .bind(first_day)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok((turns > 0).then(|| tokens.max(0) as u64 / turns as u64))
+    }
+
     /// Every ledger row of `day`, largest first.
     pub async fn usage_rows(&self, day: &str) -> Result<Vec<UsageRow>, String> {
         let rows: Vec<(String, String, i64, i64, i64)> = sqlx::query_as(

@@ -398,8 +398,8 @@ pub struct ServerBudgetsSection {
     pub daily_tokens_per_user: Option<u64>,
     /// Tokens the whole process may use per UTC day, over all bots.
     pub daily_tokens_global: Option<u64>,
-    /// Tokens one execution may use before it is stopped. Checked after
-    /// each model response, for every execution the server runs.
+    /// Tokens one execution may use before it is stopped. Checked before
+    /// each model request, for every execution the server runs.
     pub max_tokens_per_turn: Option<u64>,
     /// Exempt the `operator` principal from `daily_tokens_per_user`
     /// (default true). The per-bot and global limits always apply.

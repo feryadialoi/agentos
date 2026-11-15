@@ -3706,34 +3706,45 @@ async fn run_discord_chat(
     };
     // Token budgets: a turn over a daily limit does not run. A stop request
     // spends nothing, so it always goes through.
+    //
+    // An admitted turn holds a reservation against its buckets. It moves
+    // into the submission below and is released when the execution ends.
+    // Every return before that (no thread, no session, a queued message)
+    // drops it here, which releases it; a queued message is admitted again
+    // when its turn comes.
     let usage_account =
         crate::budgets::UsageAccount::for_caller(&installation_id, &author_id, &principal);
+    let mut usage_reservation = None;
     if !is_stop_request(&text) {
-        if let crate::budgets::Admission::Refused {
-            bucket,
-            notify,
-            resets_at_ms,
-        } = state.budgets.admit(&usage_account, &principal).await
-        {
-            tracing::info!(
-                bot = %usage_account.bot_id,
-                subject = %usage_account.subject,
-                ?bucket,
-                "discord chat refused: daily token budget reached"
-            );
-            if notify {
-                send_chat_reply(
-                    &app,
-                    &inbound_surface,
-                    over_budget_notice(&app.catalog, bucket, resets_at_ms),
-                )
-                .await;
-            } else if principal != "peer" {
-                // Told once already today: later messages get a reaction.
-                react(&app, &raw_channel, &message_id, true, "💤").await;
+        match state.budgets.admit(&usage_account, &principal).await {
+            crate::budgets::Admission::Admitted(reservation) => {
+                usage_reservation = Some(reservation);
             }
-            settle_refused_message(&app, &state, &installation_id, &message_id).await;
-            return;
+            crate::budgets::Admission::Refused {
+                bucket,
+                notify,
+                resets_at_ms,
+            } => {
+                tracing::info!(
+                    bot = %usage_account.bot_id,
+                    subject = %usage_account.subject,
+                    ?bucket,
+                    "discord chat refused: daily token budget reached"
+                );
+                if notify {
+                    send_chat_reply(
+                        &app,
+                        &inbound_surface,
+                        over_budget_notice(&app.catalog, bucket, resets_at_ms),
+                    )
+                    .await;
+                } else if principal != "peer" {
+                    // Told once already today: later messages get a reaction.
+                    react(&app, &raw_channel, &message_id, true, "💤").await;
+                }
+                settle_refused_message(&app, &state, &installation_id, &message_id).await;
+                return;
+            }
         }
     }
     // A stop request acts on this surface's turn; it never opens a task thread.
@@ -4079,6 +4090,7 @@ async fn run_discord_chat(
             idempotency_key: Some(format!("{}:chat:{message_id}", app.session_prefix)),
             request_hash: message_id.clone(),
             usage_account: Some(usage_account),
+            usage_reservation,
         })
         .await;
     typing_alive.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -7255,6 +7267,7 @@ mod tests {
                     created_ms: crate::persist::now_ms(),
                     principal: "gateway:1".into(),
                     usage_account: None,
+                    usage_reservation: None,
                 },
                 crate::api::RunStatus::Queued,
                 16,

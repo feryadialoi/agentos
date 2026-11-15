@@ -717,6 +717,82 @@ async fn max_turns_guard_stops_tool_loops() {
     assert!(matches!(err, AgentError::MaxTurns(3)));
 }
 
+/// The token budget is checked before every model request: the request
+/// after the response that reaches the budget is never sent. A final
+/// answer that itself crosses the budget still completes, because its cost
+/// is only known once it arrived.
+#[tokio::test]
+async fn the_token_budget_stops_the_run_before_its_next_model_request() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let run = |provider: Arc<MockProvider>, budget: u64| {
+        let executor = executor_with(
+            provider,
+            Arc::new(ToolRegistry::new()),
+            Arc::new(FixedPolicy(Decision::Allow)),
+            Arc::new(FixedApproval(true)),
+            dir.path(),
+        );
+        async move {
+            executor
+                .run_with_images_and_policy(
+                    "go",
+                    Vec::new(),
+                    CancellationToken::new(),
+                    None,
+                    None,
+                    RunToolPolicy::default().with_token_budget(budget),
+                )
+                .await
+        }
+    };
+    // Each tool response costs 30 tokens (10 in, 20 out); the tool calls
+    // differ so the stuck-loop guard stays out of the way.
+    let tool_turns = || -> Vec<MockTurn> {
+        (0..6)
+            .map(|step| {
+                MockTurn::ToolUses(vec![(
+                    "no_such_tool".into(),
+                    serde_json::json!({ "step": step }),
+                )])
+            })
+            .collect()
+    };
+
+    // 30 after the first response, 60 after the second: the third request
+    // would start at or over a budget of 50 (and of exactly 60).
+    for budget in [50, 60] {
+        let provider = Arc::new(MockProvider::new(tool_turns()));
+        let err = run(provider.clone(), budget)
+            .await
+            .expect_err("the budget ends the run");
+        assert!(
+            matches!(err, AgentError::TokenBudget { used: 60, limit } if limit == budget),
+            "{err:?}"
+        );
+        assert!(!err.is_cancellation());
+        assert_eq!(provider.request_count(), 2, "budget {budget}");
+    }
+
+    // One token more and the third request is sent.
+    let provider = Arc::new(MockProvider::new(tool_turns()));
+    let err = run(provider.clone(), 61).await.expect_err("still ends");
+    assert!(matches!(
+        err,
+        AgentError::TokenBudget {
+            used: 90,
+            limit: 61
+        }
+    ));
+    assert_eq!(provider.request_count(), 3);
+
+    // A final answer (15 tokens) over the budget is kept.
+    let provider = Arc::new(MockProvider::new(vec![MockTurn::Text("done".into())]));
+    let result = run(provider.clone(), 10).await.expect("completes");
+    assert_eq!(result.text, "done");
+    assert_eq!(result.usage.total(), 15);
+    assert_eq!(provider.request_count(), 1);
+}
+
 #[tokio::test]
 async fn parallel_tool_calls_all_execute() {
     let dir = tempfile::tempdir().expect("tempdir");

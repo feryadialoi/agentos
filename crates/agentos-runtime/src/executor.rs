@@ -47,6 +47,14 @@ pub struct RunToolPolicy {
     /// message, but it is never written to the session store and never
     /// part of the history compaction sees.
     pub ephemeral_context: Option<String>,
+    /// Tokens (input plus output) this run may use. Checked before every
+    /// model request: once the run's usage is at or over the budget, the
+    /// request is not sent and the run ends with
+    /// [`AgentError::TokenBudget`]. The cost of a response is only known
+    /// when it arrives, so the response that crosses the budget is kept:
+    /// a final answer still completes the run, and a tool-call response
+    /// still gets its tool results stored before the run stops.
+    pub token_budget: Option<u64>,
 }
 
 /// Messages waiting to join a running turn ("steer"). Once the run has
@@ -94,7 +102,14 @@ impl RunToolPolicy {
             caller: None,
             steer: None,
             ephemeral_context: None,
+            token_budget: None,
         }
+    }
+
+    /// Sets the run's token budget (see [`RunToolPolicy::token_budget`]).
+    pub fn with_token_budget(mut self, tokens: u64) -> Self {
+        self.token_budget = Some(tokens);
+        self
     }
 
     pub fn with_workspace(mut self, workspace: impl Into<std::path::PathBuf>) -> Self {
@@ -986,6 +1001,14 @@ impl Executor {
             *turn += 1;
             if *turn > self.config.max_turns {
                 return Err(AgentError::MaxTurns(self.config.max_turns));
+            }
+            // Token budget: checked here, ahead of compaction and the
+            // request, so a run at its budget sends nothing more.
+            if let Some(limit) = tool_policy.token_budget {
+                let used = usage.total();
+                if used >= limit {
+                    return Err(AgentError::TokenBudget { used, limit });
+                }
             }
 
             // Context budget guard (ADR 0008): compact first when a

@@ -294,6 +294,7 @@ pub fn error_class(error: &agentos::AgentError) -> &'static str {
         E::MaxTurns(_) => "max_turns",
         E::ContextOverflow { .. } => "context_overflow",
         E::MaxOutputTokens => "max_output_tokens",
+        E::TokenBudget { .. } => crate::budgets::TOKEN_CAP_REASON,
         E::Cancelled => "cancelled",
         E::Internal(_) => "internal",
     }

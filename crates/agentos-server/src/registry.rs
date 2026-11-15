@@ -32,6 +32,9 @@ pub struct ExecutionSpec {
     /// The usage ledger row this execution's tokens are charged to; `None`
     /// for executions that are not gateway chat turns.
     pub usage_account: Option<crate::budgets::UsageAccount>,
+    /// The tokens the turn's admission reserved; released when the
+    /// execution reaches a terminal state.
+    pub usage_reservation: Option<crate::budgets::Reservation>,
 }
 
 /// The live record of an execution known to this server process.

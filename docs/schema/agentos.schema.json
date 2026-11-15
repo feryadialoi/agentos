@@ -1306,7 +1306,7 @@
           "minimum": 0
         },
         "max_tokens_per_turn": {
-          "description": "Tokens one execution may use before it is stopped. Checked after\neach model response, for every execution the server runs.",
+          "description": "Tokens one execution may use before it is stopped. Checked before\neach model request, for every execution the server runs.",
           "type": [
             "integer",
             "null"

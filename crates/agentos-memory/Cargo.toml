@@ -25,4 +25,5 @@ tokio = { workspace = true, features = ["test-util"] }
 tokio-util.workspace = true
 axum.workspace = true
 proptest = "1"
+json5.workspace = true
 tempfile.workspace = true

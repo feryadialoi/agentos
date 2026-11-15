@@ -221,6 +221,7 @@ dependencies = [
  "agentos-core",
  "async-trait",
  "axum",
+ "json5",
  "proptest",
  "reqwest 0.12.28",
  "schemars",

@@ -140,11 +140,19 @@ pub async fn run(config_flag: Option<PathBuf>, command: CommandKind) -> Result<(
 }
 
 /// Writes one set. The set path is printed before a failure is reported,
-/// so a partial set can still be inspected.
+/// so a partial set can still be inspected. A configured database whose
+/// file does not exist is named on stderr and is not a failure.
 pub async fn run_now(settings: &BackupSettings, now_ms: u64) -> Result<SetInfo> {
     let outcome = backup::run_once(settings, now_ms)
         .await
         .map_err(|error| anyhow::anyhow!("backup failed: {error}"))?;
+    let absent = absent_names(&outcome.set);
+    if !absent.is_empty() {
+        eprintln!(
+            "skipped, the database does not exist: {}",
+            absent.join(", ")
+        );
+    }
     if let Some(failure) = outcome.set.failure() {
         println!("{}", outcome.set.path.display());
         anyhow::bail!(
@@ -170,7 +178,19 @@ async fn list(settings: &BackupSettings) -> Result<()> {
     Ok(())
 }
 
-/// One `list` line: name, state, database count and total size.
+/// The databases a set records as absent: configured, but the file did
+/// not exist when the set was written.
+fn absent_names(set: &SetInfo) -> Vec<&str> {
+    set.manifest
+        .iter()
+        .flat_map(|manifest| &manifest.files)
+        .filter(|file| file.absent)
+        .map(|file| file.name.as_str())
+        .collect()
+}
+
+/// One `list` line: name, state, database count, total size and the
+/// databases that were absent.
 fn describe(set: &SetInfo) -> String {
     let (files, bytes) = set
         .manifest
@@ -183,10 +203,19 @@ fn describe(set: &SetInfo) -> String {
             )
         })
         .unwrap_or_default();
+    let absent = absent_names(set);
+    let absent = if absent.is_empty() {
+        String::new()
+    } else {
+        format!("  absent: {}", absent.join(", "))
+    };
     match set.failure() {
-        None => format!("{}  good    {files} databases  {bytes} bytes", set.name),
+        None => format!(
+            "{}  good    {files} databases  {bytes} bytes{absent}",
+            set.name
+        ),
         Some(failure) => format!(
-            "{}  FAILED  {files} databases  {bytes} bytes  {failure}",
+            "{}  FAILED  {files} databases  {bytes} bytes{absent}  {failure}",
             set.name
         ),
     }
@@ -225,16 +254,31 @@ async fn verify(settings: &BackupSettings, set: &str) -> Result<()> {
         .map_err(|error| anyhow::anyhow!(error))?;
     println!("{}", path.display());
     for report in &reports {
-        match &report.error {
-            None => println!("  ok      {}.sqlite3  {} bytes", report.name, report.bytes),
-            Some(error) => println!("  FAILED  {}.sqlite3  {error}", report.name),
-        }
+        println!("{}", verify_line(report));
     }
-    let failed = reports.iter().filter(|report| !report.ok).count();
+    let failed = reports.iter().filter(|report| report.failed()).count();
     if failed > 0 || reports.is_empty() {
         anyhow::bail!("{failed} of {} databases failed", reports.len());
     }
     Ok(())
+}
+
+/// One `verify` line. An absent database is shown, and is not a failure.
+fn verify_line(report: &backup::FileReport) -> String {
+    if report.absent {
+        return format!(
+            "  absent  {}.sqlite3  {} did not exist when the set was written",
+            report.name, report.source
+        );
+    }
+    match &report.error {
+        None if report.ok => format!("  ok      {}.sqlite3  {} bytes", report.name, report.bytes),
+        error => format!(
+            "  FAILED  {}.sqlite3  {}",
+            report.name,
+            error.as_deref().unwrap_or("failed")
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -304,7 +348,7 @@ mod tests {
     const HOUR_MS: u64 = 60 * 60 * 1000;
 
     #[tokio::test]
-    async fn run_writes_a_set_next_to_open_stores_and_fails_on_a_missing_database() {
+    async fn run_writes_a_set_next_to_open_stores_and_fails_on_an_unreadable_database() {
         let (_dir, resolved, config) = workspace(r#"{ "backup": { "keep": 2 } }"#);
         let settings = settings(&resolved, Some(&config)).unwrap();
         std::fs::create_dir_all(resolved.workspace.join(".agentos")).unwrap();
@@ -317,14 +361,38 @@ mod tests {
             .await
             .unwrap();
 
-        // The memory database does not exist yet: the run fails, and the
-        // set it wrote is not a good one.
-        let error = run_now(&settings, T0).await.unwrap_err().to_string();
+        // The memory database does not exist yet: nothing to lose, so the
+        // run succeeds and the set records it as absent.
+        let memory_db = &settings.sources[2].path;
+        let set = run_now(&settings, T0 - 2 * HOUR_MS).await.unwrap();
+        assert!(set.good());
+        assert_eq!(absent_names(&set), ["memory"]);
+        let line = describe(&set);
+        assert!(
+            line.contains("good    2 databases") && line.ends_with("absent: memory"),
+            "{line}"
+        );
+        let reports = backup::verify_set(&set.path).await.unwrap();
+        assert!(verify_line(&reports[0]).starts_with("  ok      sessions.sqlite3"));
+        assert!(verify_line(&reports[2]).starts_with("  absent  memory.sqlite3"));
+        verify(&settings, "latest").await.unwrap();
+
+        // A file that is there but is not a database fails the run, and
+        // the set it wrote is not a good one.
+        std::fs::write(memory_db, vec![0x5a_u8; 8192]).unwrap();
+        let error = run_now(&settings, T0 - HOUR_MS)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("memory: "), "{error}");
         let sets = backup::list_sets(&settings.directory).await.unwrap();
-        assert_eq!(sets.len(), 1);
+        assert_eq!(sets.len(), 2);
         assert!(!sets[0].good());
         assert!(describe(&sets[0]).contains("FAILED  2 databases"));
+        assert!(verify(&settings, "latest").await.is_err());
+        let reports = backup::verify_set(&sets[0].path).await.unwrap();
+        assert!(verify_line(&reports[2]).starts_with("  FAILED  memory.sqlite3"));
+        std::fs::remove_file(memory_db).unwrap();
 
         let _memory = agentos_memory::LocalMemory::open(&settings.sources[2].path)
             .await
@@ -347,7 +415,8 @@ mod tests {
             assert_eq!(resolve_set(&settings, arg).await.unwrap(), set.path);
             verify(&settings, arg).await.unwrap();
         }
-        assert!(verify(&settings, "20261115T000000Z").await.is_err());
+        // The failed set from before is still there and still fails.
+        assert!(verify(&settings, "20261114T230000Z").await.is_err());
         assert!(resolve_set(&settings, "20200101T000000Z").await.is_err());
 
         // The same retention as the server: `keep` is 2.

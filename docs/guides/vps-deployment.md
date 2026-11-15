@@ -136,7 +136,8 @@ curl -s -H "Authorization: Bearer $AGENTOS_API_KEY" http://127.0.0.1:4096/api/v1
 ```
 
 `backup run` prints the new set's path and exits non-zero when a database could not be saved, so a
-deploy script can stop on it. The health report's `backup` object has `goodSets`, `lastSuccessMs`,
+deploy script can stop on it. A database file that does not exist yet is skipped and reported as
+absent, not as a failure. The health report's `backup` object has `goodSets`, `lastSuccessMs`,
 `lastError` and `overdue`; the notify channel gets one message when no good set was written for 12
 hours.
 

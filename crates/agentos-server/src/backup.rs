@@ -19,7 +19,8 @@
 //! finished set. A database that could not be snapshotted, or whose
 //! snapshot fails `PRAGMA integrity_check`, leaves no file in the set and
 //! marks the set failed in the manifest; a failed set never counts as a
-//! good one.
+//! good one. A configured database whose file does not exist is recorded
+//! as absent and does not fail the set: there is no data to lose.
 //!
 //! The sets live on the same volume as the databases. They cover
 //! corruption, a bad migration or an accidental delete, not the loss of
@@ -141,9 +142,21 @@ pub struct FileReport {
     /// The database the snapshot was taken from (where a restore puts it).
     pub source: String,
     pub bytes: u64,
+    /// The snapshot is in the set and passed its check.
     pub ok: bool,
+    /// The database file did not exist, so there was nothing to save and
+    /// the set holds no file for it. Neither `ok` nor a failure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub absent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl FileReport {
+    /// The database exists but could not be saved or failed its check.
+    pub fn failed(&self) -> bool {
+        !self.ok && !self.absent
+    }
 }
 
 /// `manifest.json` of a set.
@@ -151,7 +164,8 @@ pub struct FileReport {
 #[serde(rename_all = "camelCase")]
 pub struct Manifest {
     pub created_at_ms: u64,
-    /// True when every database was snapshotted and passed its check.
+    /// True when every database that exists was snapshotted and passed its
+    /// check. A database whose file is absent does not make a set fail.
     pub ok: bool,
     pub files: Vec<FileReport>,
 }
@@ -186,7 +200,7 @@ impl SetInfo {
         let failed: Vec<String> = manifest
             .files
             .iter()
-            .filter(|file| !file.ok)
+            .filter(|file| file.failed())
             .map(|file| {
                 format!(
                     "{}: {}",
@@ -332,9 +346,6 @@ pub async fn check_integrity(path: &Path) -> Result<(), String> {
 /// Writes one consistent snapshot of `source` to `dest` and checks it.
 /// Returns the snapshot size.
 async fn snapshot_file(source: &Path, dest: &Path) -> Result<u64, String> {
-    if !tokio::fs::try_exists(source).await.unwrap_or(false) {
-        return Err("the database file does not exist".into());
-    }
     let dest_text = dest
         .to_str()
         .ok_or_else(|| "the snapshot path is not UTF-8".to_owned())?;
@@ -368,7 +379,9 @@ async fn snapshot_file(source: &Path, dest: &Path) -> Result<u64, String> {
 
 /// Writes one snapshot set named after `now_ms`. `Err` means no set was
 /// written at all; a set with a failed database is returned as a set that
-/// is not [`SetInfo::good`], with a WARN line per failed database.
+/// is not [`SetInfo::good`], with a WARN line per failed database. A
+/// configured database whose file does not exist holds no data to lose:
+/// it is recorded as absent, logged once at INFO, and does not fail the set.
 pub async fn write_set(settings: &BackupSettings, now_ms: u64) -> Result<SetInfo, String> {
     let directory = &settings.directory;
     tokio::fs::create_dir_all(directory)
@@ -386,7 +399,22 @@ pub async fn write_set(settings: &BackupSettings, now_ms: u64) -> Result<SetInfo
         .map_err(|error| format!("creating {}: {error}", temp.display()))?;
 
     let mut files = Vec::with_capacity(settings.sources.len());
+    let mut absent = Vec::new();
     for source in &settings.sources {
+        // Only a file that is known not to be there is absent. One that
+        // cannot be looked at (permissions, I/O) goes on and fails below.
+        if matches!(tokio::fs::try_exists(&source.path).await, Ok(false)) {
+            absent.push(source.name.as_str());
+            files.push(FileReport {
+                name: source.name.clone(),
+                source: source.path.display().to_string(),
+                bytes: 0,
+                ok: false,
+                absent: true,
+                error: None,
+            });
+            continue;
+        }
         let dest = temp.join(snapshot_file_name(&source.name));
         let report = match snapshot_file(&source.path, &dest).await {
             Ok(bytes) => FileReport {
@@ -394,6 +422,7 @@ pub async fn write_set(settings: &BackupSettings, now_ms: u64) -> Result<SetInfo
                 source: source.path.display().to_string(),
                 bytes,
                 ok: true,
+                absent: false,
                 error: None,
             },
             Err(error) => {
@@ -410,15 +439,23 @@ pub async fn write_set(settings: &BackupSettings, now_ms: u64) -> Result<SetInfo
                     source: source.path.display().to_string(),
                     bytes: 0,
                     ok: false,
+                    absent: false,
                     error: Some(error),
                 }
             }
         };
         files.push(report);
     }
+    if !absent.is_empty() {
+        tracing::info!(
+            set = %name,
+            databases = %absent.join(", "),
+            "backup skipped databases that do not exist"
+        );
+    }
     let manifest = Manifest {
         created_at_ms: now_ms,
-        ok: !files.is_empty() && files.iter().all(|file| file.ok),
+        ok: !files.is_empty() && files.iter().all(|file| !file.failed()),
         files,
     };
     if let Err(error) = finish_set(&temp, &path, &manifest).await {
@@ -502,9 +539,10 @@ pub async fn run_once(settings: &BackupSettings, now_ms: u64) -> Result<RunOutco
     Ok(RunOutcome { set, removed })
 }
 
-/// Checks a set on disk: every database its manifest lists must be there
-/// and pass `PRAGMA integrity_check`. `Err` means the set has no readable
-/// manifest.
+/// Checks a set on disk: every database its manifest lists as saved must
+/// be there and pass `PRAGMA integrity_check`. One recorded as absent is
+/// reported as absent, not as a failure. `Err` means the set has no
+/// readable manifest.
 pub async fn verify_set(set: &Path) -> Result<Vec<FileReport>, String> {
     let manifest = read_manifest(set)
         .await
@@ -893,9 +931,12 @@ mod tests {
         assert!(run_once(&good, T0).await.unwrap().set.good());
         assert!(run_once(&good, T0 + HOUR_MS).await.unwrap().set.good());
 
-        // From here every run fails: one database is gone.
-        let missing = dir.path().join("gone.sqlite3");
-        let failing = settings(&backups, 2, &[("db", &db), ("gone", &missing)]);
+        // From here every run fails: one database is unreadable.
+        let broken = dir.path().join("broken.sqlite3");
+        tokio::fs::write(&broken, vec![0x5a_u8; 8192])
+            .await
+            .unwrap();
+        let failing = settings(&backups, 2, &[("db", &db), ("broken", &broken)]);
         for round in 2..6 {
             let outcome = run_once(&failing, T0 + round * HOUR_MS).await.unwrap();
             assert!(!outcome.set.good());
@@ -969,17 +1010,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_database_that_does_not_exist_is_recorded_as_absent_and_the_set_stays_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db.sqlite3");
+        let pool = open_wal(&db).await;
+        insert_pair(&pool, 1).await;
+        let never = dir.path().join("never-created.sqlite3");
+        let backups = dir.path().join("backups");
+        let monitor = BackupMonitor::new(
+            settings(&backups, 14, &[("db", &db), ("coding", &never)]),
+            T0,
+        );
+
+        let set = monitor.run(T0).await.unwrap().set;
+        assert!(set.good());
+        assert_eq!(set.failure(), None);
+        let manifest = set.manifest.clone().unwrap();
+        assert!(manifest.ok);
+        let absent = &manifest.files[1];
+        assert!(absent.absent && !absent.ok && !absent.failed());
+        assert_eq!(absent.error, None, "absent is not an error");
+        assert_eq!(absent.source, never.display().to_string());
+        assert!(manifest.files[0].ok && !manifest.files[0].absent);
+        assert!(!set.path.join("coding.sqlite3").exists());
+        assert!(!never.exists(), "the snapshot never creates the database");
+
+        // The manifest on disk says absent, apart from ok and from error.
+        let text = tokio::fs::read_to_string(set.path.join(MANIFEST))
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["files"][1]["absent"], true);
+        assert_eq!(json["files"][1]["ok"], false);
+        assert!(json["files"][1].get("error").is_none());
+        assert!(json["files"][0].get("absent").is_none());
+        assert_eq!(list_sets(&backups).await.unwrap(), vec![set.clone()]);
+
+        // It counts as a success and verifies without a failure.
+        let health = monitor.health(T0 + 1000).await;
+        assert_eq!((health.sets, health.good_sets), (1, 1));
+        assert_eq!(health.last_success_ms, Some(T0));
+        assert_eq!(health.last_error, None);
+        let reports = verify_set(&set.path).await.unwrap();
+        assert!(reports[0].ok);
+        assert!(reports[1].absent && !reports[1].failed());
+
+        // A file that is there but is not a database is still a failure.
+        tokio::fs::write(&never, vec![0x5a_u8; 8192]).await.unwrap();
+        let error = monitor.run(T0 + HOUR_MS).await.unwrap_err();
+        assert!(error.starts_with("coding: "), "{error}");
+        let failed = &list_sets(&backups).await.unwrap()[0];
+        assert!(!failed.good());
+        let report = &failed.manifest.as_ref().unwrap().files[1];
+        assert!(report.failed() && !report.absent && report.error.is_some());
+        pool.close().await;
+    }
+
+    #[tokio::test]
     async fn health_reports_the_last_success_and_clears_the_error() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("db.sqlite3");
         let missing = dir.path().join("later.sqlite3");
+        tokio::fs::write(&missing, vec![0x5a_u8; 8192])
+            .await
+            .unwrap();
         let backups = dir.path().join("backups");
         let monitor = BackupMonitor::new(settings(&backups, 14, &[("db", &missing)]), T0);
         assert!(monitor.run(T0).await.is_err());
         assert!(monitor.health(T0).await.last_error.is_some());
 
-        // The database appears; the next run is good.
+        // The database is replaced by a readable one; the next run is good.
         let pool = open_wal(&db).await;
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&pool)
+            .await
+            .unwrap();
         tokio::fs::copy(&db, &missing).await.unwrap();
         monitor.run(T0 + HOUR_MS).await.unwrap();
         let health = monitor.health(T0 + 2 * HOUR_MS).await;

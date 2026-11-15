@@ -1070,6 +1070,14 @@ in `manifest.json` (`"ok": false`); such a set is a failed set and never
 counts as a good one. Retention keeps the newest `keep` sets. When none of
 those is good, the newest good older set is kept as well.
 
+A covered database whose file does not exist yet (for example
+`coding.sqlite3` before the first start with workers configured) is not a
+failure, because there is no data to lose. It is recorded in
+`manifest.json` as `"absent": true`, logged once per run at INFO, shown as
+`absent` by `backup list` and `backup verify`, and the set stays good. A
+file that exists but cannot be opened or fails the integrity check is
+always a failure.
+
 The first set after a start is written only when the newest set is older
 than `interval_hours`, so a restart loop does not write a set per restart.
 

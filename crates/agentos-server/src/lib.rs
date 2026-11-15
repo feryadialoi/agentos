@@ -42,6 +42,7 @@
 //! the supervisor owns run tasks; SSE/WebSocket are views over the same
 //! durable event pipeline.
 
+pub mod alerts;
 pub mod api;
 pub mod broker;
 pub mod coding;

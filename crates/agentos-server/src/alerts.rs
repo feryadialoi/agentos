@@ -1,0 +1,268 @@
+//! Owner alerts: the notify channel hears about a bot that stopped
+//! answering, without anyone polling `/api/v1/gateway/health`.
+//!
+//! Three conditions are watched once a minute:
+//! - a bot whose socket Discord closed for good (bad token, disallowed intents);
+//! - a bot that has stayed disconnected for several minutes;
+//! - a model provider that fails every run (expired key, no credit, outage).
+//!
+//! Each condition is posted once when it starts and once when it clears.
+//! The state is in memory: after a restart a condition that still holds is
+//! posted again, which is the wanted behaviour for a problem nobody fixed.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use serde_json::json;
+
+use crate::gateway::BotRouter;
+use crate::persist::ExecutionStore;
+
+/// How often the conditions are evaluated.
+const TICK: std::time::Duration = std::time::Duration::from_secs(60);
+/// Ticks a bot must stay disconnected before it is reported. Reconnects
+/// take seconds, so one missed tick is normal.
+const DOWN_TICKS: u32 = 3;
+/// The window in which provider failures are counted.
+const PROVIDER_WINDOW_MS: u64 = 10 * 60 * 1000;
+/// Failed runs in the window, with none succeeding, that mean the
+/// provider is down rather than one request being bad.
+const PROVIDER_FAILURES: u64 = 3;
+
+/// One bot's socket as seen at a tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotStatus {
+    pub application_id: String,
+    pub connected: bool,
+    pub fatal_close_code: Option<u16>,
+}
+
+/// Runs that ended inside the provider window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderWindow {
+    pub failed: u64,
+    pub completed: u64,
+    pub last_error: Option<String>,
+}
+
+/// Which conditions hold now and which were already reported.
+#[derive(Debug, Default)]
+pub struct Tracker {
+    down_ticks: HashMap<String, u32>,
+    /// Reported conditions: key to the line that closes it.
+    active: BTreeMap<String, String>,
+}
+
+impl Tracker {
+    /// Takes one observation and returns the messages to post: a line for
+    /// each condition that just started and for each that just cleared.
+    pub fn observe(&mut self, bots: &[BotStatus], provider: &ProviderWindow) -> Vec<String> {
+        // key -> (opening line, closing line)
+        let mut current: BTreeMap<String, (String, String)> = BTreeMap::new();
+        for bot in bots {
+            let id = &bot.application_id;
+            if let Some(code) = bot.fatal_close_code {
+                current.insert(
+                    format!("bot:{id}:fatal"),
+                    (
+                        format!(
+                            "Bot {id} stopped: Discord closed its connection with code {code}. \
+                             It will not reconnect until its token or intents are fixed and \
+                             AgentOS is restarted."
+                        ),
+                        format!("Bot {id} is connected again."),
+                    ),
+                );
+                continue;
+            }
+            let ticks = self.down_ticks.entry(id.clone()).or_default();
+            *ticks = if bot.connected { 0 } else { *ticks + 1 };
+            if *ticks >= DOWN_TICKS {
+                current.insert(
+                    format!("bot:{id}:down"),
+                    (
+                        format!(
+                            "Bot {id} has been disconnected from Discord for {ticks} minutes \
+                             and is still retrying."
+                        ),
+                        format!("Bot {id} is connected again."),
+                    ),
+                );
+            }
+        }
+        if provider.failed >= PROVIDER_FAILURES && provider.completed == 0 {
+            let detail = provider
+                .last_error
+                .as_deref()
+                .map(|error| format!(" Last error: {}", clip(error, 200)))
+                .unwrap_or_default();
+            current.insert(
+                "provider".into(),
+                (
+                    format!(
+                        "The model provider failed {} runs in the last 10 minutes and none \
+                         succeeded, so the bots cannot answer.{detail}",
+                        provider.failed
+                    ),
+                    "The model provider is answering again.".into(),
+                ),
+            );
+        }
+
+        let mut posts = Vec::new();
+        let cleared: Vec<String> = self
+            .active
+            .keys()
+            .filter(|key| !current.contains_key(*key))
+            .cloned()
+            .collect();
+        for key in cleared {
+            if let Some(closing) = self.active.remove(&key) {
+                posts.push(format!("✅ {closing}"));
+            }
+        }
+        for (key, (opening, closing)) in current {
+            if let std::collections::btree_map::Entry::Vacant(slot) = self.active.entry(key) {
+                posts.push(format!("⚠️ {opening}"));
+                slot.insert(closing);
+            }
+        }
+        posts
+    }
+}
+
+/// The first `max` characters of `text`.
+fn clip(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+/// The socket state of every bot of the process.
+pub fn bot_statuses(bots: &BotRouter) -> Vec<BotStatus> {
+    std::iter::once(&bots.main)
+        .chain(bots.extras.iter())
+        .map(|app| {
+            let socket = app.socket_health.snapshot();
+            BotStatus {
+                application_id: app.settings.application_id.clone().unwrap_or_default(),
+                connected: socket.connected,
+                fatal_close_code: socket.fatal_close_code,
+            }
+        })
+        .collect()
+}
+
+/// Watches the conditions until shutdown and posts changes to `channel`.
+pub async fn run_watchdog(
+    bots: Arc<BotRouter>,
+    executions: Arc<ExecutionStore>,
+    channel: String,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let mut tracker = Tracker::default();
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep(TICK) => {}
+        }
+        let since = crate::persist::now_ms().saturating_sub(PROVIDER_WINDOW_MS);
+        let provider = match executions.provider_window(since).await {
+            Ok(window) => window,
+            Err(error) => {
+                tracing::warn!(%error, "owner alert: reading recent runs failed");
+                ProviderWindow::default()
+            }
+        };
+        for text in tracker.observe(&bot_statuses(&bots), &provider) {
+            post(&bots, &channel, &text).await;
+        }
+    }
+}
+
+/// Posts through the first bot that can: the bot the alert is about may be
+/// the one that normally posts to the channel.
+async fn post(bots: &BotRouter, channel: &str, text: &str) {
+    let payload = json!({ "content": text, "allowed_mentions": { "parse": [] } });
+    for app in std::iter::once(&bots.main).chain(bots.extras.iter()) {
+        match app.api.create_message(channel, &payload).await {
+            Ok(_) => return,
+            Err(error) => tracing::warn!(%error, "owner alert post failed; trying the next bot"),
+        }
+    }
+    tracing::error!(alert = text, "owner alert could not be posted by any bot");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bot(id: &str, connected: bool, fatal: Option<u16>) -> BotStatus {
+        BotStatus {
+            application_id: id.into(),
+            connected,
+            fatal_close_code: fatal,
+        }
+    }
+
+    #[test]
+    fn a_condition_is_posted_once_when_it_starts_and_once_when_it_clears() {
+        let mut tracker = Tracker::default();
+        let healthy = ProviderWindow::default();
+        assert!(
+            tracker
+                .observe(&[bot("orbi", true, None)], &healthy)
+                .is_empty()
+        );
+
+        let dead = [bot("orbi", false, Some(4014))];
+        let posts = tracker.observe(&dead, &healthy);
+        assert_eq!(posts.len(), 1);
+        assert!(posts[0].starts_with("⚠️ Bot orbi stopped") && posts[0].contains("4014"));
+        assert!(tracker.observe(&dead, &healthy).is_empty(), "not repeated");
+
+        let posts = tracker.observe(&[bot("orbi", true, None)], &healthy);
+        assert_eq!(posts, vec!["✅ Bot orbi is connected again.".to_owned()]);
+    }
+
+    #[test]
+    fn a_short_disconnect_is_not_an_alert_and_a_long_one_is() {
+        let mut tracker = Tracker::default();
+        let healthy = ProviderWindow::default();
+        let down = [bot("orbi", true, None), bot("zorp", false, None)];
+        for _ in 1..DOWN_TICKS {
+            assert!(tracker.observe(&down, &healthy).is_empty());
+        }
+        let posts = tracker.observe(&down, &healthy);
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert!(posts[0].contains("Bot zorp has been disconnected"));
+        // A reconnect in between starts the count again.
+        tracker.observe(
+            &[bot("orbi", true, None), bot("zorp", true, None)],
+            &healthy,
+        );
+        assert!(tracker.observe(&down, &healthy).is_empty());
+    }
+
+    #[test]
+    fn the_provider_alert_needs_several_failures_and_no_success() {
+        let mut tracker = Tracker::default();
+        let bots = [bot("orbi", true, None)];
+        let window = |failed, completed| ProviderWindow {
+            failed,
+            completed,
+            last_error: Some("authentication failed: 402 Payment Required".into()),
+        };
+        assert!(tracker.observe(&bots, &window(2, 0)).is_empty(), "too few");
+        assert!(
+            tracker.observe(&bots, &window(9, 1)).is_empty(),
+            "a success in the window means the provider works"
+        );
+        let posts = tracker.observe(&bots, &window(3, 0));
+        assert_eq!(posts.len(), 1);
+        assert!(posts[0].contains("failed 3 runs") && posts[0].contains("402 Payment Required"));
+        let posts = tracker.observe(&bots, &window(3, 1));
+        assert_eq!(
+            posts,
+            vec!["✅ The model provider is answering again.".to_owned()]
+        );
+    }
+}

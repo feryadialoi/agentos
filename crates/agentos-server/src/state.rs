@@ -182,6 +182,9 @@ pub struct ServerState {
     pub gateway: Arc<std::sync::OnceLock<Arc<crate::gateway::GatewayApp>>>,
     /// Pending `ask_user` questions (answer buttons resolve here).
     pub questions: Option<Arc<crate::questions::QuestionBoard>>,
+    /// Every bot of the process (the main one and the extra personas),
+    /// for health and owner alerts.
+    pub gateway_bots: Arc<std::sync::OnceLock<Arc<crate::gateway::BotRouter>>>,
     ready: Arc<AtomicBool>,
     /// Gauge for live WebSocket subscriptions.
     pub ws_connections: Arc<AtomicU64>,
@@ -316,6 +319,7 @@ impl ServerState {
             identity,
             gateway: Arc::new(std::sync::OnceLock::new()),
             questions: config.questions.clone(),
+            gateway_bots: Arc::new(std::sync::OnceLock::new()),
             ready: Arc::new(AtomicBool::new(true)),
             ws_connections: Arc::new(AtomicU64::new(0)),
             shutdown,
@@ -354,6 +358,17 @@ impl ServerState {
                     state.settings.permissions.question_timeout,
                 );
             }
+            // Owner alerts: a bot that stopped or a failing model provider
+            // is posted to the notify channel.
+            if let Some(channel) = app.settings.notify_channel.clone() {
+                tokio::spawn(crate::alerts::run_watchdog(
+                    bots.clone(),
+                    state.executions.clone(),
+                    channel,
+                    state.shutdown.clone(),
+                ));
+            }
+            let _ = state.gateway_bots.set(bots.clone());
             if let Some(reminders) = config.reminders.clone() {
                 let bots = bots.clone();
                 tokio::spawn(crate::reminders::run_dispatcher(

@@ -2678,3 +2678,82 @@ async fn transient_tool_result_persist_failure_is_retried() {
     assert_eq!(result.expect("run completes").text(), "read it");
     assert_eq!(messages.len(), 4, "user, tool_use, tool_result, answer");
 }
+
+fn looping_counting_executor(
+    threshold: u32,
+    store: Option<Arc<dyn agentos_session::SessionStore>>,
+) -> (Executor, Arc<CountingTool>) {
+    let (registry, counting) = counting_registry();
+    let executor = Executor::new(
+        Arc::new(MockProvider::looping(MockTurn::ToolUses(vec![(
+            "counting".into(),
+            serde_json::json!({"same": true}),
+        )]))),
+        registry,
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        empty_workspace_root(),
+        None,
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig {
+            max_turns: 8,
+            stuck_call_threshold: threshold,
+            ..agentos_runtime::ExecutionConfig::default()
+        },
+        store,
+        None,
+    );
+    (executor, counting)
+}
+
+/// The same call with the same result 4 times in a row earns the model a
+/// note; the next identical call stops the run as stuck.
+#[tokio::test]
+async fn identical_repeated_tool_calls_are_noted_then_stopped() {
+    use agentos_session::SessionStore;
+
+    let store: Arc<dyn SessionStore> = Arc::new(agentos_session::memory::MemoryStore::new());
+    let (executor, counting) = looping_counting_executor(4, Some(store.clone()));
+    let err = executor
+        .run("loop", CancellationToken::new(), None)
+        .await
+        .expect_err("a stuck loop stops the run");
+    assert!(
+        matches!(&err, AgentError::Internal(m) if m.contains("stopped as stuck")),
+        "{err:?}"
+    );
+    assert_eq!(counting.executions.load(Ordering::SeqCst), 5);
+
+    let sessions = store.list_sessions().await.expect("sessions");
+    let messages = store.load_messages(sessions[0].id).await.expect("messages");
+    let notes: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.text().contains("not making progress"))
+        .map(|(i, _)| i)
+        .collect();
+    // user, then (tool_use, results) per turn: the 4th results message is
+    // index 8 and carries the only note.
+    assert_eq!(notes, vec![8], "one note, on the 4th repeat");
+    assert!(
+        compaction_pairing_ok(&messages),
+        "history stays paired after the stop"
+    );
+}
+
+/// `0` turns the guard off: the loop runs until the turn limit.
+#[tokio::test]
+async fn stuck_call_guard_can_be_disabled() {
+    let (executor, counting) = looping_counting_executor(0, None);
+    let err = executor
+        .run("loop", CancellationToken::new(), None)
+        .await
+        .expect_err("turn limit");
+    assert!(matches!(err, AgentError::MaxTurns(8)), "{err:?}");
+    assert_eq!(counting.executions.load(Ordering::SeqCst), 8);
+}
+
+fn compaction_pairing_ok(messages: &[Message]) -> bool {
+    let mut copy = messages.to_vec();
+    agentos_runtime::compaction::resume_safe_tail(&mut copy) == 0
+}

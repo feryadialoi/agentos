@@ -142,6 +142,11 @@ pub struct ExecutionConfig {
     /// display-only. `0` disables. Establishment failures are retried by
     /// [`agentos_provider::retry::RetryingProvider`] instead.
     pub midstream_retry_attempts: u32,
+    /// Stuck-loop guard: after this many consecutive calls of one tool with
+    /// byte-identical arguments and an identical result, the model gets a
+    /// note that the call is not making progress; one more identical call
+    /// stops the run. `0` disables.
+    pub stuck_call_threshold: u32,
 }
 
 impl Default for ExecutionConfig {
@@ -155,6 +160,63 @@ impl Default for ExecutionConfig {
             compaction_threshold: None,
             compact_keep_last: 8,
             midstream_retry_attempts: 4,
+            stuck_call_threshold: 4,
+        }
+    }
+}
+
+/// Consecutive identical tool calls (same tool, byte-identical arguments,
+/// identical result) seen in one run.
+#[derive(Default)]
+struct RepeatTracker {
+    last: Option<(String, String, String, bool)>,
+    count: u32,
+    nudged: bool,
+}
+
+/// What the stuck-loop guard decided for one call.
+enum Repeat {
+    Fine,
+    Nudge(u32),
+    Stop(u32),
+}
+
+impl RepeatTracker {
+    fn observe(
+        &mut self,
+        threshold: u32,
+        name: &str,
+        input: &serde_json::Value,
+        result: &ContentBlock,
+    ) -> Repeat {
+        let ContentBlock::ToolResult {
+            content, is_error, ..
+        } = result
+        else {
+            return Repeat::Fine;
+        };
+        let key = (
+            name.to_owned(),
+            input.to_string(),
+            content.clone(),
+            *is_error,
+        );
+        if self.last.as_ref() == Some(&key) {
+            self.count += 1;
+        } else {
+            *self = Self {
+                last: Some(key),
+                count: 1,
+                nudged: false,
+            };
+        }
+        if threshold == 0 || self.count < threshold {
+            Repeat::Fine
+        } else if !self.nudged {
+            self.nudged = true;
+            Repeat::Nudge(self.count)
+        } else {
+            Repeat::Stop(self.count)
         }
     }
 }
@@ -805,6 +867,7 @@ impl Executor {
         approval_override: Option<Arc<dyn ApprovalHandler>>,
         tool_policy: &RunToolPolicy,
     ) -> Result<(), AgentError> {
+        let mut repeats = RepeatTracker::default();
         loop {
             if cancel.is_cancelled() {
                 return Err(AgentError::Cancelled);
@@ -1073,7 +1136,33 @@ impl Executor {
                     is_error: true,
                 });
             }
+            // Stuck-loop guard: the same call returning the same result again
+            // and again is not progress. Note it once, stop on the next.
+            let mut stuck_note = None;
+            let mut stuck_stop = None;
+            for ((_, name, input), result) in tool_uses.iter().zip(&results) {
+                match repeats.observe(self.config.stuck_call_threshold, name, input, result) {
+                    Repeat::Fine => {}
+                    Repeat::Nudge(count) => {
+                        stuck_note = Some(format!(
+                            "<system-note>\n`{name}` was called {count} times in a row with the same \
+                             arguments and returned the same result each time, so repeating it is \
+                             not making progress. Change the approach or answer with what you have. \
+                             One more identical call stops this run.\n</system-note>"
+                        ));
+                    }
+                    Repeat::Stop(count) => {
+                        stuck_stop = Some(format!(
+                            "tool `{name}` was called {count} times in a row with identical \
+                             arguments and an identical result; the run stopped as stuck"
+                        ));
+                    }
+                }
+            }
             let mut results_message = Message::tool_results(results);
+            if let Some(text) = stuck_note {
+                results_message.content.push(ContentBlock::Text { text });
+            }
             // Steer: messages the person sent meanwhile ride along with the
             // tool results, so the next request already sees them.
             if let Some(steer) = &tool_policy.steer {
@@ -1087,6 +1176,11 @@ impl Executor {
                 handle.persist_required(&results_message).await?;
             }
             messages.push(results_message);
+            // Stopped only after the results are stored, so the history
+            // stays paired and resumable.
+            if let Some(reason) = stuck_stop {
+                return Err(AgentError::Internal(reason));
+            }
             emit(
                 events,
                 AgentEvent::TurnCompleted {

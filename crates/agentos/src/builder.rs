@@ -152,6 +152,10 @@ pub struct AgentBuilder {
     compaction: Option<CompactionChoice>,
     compaction_threshold: Option<u64>,
     midstream_retry_attempts: u32,
+    /// Stuck-loop guard threshold (`ExecutionConfig::stuck_call_threshold`).
+    /// Off here until the server maps the stuck stop to its own error
+    /// class; today it would surface as a retryable internal error.
+    stuck_call_threshold: u32,
     /// v0.7: byte-exact unchanged-read elision for the default `read_file`
     /// tool. Off by default (Jev-consulted); see ADR 0026.
     read_file_elide_unchanged: bool,
@@ -184,6 +188,7 @@ impl Default for AgentBuilder {
             compaction: None,
             compaction_threshold: None,
             midstream_retry_attempts: 4,
+            stuck_call_threshold: 0,
             read_file_elide_unchanged: false,
             mcp_hub: None,
         }
@@ -362,6 +367,14 @@ impl AgentBuilder {
         self
     }
 
+    /// Turns on the stuck-loop guard: after `calls` consecutive identical
+    /// tool calls with identical results the model gets a note, and one
+    /// more stops the run. `0` (the builder default) disables it.
+    pub fn stuck_call_threshold(mut self, calls: u32) -> Self {
+        self.stuck_call_threshold = calls;
+        self
+    }
+
     /// Configures durable sessions with the given store. Runs then create
     /// or resume sessions automatically (see [`Agent::run_resuming`]).
     pub fn with_session_store(mut self, store: Arc<dyn SessionStore>) -> Self {
@@ -511,6 +524,7 @@ impl AgentBuilder {
                 compaction_threshold: self.compaction_threshold,
                 compact_keep_last: 8,
                 midstream_retry_attempts: self.midstream_retry_attempts,
+                stuck_call_threshold: self.stuck_call_threshold,
             },
             self.session_store,
             compactor,

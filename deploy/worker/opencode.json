@@ -16,7 +16,7 @@
   },
   "model": "go/glm-5.3",
   "small_model": "go/glm-5.3-flash",
-  "permission": { "edit": "allow", "bash": "allow", "webfetch": "allow" },
+  "permission": { "edit": "allow", "bash": "allow", "webfetch": "deny" },
   "autoupdate": false,
   "share": "disabled"
 }

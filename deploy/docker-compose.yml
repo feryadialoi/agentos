@@ -47,6 +47,8 @@ services:
       dockerfile: Dockerfile
       target: worker
     restart: unless-stopped
+    # Reaps processes a coding agent leaves behind once the worker kills its process group.
+    init: true
     environment:
       AGENTOS_WORKER_TOKEN: ${AGENTOS_WORKER_TOKEN:?set AGENTOS_WORKER_TOKEN in deploy/.env}
       AGENTOS_OPENCODE_GO_API_KEY: ${AGENTOS_OPENCODE_GO_API_KEY:-}

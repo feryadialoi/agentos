@@ -53,6 +53,7 @@ dependencies = [
  "clap",
  "futures",
  "json5",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

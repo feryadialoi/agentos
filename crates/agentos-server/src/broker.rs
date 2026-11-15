@@ -271,6 +271,16 @@ impl PermissionBroker {
                 .replay_decision(execution_id, permission_id, decision)
                 .await;
         };
+        // The waiter already gave up (timeout or cancel): nothing can be
+        // decided any more, so no grant is written at all. Without this
+        // check an "Always allow" on an expired request stayed granted
+        // while the grant was stored and withdrawn, long enough for the
+        // session's next request to run on it.
+        if sender.is_closed() {
+            return self
+                .replay_decision(execution_id, permission_id, decision)
+                .await;
+        }
         // The grant lands before the run wakes: the script's very next call
         // to this tool must find it instead of raising a second card.
         if decision == Decision::AllowSession {

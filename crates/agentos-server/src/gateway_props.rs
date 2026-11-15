@@ -146,10 +146,9 @@ proptest! {
 /// Minimal counterexample for the interleaved case below: two bot
 /// messages that mention a bot, each received by two bots of the process,
 /// with the second message reaching bot A before the first reaches bot B.
-/// Two hops happened, but the counter reports three, because it remembers
-/// only the last id it counted.
+/// Two hops happened, but the counter used to report three, because it
+/// remembered only the last id it counted.
 #[test]
-#[ignore = "known defect: bot_hops counts a message again when deliveries interleave"]
 fn bot_hops_interleaved_deliveries_counterexample() {
     let channel = fresh_channel();
     assert_eq!(bot_hops(&channel, "m1", true, true), 1); // bot A sees m1
@@ -174,7 +173,6 @@ proptest! {
     /// is counted once", still means the count is the number of distinct
     /// bot-mentioning bot messages seen so far.
     #[test]
-    #[ignore = "known defect: bot_hops counts a message again when deliveries interleave"]
     fn bot_hops_count_each_message_once_when_deliveries_interleave(
         order in prop::collection::vec((0usize..4, 0usize..3), 1..24)
     ) {

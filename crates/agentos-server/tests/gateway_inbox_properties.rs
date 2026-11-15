@@ -538,14 +538,14 @@ fn interrupted_turns_are_reported_until_finished_when_noticed_first() {
 /// Every interrupted turn is reported until it is finished, in any order of
 /// boot notice and new turns.
 ///
-/// Ignored: fails on the code as it is. `gateway_turns` keeps one row per
-/// conversation and `begin_gateway_turn` overwrites it, so a new turn that
-/// begins before the boot notice went out (the socket starts concurrently
-/// with the notice, and a failed notice waits for the next boot) erases
-/// the interrupted turn and its notice is never sent. Minimal
-/// counterexample: `interrupted_turn_survives_a_new_turn_before_its_notice`.
+/// This once failed: `gateway_turns` keeps one row per conversation and
+/// `begin_gateway_turn` overwrites it, so a new turn that began before the
+/// boot notice went out (the socket starts concurrently with the notice,
+/// and a failed notice waits for the next boot) erased the interrupted
+/// turn and its notice was never sent. Interrupted turns now have their
+/// own table. Minimal counterexample:
+/// `interrupted_turn_survives_a_new_turn_before_its_notice`.
 #[test]
-#[ignore = "known defect: a new turn overwrites an unreported interrupted turn"]
 fn interrupted_turns_are_reported_until_finished_in_any_order() {
     check(16, Notices::CheckAnyOrder);
 }
@@ -582,13 +582,12 @@ fn a_message_whose_turn_finished_is_not_run_again_after_a_restart() {
     }
 }
 
-/// Minimal counterexample for the ignored any-order property: a direct
-/// turn in conversation 0, a restart (the turn is now `interrupted`), then
-/// a new direct turn in the same conversation before the boot notice. After
-/// the third step `interrupted_gateway_turns` reports nothing, so the
-/// person whose turn was cut off is never told.
+/// Minimal counterexample the any-order property found: a direct turn in
+/// conversation 0, a restart (the turn is now `interrupted`), then a new
+/// direct turn in the same conversation before the boot notice. After the
+/// third step `interrupted_gateway_turns` used to report nothing, so the
+/// person whose turn was cut off was never told.
 #[test]
-#[ignore = "known defect: a new turn overwrites an unreported interrupted turn"]
 fn interrupted_turn_survives_a_new_turn_before_its_notice() {
     replay(
         vec![

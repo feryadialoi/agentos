@@ -331,10 +331,19 @@ impl Outbox {
     pub async fn drain(&self, adapter: &dyn MessageAdapter) -> usize {
         let mut attempted = 0;
         loop {
-            match self.store.claim_due_outbox(now_ms()).await {
-                Ok(Some(row)) => {
-                    self.deliver(adapter, row).await;
+            match self
+                .store
+                .claim_outbox_within(now_ms(), self.policy.max_attempts)
+                .await
+            {
+                Ok(Some(crate::persist::OutboxClaim::Send(row))) => {
+                    self.deliver(adapter, *row).await;
                     attempted += 1;
+                }
+                // Every send of this row ended with the process stopping.
+                Ok(Some(crate::persist::OutboxClaim::GivenUp(id))) => {
+                    tracing::error!(id, "gateway outbox row given up after repeated crashes");
+                    self.settle_hook(id, true);
                 }
                 Ok(None) => return attempted,
                 Err(error) => {

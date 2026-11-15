@@ -300,6 +300,15 @@ async fn run(ops: Vec<Op>, cap: Cap) -> Result<(), TestCaseError> {
                         Outcome::Transient | Outcome::RateLimited(_) => State::Pending,
                     };
                 }
+                // A row can only wait at the cap when every one of its
+                // claims was cut short by a crash. The worker claims it,
+                // gives it up without sending and does not count that
+                // claim, so it never shows in the send log.
+                for row in &mut rows {
+                    if row.state == State::Pending && row.claims >= MAX_ATTEMPTS {
+                        row.state = State::Dead;
+                    }
+                }
                 let stuck: Vec<i64> = store
                     .list_outbox(Some("pending"), 1000, None)
                     .await
@@ -315,20 +324,37 @@ async fn run(ops: Vec<Op>, cap: Cap) -> Result<(), TestCaseError> {
                 }
             }
             Op::CrashMidSend => {
-                let claimed = store.claim_due_outbox(now_ms()).await.expect("claim");
-                if let Some(claimed) = claimed {
-                    let row = rows
-                        .iter_mut()
-                        .find(|row| row.id == claimed.id)
-                        .expect("model row");
+                // The worker's own claim: a row already at the cap is given
+                // up instead of being claimed once more.
+                use agentos_server::persist::OutboxClaim;
+                let claimed = store
+                    .claim_outbox_within(now_ms(), MAX_ATTEMPTS)
+                    .await
+                    .expect("claim");
+                let (id, given_up) = match claimed {
+                    Some(OutboxClaim::Send(claimed)) => (claimed.id, false),
+                    Some(OutboxClaim::GivenUp(id)) => (id, true),
+                    None => (0, false),
+                };
+                if let Some(row) = rows.iter_mut().find(|row| row.id == id) {
                     if row.state != State::Pending {
                         return fail(format!(
                             "{at}: claimed row {} while {:?}",
                             row.id, row.state
                         ));
                     }
-                    row.claims += 1;
-                    row.state = State::Sending;
+                    if given_up != (row.claims >= MAX_ATTEMPTS) {
+                        return fail(format!(
+                            "{at}: row {} given up = {given_up} after {} claims",
+                            row.id, row.claims
+                        ));
+                    }
+                    if given_up {
+                        row.state = State::Dead;
+                    } else {
+                        row.claims += 1;
+                        row.state = State::Sending;
+                    }
                 }
             }
             Op::Restart => {}
@@ -434,14 +460,13 @@ fn outbox_rows_are_delivered_at_least_once_within_the_attempt_cap() {
 
 /// The same, with the cap on stored attempts.
 ///
-/// Ignored: fails on the code as it is. A claim counts an attempt, and
-/// recovery turns a `sending` row back into `pending` without looking at
-/// the cap, so every restart that cuts a send short buys the row one more
-/// claim. A row whose send stops the process is claimed forever, and each
-/// cut short claim may already have posted (at least once, ADR 0038).
-/// Minimal counterexample: `restarts_during_sends_exceed_the_attempt_cap`.
+/// This once failed: a claim counts an attempt, and recovery turns a
+/// `sending` row back into `pending` without looking at the cap, so every
+/// restart that cut a send short bought the row one more claim. A row
+/// whose send stops the process was claimed forever. The worker now gives
+/// up a row it claims past the cap, without sending it.
+/// Minimal counterexample: `restarts_during_sends_stay_within_the_attempt_cap`.
 #[test]
-#[ignore = "known defect: restarts mid-send let a row exceed the attempt cap"]
 fn outbox_stored_attempts_never_exceed_the_cap() {
     check(Cap::Stored);
 }
@@ -450,8 +475,7 @@ fn outbox_stored_attempts_never_exceed_the_cap() {
 /// restarts while it is `sending` (cap 3), then a worker pass. The row is
 /// claimed a fourth time and stored with 4 attempts.
 #[test]
-#[ignore = "known defect: restarts mid-send let a row exceed the attempt cap"]
-fn restarts_during_sends_exceed_the_attempt_cap() {
+fn restarts_during_sends_stay_within_the_attempt_cap() {
     let ops = vec![
         Op::Enqueue,
         Op::CrashMidSend,

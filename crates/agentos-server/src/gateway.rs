@@ -4363,20 +4363,25 @@ const MAX_BOT_HOPS: u32 = 4;
 /// Every bot of the process sees the same Discord message, so a message
 /// id is counted once. Returns the count including this message.
 fn bot_hops(channel: &str, message_id: &str, author_is_bot: bool, names_a_bot: bool) -> u32 {
+    // Per channel: the ids already counted since a person last spoke. The
+    // bots receive one message at different moments, so a delivery of an
+    // older message can arrive after a newer one was counted; remembering
+    // only the last id counted that older message twice.
     static HOPS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, (String, u32)>>,
+        std::sync::Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>>,
     > = std::sync::OnceLock::new();
     let mut hops = HOPS.get_or_init(Default::default).lock().expect("bot hops");
     if !author_is_bot {
         hops.remove(channel);
         return 0;
     }
-    let (last, count) = hops.entry(channel.to_owned()).or_default();
-    if names_a_bot && last != message_id {
-        *last = message_id.to_owned();
-        *count += 1;
+    let counted = hops.entry(channel.to_owned()).or_default();
+    // The set stays small: past the limit no bot answers, so no further
+    // bot message arrives until a person speaks, which clears it.
+    if names_a_bot {
+        counted.insert(message_id.to_owned());
     }
-    *count
+    counted.len() as u32
 }
 
 /// Whether a message that does not mention `me` is still for `me`.

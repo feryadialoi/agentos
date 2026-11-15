@@ -106,6 +106,17 @@ CREATE TABLE IF NOT EXISTS gateway_turns (
     updated_ms INTEGER NOT NULL,
     channel_id TEXT
 );
+-- Turns a restart cut off, kept until the person has been told. They live
+-- outside gateway_turns because that table holds one row per conversation:
+-- a new message would start the next turn there and erase the record.
+CREATE TABLE IF NOT EXISTS gateway_interrupted_turns (
+    conversation_key TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    source_message_id TEXT NOT NULL,
+    channel_id TEXT,
+    interrupted_ms INTEGER NOT NULL,
+    PRIMARY KEY (conversation_key, generation)
+);
 CREATE TABLE IF NOT EXISTS gateway_deliveries (
     idempotency_key TEXT PRIMARY KEY,
     conversation_key TEXT NOT NULL,
@@ -249,6 +260,15 @@ pub struct GatewayInboxRow {
     pub message_id: String,
     pub payload_json: String,
     pub input_text: String,
+}
+
+/// The outcome of one outbox worker claim.
+#[derive(Debug, Clone)]
+pub enum OutboxClaim {
+    /// The row is `sending` and this attempt is counted.
+    Send(Box<OutboxRow>),
+    /// The row (by id) was already at the attempt cap and is `dead` now.
+    GivenUp(i64),
 }
 
 /// A Discord turn that was in flight when the process stopped.
@@ -517,6 +537,55 @@ impl ExecutionStore {
         .await
         .map_err(|error| error.to_string())?;
         Ok(claimed.map(outbox_row))
+    }
+
+    /// What the worker claims: like [`Self::claim_due_outbox`], except that
+    /// a due row already at `max_attempts` is made `dead` instead of being
+    /// claimed. A row is only due at the cap when the process stopped
+    /// during each of its sends (a failed send at the cap makes it dead),
+    /// so a row that takes the process down with it is not picked up again
+    /// after every restart, and stored attempts never pass the cap.
+    pub async fn claim_outbox_within(
+        &self,
+        now_ms: u64,
+        max_attempts: u32,
+    ) -> Result<Option<OutboxClaim>, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let due: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT id, attempts FROM gateway_outbox \
+             WHERE state = 'pending' AND next_attempt_ms <= ? \
+             ORDER BY next_attempt_ms, id LIMIT 1",
+        )
+        .bind(now_ms as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        let Some((id, attempts)) = due else {
+            return Ok(None);
+        };
+        if attempts >= i64::from(max_attempts) {
+            sqlx::query(
+                "UPDATE gateway_outbox SET state = 'dead', next_attempt_ms = ?, \
+                 last_error = 'the process stopped during every send attempt' \
+                 WHERE id = ? AND state = 'pending'",
+            )
+            .bind(now_ms as i64)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|error| error.to_string())?;
+            return Ok(Some(OutboxClaim::GivenUp(id)));
+        }
+        let claimed = sqlx::query_as::<_, OutboxTuple>(concat!(
+            "UPDATE gateway_outbox SET state = 'sending', attempts = attempts + 1 \
+             WHERE id = ? AND state = 'pending' RETURNING ",
+            outbox_columns!()
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(claimed.map(|row| OutboxClaim::Send(Box::new(outbox_row(row)))))
     }
 
     /// The earliest `next_attempt_ms` among `pending` rows.
@@ -1007,7 +1076,7 @@ impl ExecutionStore {
     pub async fn interrupted_gateway_turns(&self) -> Result<Vec<InterruptedTurn>, String> {
         let rows: Vec<(String, i64, String, Option<String>)> = sqlx::query_as(
             "SELECT conversation_key, generation, source_message_id, channel_id \
-             FROM gateway_turns WHERE status = 'interrupted' ORDER BY updated_ms",
+             FROM gateway_interrupted_turns ORDER BY interrupted_ms, conversation_key",
         )
         .fetch_all(&self.pool)
         .await
@@ -1059,6 +1128,18 @@ impl ExecutionStore {
         )
         .bind(status)
         .bind(now_ms() as i64)
+        .bind(conversation_key)
+        .bind(generation as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        // Closing an interrupted turn (the person was told) drops its record.
+        // A later turn of the same conversation has another generation and
+        // leaves it alone.
+        sqlx::query(
+            "DELETE FROM gateway_interrupted_turns \
+             WHERE conversation_key = ? AND generation = ?",
+        )
         .bind(conversation_key)
         .bind(generation as i64)
         .execute(&self.pool)
@@ -1646,6 +1727,17 @@ impl ExecutionStore {
     /// `execution.failed` event per row.
     pub async fn recover_interrupted(&self) -> Result<Vec<String>, String> {
         let now = now_ms();
+        // A permission request the dead process was waiting on can never be
+        // answered: its run is failed below and its card answers "expired".
+        // Left `pending`, the row would list as an open approval forever.
+        sqlx::query(
+            "UPDATE permission_requests SET state = 'cancelled', decided_ms = ? \
+             WHERE state = 'pending'",
+        )
+        .bind(now as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
         let rows: Vec<(String, i64)> = sqlx::query_as(
             "SELECT id, COALESCE((SELECT MAX(seq) FROM execution_events e \
                WHERE e.execution_id = executions.id), 0) \
@@ -1933,6 +2025,10 @@ async fn migrate_turns(pool: &SqlitePool) -> Result<(), String> {
 async fn recover_gateway(pool: &SqlitePool) -> Result<(), String> {
     for statement in [
         "DELETE FROM gateway_ingress WHERE state = 'processing'",
+        "INSERT OR IGNORE INTO gateway_interrupted_turns \
+           (conversation_key, generation, source_message_id, channel_id, interrupted_ms) \
+         SELECT conversation_key, generation, source_message_id, channel_id, updated_ms \
+         FROM gateway_turns WHERE status IN ('starting', 'running')",
         "UPDATE gateway_turns SET status = 'interrupted' WHERE status IN ('starting', 'running')",
         "UPDATE gateway_inbox SET state = 'interrupted' WHERE state = 'claimed' AND EXISTS ( \
            SELECT 1 FROM gateway_turns t \
@@ -2228,6 +2324,44 @@ mod tests {
             .expect("claim again")
             .expect("row");
         assert_eq!(again.message_id, "m1", "m1 keeps its place ahead of m2");
+    }
+
+    #[tokio::test]
+    async fn a_restart_cancels_permission_requests_nobody_can_answer_any_more() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExecutionStore::open(&dir.path().join("perm.sqlite3"))
+            .await
+            .expect("store");
+        let request = |id: &str, state: &str| super::PermissionRow {
+            id: id.into(),
+            execution_id: "execution".into(),
+            session_id: "session".into(),
+            tool: "shell".into(),
+            input_json: "{}".into(),
+            side_effect: "external_process".into(),
+            state: state.into(),
+            created_ms: 1,
+            decided_ms: None,
+        };
+        store
+            .insert_permission_request(&request("waiting", "pending"))
+            .await
+            .expect("pending row");
+        store
+            .insert_permission_request(&request("decided", "allowed_once"))
+            .await
+            .expect("decided row");
+
+        store.recover_interrupted().await.expect("recover");
+
+        for (id, expected) in [("waiting", "cancelled"), ("decided", "allowed_once")] {
+            let row = store
+                .get_permission("execution", id)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(row.state, expected, "{id}");
+        }
     }
 
     #[tokio::test]

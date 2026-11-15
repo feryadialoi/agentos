@@ -272,6 +272,7 @@ impl LocalMemory {
         &self,
         scope: &MemoryScope,
         query: Option<&str>,
+        grams: &[String],
         limit: u32,
     ) -> Result<Vec<Recalled>, MemoryError> {
         if limit == 0 {
@@ -279,11 +280,11 @@ impl LocalMemory {
         }
         let guild = guild(scope);
         let now = now_ms() as i64;
-        let mut rows = Vec::new();
+        let mut found = Vec::new();
         // The caller's own facts plus legacy (user-less) facts of the same
         // bot, role and guild.
         if let Some(query) = query {
-            rows = sqlx::query(
+            let rows = sqlx::query(
                 "SELECT f.id, f.subject, f.kind, f.value FROM memory_facts_fts
                  JOIN memory_facts f ON f.rowid = memory_facts_fts.rowid
                  WHERE memory_facts_fts MATCH ?1
@@ -303,6 +304,12 @@ impl LocalMemory {
             .fetch_all(&self.pool)
             .await
             .map_err(backend)?;
+            for row in &rows {
+                found.push(fact_from_row(row)?);
+            }
+        }
+        if !grams.is_empty() {
+            found.extend(self.recall_facts_by_grams(scope, grams, limit).await?);
         }
         let core = sqlx::query(
             "SELECT id, subject, kind, value FROM memory_facts
@@ -321,21 +328,20 @@ impl LocalMemory {
         .fetch_all(&self.pool)
         .await
         .map_err(backend)?;
-        rows.extend(core);
+        for row in &core {
+            found.push(fact_from_row(row)?);
+        }
 
         let mut seen = std::collections::HashSet::new();
         let mut facts = Vec::new();
-        for row in rows {
-            let id: String = row.try_get("id").map_err(backend)?;
+        for fact in found {
+            let Recalled::Fact { id, .. } = &fact else {
+                continue;
+            };
             if !seen.insert(id.clone()) {
                 continue;
             }
-            facts.push(Recalled::Fact {
-                id,
-                subject: row.try_get("subject").map_err(backend)?,
-                kind: row.try_get("kind").map_err(backend)?,
-                value: row.try_get("value").map_err(backend)?,
-            });
+            facts.push(fact);
             if facts.len() == limit as usize {
                 break;
             }
@@ -343,10 +349,58 @@ impl LocalMemory {
         Ok(facts)
     }
 
+    /// Facts that contain CJK character pairs of the query, best match
+    /// first. The `unicode61` tokenizer keeps a run of CJK characters (no
+    /// spaces between words) as one token, so MATCH finds a word only when
+    /// it is the whole run; this reads the same scope with LIKE instead.
+    async fn recall_facts_by_grams(
+        &self,
+        scope: &MemoryScope,
+        grams: &[String],
+        limit: u32,
+    ) -> Result<Vec<Recalled>, MemoryError> {
+        let likes = vec!["(subject || ' ' || value) LIKE ?"; grams.len()].join(" OR ");
+        let sql = format!(
+            "SELECT id, subject, kind, value FROM memory_facts
+             WHERE installation_id = ? AND principal_id = ? AND guild_id = ?
+               AND (user_id = ? OR user_id IS NULL)
+               AND status = 'active'
+               AND (expires_at_ms IS NULL OR expires_at_ms > ?)
+               AND ({likes})
+             ORDER BY updated_at_ms DESC LIMIT {GRAM_SCAN_ROWS}"
+        );
+        // Only `?` placeholders are built into the SQL; the pairs are bound.
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(&scope.installation_id)
+            .bind(&scope.principal_id)
+            .bind(guild(scope))
+            .bind(&scope.user_id)
+            .bind(now_ms() as i64);
+        for gram in grams {
+            query = query.bind(format!("%{gram}%"));
+        }
+        let rows = query.fetch_all(&self.pool).await.map_err(backend)?;
+        let mut scored = Vec::new();
+        for row in &rows {
+            let fact = fact_from_row(row)?;
+            if let Recalled::Fact { subject, value, .. } = &fact {
+                scored.push((gram_score(grams, &format!("{subject} {value}")), fact));
+            }
+        }
+        // Stable: equal scores keep the newest first.
+        scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        Ok(scored
+            .into_iter()
+            .take(limit as usize)
+            .map(|(_, fact)| fact)
+            .collect())
+    }
+
     async fn recall_messages(
         &self,
         scope: &MemoryScope,
-        query: &str,
+        query: Option<&str>,
+        grams: &[String],
         limit: u32,
     ) -> Result<Vec<Recalled>, MemoryError> {
         // Verbatim messages stay in the conversation (channel or thread)
@@ -357,6 +411,39 @@ impl LocalMemory {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let mut found = Vec::new();
+        if let Some(query) = query {
+            found = self
+                .messages_by_match(scope, conversation, query, limit)
+                .await?;
+        }
+        if !grams.is_empty() {
+            let by_grams = self
+                .messages_by_grams(scope, conversation, grams, limit)
+                .await?;
+            let known: std::collections::HashSet<String> = found
+                .iter()
+                .filter_map(|item| match item {
+                    Recalled::Message { id, .. } => Some(id.clone()),
+                    Recalled::Fact { .. } => None,
+                })
+                .collect();
+            found.extend(by_grams.into_iter().filter(|item| match item {
+                Recalled::Message { id, .. } => !known.contains(id),
+                Recalled::Fact { .. } => false,
+            }));
+        }
+        found.truncate(limit as usize);
+        Ok(found)
+    }
+
+    async fn messages_by_match(
+        &self,
+        scope: &MemoryScope,
+        conversation: &str,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<Recalled>, MemoryError> {
         let rows = sqlx::query(
             "SELECT m.id, m.author_id, m.content, m.occurred_at_ms FROM memory_messages_fts
              JOIN memory_messages m ON m.rowid = memory_messages_fts.rowid
@@ -376,20 +463,72 @@ impl LocalMemory {
         .fetch_all(&self.pool)
         .await
         .map_err(backend)?;
-        rows.into_iter()
-            .map(|row| {
-                Ok(Recalled::Message {
-                    id: row.try_get("id").map_err(backend)?,
-                    author_id: row.try_get("author_id").map_err(backend)?,
-                    content: row.try_get("content").map_err(backend)?,
-                    occurred_at_ms: row
-                        .try_get::<i64, _>("occurred_at_ms")
-                        .map_err(backend)?
-                        .max(0) as u64,
-                })
-            })
-            .collect()
+        rows.iter().map(message_from_row).collect()
     }
+
+    /// The message counterpart of [`Self::recall_facts_by_grams`].
+    async fn messages_by_grams(
+        &self,
+        scope: &MemoryScope,
+        conversation: &str,
+        grams: &[String],
+        limit: u32,
+    ) -> Result<Vec<Recalled>, MemoryError> {
+        let likes = vec!["m.content LIKE ?"; grams.len()].join(" OR ");
+        let sql = format!(
+            "SELECT m.id, m.author_id, m.content, m.occurred_at_ms FROM memory_messages m
+             WHERE m.installation_id = ? AND m.principal_id = ? AND m.guild_id = ?
+               AND (m.user_id = ? OR m.user_id IS NULL)
+               AND COALESCE(m.thread_id, m.channel_id) = ?
+               AND ({likes})
+             ORDER BY m.occurred_at_ms DESC LIMIT {GRAM_SCAN_ROWS}"
+        );
+        // Only `?` placeholders are built into the SQL; the pairs are bound.
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(&scope.installation_id)
+            .bind(&scope.principal_id)
+            .bind(guild(scope))
+            .bind(&scope.user_id)
+            .bind(conversation);
+        for gram in grams {
+            query = query.bind(format!("%{gram}%"));
+        }
+        let rows = query.fetch_all(&self.pool).await.map_err(backend)?;
+        let mut scored = Vec::new();
+        for row in &rows {
+            let message = message_from_row(row)?;
+            if let Recalled::Message { content, .. } = &message {
+                scored.push((gram_score(grams, content), message));
+            }
+        }
+        scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        Ok(scored
+            .into_iter()
+            .take(limit as usize)
+            .map(|(_, message)| message)
+            .collect())
+    }
+}
+
+fn fact_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Recalled, MemoryError> {
+    Ok(Recalled::Fact {
+        id: row.try_get("id").map_err(backend)?,
+        subject: row.try_get("subject").map_err(backend)?,
+        kind: row.try_get("kind").map_err(backend)?,
+        value: row.try_get("value").map_err(backend)?,
+    })
+}
+
+fn message_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Recalled, MemoryError> {
+    Ok(Recalled::Message {
+        id: row.try_get("id").map_err(backend)?,
+        author_id: row.try_get("author_id").map_err(backend)?,
+        content: row.try_get("content").map_err(backend)?,
+        occurred_at_ms: row
+            .try_get::<i64, _>("occurred_at_ms")
+            .map_err(backend)?
+            .max(0) as u64,
+    })
 }
 
 #[async_trait::async_trait]
@@ -438,12 +577,14 @@ impl Memory for LocalMemory {
         scope.check()?;
         let limit = limit.min(100);
         let fts = fts_query(query);
-        let messages = match &fts {
-            Some(fts) => self.recall_messages(scope, fts, limit / 3).await?,
-            None => Vec::new(),
-        };
+        let grams = cjk_grams(query);
+        let messages = self
+            .recall_messages(scope, fts.as_deref(), &grams, limit / 3)
+            .await?;
         let fact_limit = limit.saturating_sub(messages.len() as u32);
-        let mut out = self.recall_facts(scope, fts.as_deref(), fact_limit).await?;
+        let mut out = self
+            .recall_facts(scope, fts.as_deref(), &grams, fact_limit)
+            .await?;
         out.extend(messages);
         Ok(out)
     }
@@ -589,16 +730,97 @@ pub(crate) fn validate(fact: &NewFact) -> Result<(), MemoryError> {
     Ok(())
 }
 
+/// Rows a CJK pair search reads before scoring them.
+const GRAM_SCAN_ROWS: u32 = 200;
+/// Most CJK pairs one query searches for.
+const MAX_GRAMS: usize = 24;
+/// Most words one FTS5 query carries.
+const MAX_TERMS: usize = 40;
+
+/// Words too common to tell facts apart. They are dropped from a query
+/// unless that would leave nothing, so a long question keeps the words that
+/// matter instead of the first 32 words.
+const STOPWORDS: &[&str] = &[
+    "a", "about", "after", "again", "all", "also", "am", "an", "and", "any", "are", "as", "at",
+    "be", "been", "but", "by", "can", "could", "did", "do", "does", "for", "from", "had", "has",
+    "have", "he", "her", "here", "him", "his", "how", "i", "if", "in", "into", "is", "it", "its",
+    "just", "me", "my", "no", "not", "of", "on", "or", "our", "out", "she", "should", "so", "than",
+    "that", "the", "their", "them", "then", "there", "these", "they", "this", "those", "to", "too",
+    "up", "us", "was", "we", "were", "what", "when", "where", "which", "who", "why", "will",
+    "with", "would", "you", "your", "yang", "dan", "di", "ke", "dari", "itu", "ini", "apa",
+    "siapa", "kapan", "saya", "aku", "ada",
+];
+
 /// Turns free text into a safe FTS5 query: each word quoted, joined by OR,
-/// so user punctuation can never be read as FTS5 syntax.
+/// so user punctuation and operators (`OR`, `NOT`, `NEAR(`, `*`, `col:`)
+/// can never be read as FTS5 syntax. Common words and repeats are dropped
+/// and the most words kept are [`MAX_TERMS`].
 fn fts_query(text: &str) -> Option<String> {
-    let words: Vec<String> = text
+    let words: Vec<&str> = text
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
-        .take(32)
-        .map(|word| format!("\"{word}\""))
         .collect();
-    (!words.is_empty()).then(|| words.join(" OR "))
+    let distinct = |keep: &dyn Fn(&str) -> bool| -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        words
+            .iter()
+            .filter(|word| keep(word))
+            .map(|word| word.to_lowercase())
+            .filter(|word| seen.insert(word.clone()))
+            .take(MAX_TERMS)
+            .map(|word| format!("\"{word}\""))
+            .collect()
+    };
+    let mut terms = distinct(&|word| {
+        let single_letter = word.len() == 1 && word.chars().all(|c| c.is_ascii_alphabetic());
+        !single_letter && !STOPWORDS.contains(&word.to_lowercase().as_str())
+    });
+    if terms.is_empty() {
+        terms = distinct(&|_| true);
+    }
+    (!terms.is_empty()).then(|| terms.join(" OR "))
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF
+            | 0x20000..=0x2A6DF
+    )
+}
+
+/// The character pairs of every CJK run in `text` (a lone character stays
+/// as it is), without repeats, at most [`MAX_GRAMS`].
+fn cjk_grams(text: &str) -> Vec<String> {
+    let mut grams: Vec<String> = Vec::new();
+    let mut run: Vec<char> = Vec::new();
+    let flush = |run: &mut Vec<char>, grams: &mut Vec<String>| {
+        if run.len() == 1 {
+            grams.push(run[0].to_string());
+        }
+        grams.extend(run.windows(2).map(|pair| pair.iter().collect::<String>()));
+        run.clear();
+    };
+    for c in text.chars() {
+        if is_cjk(c) {
+            run.push(c);
+        } else {
+            flush(&mut run, &mut grams);
+        }
+    }
+    flush(&mut run, &mut grams);
+    let mut seen = std::collections::HashSet::new();
+    grams.retain(|gram| seen.insert(gram.clone()));
+    grams.truncate(MAX_GRAMS);
+    grams
+}
+
+/// How many of `grams` appear in `text`.
+fn gram_score(grams: &[String], text: &str) -> usize {
+    grams
+        .iter()
+        .filter(|gram| text.contains(gram.as_str()))
+        .count()
 }
 
 fn guild(scope: &MemoryScope) -> String {
@@ -884,8 +1106,44 @@ mod tests {
     fn fts_query_quotes_words_and_drops_syntax() {
         assert_eq!(
             fts_query("what's my \"coffee\" -order?").as_deref(),
-            Some("\"what\" OR \"s\" OR \"my\" OR \"coffee\" OR \"order\"")
+            Some("\"coffee\" OR \"order\"")
         );
         assert_eq!(fts_query("  ?! "), None);
+        // Operators are plain words, never FTS5 syntax.
+        assert_eq!(
+            fts_query("\"foo\" OR NEAR(").as_deref(),
+            Some("\"foo\" OR \"near\"")
+        );
+        // A question made only of common words still searches.
+        assert_eq!(
+            fts_query("who am I").as_deref(),
+            Some("\"who\" OR \"am\" OR \"i\"")
+        );
+    }
+
+    #[test]
+    fn fts_query_keeps_the_end_of_a_long_question() {
+        let long = format!("{} kiln", "morning ".repeat(60));
+        assert_eq!(
+            fts_query(&long).as_deref(),
+            Some("\"morning\" OR \"kiln\""),
+            "repeats collapse, so the last word is not cut off"
+        );
+        let many: String = (0..80).map(|i| format!("w{i} ")).collect();
+        assert_eq!(
+            fts_query(&many).unwrap().matches(" OR ").count(),
+            MAX_TERMS - 1
+        );
+    }
+
+    #[test]
+    fn cjk_grams_are_character_pairs_per_run() {
+        assert_eq!(
+            cjk_grams("我姐姐住在哪里？"),
+            vec!["我姐", "姐姐", "姐住", "住在", "在哪", "哪里"]
+        );
+        assert_eq!(cjk_grams("猫 and 犬"), vec!["猫", "犬"]);
+        assert_eq!(cjk_grams("no cjk here"), Vec::<String>::new());
+        assert_eq!(gram_score(&cjk_grams("成都"), "姐姐住在成都"), 1);
     }
 }

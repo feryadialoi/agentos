@@ -123,7 +123,7 @@ Event catalog (type tags in `data`, SSE event names identical):
 `message.delta`, `tool.call_requested`, `tool.started`, `tool.completed`,
 `tool.failed`, `tool.approval_requested`, `tool.resolved`,
 `permission.requested`, `permission.deciding`, `permission.decided`,
-`context.compacted`, and exactly one terminal of `execution.completed` |
+`context.compacted`, `model.fallback`, and exactly one terminal of `execution.completed` |
 `execution.failed` | `execution.cancelled` — followed by the `closed` sentinel.
 
 Reconnection: reconnect to the same URL with `Last-Event-ID: <last seq>` (or

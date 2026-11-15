@@ -73,6 +73,24 @@ migrations at startup, so the deployment database role needs schema creation
 rights. Conversational memory has its own setting; see
 [Conversational memory](#conversational-memory-v015).
 
+### Fallback models
+
+Two top-level keys next to `model` let another model answer when the
+primary cannot. Details are in [providers.md](providers.md#fallback-models).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `fallback_models` | `[]` | Ordered `<provider>/<model-id>` entries tried after `model` when it fails with a transport, timeout, 5xx, rate-limit or authentication error that outlasts its retries. An entry that does not resolve stops the start. |
+| `fallback_cooldown_seconds` | `300` | How long a model that failed is skipped before it is tried again. `0` tries it first on every request. |
+
+```jsonc
+{
+  "model": "openai/gpt-5",
+  "fallback_models": ["anthropic/claude-sonnet-4-5"],
+  "fallback_cooldown_seconds": 300
+}
+```
+
 ## Discord chat addressing
 
 | Where a message arrives | When Orbi responds |

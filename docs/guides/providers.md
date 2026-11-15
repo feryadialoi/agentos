@@ -69,3 +69,89 @@ endpoint's own error. Override per instance in `agentos.jsonc`:
 No provider is privileged: bare model ids route to the single
 registered provider, or to the single family whose credential (and only
 that one) exists; two candidate families fail as ambiguous.
+
+## Fallback models
+
+`fallback_models` is an ordered list of models that take over when
+`model` cannot answer. It is empty by default, which keeps the
+single-model behaviour.
+
+```jsonc
+{
+  "model": "opencode-go/kimi-k2",
+  "fallback_models": ["anthropic/claude-sonnet-4-5", "ollama/qwen3-coder"],
+  "fallback_cooldown_seconds": 300,
+  "providers": {
+    "opencode-go": { "type": "openai-compatible", "baseURL": "https://your-endpoint.example/v1", "apiKeyEnv": "OPENCODE_GO_API_KEY" },
+    "anthropic": { "type": "anthropic", "apiKeyEnv": "ANTHROPIC_API_KEY" },
+    "ollama": { "type": "openai-compatible", "baseURL": "http://localhost:11434/v1" }
+  }
+}
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `fallback_models` | `[]` | Models tried in order after `model`. Each entry is `<provider>/<model-id>` and resolves like `model`: a `providers` instance (its own `baseURL` and credential) or the `openai/` and `anthropic/` family prefixes. |
+| `fallback_cooldown_seconds` | `300` | How long a model that failed is skipped before it is tried again. `0` tries it first on every request. |
+
+An entry that does not resolve (unknown provider, missing credential, no
+`<provider>/` prefix) stops the start with an error that names the
+entry. The SDK equivalents are `AgentBuilder::fallback_models` and
+`AgentBuilder::fallback_cooldown`.
+
+**When a request moves on.** Each model first gets the normal retry
+policy (5 attempts with backoff). The next model is tried only when
+that is spent and the error is one another provider could fix:
+
+| Error | Falls back |
+|---|---|
+| Connection failure, timeout, HTTP 5xx (`network`) | yes |
+| HTTP 429 that outlasts the retries (`rate_limited`) | yes |
+| Overload, HTTP 529 (`overloaded`) | yes |
+| HTTP 401, 402, 403: bad key, expired plan, no credit (`auth`) | yes, without retries |
+| HTTP 400, 404, 405, 422 (`invalid_request`) | no |
+| Malformed response (`protocol`) | no |
+| Context over the budget, output token limit, cancelled run | no |
+
+When every model fails, the run fails with the error of the last model
+tried.
+
+**No second answer.** A request moves to another model only while none
+of the failed attempt's output has been passed on: when the connection
+or the HTTP status fails, or when the stream's first item is an error.
+A retryable first-item error is retried once on the same model before
+the next model takes over. Once any text or tool call of a response has
+been streamed, a failure is never a reason to switch. It goes to the
+existing same-turn retry, which asks again for the whole turn. No tool
+runs and nothing is stored before a response is complete.
+
+**Cool-down.** A model that failed is skipped for
+`fallback_cooldown_seconds`, so a dead primary costs one failed request
+per window instead of one per turn. When the window ends, one request
+probes it. If it answers it is first again, otherwise a new window
+starts. Requests that arrive during a probe keep using the fallback.
+The state is in memory, per process, shared by all runs.
+
+**Across provider families.** The conversation is stored in a neutral
+form (text, images, tool calls, tool results) and converted per request,
+so a session can move between Anthropic and OpenAI-compatible models in
+either direction. Reasoning content is never stored, so there is none
+to carry over. Tool-call ids from a gateway that the Anthropic API does
+not accept (anything outside letters, digits, `_` and `-`) are rewritten
+the same way on a call and its result. Not handled: a fallback model
+that lacks a capability the conversation uses (images, tool calling)
+answers with its own error, and an endpoint that limits the length of
+tool-call ids can reject a longer id issued by another provider. Both
+are `invalid_request` errors and fail the run without trying further
+models.
+
+**Visibility.** Each switch is logged at WARN with `from`, `to` and
+`error_class`. A run answered by a fallback carries a `model.fallback`
+event, and its `model` field in the execution record is the model that
+answered. With a Discord `notify_channel`, the owner gets one message
+when a fallback starts answering and one when the primary answers again.
+The provider failure alert stays quiet while the fallback answers,
+because those runs complete.
+
+Subagents (`agents.list`), team runs and evaluations build their own
+agents and do not use `fallback_models`.

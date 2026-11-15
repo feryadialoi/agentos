@@ -601,7 +601,9 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 fn error_from_status(status: u16, retry_after: Option<Duration>, body: &str) -> ProviderError {
     let detail = extract_error_detail(body);
     match status {
-        401 | 403 => ProviderError::Auth(detail),
+        // 402: the account cannot pay (expired plan, no credit). Like a bad
+        // key it belongs to the account, not to the request.
+        401..=403 => ProviderError::Auth(detail),
         400 | 404 | 405 | 422 => ProviderError::InvalidRequest(detail),
         429 => ProviderError::RateLimited { retry_after },
         529 => ProviderError::Overloaded,
@@ -694,7 +696,7 @@ fn block_to_api(block: &ContentBlock) -> Value {
         }
         ContentBlock::ToolUse { id, name, input } => json!({
             "type": "tool_use",
-            "id": id,
+            "id": api_tool_id(id),
             "name": name,
             "input": input,
         }),
@@ -704,11 +706,33 @@ fn block_to_api(block: &ContentBlock) -> Value {
             is_error,
         } => json!({
             "type": "tool_result",
-            "tool_use_id": tool_use_id,
+            "tool_use_id": api_tool_id(tool_use_id),
             "content": content,
             "is_error": is_error,
         }),
     }
+}
+
+/// A tool-call id in the form this API accepts (`[a-zA-Z0-9_-]+`).
+///
+/// History written by another provider family can reach this one after a
+/// model fallback, and some OpenAI-compatible gateways issue ids such as
+/// `functions.read_file:0`. Every other character becomes `_`, the same
+/// way for a call and its result, so the pair still matches. Ids issued
+/// by this API pass through unchanged.
+fn api_tool_id(id: &str) -> std::borrow::Cow<'_, str> {
+    let accepted = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    if !id.is_empty() && id.chars().all(accepted) {
+        return std::borrow::Cow::Borrowed(id);
+    }
+    if id.is_empty() {
+        return std::borrow::Cow::Borrowed("call_unnamed");
+    }
+    std::borrow::Cow::Owned(
+        id.chars()
+            .map(|c| if accepted(c) { c } else { '_' })
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -998,6 +1022,65 @@ mod tests {
         assert_eq!(api.len(), 1);
         assert_eq!(api[0]["role"], "user");
         assert_eq!(api[0]["content"].as_array().map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn history_from_another_provider_family_keeps_tool_calls_paired() {
+        // Ids as an OpenAI-compatible gateway issues them; the second one
+        // is outside what this API accepts.
+        let foreign = ["call_Ab12", "functions.read_file:0"];
+        let messages = vec![
+            Message::user_text("read both"),
+            Message::assistant(
+                foreign
+                    .iter()
+                    .map(|id| ContentBlock::ToolUse {
+                        id: (*id).into(),
+                        name: "read_file".into(),
+                        input: serde_json::json!({"path": "a"}),
+                    })
+                    .collect(),
+            ),
+            Message::tool_results(
+                foreign
+                    .iter()
+                    .map(|id| ContentBlock::ToolResult {
+                        tool_use_id: (*id).into(),
+                        content: "r".into(),
+                        is_error: false,
+                    })
+                    .collect(),
+            ),
+        ];
+        let api = to_api_messages(&messages);
+        assert_eq!(api.len(), 3);
+        let calls = api[1]["content"].as_array().expect("tool calls");
+        let results = api[2]["content"].as_array().expect("tool results");
+        assert_eq!((calls.len(), results.len()), (2, 2));
+        for (call, result) in calls.iter().zip(results) {
+            let call = call["id"].as_str().expect("call id");
+            let result = result["tool_use_id"].as_str().expect("result id");
+            assert_eq!(call, result, "a call and its result share one id");
+            assert!(
+                call.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+                "{call:?} is in the accepted form"
+            );
+        }
+        assert_eq!(api[1]["content"][0]["id"], "call_Ab12", "valid ids pass");
+        assert_eq!(api[1]["content"][1]["id"], "functions_read_file_0");
+        assert_eq!(
+            api_tool_id("toolu_01A09q90qw90lq917835lq9"),
+            "toolu_01A09q90qw90lq917835lq9"
+        );
+    }
+
+    #[test]
+    fn a_payment_failure_is_an_account_error() {
+        assert!(matches!(
+            error_from_status(402, None, "Payment Required"),
+            ProviderError::Auth(_)
+        ));
     }
 
     #[test]

@@ -125,6 +125,16 @@ pub enum ProviderEvent {
     },
     /// A fragment of a tool-use input JSON document.
     ToolUseInputDelta { index: usize, delta: String },
+    /// This response comes from a fallback model, not the configured
+    /// primary. Sent once, before any content of the response.
+    FallbackModel {
+        /// The configured primary, as `provider/model`.
+        primary: String,
+        /// The model that answers, as `provider/model`.
+        model: String,
+        /// Class of the primary's last failure (see `ProviderError::class`).
+        error_class: String,
+    },
     /// The response is complete; the stream ends after this event.
     Completed(Box<ModelResponse>),
 }

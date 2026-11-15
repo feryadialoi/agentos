@@ -54,10 +54,13 @@ server_get() {
     2>/dev/null
 }
 
-# The `bots` list of the gateway health answer, without its brackets. Empty when the server has
-# no Discord bots or is too old to report them.
+# The socket status of each bot from the gateway health answer, one object per line. Empty when
+# the server has no Discord bots or is too old to report them. The objects are matched by their
+# exact shape, not by the `bots` key: the answer has other lists with that name (token usage per
+# bot), and reading one of those rolled back a good release.
 bots_json() {
-  server_get /api/v1/gateway/health | sed -n 's/.*"bots":\[\([^]]*\)\].*/\1/p'
+  server_get /api/v1/gateway/health |
+    grep -o '{"applicationId":"[^"]*","connected":[a-z]*,"fatalCloseCode":[a-z0-9]*}'
 }
 
 # 0 when the list names at least one bot and each one is connected without a fatal close code.

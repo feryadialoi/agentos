@@ -18,7 +18,11 @@
 EXTENDS Naturals
 
 CONSTANTS Req,      \* the permission requests of the run, e.g. {1, 2}
-          Users     \* "requester", "operator", "other"
+          Users,    \* "requester", "operator", "other"
+          ResidualRace
+            \* TRUE: the waiter may give up between decide's is_closed()
+            \* check and its send, as the code allows. FALSE: that window is
+            \* assumed away, to show what the check alone closes.
 
 Kinds == {"allow_once", "allow_session", "deny"}
 
@@ -47,8 +51,10 @@ VARIABLES
   grant,      \* the session cache holds the grant key (both requests carry
               \* the same tool and input, so they share one key)
   card,       \* "none" | "shown" | "failed" (the outbox never delivered it)
-  dpc,        \* the request's in-flight decide: "idle" | "claimed" |
-              \*   "sent" | "sendfail"
+  dpc,        \* the request's in-flight decide: "idle" | "claimed" (sender
+              \*   taken, not yet checked) | "checked" (is_closed() was
+              \*   false; an allow_session grant is written) | "sent" |
+              \*   "sendfail"
   dkind,      \* the decision that in-flight decide carries
   duser,      \* who made it
   executed,   \* "no" | "decision" | "grant": how the tool came to run
@@ -78,7 +84,7 @@ TypeOK ==
   /\ durable \in [Req -> {"none", "pending", "allowed_once", "allowed_session",
                           "denied", "timeout", "cancelled"}]
   /\ card \in [Req -> {"none", "shown", "failed"}]
-  /\ dpc \in [Req -> {"idle", "claimed", "sent", "sendfail"}]
+  /\ dpc \in [Req -> {"idle", "claimed", "checked", "sent", "sendfail"}]
   /\ dkind \in [Req -> Kinds \cup {"none"}]
   /\ duser \in [Req -> Users \cup {"none"}]
   /\ executed \in [Req -> {"no", "decision", "grant"}]
@@ -110,7 +116,7 @@ AskByGrant(r) ==
   /\ ask' = [ask EXCEPT ![r] = "bycache"]
   /\ executed' = [executed EXCEPT ![r] = "grant"]
   /\ grantSource' = [grantSource EXCEPT ![r] =
-       grantBy \cup {q \in Req : dpc[q] \in {"claimed", "sendfail"}
+       grantBy \cup {q \in Req : dpc[q] \in {"checked", "sendfail"}
                                  /\ dkind[q] = "allow_session"}]
   /\ UNCHANGED <<up, cancelled, inPending, chan, rx, mailbox, timer, outcome,
                  durable, grant, card, dpc, dkind, duser,
@@ -148,6 +154,7 @@ TimeoutFires(r) ==
 \* token (a child of the run's). tokio::select! picks any ready branch.
 Resolve(r) ==
   /\ up /\ ask[r] = "waiting"
+  /\ ResidualRace \/ dpc[r] # "checked"
   /\ \E o \in {"allow", "deny", "timeout", "cancelled"} :
        /\ \/ o \in {"allow", "deny"} /\ mailbox[r] = o
           \/ o = "timeout" /\ timer[r]
@@ -191,8 +198,11 @@ Execute(r) ==
 (* is gone, as after a timeout, a cancel or a restart) decide only replays *)
 (* the durable row and changes nothing, so such a click, a late one or a   *)
 (* second delivery of the same one, is a stuttering step and not written  *)
-(* out. An allow_session grant lands with the claim, before the send:     *)
-(* "the grant lands before the run wakes".                                *)
+(* out. After the claim, decide checks sender.is_closed(): if the waiter  *)
+(* already gave up it replays and writes no grant. Otherwise an           *)
+(* allow_session grant lands before the send ("the grant lands before the *)
+(* run wakes"), and the send can still fail if the waiter gave up after   *)
+(* the check (the residual race, see ResidualRace).                       *)
 (***************************************************************************)
 
 Claim(r, k, u) ==
@@ -201,16 +211,31 @@ Claim(r, k, u) ==
   /\ dpc' = [dpc EXCEPT ![r] = "claimed"]
   /\ dkind' = [dkind EXCEPT ![r] = k]
   /\ duser' = [duser EXCEPT ![r] = u]
-  /\ grant' = (grant \/ k = "allow_session")
   /\ UNCHANGED <<up, cancelled, ask, inPending, rx, mailbox, timer, outcome,
-                 durable, card, executed, sends, decidedBy, allowSent, grantBy>>
+                 durable, grant, card, executed, sends, decidedBy, allowSent,
+                 grantBy>>
+
+\* sender.is_closed(), then seed_session_cache for an allow_session.
+DecideCheck(r) ==
+  /\ up /\ dpc[r] = "claimed"
+  /\ IF rx[r]
+     THEN /\ dpc' = [dpc EXCEPT ![r] = "checked"]
+          /\ grant' = (grant \/ dkind[r] = "allow_session")
+          /\ UNCHANGED <<dkind, duser>>
+     ELSE /\ dpc' = [dpc EXCEPT ![r] = "idle"]
+          /\ dkind' = [dkind EXCEPT ![r] = "none"]
+          /\ duser' = [duser EXCEPT ![r] = "none"]
+          /\ UNCHANGED grant
+  /\ UNCHANGED <<up, cancelled, ask, inPending, chan, rx, mailbox, timer,
+                 outcome, durable, card, executed, sends, decidedBy, allowSent,
+                 grantBy>>
 
 Click(u, r, k) == MayDecide(u) /\ card[r] = "shown" /\ Claim(r, k, u)
 
 ApiDecide(r, k) == Claim(r, k, "operator")
 
 DecideSend(r) ==
-  /\ up /\ dpc[r] = "claimed"
+  /\ up /\ dpc[r] = "checked"
   /\ IF rx[r]
      THEN LET allow == dkind[r] # "deny" IN
           /\ mailbox' = [mailbox EXCEPT ![r] = IF allow THEN "allow" ELSE "deny"]
@@ -266,11 +291,11 @@ Cancel ==
                  durable, grant, card, dpc, dkind, duser, executed,
                  sends, decidedBy, allowSent, grantBy>>
 
-\* The process dies and starts again. Memory is gone; durable rows stay as
-\* they were (recover_interrupted fails the run and does not touch
-\* permission_requests). The run never resumes. A late click finds no token
-\* (the registry is in memory) and an API decision finds no grip: both only
-\* replay the durable row.
+\* The process dies and starts again. Memory is gone. On the restart
+\* recover_interrupted fails the run and sets every pending
+\* permission_requests row to cancelled; other rows stay as they were. The
+\* run never resumes. A late click finds no token (the registry is in
+\* memory) and an API decision finds no grip: both only replay the row.
 Crash ==
   /\ up
   /\ up' = FALSE
@@ -284,7 +309,9 @@ Crash ==
   /\ dpc' = [r \in Req |-> "idle"]
   /\ dkind' = [r \in Req |-> "none"]
   /\ duser' = [r \in Req |-> "none"]
-  /\ UNCHANGED <<cancelled, timer, outcome, durable, card, executed,
+  /\ durable' = [r \in Req |-> IF durable[r] = "pending" THEN "cancelled"
+                               ELSE durable[r]]
+  /\ UNCHANGED <<cancelled, timer, outcome, card, executed,
                  sends, decidedBy, allowSent, grantBy>>
 
 Settled(r) == ask[r] \in {"finished", "bycache", "dead"}
@@ -307,7 +334,7 @@ Next ==
        \/ AskByGrant(r) \/ DecideSend(r)
        \/ Q(Ask(r)) \/ Q(Card(r)) \/ Q(TimeoutFires(r))
        \/ Q(Resolve(r)) \/ Q(Finish(r)) \/ Q(Execute(r))
-       \/ Q(DecideUnseed(r)) \/ Q(DecideWrite(r))
+       \/ Q(DecideCheck(r)) \/ Q(DecideUnseed(r)) \/ Q(DecideWrite(r))
        \/ \E k \in Kinds : Q(ApiDecide(r, k)) \/ \E u \in Users : Q(Click(u, r, k))
   \/ Q(Cancel) \/ Q(Crash)
   \/ Done
@@ -317,7 +344,8 @@ Next ==
 Fairness ==
   \A r \in Req :
     /\ WF_vars(Q(TimeoutFires(r))) /\ WF_vars(Q(Resolve(r)))
-    /\ WF_vars(Q(Finish(r))) /\ WF_vars(DecideSend(r))
+    /\ WF_vars(Q(Finish(r))) /\ WF_vars(Q(DecideCheck(r)))
+    /\ WF_vars(DecideSend(r))
     /\ WF_vars(Q(DecideUnseed(r))) /\ WF_vars(Q(DecideWrite(r)))
 
 Spec == Init /\ [][Next]_vars /\ Fairness

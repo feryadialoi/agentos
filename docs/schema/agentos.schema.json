@@ -64,6 +64,27 @@
         }
       ]
     },
+    "fallback_cooldown_seconds": {
+      "description": "Seconds a model that failed is skipped before it is probed again\n(default 300). `0` tries it first on every request.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "default": null,
+      "minimum": 0
+    },
+    "fallback_models": {
+      "description": "Models tried in order when `model` fails after its retries with an\nerror another provider could fix (transport, timeout, 5xx, rate\nlimit, authentication or quota). Each entry is\n`\"<provider>/<model-id>\"` and must resolve at startup. Empty or\nabsent keeps the single-model behaviour.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "default": null,
+      "items": {
+        "type": "string"
+      }
+    },
     "identity": {
       "description": "Operator companion identity (v0.12 milestone). Presentation-only;\nsee `agentos-identity`.",
       "anyOf": [

@@ -83,6 +83,15 @@ pub struct Config {
     /// (`name = "..."`).
     #[serde(deserialize_with = "deserialize_model_spec")]
     pub model: Option<ModelSection>,
+    /// Models tried in order when `model` fails after its retries with an
+    /// error another provider could fix (transport, timeout, 5xx, rate
+    /// limit, authentication or quota). Each entry is
+    /// `"<provider>/<model-id>"` and must resolve at startup. Empty or
+    /// absent keeps the single-model behaviour.
+    pub fallback_models: Option<Vec<String>>,
+    /// Seconds a model that failed is skipped before it is probed again
+    /// (default 300). `0` tries it first on every request.
+    pub fallback_cooldown_seconds: Option<u64>,
     #[serde(rename = "workspace")]
     pub workspace: Option<WorkspaceSection>,
     pub permissions: Option<PermissionsSection>,
@@ -839,6 +848,13 @@ fn merge_layered(
         json_schema: project.json_schema.or(global.json_schema),
         agent: project.agent.clone().or_else(|| global.agent.clone()),
         model: project.model.clone().or_else(|| global.model.clone()),
+        fallback_models: project
+            .fallback_models
+            .clone()
+            .or_else(|| global.fallback_models.clone()),
+        fallback_cooldown_seconds: project
+            .fallback_cooldown_seconds
+            .or(global.fallback_cooldown_seconds),
         workspace: project
             .workspace
             .clone()

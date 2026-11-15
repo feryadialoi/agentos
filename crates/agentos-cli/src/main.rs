@@ -612,6 +612,10 @@ async fn build_agent_builder(
     if let Some(model) = resolved.model.clone() {
         builder = builder.model(model);
     }
+    builder = builder.fallback_models(resolved.fallback_models.clone());
+    if let Some(cooldown) = resolved.fallback_cooldown {
+        builder = builder.fallback_cooldown(cooldown);
+    }
     builder = builder.workspace(&resolved.workspace);
     builder = builder.with_default_tools().max_turns(resolved.max_turns);
 

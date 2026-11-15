@@ -1011,7 +1011,7 @@ mod tests {
         )
     }
 
-    fn entry_for(supervisor: &Supervisor, session_id: String) -> Arc<ExecutionEntry> {
+    async fn entry_for(supervisor: &Supervisor, session_id: String) -> Arc<ExecutionEntry> {
         let id = uuid::Uuid::now_v7().to_string();
         let spec = ExecutionSpec {
             id: id.clone(),
@@ -1041,17 +1041,19 @@ mod tests {
             output_tokens: None,
             working_directory: None,
         };
-        futures::executor::block_on(supervisor.registry.track(entry.clone()));
+        // Awaited, never blocked on: these tests run on a single-threaded runtime, and the
+        // store's write lock is shared by every test in the process. Blocking the thread here
+        // stops the runtime's own tasks, and if one of them is next in line for that lock the
+        // test waits for ever and takes the other tests that need the lock with it.
+        supervisor.registry.track(entry.clone()).await;
         // Inserted at test-set-up time; failure to insert means the test
         // target (finish_and_emit) cannot verify the row side.
-        futures::executor::block_on(async {
-            supervisor
-                .store
-                .insert_execution(&row, "local", None, None)
-                .await
-                .expect("insert execution row");
-        });
-        let _ = futures::executor::block_on(entry.transition_to(RunStatus::Running));
+        supervisor
+            .store
+            .insert_execution(&row, "local", None, None)
+            .await
+            .expect("insert execution row");
+        let _ = entry.transition_to(RunStatus::Running).await;
         entry
     }
 
@@ -1062,7 +1064,7 @@ mod tests {
     async fn pump_panic_witness_converges_to_terminal_failed() {
         let (supervisor, _dir) = test_supervisor().await;
         let session_id = uuid::Uuid::now_v7().to_string();
-        let entry = entry_for(&supervisor, session_id.clone());
+        let entry = entry_for(&supervisor, session_id.clone()).await;
         let id = entry.spec.id.clone();
 
         let handle = tokio::spawn(async {
@@ -1113,7 +1115,7 @@ mod tests {
     async fn terminal_stamp_does_not_emit_duplicate_terminal_events() {
         let (supervisor, _dir) = test_supervisor().await;
         let session_id = uuid::Uuid::now_v7().to_string();
-        let entry = entry_for(&supervisor, session_id);
+        let entry = entry_for(&supervisor, session_id).await;
 
         terminal_stamp(
             &supervisor,
@@ -1184,7 +1186,7 @@ mod tests {
     async fn queue_full_rollback_stamps_terminal_failed_log() {
         let (supervisor, _dir) = test_supervisor().await;
         let session_id = uuid::Uuid::now_v7().to_string();
-        let entry = entry_for(&supervisor, session_id.clone());
+        let entry = entry_for(&supervisor, session_id.clone()).await;
 
         // Mirror the submit path: the queued event is persisted before the
         // (failed) enqueue attempt, so the log is queued → failed.

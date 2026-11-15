@@ -97,7 +97,8 @@ CREATE TABLE IF NOT EXISTS gateway_turns (
     execution_id TEXT,
     source_message_id TEXT NOT NULL,
     status TEXT NOT NULL,
-    updated_ms INTEGER NOT NULL
+    updated_ms INTEGER NOT NULL,
+    channel_id TEXT
 );
 CREATE TABLE IF NOT EXISTS gateway_deliveries (
     idempotency_key TEXT PRIMARY KEY,
@@ -244,6 +245,17 @@ pub struct GatewayInboxRow {
     pub input_text: String,
 }
 
+/// A Discord turn that was in flight when the process stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterruptedTurn {
+    pub conversation_key: String,
+    pub generation: u64,
+    pub source_message_id: String,
+    /// Where the turn was answering. `None` for a turn begun by a release
+    /// that did not record it.
+    pub channel_id: Option<String>,
+}
+
 /// A durable execution record.
 #[derive(Debug, Clone)]
 pub struct ExecutionRow {
@@ -341,16 +353,8 @@ impl ExecutionStore {
             .await
             .map_err(|e| e.to_string())?;
         migrate_inbox(&pool).await?;
-        // A process cannot still own an ingress or inbox claim after it has
-        // restarted. Make abandoned work eligible for Discord redelivery.
-        sqlx::query("DELETE FROM gateway_ingress WHERE state = 'processing'")
-            .execute(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        sqlx::query("UPDATE gateway_inbox SET state = 'queued' WHERE state = 'claimed'")
-            .execute(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
+        migrate_turns(&pool).await?;
+        recover_gateway(&pool).await?;
         migrate_outbox(&pool).await?;
         recover_outbox(&pool).await?;
         Ok(Self { pool })
@@ -367,14 +371,8 @@ impl ExecutionStore {
             .await
             .map_err(|e| e.to_string())?;
         migrate_inbox(&pool).await?;
-        sqlx::query("DELETE FROM gateway_ingress WHERE state = 'processing'")
-            .execute(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        sqlx::query("UPDATE gateway_inbox SET state = 'queued' WHERE state = 'claimed'")
-            .execute(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
+        migrate_turns(&pool).await?;
+        recover_gateway(&pool).await?;
         migrate_outbox(&pool).await?;
         recover_outbox(&pool).await?;
         Ok(Self { pool })
@@ -854,24 +852,28 @@ impl ExecutionStore {
     }
 
     /// Advances the durable generation for a conversation turn.
+    /// `channel_id` is where the turn answers, kept so a restart can tell
+    /// the person there that the turn was cut off.
     pub async fn begin_gateway_turn(
         &self,
         conversation_key: &str,
         source_message_id: &str,
+        channel_id: &str,
     ) -> Result<u64, String> {
         let _guard = agentos_session::sqlite::global_write_lock().lock().await;
         sqlx::query(
             "INSERT INTO gateway_turns \
-             (conversation_key, generation, source_message_id, status, updated_ms) \
-             VALUES (?, 1, ?, 'starting', ?) \
+             (conversation_key, generation, source_message_id, status, updated_ms, channel_id) \
+             VALUES (?, 1, ?, 'starting', ?, ?) \
              ON CONFLICT(conversation_key) DO UPDATE SET \
              generation = gateway_turns.generation + 1, execution_id = NULL, \
              source_message_id = excluded.source_message_id, status = 'starting', \
-             updated_ms = excluded.updated_ms",
+             updated_ms = excluded.updated_ms, channel_id = excluded.channel_id",
         )
         .bind(conversation_key)
         .bind(source_message_id)
         .bind(now_ms() as i64)
+        .bind(channel_id)
         .execute(&self.pool)
         .await
         .map_err(|error| error.to_string())?;
@@ -882,6 +884,28 @@ impl ExecutionStore {
                 .await
                 .map_err(|error| error.to_string())?;
         Ok(generation as u64)
+    }
+
+    /// Turns a restart cut off and nobody has been told about yet.
+    pub async fn interrupted_gateway_turns(&self) -> Result<Vec<InterruptedTurn>, String> {
+        let rows: Vec<(String, i64, String, Option<String>)> = sqlx::query_as(
+            "SELECT conversation_key, generation, source_message_id, channel_id \
+             FROM gateway_turns WHERE status = 'interrupted' ORDER BY updated_ms",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(conversation_key, generation, source_message_id, channel_id)| InterruptedTurn {
+                    conversation_key,
+                    generation: generation as u64,
+                    source_message_id,
+                    channel_id,
+                },
+            )
+            .collect())
     }
 
     pub async fn bind_gateway_execution(
@@ -1703,6 +1727,51 @@ async fn migrate_outbox(pool: &SqlitePool) -> Result<(), String> {
     Ok(())
 }
 
+/// `gateway_turns.channel_id` (where the turn answers) came after the table.
+async fn migrate_turns(pool: &SqlitePool) -> Result<(), String> {
+    let present: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('gateway_turns') WHERE name = 'channel_id'",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    if present == 0 {
+        sqlx::query("ALTER TABLE gateway_turns ADD COLUMN channel_id TEXT")
+            .execute(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// What a restart does to gateway work the dead process still held.
+///
+/// - A turn that was `starting` or `running` becomes `interrupted`. It is
+///   never run again: its tools may already have had side effects. The
+///   gateway tells the person at boot (`interrupted_gateway_turns`).
+/// - A claimed inbox message whose turn had started is `interrupted` too.
+/// - A claimed inbox message whose turn never started goes back to
+///   `queued`: nothing ran, so running it is safe.
+/// - `processing` ingress rows are dropped so a redelivery is accepted.
+async fn recover_gateway(pool: &SqlitePool) -> Result<(), String> {
+    for statement in [
+        "DELETE FROM gateway_ingress WHERE state = 'processing'",
+        "UPDATE gateway_turns SET status = 'interrupted' WHERE status IN ('starting', 'running')",
+        "UPDATE gateway_inbox SET state = 'interrupted' WHERE state = 'claimed' AND EXISTS ( \
+           SELECT 1 FROM gateway_turns t \
+           WHERE t.conversation_key = gateway_inbox.conversation_key \
+             AND t.source_message_id = gateway_inbox.message_id \
+             AND t.status = 'interrupted')",
+        "UPDATE gateway_inbox SET state = 'queued' WHERE state = 'claimed'",
+    ] {
+        sqlx::query(statement)
+            .execute(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Databases created before the inbox was keyed per conversation have
 /// `message_id` UNIQUE on its own, which let one bot's row stand in for
 /// every bot mentioned in the same message. SQLite cannot drop a column
@@ -1953,6 +2022,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_restart_interrupts_started_turns_and_requeues_only_unstarted_messages() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("restart.sqlite3");
+        {
+            let store = ExecutionStore::open(&path).await.expect("store");
+            // "started": claimed from the inbox and its turn began.
+            // "unstarted": claimed, but the process died before the turn began.
+            // "direct": a turn begun straight from a message, never queued.
+            for (conversation, message) in [("started", "m1"), ("unstarted", "m2")] {
+                store
+                    .enqueue_gateway_message(conversation, message, "{}", message)
+                    .await
+                    .expect("enqueue");
+                store
+                    .claim_next_gateway_message(conversation)
+                    .await
+                    .expect("claim")
+                    .expect("row");
+            }
+            let generation = store
+                .begin_gateway_turn("started", "m1", "chan-1")
+                .await
+                .expect("begin");
+            store
+                .bind_gateway_execution("started", generation, "execution")
+                .await
+                .expect("bind");
+            store
+                .begin_gateway_turn("direct", "m3", "chan-3")
+                .await
+                .expect("begin direct");
+            let done = store
+                .begin_gateway_turn("finished", "m4", "chan-4")
+                .await
+                .expect("begin finished");
+            store
+                .finish_gateway_turn("finished", done, "completed")
+                .await
+                .expect("finish");
+            store.pool.close().await;
+        }
+
+        let store = ExecutionStore::open(&path).await.expect("reopen");
+        let mut interrupted = store
+            .interrupted_gateway_turns()
+            .await
+            .expect("interrupted turns");
+        interrupted.sort_by(|a, b| a.conversation_key.cmp(&b.conversation_key));
+        let seen: Vec<(&str, &str, Option<&str>)> = interrupted
+            .iter()
+            .map(|turn| {
+                (
+                    turn.conversation_key.as_str(),
+                    turn.source_message_id.as_str(),
+                    turn.channel_id.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("direct", "m3", Some("chan-3")),
+                ("started", "m1", Some("chan-1")),
+            ],
+            "running and starting turns are reported; a completed one is not"
+        );
+        assert!(
+            store
+                .claim_next_gateway_message("started")
+                .await
+                .expect("claim started")
+                .is_none(),
+            "a message whose turn had started is not run again"
+        );
+        assert_eq!(
+            store
+                .claim_next_gateway_message("unstarted")
+                .await
+                .expect("claim unstarted")
+                .map(|row| row.message_id)
+                .as_deref(),
+            Some("m2"),
+            "a message whose turn never started runs after the restart"
+        );
+
+        // Once the person has been told, the turn is closed for good.
+        for turn in &interrupted {
+            store
+                .finish_gateway_turn(&turn.conversation_key, turn.generation, "failed")
+                .await
+                .expect("close");
+        }
+        store.pool.close().await;
+        let store = ExecutionStore::open(&path).await.expect("third open");
+        assert!(
+            store
+                .interrupted_gateway_turns()
+                .await
+                .expect("interrupted turns")
+                .is_empty(),
+            "the notice is not repeated on the next restart"
+        );
+    }
+
+    #[tokio::test]
     async fn an_inbox_with_the_old_unique_message_id_is_rebuilt_with_its_rows() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("old.sqlite3");
@@ -2081,7 +2255,7 @@ mod tests {
         );
 
         let generation = store
-            .begin_gateway_turn("conversation", "m2")
+            .begin_gateway_turn("conversation", "m2", "channel")
             .await
             .expect("begin turn");
         assert_eq!(generation, 1);

@@ -648,6 +648,10 @@ const EN: &[(&str, &str)] = &[
         "chat.busy.queue_failed",
         "I couldn't safely queue that message. Please try again after the current task finishes.",
     ),
+    (
+        "chat.restarted",
+        "I was restarted while working on your last message, so I stopped. Nothing is still running in the background. Please send it again.",
+    ),
     ("chat.command_failed", "command failed: {error}"),
     (
         "chat.permission_expired",

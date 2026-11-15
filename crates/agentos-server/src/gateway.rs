@@ -2230,6 +2230,34 @@ pub fn spawn_discord_socket(
     let drain_app = app.clone();
     let drain_state = state.clone();
     tokio::spawn(async move {
+        // A turn the last process was still running is never run again (its
+        // tools may have had side effects). Discord does not redeliver the
+        // message either, so the person is told to send it again.
+        match drain_state.executions.interrupted_gateway_turns().await {
+            Ok(turns) => {
+                for turn in turns
+                    .into_iter()
+                    .filter(|turn| drain_app.owns_session_key(&turn.conversation_key))
+                {
+                    if let Some(channel) = &turn.channel_id {
+                        let notice = json!({ "content": drain_app.catalog.text("chat.restarted") });
+                        if let Err(error) = drain_app.api.create_message(channel, &notice).await {
+                            // Still `interrupted`: the next boot tries again.
+                            tracing::warn!(%error, conversation = %turn.conversation_key, "restart notice failed");
+                            continue;
+                        }
+                    }
+                    if let Err(error) = drain_state
+                        .executions
+                        .finish_gateway_turn(&turn.conversation_key, turn.generation, "failed")
+                        .await
+                    {
+                        tracing::warn!(%error, "closing an interrupted discord turn failed");
+                    }
+                }
+            }
+            Err(error) => tracing::warn!(%error, "reading interrupted discord turns failed"),
+        }
         match drain_state.executions.queued_gateway_conversations().await {
             Ok(keys) => {
                 for key in keys
@@ -3725,7 +3753,7 @@ async fn run_discord_chat(
             );
             let generation = match state
                 .executions
-                .begin_gateway_turn(&session_key, &message_id)
+                .begin_gateway_turn(&session_key, &message_id, &surface)
                 .await
             {
                 Ok(generation) => generation,

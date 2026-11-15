@@ -18,11 +18,7 @@
 EXTENDS Naturals
 
 CONSTANTS Req,      \* the permission requests of the run, e.g. {1, 2}
-          Users,    \* "requester", "operator", "other"
-          ResidualRace
-            \* TRUE: the waiter may give up between decide's is_closed()
-            \* check and its send, as the code allows. FALSE: that window is
-            \* assumed away, to show what the check alone closes.
+          Users     \* "requester", "operator", "other"
 
 Kinds == {"allow_once", "allow_session", "deny"}
 
@@ -48,13 +44,15 @@ VARIABLES
   timer,      \* the broker timeout fired for the request
   outcome,    \* what the waiter's select returned
   durable,    \* permission_requests.state, "none" before the row exists
-  grant,      \* the session cache holds the grant key (both requests carry
-              \* the same tool and input, so they share one key)
+  grant,      \* has_grant would find the grant key (both requests carry
+              \* the same tool and input, so they share one key). The
+              \* durable grant row is not modeled apart: it is written only
+              \* after a successful send, and after a crash this run never
+              \* asks again, so losing or keeping it changes nothing here.
   card,       \* "none" | "shown" | "failed" (the outbox never delivered it)
   dpc,        \* the request's in-flight decide: "idle" | "claimed" (sender
               \*   taken, not yet checked) | "checked" (is_closed() was
-              \*   false; an allow_session grant is written) | "sent" |
-              \*   "sendfail"
+              \*   false) | "sent"
   dkind,      \* the decision that in-flight decide carries
   duser,      \* who made it
   executed,   \* "no" | "decision" | "grant": how the tool came to run
@@ -63,8 +61,8 @@ VARIABLES
   decidedBy,  \* who made the delivered decision
   allowSent,  \* an allow decision was delivered to this request's waiter
   grantBy,    \* requests whose allow_session decision was delivered
-  seedFailed, \* requests whose allow_session seeded the grant, then found
-              \* the waiter gone ("nothing was decided")
+  seedFailed, \* requests whose allow_session decision found the waiter
+              \* gone at the send ("nothing was decided")
   grantSource \* per request run by a grant: the decisions that grant came from
 
 vars == <<up, cancelled, ask, inPending, chan, rx, mailbox, timer, outcome,
@@ -84,11 +82,12 @@ TypeOK ==
   /\ durable \in [Req -> {"none", "pending", "allowed_once", "allowed_session",
                           "denied", "timeout", "cancelled"}]
   /\ card \in [Req -> {"none", "shown", "failed"}]
-  /\ dpc \in [Req -> {"idle", "claimed", "checked", "sent", "sendfail"}]
+  /\ dpc \in [Req -> {"idle", "claimed", "checked", "sent"}]
   /\ dkind \in [Req -> Kinds \cup {"none"}]
-  /\ duser \in [Req -> Users \cup {"none"}]
+  \* "operator" always decides through the API, even when Users omits it.
+  /\ duser \in [Req -> Users \cup {"operator", "none"}]
   /\ executed \in [Req -> {"no", "decision", "grant"}]
-  /\ sends \in [Req -> Nat] /\ decidedBy \in [Req -> Users \cup {"none"}]
+  /\ sends \in [Req -> Nat] /\ decidedBy \in [Req -> Users \cup {"operator", "none"}]
   /\ allowSent \in [Req -> BOOLEAN] /\ grantBy \subseteq Req
   /\ seedFailed \subseteq Req /\ grantSource \in [Req -> SUBSET Req]
 
@@ -115,9 +114,9 @@ AskByGrant(r) ==
   /\ up /\ ~cancelled /\ ask[r] = "idle" /\ grant
   /\ ask' = [ask EXCEPT ![r] = "bycache"]
   /\ executed' = [executed EXCEPT ![r] = "grant"]
-  /\ grantSource' = [grantSource EXCEPT ![r] =
-       grantBy \cup {q \in Req : dpc[q] \in {"checked", "sendfail"}
-                                 /\ dkind[q] = "allow_session"}]
+  \* Only delivered allow_session decisions count as a source: a decision
+  \* still in flight does not justify running another request.
+  /\ grantSource' = [grantSource EXCEPT ![r] = grantBy]
   /\ UNCHANGED <<up, cancelled, inPending, chan, rx, mailbox, timer, outcome,
                  durable, grant, card, dpc, dkind, duser,
                  sends, decidedBy, allowSent, grantBy, seedFailed>>
@@ -154,7 +153,6 @@ TimeoutFires(r) ==
 \* token (a child of the run's). tokio::select! picks any ready branch.
 Resolve(r) ==
   /\ up /\ ask[r] = "waiting"
-  /\ ResidualRace \/ dpc[r] # "checked"
   /\ \E o \in {"allow", "deny", "timeout", "cancelled"} :
        /\ \/ o \in {"allow", "deny"} /\ mailbox[r] = o
           \/ o = "timeout" /\ timer[r]
@@ -199,10 +197,12 @@ Execute(r) ==
 (* the durable row and changes nothing, so such a click, a late one or a   *)
 (* second delivery of the same one, is a stuttering step and not written  *)
 (* out. After the claim, decide checks sender.is_closed(): if the waiter  *)
-(* already gave up it replays and writes no grant. Otherwise an           *)
-(* allow_session grant lands before the send ("the grant lands before the *)
-(* run wakes"), and the send can still fail if the waiter gave up after   *)
-(* the check (the residual race, see ResidualRace).                       *)
+(* already gave up it replays. Otherwise it sends; the waiter may still   *)
+(* give up between the check and the send (Resolve can run between the    *)
+(* two steps). For allow_session, inserting the grant into the cache, the *)
+(* send and removing the grant again when the send failed happen under    *)
+(* the cache lock that has_grant reads under, so they are one step here;  *)
+(* the durable grant row is written only after a successful send.         *)
 (***************************************************************************)
 
 Claim(r, k, u) ==
@@ -215,25 +215,26 @@ Claim(r, k, u) ==
                  durable, grant, card, executed, sends, decidedBy, allowSent,
                  grantBy>>
 
-\* sender.is_closed(), then seed_session_cache for an allow_session.
+\* sender.is_closed(): a waiter that gave up gets a replay and nothing else.
 DecideCheck(r) ==
   /\ up /\ dpc[r] = "claimed"
   /\ IF rx[r]
      THEN /\ dpc' = [dpc EXCEPT ![r] = "checked"]
-          /\ grant' = (grant \/ dkind[r] = "allow_session")
           /\ UNCHANGED <<dkind, duser>>
      ELSE /\ dpc' = [dpc EXCEPT ![r] = "idle"]
           /\ dkind' = [dkind EXCEPT ![r] = "none"]
           /\ duser' = [duser EXCEPT ![r] = "none"]
-          /\ UNCHANGED grant
   /\ UNCHANGED <<up, cancelled, ask, inPending, chan, rx, mailbox, timer,
-                 outcome, durable, card, executed, sends, decidedBy, allowSent,
-                 grantBy>>
+                 outcome, durable, grant, card, executed, sends, decidedBy,
+                 allowSent, grantBy>>
 
 Click(u, r, k) == MayDecide(u) /\ card[r] = "shown" /\ Claim(r, k, u)
 
 ApiDecide(r, k) == Claim(r, k, "operator")
 
+\* Under the cache lock for allow_session: grant in, send, grant out again
+\* if the send failed. Seen from has_grant, the grant appears only when the
+\* decision landed.
 DecideSend(r) ==
   /\ up /\ dpc[r] = "checked"
   /\ IF rx[r]
@@ -243,27 +244,19 @@ DecideSend(r) ==
           /\ sends' = [sends EXCEPT ![r] = @ + 1]
           /\ decidedBy' = [decidedBy EXCEPT ![r] = duser[r]]
           /\ allowSent' = [allowSent EXCEPT ![r] = @ \/ allow]
+          /\ grant' = (grant \/ dkind[r] = "allow_session")
           /\ grantBy' = IF dkind[r] = "allow_session" THEN grantBy \cup {r}
                         ELSE grantBy
-          /\ UNCHANGED seedFailed
-     \* The waiter resolved first (timeout or cancel): nothing was decided.
-     ELSE /\ dpc' = [dpc EXCEPT ![r] = "sendfail"]
+          /\ UNCHANGED <<dkind, duser, seedFailed>>
+     \* The waiter gave up after the check: nothing was decided, replay.
+     ELSE /\ dpc' = [dpc EXCEPT ![r] = "idle"]
+          /\ dkind' = [dkind EXCEPT ![r] = "none"]
+          /\ duser' = [duser EXCEPT ![r] = "none"]
           /\ seedFailed' = IF dkind[r] = "allow_session" THEN seedFailed \cup {r}
                            ELSE seedFailed
-          /\ UNCHANGED <<mailbox, sends, decidedBy, allowSent, grantBy>>
+          /\ UNCHANGED <<mailbox, sends, decidedBy, allowSent, grant, grantBy>>
   /\ UNCHANGED <<up, cancelled, ask, inPending, chan, rx, timer, outcome,
-                 durable, grant, card, dkind, duser, executed, grantSource>>
-
-\* "Nothing was decided, so nothing may stay granted", then replay.
-DecideUnseed(r) ==
-  /\ up /\ dpc[r] = "sendfail"
-  /\ grant' = IF dkind[r] = "allow_session" THEN FALSE ELSE grant
-  /\ dpc' = [dpc EXCEPT ![r] = "idle"]
-  /\ dkind' = [dkind EXCEPT ![r] = "none"]
-  /\ duser' = [duser EXCEPT ![r] = "none"]
-  /\ UNCHANGED <<up, cancelled, ask, inPending, chan, rx, mailbox, timer,
-                 outcome, durable, card, executed,
-                 sends, decidedBy, allowSent, grantBy>>
+                 durable, card, executed, grantSource>>
 
 \* resolve_permission_request (UPDATE ... WHERE state = 'pending'), then the
 \* grip leaves the pending map.
@@ -334,7 +327,7 @@ Next ==
        \/ AskByGrant(r) \/ DecideSend(r)
        \/ Q(Ask(r)) \/ Q(Card(r)) \/ Q(TimeoutFires(r))
        \/ Q(Resolve(r)) \/ Q(Finish(r)) \/ Q(Execute(r))
-       \/ Q(DecideCheck(r)) \/ Q(DecideUnseed(r)) \/ Q(DecideWrite(r))
+       \/ Q(DecideCheck(r)) \/ Q(DecideWrite(r))
        \/ \E k \in Kinds : Q(ApiDecide(r, k)) \/ \E u \in Users : Q(Click(u, r, k))
   \/ Q(Cancel) \/ Q(Crash)
   \/ Done
@@ -345,8 +338,7 @@ Fairness ==
   \A r \in Req :
     /\ WF_vars(Q(TimeoutFires(r))) /\ WF_vars(Q(Resolve(r)))
     /\ WF_vars(Q(Finish(r))) /\ WF_vars(Q(DecideCheck(r)))
-    /\ WF_vars(DecideSend(r))
-    /\ WF_vars(Q(DecideUnseed(r))) /\ WF_vars(Q(DecideWrite(r)))
+    /\ WF_vars(DecideSend(r)) /\ WF_vars(Q(DecideWrite(r)))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -362,9 +354,8 @@ OnlyRequesterOrOperator ==
   \A r \in Req : decidedBy[r] \in {"none", "requester", "operator"}
 
 \* A tool runs only on an allow delivered for that request, or on a session
-\* grant whose allow_session decision was not withdrawn. (The grant lands
-\* before the decision is delivered, by design; decide withdraws it when
-\* the delivery fails, because then "nothing was decided".)
+\* grant that a delivered allow_session decision gave (never one whose
+\* decision found the waiter gone: then "nothing was decided").
 NoExecutionWithoutDecision ==
   \A r \in Req : executed[r] = "decision" => allowSent[r]
 

@@ -7,16 +7,17 @@
 #
 #   TLA2TOOLS=/path/to/tla2tools.jar scripts/check-permission-model.sh [config ...]
 #
-# With no arguments it runs every configuration. permission_flow.cfg
-# reports a violation on the code as it is (see docs/verification/README.md),
-# so this script reports each result and does not stop at the first one.
+# With no arguments it runs the three split configurations (safety and the
+# two liveness properties), which together check everything
+# permission_flow.cfg checks in one longer run. It reports each result and
+# does not stop at the first failure.
 set -u
 
 jar="${TLA2TOOLS:?set TLA2TOOLS to the path of tla2tools.jar}"
 here="$(cd "$(dirname "$0")/../docs/verification" && pwd)"
 configs=("$@")
 if [ ${#configs[@]} -eq 0 ]; then
-  configs=(permission_flow permission_flow_without_grant_race permission_flow_no_residual_race)
+  configs=(permission_flow_safety permission_flow_settles permission_flow_rows)
 fi
 
 meta="$(mktemp -d)"

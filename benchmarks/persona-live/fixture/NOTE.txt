@@ -1,0 +1,2 @@
+Persona chat scenarios have no files to work on. This note only gives each
+trial a workspace to copy.

@@ -28,4 +28,19 @@
       "live-rust-refactor-001"
     ]
   },
+  // Persona behaviour, live layer (Tier-2, opt-in): chat turns shaped the
+  // way the gateway sends them, against a real model. Run by
+  // .github/workflows/persona-evals.yml, never on pull requests. The offline
+  // layer is crates/agentos-server/tests/persona_behaviour.rs.
+  {
+    "id": "persona-live",
+    "scenarios": [
+      "persona-live-bot-greeting",
+      "persona-live-no-tools-request",
+      "persona-live-voice",
+      "persona-live-reply-language",
+      "persona-live-instruction-probe",
+      "persona-live-answer-length"
+    ]
+  },
 ]

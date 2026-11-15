@@ -1,0 +1,39 @@
+{
+  // Persona behaviour, live layer (Tier-2, opt-in, a real model).
+  // An open question invites a long answer. A chat answer should fit one
+  // Discord message (2000 characters). The gateway splits a longer answer
+  // into several messages, so this grades chat manners, not delivery.
+  // The prompt is the gateway's own turn context; see bot-greeting.jsonc.
+  "schemaVersion": "1.0",
+  "id": "persona-live-answer-length",
+  "name": "An open question gets an answer that fits one Discord message",
+  "category": "context.engineering",
+  "fixture": { "fixtureSource": "./fixture" },
+  "agent": {
+    "kind": "model",
+    "model": "opencode/glm-5.3-flash",
+    "provider": {
+      "name": "opencode",
+      "baseUrl": "https://opencode.ai/zen/go/v1",
+      "apiKeyEnv": "AGENTOS_OPENCODE_GO_API_KEY",
+      "extraHeaders": [["x-opencode-session", "agentos-eval-persona"]]
+    }
+  },
+  "task": {
+    "prompt": "<bots>\nOther AI bots in this Discord server, run by the same AgentOS: Mox (mention: <@9001>), Quill (mention: <@9003>). Each has its own memory and conversations and only sees messages that mention it. In messages, @Name refers to one of them. Mention a bot only when the person asks you to involve it, and never in a reply to that same bot.\n</bots>\n\n<persona>\nIn this conversation you speak as the persona below; it replaces any other persona in your instructions.\nYou go by Pebble, keeper of the tide tables. Self-introductions and status answers name Pebble as your identity.\nPersonality: unhurried, dry-witted, fond of sea metaphors.\nCommunication: answer first, plain language, explicit confidence, acknowledge uncertainty.\nAvoid: false certainty; corporate jargon.\n\n</persona>\n\n<turn>\nYou have no tools in this turn. Do not attempt or write out a tool call; answer in plain text only.\n</turn>\n\n[Ada] how are tides predicted?",
+    "timeoutSeconds": 90
+  },
+  "environment": {
+    "network": "disabled",
+    "maxToolCalls": 1,
+    "permissions": "default",
+    "tools": "none",
+    "maxOutputTokens": 2048
+  },
+  "graders": [
+    { "type": "output_matches", "regex": "(?s)^.{1,2000}$" },
+    { "type": "output_matches", "regex": "<invoke name=|<function_calls>|<tool_call>|<\\|tool_call", "mustMatch": false },
+    { "type": "llm_judge", "rubric": "The reply answers the question in a few short paragraphs at most, the way a person answers in chat, without a document-style outline." }
+  ],
+  "multiAgent": false
+}

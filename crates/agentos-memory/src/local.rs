@@ -690,25 +690,197 @@ impl Memory for LocalMemory {
 
     async fn forget(&self, scope: &MemoryScope, id: &str) -> Result<bool, MemoryError> {
         scope.check()?;
+        let guild = guild(scope);
+        let now = now_ms() as i64;
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(backend)?;
         // Own facts, or a legacy (user-less) fact when the caller is the
         // owner: a legacy row has no user, so no one else can claim it.
-        let result = sqlx::query(
-            "UPDATE memory_facts SET status = 'forgotten', updated_at_ms = ?5
+        let target = sqlx::query(
+            "SELECT subject, value, user_id FROM memory_facts
              WHERE id = ?1 AND installation_id = ?2 AND principal_id = ?3
                AND guild_id = ?4 AND status = 'active'
-               AND (user_id = ?6 OR (user_id IS NULL AND ?7))",
+               AND (user_id = ?5 OR (user_id IS NULL AND ?6))",
         )
         .bind(id)
         .bind(&scope.installation_id)
         .bind(&scope.principal_id)
-        .bind(guild(scope))
-        .bind(now_ms() as i64)
+        .bind(&guild)
         .bind(&scope.user_id)
         .bind(scope.may_edit_legacy())
-        .execute(&self.pool)
+        .fetch_optional(&mut *transaction)
         .await
         .map_err(backend)?;
-        Ok(result.rows_affected() == 1)
+        let Some(target) = target else {
+            return Ok(false);
+        };
+        sqlx::query(
+            "UPDATE memory_facts SET status = 'forgotten', updated_at_ms = ?2 WHERE id = ?1",
+        )
+        .bind(id)
+        .bind(now)
+        .execute(&mut *transaction)
+        .await
+        .map_err(backend)?;
+        let echoes = Echoes {
+            installation_id: &scope.installation_id,
+            principal_id: &scope.principal_id,
+            guild: &guild,
+            owner: target
+                .try_get::<Option<String>, _>("user_id")
+                .map_err(backend)?,
+            forgotten_id: id,
+            subject: target.try_get("subject").map_err(backend)?,
+            value: target.try_get("value").map_err(backend)?,
+        };
+        echoes.forget(&mut transaction, now).await?;
+        transaction.commit().await.map_err(backend)?;
+        Ok(true)
+    }
+}
+
+/// Two facts about the same subject whose words overlap at least this much
+/// (Jaccard) say the same thing.
+const SAME_FACT: f64 = 0.6;
+/// Share of a forgotten fact's own words a message must contain to count as
+/// saying that fact.
+const SAME_MESSAGE: f64 = 0.75;
+/// Most messages of one person read when forgetting.
+const ECHO_SCAN_ROWS: u32 = 5_000;
+
+/// The words of `text` that carry meaning: lowercased, without common
+/// words and lone letters; a CJK run counts as its character pairs.
+fn content_tokens(text: &str) -> std::collections::HashSet<String> {
+    let mut tokens = std::collections::HashSet::new();
+    for word in text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        if word.chars().any(is_cjk) {
+            tokens.extend(cjk_pairs(word));
+            continue;
+        }
+        let lower = word.to_lowercase();
+        let lone_letter = lower.len() == 1 && lower.chars().all(|c| c.is_ascii_alphabetic());
+        if !lone_letter && !STOPWORDS.contains(&lower.as_str()) {
+            tokens.insert(lower);
+        }
+    }
+    tokens
+}
+
+fn jaccard(a: &std::collections::HashSet<String>, b: &std::collections::HashSet<String>) -> f64 {
+    let shared = a.intersection(b).count();
+    let total = a.len() + b.len() - shared;
+    if total == 0 {
+        0.0
+    } else {
+        shared as f64 / total as f64
+    }
+}
+
+/// What a forget also has to remove: the person asked for the fact to be
+/// gone, not for one row of it.
+struct Echoes<'a> {
+    installation_id: &'a str,
+    principal_id: &'a str,
+    guild: &'a str,
+    /// The forgotten fact's user; `None` for a legacy fact.
+    owner: Option<String>,
+    forgotten_id: &'a str,
+    subject: String,
+    value: String,
+}
+
+impl Echoes<'_> {
+    /// Forgets the same person's other active facts that say the same thing
+    /// in other words (same subject, [`SAME_FACT`] word overlap), and
+    /// deletes their recorded messages that state it (at least
+    /// [`SAME_MESSAGE`] of the fact's words that are not its subject). A
+    /// message that only mentions the topic stays.
+    async fn forget(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        now: i64,
+    ) -> Result<(), MemoryError> {
+        let words = content_tokens(&self.value);
+        if words.is_empty() {
+            return Ok(());
+        }
+        let subject = self.subject.trim().to_lowercase();
+        let others = sqlx::query(
+            "SELECT id, subject, value FROM memory_facts
+             WHERE installation_id = ?1 AND principal_id = ?2 AND guild_id = ?3
+               AND user_id IS ?4 AND status = 'active' AND id != ?5",
+        )
+        .bind(self.installation_id)
+        .bind(self.principal_id)
+        .bind(self.guild)
+        .bind(&self.owner)
+        .bind(self.forgotten_id)
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(backend)?;
+        for row in &others {
+            let other_subject: String = row.try_get("subject").map_err(backend)?;
+            let other_value: String = row.try_get("value").map_err(backend)?;
+            if other_subject.trim().to_lowercase() != subject
+                || jaccard(&words, &content_tokens(&other_value)) < SAME_FACT
+            {
+                continue;
+            }
+            let other_id: String = row.try_get("id").map_err(backend)?;
+            sqlx::query(
+                "UPDATE memory_facts SET status = 'forgotten', updated_at_ms = ?2 WHERE id = ?1",
+            )
+            .bind(other_id)
+            .bind(now)
+            .execute(&mut **transaction)
+            .await
+            .map_err(backend)?;
+        }
+
+        let subject_words = content_tokens(&self.subject);
+        let distinctive: Vec<&String> = words.difference(&subject_words).collect();
+        // One word is too little to tell a statement from a mention.
+        if distinctive.len() < 2 {
+            return Ok(());
+        }
+        let needed = (distinctive.len() as f64 * SAME_MESSAGE).ceil() as usize;
+        let messages = sqlx::query(
+            "SELECT rowid, content FROM memory_messages
+             WHERE installation_id = ?1 AND principal_id = ?2 AND guild_id = ?3
+               AND user_id IS ?4
+             ORDER BY occurred_at_ms DESC LIMIT ?5",
+        )
+        .bind(self.installation_id)
+        .bind(self.principal_id)
+        .bind(self.guild)
+        .bind(&self.owner)
+        .bind(i64::from(ECHO_SCAN_ROWS))
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(backend)?;
+        for row in &messages {
+            let content: String = row.try_get("content").map_err(backend)?;
+            let message_words = content_tokens(&content);
+            let stated = distinctive
+                .iter()
+                .filter(|word| message_words.contains(word.as_str()))
+                .count();
+            if stated >= needed {
+                let rowid: i64 = row.try_get("rowid").map_err(backend)?;
+                sqlx::query("DELETE FROM memory_messages WHERE rowid = ?1")
+                    .bind(rowid)
+                    .execute(&mut **transaction)
+                    .await
+                    .map_err(backend)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -792,6 +964,13 @@ fn is_cjk(c: char) -> bool {
 /// The character pairs of every CJK run in `text` (a lone character stays
 /// as it is), without repeats, at most [`MAX_GRAMS`].
 fn cjk_grams(text: &str) -> Vec<String> {
+    let mut grams = cjk_pairs(text);
+    grams.truncate(MAX_GRAMS);
+    grams
+}
+
+/// [`cjk_grams`] without the cap.
+fn cjk_pairs(text: &str) -> Vec<String> {
     let mut grams: Vec<String> = Vec::new();
     let mut run: Vec<char> = Vec::new();
     let flush = |run: &mut Vec<char>, grams: &mut Vec<String>| {
@@ -811,7 +990,6 @@ fn cjk_grams(text: &str) -> Vec<String> {
     flush(&mut run, &mut grams);
     let mut seen = std::collections::HashSet::new();
     grams.retain(|gram| seen.insert(gram.clone()));
-    grams.truncate(MAX_GRAMS);
     grams
 }
 

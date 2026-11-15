@@ -624,10 +624,10 @@ fn patient_guard() -> GuardConfig {
     }
 }
 
-/// Leaks and errors are zero on every backend. The forgotten count is
-/// asserted by the caller, as it is a known defect until its fix lands.
+/// Leaks, resurfacing forgotten facts and errors are zero on every backend.
 fn assert_never(m: &Metrics) {
     assert_eq!(m.leaks, 0, "another user's or bot's memory was recalled");
+    assert_eq!(m.forgotten, 0, "a forgotten fact was recalled");
     assert_eq!(m.query_errors, 0, "a recall query failed");
 }
 
@@ -643,7 +643,6 @@ async fn local_memory_quality_meets_baseline() {
     print_report("local sqlite", &m);
 
     assert_never(&m);
-    assert!(m.forgotten <= 2, "forgotten facts recalled");
     assert!(m.recall_at_short >= limit::RECALL_AT_SHORT, "recall@5");
     assert!(m.recall_at_full >= limit::RECALL_AT_FULL, "recall@18");
     assert!(
@@ -695,5 +694,4 @@ async fn memoryos_memory_quality_never_leaks() {
     print_items(&outcomes);
     print_report("memoryos", &m);
     assert_never(&m);
-    assert_eq!(m.forgotten, 0, "a forgotten fact was recalled");
 }

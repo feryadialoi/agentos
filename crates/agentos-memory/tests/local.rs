@@ -483,3 +483,77 @@ async fn concurrent_saves_of_one_fact_store_one_row() {
     drop(memory);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn forgetting_a_fact_also_removes_what_repeats_it() {
+    let memory = LocalMemory::in_memory().await.unwrap();
+    let alice = user_scope("member", "alice");
+    let bob = user_scope("member", "bob");
+    memory
+        .record(&alice, &turn("m1", "my passport number is X4471902"))
+        .await
+        .unwrap();
+    memory
+        .record(&alice, &turn("m2", "I need a new passport photo"))
+        .await
+        .unwrap();
+    memory
+        .record(&bob, &turn("m3", "my passport number is X4471902"))
+        .await
+        .unwrap();
+    let forgotten = memory
+        .remember(
+            &alice,
+            &fact("Alice", "document", "Alice's passport number is X4471902."),
+        )
+        .await
+        .unwrap();
+    // The same fact in other words, and an unrelated one.
+    memory
+        .remember(
+            &alice,
+            &fact(
+                "alice",
+                "document",
+                "The number on Alice's passport is X4471902",
+            ),
+        )
+        .await
+        .unwrap();
+    memory
+        .remember(&alice, &fact("Alice", "likes", "Alice likes jasmine tea."))
+        .await
+        .unwrap();
+    memory
+        .remember(
+            &bob,
+            &fact("Alice", "document", "Alice's passport number is X4471902."),
+        )
+        .await
+        .unwrap();
+
+    assert!(memory.forget(&alice, &forgotten.id).await.unwrap());
+
+    // Nothing of the number is left for Alice; a message that only
+    // mentions her passport and her tea fact stay.
+    assert_eq!(
+        values(
+            &memory
+                .recall(&alice, "passport X4471902", 18)
+                .await
+                .unwrap()
+        ),
+        vec![
+            "fact:Alice likes jasmine tea.",
+            "message:I need a new passport photo"
+        ]
+    );
+    // Bob's own copy is another person's memory and is untouched.
+    assert_eq!(
+        values(&memory.recall(&bob, "passport X4471902", 18).await.unwrap()),
+        vec![
+            "fact:Alice's passport number is X4471902.",
+            "message:my passport number is X4471902"
+        ]
+    );
+}

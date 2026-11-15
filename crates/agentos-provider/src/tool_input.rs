@@ -22,18 +22,20 @@ const ERROR_PREVIEW_MAX: usize = 256;
 
 /// How the parsed result was produced.
 ///
-/// `Repaired` marks provider input that was not a single, strictly
-/// valid JSON document: bytes were dropped (first complete document on
-/// a concatenated payload) or closers were appended (EOF truncation).
-/// Callers must surface that so a locally truncated model can never be
-/// mistaken for a deliberate answer.
+/// `Repaired` and `Truncated` mark provider input that was not a single,
+/// strictly valid JSON document. Callers must surface that so a locally
+/// truncated model can never be mistaken for a deliberate answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recovery {
     /// The assembled arguments parsed as sent.
     Complete,
-    /// Recovery was applied; the emitted value contains only bytes the
-    /// provider actually sent, but the stream was not clean.
+    /// Bytes after the first complete document were dropped (a
+    /// concatenated or re-sent payload). The kept document is whole.
     Repaired,
+    /// The document ended early (EOF) and closers were appended. The
+    /// value holds only bytes the provider sent, but the arguments are
+    /// incomplete, so the call must not run.
+    Truncated,
 }
 
 /// Parses a tool call's assembled argument string into a JSON value.
@@ -64,8 +66,8 @@ pub fn parse_tool_input_reported(raw: &str) -> Result<(Value, Recovery), String>
             // permitted recovery is the FIRST complete document
             // (duplicated/concatenated payloads) — otherwise fail.
             match repair_candidate(raw, &strict_error) {
-                Some(repaired) => serde_json::from_str(&repaired)
-                    .map(|value| (value, Recovery::Repaired))
+                Some((repaired, recovery)) => serde_json::from_str(&repaired)
+                    .map(|value| (value, recovery))
                     .map_err(|_| recovery_failed_message(&strict_error, raw)),
                 None => Err(recovery_failed_message(&strict_error, raw)),
             }
@@ -81,11 +83,11 @@ pub fn parse_tool_input_reported(raw: &str) -> Result<(Value, Recovery), String>
 /// truncated document (parser reported EOF and no leading document
 /// exists — a leading doc would surface as "trailing characters"
 /// instead) may be closed by balancing.
-fn repair_candidate(raw: &str, strict_error: &serde_json::Error) -> Option<String> {
+fn repair_candidate(raw: &str, strict_error: &serde_json::Error) -> Option<(String, Recovery)> {
     if strict_error.classify() == Category::Eof {
-        return Some(balance_truncated(raw));
+        return Some((balance_truncated(raw), Recovery::Truncated));
     }
-    first_complete_document(raw).map(|doc| doc.to_string())
+    first_complete_document(raw).map(|doc| (doc.to_string(), Recovery::Repaired))
 }
 
 /// Error message for arguments that cannot be repaired. Bounded
@@ -242,12 +244,12 @@ mod tests {
     }
 
     #[test]
-    fn truncated_input_reports_repaired_recovery() {
+    fn truncated_input_reports_truncated_recovery() {
         let (value, recovery) = parse_tool_input_reported(r#"{"path": "src/"#).unwrap();
-        assert_eq!(recovery, Recovery::Repaired);
+        assert_eq!(recovery, Recovery::Truncated);
         assert_eq!(value, json!({"path": "src/"}));
         let (value, recovery) = parse_tool_input_reported(r#"{"a": 1"#).unwrap();
-        assert_eq!(recovery, Recovery::Repaired);
+        assert_eq!(recovery, Recovery::Truncated);
         assert_eq!(value, json!({"a": 1}));
     }
 

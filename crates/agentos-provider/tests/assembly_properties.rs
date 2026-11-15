@@ -210,12 +210,12 @@ proptest! {
 
     /// PROPERTY B (invariant pinned, truncation): severing a valid JSON
     /// object document gives either `Err`, or `Ok` with
-    /// `Recovery::Repaired` (the EOF-truncation repair), and the parsed
+    /// `Recovery::Truncated` (the EOF-truncation repair), and the parsed
     /// value NEVER introduces a key that was not in the original document
     /// — bytes beyond the cut point are never invented, so a locally
     /// truncated model can never be dispatched with fabricated arguments.
     /// (The `k == 0` control asserts the untouched document reports
-    /// `Complete`, so `Repaired` really does mark recovery.)
+    /// `Complete`, so `Truncated` really does mark recovery.)
     #[test]
     fn truncated_tool_input_never_invents_keys(
         members in proptest::collection::vec(
@@ -237,7 +237,7 @@ proptest! {
 
         if let Ok((value, recovery)) = parse_tool_input_reported(&prefix) {
             if prefix != raw {
-                prop_assert_eq!(recovery, Recovery::Repaired,
+                prop_assert_eq!(recovery, Recovery::Truncated,
                     "a strict prefix must never pass as Complete");
             }
             if let Some(obj) = value.as_object() {

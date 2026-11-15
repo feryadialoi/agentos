@@ -2046,6 +2046,85 @@ async fn max_tokens_with_tool_calls_continues_executing() {
     assert_eq!(result.tool_calls, 1);
 }
 
+/// A tool call cut off by the output token limit (the last block of a
+/// MaxTokens response) is not run: it gets an error result asking for a
+/// smaller payload, while complete calls before it still run.
+#[tokio::test]
+async fn tool_call_cut_off_by_output_limit_is_not_executed() {
+    use agentos_session::SessionStore;
+
+    let (registry, counting) = counting_registry();
+    let provider = ScriptedProvider::new(vec![
+        ScriptedProvider::response(
+            vec![
+                ContentBlock::ToolUse {
+                    id: "call_whole".into(),
+                    name: "counting".into(),
+                    input: serde_json::json!({}),
+                },
+                ContentBlock::ToolUse {
+                    id: "call_cut".into(),
+                    name: "counting".into(),
+                    input: serde_json::json!({}),
+                },
+            ],
+            StopReason::MaxTokens,
+        ),
+        ScriptedProvider::text_response("done"),
+    ]);
+    let store: Arc<dyn SessionStore> = Arc::new(agentos_session::memory::MemoryStore::new());
+    let executor = Executor::new(
+        Arc::new(provider),
+        registry,
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        empty_workspace_root(),
+        None,
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig::default(),
+        Some(store.clone()),
+        None,
+    );
+
+    let result = executor
+        .run("write it", CancellationToken::new(), None)
+        .await
+        .expect("run continues after the cut call");
+    assert_eq!(result.text(), "done");
+    assert_eq!(counting.executions.load(Ordering::SeqCst), 1);
+
+    let messages = store
+        .load_messages(result.session_id.expect("session"))
+        .await
+        .expect("messages");
+    let results: Vec<(String, String, bool)> = messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => Some((tool_use_id.to_string(), content.clone(), *is_error)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        results.len(),
+        2,
+        "every tool use gets a result: {results:?}"
+    );
+    assert_eq!(results[0].0, "call_whole");
+    assert!(!results[0].2);
+    assert_eq!(results[1].0, "call_cut");
+    assert!(results[1].2, "the cut call is an error result");
+    assert!(
+        results[1].1.contains("output token limit"),
+        "{}",
+        results[1].1
+    );
+}
+
 /// Fix 10: a mid-stream provider error item maps to the typed provider
 /// error, the error counter moves, and the run summary records Failed.
 #[tokio::test]

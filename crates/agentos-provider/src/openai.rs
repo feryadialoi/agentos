@@ -563,6 +563,7 @@ fn next_provider_index(acc: &ResponseAccumulator) -> usize {
 impl ResponseAccumulator {
     fn build_response(&mut self) -> Result<ModelResponse, ProviderError> {
         let mut content = Vec::with_capacity(self.blocks.len());
+        let mut truncated = false;
         for block in self.blocks.drain(..) {
             match block {
                 BlockBuilder::Text(text) => content.push(ContentBlock::Text { text }),
@@ -581,7 +582,8 @@ impl ResponseAccumulator {
                                 return Err(ProviderError::Protocol(e));
                             }
                         };
-                    if recovery == crate::tool_input::Recovery::Repaired {
+                    truncated |= recovery == crate::tool_input::Recovery::Truncated;
+                    if recovery != crate::tool_input::Recovery::Complete {
                         tracing::warn!(
                             tool = %name,
                             call_id = %id,
@@ -594,9 +596,17 @@ impl ResponseAccumulator {
                 }
             }
         }
+        // Arguments that ended early mean the output was cut, whatever
+        // finish reason the stream reported; the executor does not run a
+        // cut call.
+        let stop_reason = if truncated {
+            StopReason::MaxTokens
+        } else {
+            self.finish_reason.unwrap_or(StopReason::EndTurn)
+        };
         Ok(ModelResponse {
             content,
-            stop_reason: self.finish_reason.unwrap_or(StopReason::EndTurn),
+            stop_reason,
             usage: self.usage,
         })
     }

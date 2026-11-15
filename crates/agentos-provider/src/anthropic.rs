@@ -510,13 +510,15 @@ fn handle_sse_event(
 
 fn build_response(acc: &mut ResponseAccumulator) -> Result<ModelResponse, ProviderError> {
     let mut content = Vec::with_capacity(acc.blocks.len());
+    let mut truncated = false;
     for block in acc.blocks.drain(..) {
         match block {
             BlockBuilder::Text(text) => content.push(ContentBlock::Text { text }),
             BlockBuilder::ToolUse { id, name, json } => {
                 let (input, recovery) = crate::tool_input::parse_tool_input_reported(&json)
                     .map_err(ProviderError::Protocol)?;
-                if recovery == crate::tool_input::Recovery::Repaired {
+                truncated |= recovery == crate::tool_input::Recovery::Truncated;
+                if recovery != crate::tool_input::Recovery::Complete {
                     tracing::warn!(
                         tool = %name,
                         call_id = %id,
@@ -529,9 +531,16 @@ fn build_response(acc: &mut ResponseAccumulator) -> Result<ModelResponse, Provid
             }
         }
     }
+    // Arguments that ended early mean the output was cut, whatever stop
+    // reason the stream reported; the executor does not run a cut call.
+    let stop_reason = if truncated {
+        StopReason::MaxTokens
+    } else {
+        acc.stop_reason.unwrap_or(StopReason::EndTurn)
+    };
     Ok(ModelResponse {
         content,
-        stop_reason: acc.stop_reason.unwrap_or(StopReason::EndTurn),
+        stop_reason,
         usage: acc.usage,
     })
 }
@@ -771,6 +780,33 @@ mod tests {
         assert_eq!(uses[0].0, "toolu_1");
         assert_eq!(uses[0].1, "read_file");
         assert_eq!(uses[0].2, serde_json::json!({"path": "x.txt"}));
+    }
+
+    #[test]
+    fn truncated_tool_arguments_report_max_tokens() {
+        // The arguments end mid-string even though the stream reported
+        // `tool_use`: the response must say it was cut so the executor
+        // does not run the call.
+        let frames = "event: content_block_start\n\
+                      data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"write_file\"}}\n\n\
+                      event: content_block_delta\n\
+                      data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"content\\\":\\\"half\"}}\n\n\
+                      event: message_delta\n\
+                      data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n\
+                      event: message_stop\n\
+                      data: {\"type\":\"message_stop\"}\n\n";
+
+        let (events, errors) = feed_frames(frames);
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        let completed = events
+            .into_iter()
+            .filter_map(|item| item.ok())
+            .find_map(|ev| match ev {
+                ProviderEvent::Completed(resp) => Some(resp),
+                _ => None,
+            })
+            .expect("completed event");
+        assert_eq!(completed.stop_reason, StopReason::MaxTokens);
     }
 
     #[test]

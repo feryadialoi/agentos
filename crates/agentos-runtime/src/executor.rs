@@ -969,14 +969,28 @@ impl Executor {
             usage.add(&response.usage);
             agentos_core::metrics::global()
                 .tokens(response.usage.input_tokens, response.usage.output_tokens);
-            let tool_uses = response.tool_uses();
+            let mut tool_uses = response.tool_uses();
+            // A tool call that is the last block of a response cut by the
+            // output token limit has incomplete arguments (providers close
+            // the truncated JSON so it parses). Running it would act on a
+            // truncated payload, for example write half a file and report
+            // success, so it is answered with an error result instead.
+            let cut_off_call = match response.content.last() {
+                Some(ContentBlock::ToolUse { id, name, .. })
+                    if response.stop_reason == StopReason::MaxTokens =>
+                {
+                    tool_uses.pop();
+                    Some((id.clone(), name.clone()))
+                }
+                _ => None,
+            };
             let assistant_message = Message::assistant(response.content);
             if let Some(handle) = session {
                 handle.persist(&assistant_message).await;
             }
             messages.push(assistant_message);
 
-            if tool_uses.is_empty() {
+            if tool_uses.is_empty() && cut_off_call.is_none() {
                 // Truncation semantics (reliability hardening): a final
                 // text-only response cut off by the output token limit is
                 // never returned as silent success — the run fails with a
@@ -1000,7 +1014,7 @@ impl Executor {
 
             // Model requested tool calls: approve, execute, feed results back.
             transition(state, events, run_id, AgentState::WaitingForTool).await?;
-            let results = self
+            let mut results = self
                 .process_tool_calls(
                     &tool_uses,
                     seen_call_ids,
@@ -1014,6 +1028,23 @@ impl Executor {
                 )
                 .await?;
             *tool_calls_total += tool_uses.len() as u32;
+            // The cut-off call is the last tool use, so its result goes last
+            // and every tool use still gets its result in order.
+            if let Some((id, name)) = cut_off_call {
+                *tool_calls_total += 1;
+                seen_call_ids.insert(id.clone());
+                tracing::warn!(tool = %name, call_id = %id, "tool call cut off by the output token limit was not run");
+                results.push(ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    content: format!(
+                        "This `{name}` call was not run: your response hit the output token limit \
+                         ({} tokens) before its arguments were complete. Retry with a smaller \
+                         payload, for example write a large file in several parts.",
+                        self.config.max_output_tokens
+                    ),
+                    is_error: true,
+                });
+            }
             let mut results_message = Message::tool_results(results);
             // Steer: messages the person sent meanwhile ride along with the
             // tool results, so the next request already sees them.

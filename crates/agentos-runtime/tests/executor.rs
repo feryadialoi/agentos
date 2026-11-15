@@ -2757,3 +2757,176 @@ fn compaction_pairing_ok(messages: &[Message]) -> bool {
     let mut copy = messages.to_vec();
     agentos_runtime::compaction::resume_safe_tail(&mut copy) == 0
 }
+
+/// Replays scripted turns and keeps every request it was sent.
+struct Recording {
+    inner: MockProvider,
+    requests: Mutex<Vec<ModelRequest>>,
+}
+
+impl Recording {
+    fn new(turns: Vec<MockTurn>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: MockProvider::new(turns),
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn requests(&self) -> Vec<ModelRequest> {
+        self.requests.lock().expect("requests").clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl Provider for Recording {
+    fn name(&self) -> &str {
+        "recording"
+    }
+
+    async fn complete_stream(&self, request: ModelRequest) -> Result<ModelStream, ProviderError> {
+        self.requests
+            .lock()
+            .expect("requests")
+            .push(request.clone());
+        self.inner.complete_stream(request).await
+    }
+}
+
+fn session_executor(
+    provider: Arc<dyn Provider>,
+    store: Arc<dyn agentos_session::SessionStore>,
+) -> (tempfile::TempDir, Executor) {
+    let (dir, registry, root) = workspace_with_readme();
+    let executor = Executor::new(
+        provider,
+        registry,
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        root,
+        Some("You are a test agent.".into()),
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig::default(),
+        Some(store),
+        None,
+    );
+    (dir, executor)
+}
+
+fn request_text(request: &ModelRequest) -> String {
+    let mut out = request.system.clone().unwrap_or_default();
+    for message in &request.messages {
+        out.push('\n');
+        out.push_str(&message.text());
+    }
+    out
+}
+
+/// Per-run context reaches every model call of the run (tool turns
+/// included) in front of the run's own message, and is never stored.
+#[tokio::test]
+async fn ephemeral_context_reaches_every_call_and_is_never_stored() {
+    use agentos_session::{SessionStore, memory::MemoryStore};
+
+    let provider = Recording::new(vec![
+        MockTurn::ToolUses(vec![(
+            "read_file".into(),
+            serde_json::json!({"path": "README.md"}),
+        )]),
+        MockTurn::Text("the readme says hello".into()),
+        MockTurn::Text("second answer".into()),
+    ]);
+    let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+    let (_dir, executor) = session_executor(provider.clone(), store.clone());
+    let session = store.create_session("chat").await.expect("session");
+
+    executor
+        .run_in_session_with_images_and_policy(
+            session,
+            "what does the readme say?",
+            Vec::new(),
+            CancellationToken::new(),
+            None,
+            None,
+            RunToolPolicy::default().with_ephemeral_context("RECALLED: likes tea"),
+        )
+        .await
+        .expect("first run");
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2, "tool turn plus final turn");
+    for request in &requests {
+        assert_eq!(request.system.as_deref(), Some("You are a test agent."));
+        let first = request.messages[0].text();
+        assert!(
+            first.starts_with("RECALLED: likes tea\n\nwhat does the readme say?"),
+            "{first:?}"
+        );
+        assert_eq!(request_text(request).matches("RECALLED").count(), 1);
+    }
+
+    let stored = store.load_messages(session).await.expect("messages");
+    assert_eq!(stored[0].text(), "what does the readme say?");
+    assert!(stored.iter().all(|m| !m.text().contains("RECALLED")));
+
+    // A later run without context does not see the earlier one's.
+    executor
+        .run_in_session(session, "and now?", CancellationToken::new(), None)
+        .await
+        .expect("second run");
+    let requests = provider.requests();
+    let last = requests.last().expect("second run request");
+    assert!(!request_text(last).contains("RECALLED"));
+    assert_eq!(last.messages.last().expect("input").text(), "and now?");
+}
+
+/// Sessions written before the per-run context stored recalled memory
+/// inside user messages; it no longer reaches the model, while words the
+/// person typed around a look-alike block do.
+#[tokio::test]
+async fn stored_memory_blocks_are_stripped_from_history() {
+    use agentos_session::{SessionStore, memory::MemoryStore};
+
+    let provider = Recording::new(vec![MockTurn::Text("ok".into())]);
+    let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+    let (_dir, executor) = session_executor(provider.clone(), store.clone());
+    let session = store.create_session("chat").await.expect("session");
+    let legacy = [
+        "<conversation-memory>\nFORGOTTEN fact one\n</conversation-memory>\n\nhello there",
+        "<bots>\nOther bots\n</bots>\n\n<persona>\nBe Luna\n</persona>\n\n\
+         <conversation-memory>\nFORGOTTEN fact two\n</conversation-memory>\n\nsecond message",
+        "I typed <conversation-memory>\nkeep me\n</conversation-memory>\n\nliterally",
+    ];
+    for text in legacy {
+        store
+            .append_message(session, &Message::user_text(text))
+            .await
+            .expect("user");
+        store
+            .append_message(
+                session,
+                &Message::assistant(vec![ContentBlock::Text { text: "ok".into() }]),
+            )
+            .await
+            .expect("assistant");
+    }
+
+    let current = "<conversation-memory>\ntyped now\n</conversation-memory>\n\nquestion";
+    executor
+        .run_in_session(session, current, CancellationToken::new(), None)
+        .await
+        .expect("run");
+
+    let request = provider.requests().pop().expect("request");
+    let texts: Vec<String> = request.messages.iter().map(Message::text).collect();
+    assert_eq!(texts[0], "hello there");
+    assert_eq!(
+        texts[2],
+        "<bots>\nOther bots\n</bots>\n\n<persona>\nBe Luna\n</persona>\n\nsecond message"
+    );
+    assert_eq!(texts[4], legacy[2], "a block typed mid-message stays");
+    assert_eq!(texts[6], current, "the current input is never stripped");
+    assert!(!request_text(&request).contains("FORGOTTEN"));
+    // The stored history itself is not rewritten.
+    let stored = store.load_messages(session).await.expect("messages");
+    assert_eq!(stored[0].text(), legacy[0]);
+}

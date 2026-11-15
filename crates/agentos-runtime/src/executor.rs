@@ -42,6 +42,11 @@ pub struct RunToolPolicy {
     /// conversation after the next batch of tool results, so the model
     /// sees them at its next request without the run restarting.
     pub steer: Option<std::sync::Arc<SteerQueue>>,
+    /// Context for this run only (recalled memory, persona): every model
+    /// request of the run carries it as a leading block of this run's user
+    /// message, but it is never written to the session store and never
+    /// part of the history compaction sees.
+    pub ephemeral_context: Option<String>,
 }
 
 /// Messages waiting to join a running turn ("steer"). Once the run has
@@ -88,6 +93,7 @@ impl RunToolPolicy {
             workspace: None,
             caller: None,
             steer: None,
+            ephemeral_context: None,
         }
     }
 
@@ -103,6 +109,14 @@ impl RunToolPolicy {
 
     pub fn with_steer(mut self, steer: std::sync::Arc<SteerQueue>) -> Self {
         self.steer = Some(steer);
+        self
+    }
+
+    /// Sets the per-run context (see [`RunToolPolicy::ephemeral_context`]);
+    /// empty text sets none.
+    pub fn with_ephemeral_context(mut self, context: impl Into<String>) -> Self {
+        let context = context.into();
+        self.ephemeral_context = (!context.trim().is_empty()).then_some(context);
         self
     }
 
@@ -441,6 +455,100 @@ fn estimate_message(message: &Message) -> u64 {
     total
 }
 
+/// The request's copy of the conversation. `context` leads the text of
+/// this run's user message (`anchor`), so the history before it and the
+/// system prompt stay byte-identical across turns (provider prefix
+/// caching) and no message is added or reordered. If compaction has
+/// removed that message, the context joins the system prompt of this
+/// request instead.
+fn request_view(
+    messages: &[Message],
+    system: Option<&String>,
+    anchor: Option<agentos_core::ids::MessageId>,
+    context: Option<&str>,
+) -> (Option<String>, Vec<Message>) {
+    let mut messages = messages.to_vec();
+    let Some(context) = context else {
+        return (system.cloned(), messages);
+    };
+    if let Some(message) = anchor.and_then(|id| messages.iter_mut().find(|m| m.id == id)) {
+        let first_text = message.content.iter_mut().find_map(|block| match block {
+            ContentBlock::Text { text } => Some(text),
+            _ => None,
+        });
+        match first_text {
+            Some(text) => *text = format!("{context}\n\n{text}"),
+            None => message.content.insert(
+                0,
+                ContentBlock::Text {
+                    text: context.to_owned(),
+                },
+            ),
+        }
+        return (system.cloned(), messages);
+    }
+    let system = match system {
+        Some(system) => format!("{system}\n\n{context}"),
+        None => context.to_owned(),
+    };
+    (Some(system), messages)
+}
+
+const MEMORY_OPEN: &str = "<conversation-memory>\n";
+const MEMORY_CLOSE: &str = "\n</conversation-memory>\n\n";
+/// Blocks the gateway used to store ahead of a memory block.
+const LEADING_BLOCKS: [(&str, &str); 3] = [
+    ("<task-contract>\n", "</task-contract>\n\n"),
+    ("<bots>\n", "</bots>\n\n"),
+    ("<persona>\n", "</persona>\n\n"),
+];
+
+/// `text` without the recalled-memory block that gateway turns stored in
+/// front of the person's words before memory moved to the per-run context.
+/// Only a block where the gateway put it counts: at the very start, or
+/// right after the gateway's own leading blocks, and it ends at the first
+/// closing tag. Words typed after it are never removed.
+fn strip_stored_memory_block(text: &str) -> Option<String> {
+    let start = if text.starts_with(MEMORY_OPEN) {
+        0
+    } else {
+        if !LEADING_BLOCKS
+            .iter()
+            .any(|(open, _)| text.starts_with(open))
+        {
+            return None;
+        }
+        LEADING_BLOCKS
+            .iter()
+            .filter_map(|(_, close)| {
+                text.find(&format!("{close}{MEMORY_OPEN}"))
+                    .map(|at| at + close.len())
+            })
+            .min()?
+    };
+    let body = start + MEMORY_OPEN.len();
+    let end = body + text[body..].find(MEMORY_CLOSE)? + MEMORY_CLOSE.len();
+    Some(format!("{}{}", &text[..start], &text[end..]))
+}
+
+/// Removes stored memory blocks from the first text of each user message.
+fn strip_stored_memory_blocks(history: &mut [Message]) {
+    for message in history
+        .iter_mut()
+        .filter(|m| m.role == agentos_core::message::Role::User)
+    {
+        if let Some(ContentBlock::Text { text }) = message
+            .content
+            .iter_mut()
+            .find(|block| matches!(block, ContentBlock::Text { .. }))
+        {
+            if let Some(stripped) = strip_stored_memory_block(text) {
+                *text = stripped;
+            }
+        }
+    }
+}
+
 /// Executes the model-tool-model loop.
 pub struct Executor {
     provider: Arc<dyn Provider>,
@@ -668,6 +776,7 @@ impl Executor {
                 "dropped tail messages from an interrupted run to restore tool-use pairing"
             );
         }
+        strip_stored_memory_blocks(&mut history);
         self.drive(
             Some(SessionHandle {
                 store,
@@ -868,6 +977,8 @@ impl Executor {
         tool_policy: &RunToolPolicy,
     ) -> Result<(), AgentError> {
         let mut repeats = RepeatTracker::default();
+        // This run's user message: the last one when the loop starts.
+        let anchor = messages.last().map(|message| message.id);
         loop {
             if cancel.is_cancelled() {
                 return Err(AgentError::Cancelled);
@@ -963,10 +1074,16 @@ impl Executor {
                 .into_iter()
                 .filter(|definition| tool_policy.allows(&definition.name))
                 .collect();
+            let (system, request_messages) = request_view(
+                messages,
+                self.system.as_ref(),
+                anchor,
+                tool_policy.ephemeral_context.as_deref(),
+            );
             let request = ModelRequest {
                 model: self.model.clone(),
-                system: self.system.clone(),
-                messages: messages.clone(),
+                system,
+                messages: request_messages,
                 tools,
                 max_output_tokens: self.config.max_output_tokens,
                 temperature: self.config.temperature,

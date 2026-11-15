@@ -883,7 +883,9 @@ Memory is per bot and per Discord user: each bot keeps its own memory, and
 inside it each person (or peer bot) has their own. The Discord gateway
 records each message and the agent's answer in the background, and adds
 recalled facts and earlier messages to the prompt as untrusted context.
-Recalled messages come only from the same channel or thread; facts are
+That context, like the persona and the list of sibling bots, is sent with
+the current turn only and never saved in the conversation, so a forgotten
+fact stops reaching the model at once. Recalled messages come only from the same channel or thread; facts are
 recalled across the guild. The agent gets `memory_remember`, `memory_recall`
 and `memory_forget`, scoped to the person it is talking to. Runs with no
 person behind them (CLI, TUI, HTTP API) get an error from these tools

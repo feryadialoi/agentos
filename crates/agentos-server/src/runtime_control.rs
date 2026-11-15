@@ -38,6 +38,9 @@ pub struct RuntimeTurnRequest {
     pub model: Option<String>,
     pub working_directory: Option<String>,
     pub tool_policy: agentos::RunToolPolicy,
+    /// Context the model sees for this turn only (recalled memory, persona,
+    /// sibling bots); never stored in the session.
+    pub ephemeral_context: Option<String>,
     pub required_files: Vec<std::path::PathBuf>,
     pub principal: String,
     pub idempotency_key: Option<String>,
@@ -54,6 +57,10 @@ pub trait ConversationRuntime: Send + Sync {
 #[async_trait]
 impl ConversationRuntime for Supervisor {
     async fn submit(&self, request: RuntimeTurnRequest) -> Result<Submission, ApiError> {
+        let tool_policy = match request.ephemeral_context {
+            Some(context) => request.tool_policy.with_ephemeral_context(context),
+            None => request.tool_policy,
+        };
         self.submit_with_images_and_policy(
             request.session_id,
             request.input_text,
@@ -63,7 +70,7 @@ impl ConversationRuntime for Supervisor {
             &request.principal,
             request.idempotency_key,
             &request.request_hash,
-            request.tool_policy,
+            tool_policy,
             request.required_files,
         )
         .await

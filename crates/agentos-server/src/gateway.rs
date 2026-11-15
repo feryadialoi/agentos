@@ -3783,23 +3783,15 @@ async fn run_discord_chat(
     } else {
         text.clone()
     };
-    let prompt = match recalled_context {
-        Some(context) => {
-            format!("<conversation-memory>\n{context}\n</conversation-memory>\n\n{spoken}")
-        }
-        None => spoken.clone(),
-    };
-    let prompt = match &app.persona {
-        Some(persona) => format!(
-            "<persona>\nIn this conversation you speak as the persona below; it replaces any \
-             other persona in your instructions.\n{persona}\n</persona>\n\n{prompt}"
-        ),
-        None => prompt,
-    };
-    let prompt = match siblings_prompt(&app.siblings) {
-        Some(bots) => format!("{bots}\n\n{prompt}"),
-        None => prompt,
-    };
+    // Bots, persona and recalled memory reach the model for this turn only
+    // and are never stored in the session, so a forgotten fact or a changed
+    // persona does not live on in the conversation.
+    let ephemeral_context = turn_context(
+        siblings_prompt(&app.siblings),
+        app.persona.as_deref(),
+        recalled_context,
+    );
+    let prompt = spoken.clone();
     let prompt = match &expected_artifact {
         Some(path) => format!(
             "<task-contract>\n\
@@ -3893,6 +3885,7 @@ async fn run_discord_chat(
                 .and_then(|artifact| artifact.parent())
                 .map(|directory| directory.display().to_string()),
             tool_policy,
+            ephemeral_context,
             required_files: expected_artifact.iter().cloned().collect(),
             principal: format!("gateway:{author_id}"),
             // Per bot: several bots answer the same message, and a shared
@@ -4277,6 +4270,25 @@ fn is_addressee(channel: &str, me: &str, content: &str, siblings: &[(String, Str
     }
     map.get(channel)
         .is_none_or(|bots| bots.iter().any(|bot| bot == me))
+}
+
+/// One turn's context for the model: the bot roster, the persona and the
+/// recalled memory, in that order, or `None` when there is none.
+fn turn_context(
+    bots: Option<String>,
+    persona: Option<&str>,
+    memory: Option<String>,
+) -> Option<String> {
+    let persona = persona.map(|persona| {
+        format!(
+            "<persona>\nIn this conversation you speak as the persona below; it replaces any \
+             other persona in your instructions.\n{persona}\n</persona>"
+        )
+    });
+    let memory =
+        memory.map(|memory| format!("<conversation-memory>\n{memory}\n</conversation-memory>"));
+    let blocks: Vec<String> = [bots, persona, memory].into_iter().flatten().collect();
+    (!blocks.is_empty()).then(|| blocks.join("\n\n"))
 }
 
 /// The prompt block that tells a bot which other bots share the server.
@@ -6230,6 +6242,27 @@ mod tests {
         assert_eq!(siblings_prompt(&[]), None);
         let block = siblings_prompt(&[("22".into(), "Zorp".into())]).expect("block");
         assert!(block.contains("Zorp (mention: <@22>)"), "{block}");
+    }
+
+    #[test]
+    fn turn_context_joins_bots_persona_and_memory() {
+        assert_eq!(turn_context(None, None, None), None);
+        let context = turn_context(
+            Some("<bots>\nB\n</bots>".into()),
+            Some("Luna"),
+            Some("likes tea".into()),
+        )
+        .expect("context");
+        let bots = context.find("<bots>").expect("bots");
+        let persona = context.find("<persona>").expect("persona");
+        let memory = context
+            .find("<conversation-memory>\nlikes tea\n</conversation-memory>")
+            .expect("memory");
+        assert!(bots < persona && persona < memory, "{context}");
+        assert_eq!(
+            turn_context(None, None, Some("m".into())).as_deref(),
+            Some("<conversation-memory>\nm\n</conversation-memory>")
+        );
     }
 
     #[test]

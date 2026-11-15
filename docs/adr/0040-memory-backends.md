@@ -147,10 +147,45 @@ characters and the packet to 6000 (`MAX_RECALL_ITEM_CHARS`,
 check and the insert cannot race, and a reader never fails upgrading to a
 writer.
 
-**Not changed.** The recall packet is still written into the stored user
-message, so a forgotten fact can live on in that session's transcript.
-Moving it out needs a per-turn context channel through the runtime that is
-sent to the model but not persisted; that is a separate change.
+**Not changed here.** The recall packet was still written into the stored
+user message; see "Per-turn context" below.
+
+## Per-turn context (2026-11-15)
+
+The gateway wrote the recall packet, the persona and the sibling-bot roster
+into the user message it submitted, so all three were stored in the session
+on every turn. Sessions are permanent per surface and compaction always keeps
+the first message, so a fact the person asked to forget kept reaching the
+model, and the repeated blocks filled history and brought compaction sooner.
+
+**A context channel that is never stored.** `RunToolPolicy` (already the
+per-run carrier for `caller` and `steer`) gains `ephemeral_context`, and the
+gateway's `RuntimeTurnRequest` gains a field of the same name that the
+supervisor copies into it. For every model request of the run, the executor
+puts that text, then a blank line, in front of the text of this run's user
+message, in the request copy only. The stored message, and the history that
+compaction and the context estimate see, never contain it.
+
+Placement: the system prompt would change on every turn and invalidate
+provider prefix caching for the whole history; a separate message would add
+a user turn and break the role alternation the Anthropic and OpenAI mappings
+rely on. Leading the current user message keeps the system prompt and all
+earlier history byte-identical across turns and adds no message. If
+compaction removes this run's user message during a long tool run, the
+context joins the system prompt for those requests instead.
+
+The gateway sends the bot roster, the persona and the recall packet (in that
+order) through the channel. The `<task-contract>` block is specific to one
+message and stays in it.
+
+**Old sessions.** Stored history is not rewritten. When a session is loaded
+for a model request, a `<conversation-memory>` block is removed from the
+first text of each historical user message, only where the gateway used to
+put it: at the very start, or right after its own `<task-contract>`,
+`<bots>` or `<persona>` blocks, up to the first closing tag. A block typed
+later in a message stays, and the current input is never stripped. Old
+`<persona>` and `<bots>` blocks are left in history; they repeat what the
+current turn's context says.
 
 ## Consequences
 

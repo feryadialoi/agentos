@@ -2534,13 +2534,37 @@ async fn handle_socket_message(
     if peer_bot && !mentioned {
         return; // peers never get mention-free thread follow-ups or commands
     }
-    // Several bots can sit in one thread. A message that mentions bots
-    // decides who the thread is talking to; a follow-up without a mention
-    // goes only to those bots, never to every bot that joined.
     let channel_id = payload
         .get("channel_id")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    // Bots that mention each other would otherwise answer each other
+    // forever. The prompt asks them not to; this is the limit that holds
+    // when a model ignores it.
+    let names_a_bot = mentioned
+        || app.siblings.iter().any(|(id, _)| {
+            content.contains(&format!("<@{id}>")) || content.contains(&format!("<@!{id}>"))
+        });
+    let hops = bot_hops(
+        channel_id,
+        payload
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        author_is_bot,
+        names_a_bot,
+    );
+    if peer_bot && hops > MAX_BOT_HOPS {
+        tracing::warn!(
+            channel_id,
+            hops,
+            "ignored a bot mention: the bot-to-bot limit was reached; a person must speak next"
+        );
+        return;
+    }
+    // Several bots can sit in one thread. A message that mentions bots
+    // decides who the thread is talking to; a follow-up without a mention
+    // goes only to those bots, never to every bot that joined.
     if !mentioned && !is_addressee(channel_id, &bot_id, &content, &app.siblings) {
         return;
     }
@@ -2870,7 +2894,13 @@ async fn resolve_surface(app: &GatewayApp, raw_channel: &str) -> (String, Option
                 (raw_channel.to_owned(), None)
             }
         }
-        Err(_) => (raw_channel.to_owned(), None),
+        // A lookup Discord refused (no access, unknown channel) will not
+        // change, so it is cached like an answer.
+        Err(error) if error.is_permanent() => (raw_channel.to_owned(), None),
+        // A rate limit, 5xx or timeout is not cached: a thread remembered
+        // as a plain channel would fail the allowlist for every bot until
+        // restart.
+        Err(_) => return (raw_channel.to_owned(), None),
     };
     cache()
         .lock()
@@ -3735,7 +3765,10 @@ async fn run_discord_chat(
                                     .finish_gateway_turn(&session_key, generation, "failed")
                                     .await;
                             }
-                            let _ = state.executions.finish_gateway_message(&message_id).await;
+                            let _ = state
+                                .executions
+                                .finish_gateway_message(&session_key, &message_id)
+                                .await;
                             close_steer(&state, &session_key).await;
                             schedule_next_discord_chat(
                                 app.clone(),
@@ -3835,7 +3868,11 @@ async fn run_discord_chat(
                     }
                 }
             }
-            if let Err(error) = state.executions.finish_gateway_message(&message_id).await {
+            if let Err(error) = state
+                .executions
+                .finish_gateway_message(&session_key, &message_id)
+                .await
+            {
                 tracing::warn!(%error, "discord inbox completion failed");
             }
             close_steer(&state, &session_key).await;
@@ -3930,7 +3967,7 @@ fn schedule_next_discord_chat(
                 tracing::warn!(%error, message_id = %next.message_id, "discarding malformed durable discord payload");
                 let _ = state
                     .executions
-                    .finish_gateway_message(&next.message_id)
+                    .finish_gateway_message(&conversation_key, &next.message_id)
                     .await;
                 return;
             }
@@ -3947,6 +3984,31 @@ fn last_addressed() -> &'static std::sync::Mutex<std::collections::HashMap<Strin
         std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
     > = std::sync::OnceLock::new();
     MAP.get_or_init(Default::default)
+}
+
+/// Bot messages that mention a bot, in a row, before a person has to
+/// speak again in that channel or thread.
+const MAX_BOT_HOPS: u32 = 4;
+
+/// Counts the bot-to-bot hops in a channel: a bot-authored message that
+/// mentions a bot adds one, a message from a person resets the count.
+/// Every bot of the process sees the same Discord message, so a message
+/// id is counted once. Returns the count including this message.
+fn bot_hops(channel: &str, message_id: &str, author_is_bot: bool, names_a_bot: bool) -> u32 {
+    static HOPS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (String, u32)>>,
+    > = std::sync::OnceLock::new();
+    let mut hops = HOPS.get_or_init(Default::default).lock().expect("bot hops");
+    if !author_is_bot {
+        hops.remove(channel);
+        return 0;
+    }
+    let (last, count) = hops.entry(channel.to_owned()).or_default();
+    if names_a_bot && last != message_id {
+        *last = message_id.to_owned();
+        *count += 1;
+    }
+    *count
 }
 
 /// Whether a message that does not mention `me` is still for `me`.
@@ -5708,6 +5770,27 @@ mod tests {
         ));
         assert!(is_addressee(thread, "luna", "and now?", &siblings("luna")));
         assert!(!is_addressee(thread, "orbi", "and now?", &siblings("orbi")));
+    }
+
+    #[test]
+    fn bots_stop_answering_each_other_until_a_person_speaks() {
+        let thread = "hop-thread";
+        // A message from a person never counts.
+        assert_eq!(bot_hops(thread, "m0", false, true), 0);
+        // Bot A mentions B, B mentions A, and so on. Every bot of the
+        // process sees each message, so each id is reported twice.
+        for hop in 1..=MAX_BOT_HOPS + 2 {
+            let id = format!("m{hop}");
+            assert_eq!(bot_hops(thread, &id, true, true), hop);
+            assert_eq!(bot_hops(thread, &id, true, true), hop, "counted once");
+        }
+        // A bot message that mentions no bot is not a hop.
+        assert_eq!(bot_hops(thread, "plain", true, false), MAX_BOT_HOPS + 2);
+        // Another channel has its own count.
+        assert_eq!(bot_hops("other-thread", "x1", true, true), 1);
+        // A person speaking resets the channel.
+        assert_eq!(bot_hops(thread, "human", false, false), 0);
+        assert_eq!(bot_hops(thread, "m9", true, true), 1);
     }
 
     #[test]

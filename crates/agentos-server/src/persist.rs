@@ -81,12 +81,13 @@ CREATE TABLE IF NOT EXISTS gateway_ingress (
 CREATE TABLE IF NOT EXISTS gateway_inbox (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     conversation_key TEXT NOT NULL,
-    message_id TEXT NOT NULL UNIQUE,
+    message_id TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     input_text TEXT NOT NULL,
     state TEXT NOT NULL,
     created_ms INTEGER NOT NULL,
-    claimed_ms INTEGER
+    claimed_ms INTEGER,
+    UNIQUE (conversation_key, message_id)
 );
 CREATE INDEX IF NOT EXISTS ix_gateway_inbox_ready
     ON gateway_inbox(conversation_key, state, seq);
@@ -339,6 +340,7 @@ impl ExecutionStore {
             .execute(&pool)
             .await
             .map_err(|e| e.to_string())?;
+        migrate_inbox(&pool).await?;
         // A process cannot still own an ingress or inbox claim after it has
         // restarted. Make abandoned work eligible for Discord redelivery.
         sqlx::query("DELETE FROM gateway_ingress WHERE state = 'processing'")
@@ -364,6 +366,7 @@ impl ExecutionStore {
             .execute(&pool)
             .await
             .map_err(|e| e.to_string())?;
+        migrate_inbox(&pool).await?;
         sqlx::query("DELETE FROM gateway_ingress WHERE state = 'processing'")
             .execute(&pool)
             .await
@@ -724,6 +727,12 @@ impl ExecutionStore {
     }
 
     /// Persists a follow-up while its conversation has an active turn.
+    ///
+    /// The key is `(conversation_key, message_id)`: two bots that were both
+    /// mentioned in one Discord message each queue their own row. Returns
+    /// `true` for a new row. A row this conversation had already claimed
+    /// (its turn found the session busy again) goes back to `queued` at its
+    /// original position and returns `false`.
     pub async fn enqueue_gateway_message(
         &self,
         conversation_key: &str,
@@ -732,6 +741,18 @@ impl ExecutionStore {
         input_text: &str,
     ) -> Result<bool, String> {
         let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let requeued = sqlx::query(
+            "UPDATE gateway_inbox SET state = 'queued', claimed_ms = NULL \
+             WHERE conversation_key = ? AND message_id = ? AND state = 'claimed'",
+        )
+        .bind(conversation_key)
+        .bind(message_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        if requeued.rows_affected() > 0 {
+            return Ok(false);
+        }
         let result = sqlx::query(
             "INSERT OR IGNORE INTO gateway_inbox \
              (conversation_key, message_id, payload_json, input_text, state, created_ms) \
@@ -797,13 +818,24 @@ impl ExecutionStore {
         }))
     }
 
-    pub async fn finish_gateway_message(&self, message_id: &str) -> Result<(), String> {
+    /// Marks one conversation's row for a message done. Another bot's row
+    /// for the same Discord message belongs to its own conversation and
+    /// stays as it is.
+    pub async fn finish_gateway_message(
+        &self,
+        conversation_key: &str,
+        message_id: &str,
+    ) -> Result<(), String> {
         let _guard = agentos_session::sqlite::global_write_lock().lock().await;
-        sqlx::query("UPDATE gateway_inbox SET state = 'done' WHERE message_id = ?")
-            .bind(message_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|error| error.to_string())?;
+        sqlx::query(
+            "UPDATE gateway_inbox SET state = 'done' \
+             WHERE conversation_key = ? AND message_id = ?",
+        )
+        .bind(conversation_key)
+        .bind(message_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
         Ok(())
     }
 
@@ -1671,6 +1703,50 @@ async fn migrate_outbox(pool: &SqlitePool) -> Result<(), String> {
     Ok(())
 }
 
+/// Databases created before the inbox was keyed per conversation have
+/// `message_id` UNIQUE on its own, which let one bot's row stand in for
+/// every bot mentioned in the same message. SQLite cannot drop a column
+/// constraint, so the table is rebuilt with every row and `seq` kept.
+async fn migrate_inbox(pool: &SqlitePool) -> Result<(), String> {
+    let ddl: Option<String> = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'gateway_inbox'",
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    if !ddl.is_some_and(|ddl| ddl.contains("message_id TEXT NOT NULL UNIQUE")) {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    for statement in [
+        "CREATE TABLE gateway_inbox_rebuilt (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_key TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            input_text TEXT NOT NULL,
+            state TEXT NOT NULL,
+            created_ms INTEGER NOT NULL,
+            claimed_ms INTEGER,
+            UNIQUE (conversation_key, message_id)
+        )",
+        "INSERT INTO gateway_inbox_rebuilt \
+         (seq, conversation_key, message_id, payload_json, input_text, state, created_ms, claimed_ms) \
+         SELECT seq, conversation_key, message_id, payload_json, input_text, state, created_ms, claimed_ms \
+         FROM gateway_inbox",
+        "DROP TABLE gateway_inbox",
+        "ALTER TABLE gateway_inbox_rebuilt RENAME TO gateway_inbox",
+        "CREATE INDEX IF NOT EXISTS ix_gateway_inbox_ready \
+         ON gateway_inbox(conversation_key, state, seq)",
+    ] {
+        sqlx::query(statement)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().await.map_err(|e| e.to_string())
+}
+
 /// A restarted process cannot still be sending: a `sending` row becomes
 /// `pending` again (the send may have landed, so delivery is at least
 /// once, ADR 0038).
@@ -1807,6 +1883,129 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_bots_queue_and_finish_the_same_message_independently() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExecutionStore::open(&dir.path().join("inbox.sqlite3"))
+            .await
+            .expect("store");
+        // "@A @B ..." while both bots are busy: one Discord message, two conversations.
+        for bot in ["discord:a:chan", "discord:b:chan"] {
+            assert!(
+                store
+                    .enqueue_gateway_message(bot, "m1", "{}", "hello")
+                    .await
+                    .expect("enqueue"),
+                "{bot} gets its own row"
+            );
+        }
+        let claimed = store
+            .claim_next_gateway_message("discord:a:chan")
+            .await
+            .expect("claim a")
+            .expect("row for a");
+        store
+            .finish_gateway_message("discord:a:chan", &claimed.message_id)
+            .await
+            .expect("finish a");
+        let for_b = store
+            .claim_next_gateway_message("discord:b:chan")
+            .await
+            .expect("claim b");
+        assert_eq!(
+            for_b.map(|row| row.message_id).as_deref(),
+            Some("m1"),
+            "bot A finishing m1 must not finish bot B's row"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claimed_message_that_finds_the_session_busy_goes_back_in_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExecutionStore::open(&dir.path().join("inbox.sqlite3"))
+            .await
+            .expect("store");
+        for id in ["m1", "m2"] {
+            store
+                .enqueue_gateway_message("conversation", id, "{}", id)
+                .await
+                .expect("enqueue");
+        }
+        let first = store
+            .claim_next_gateway_message("conversation")
+            .await
+            .expect("claim")
+            .expect("row");
+        assert_eq!(first.message_id, "m1");
+        // Another turn took the session first, so m1 is queued again.
+        assert!(
+            !store
+                .enqueue_gateway_message("conversation", "m1", "{}", "m1")
+                .await
+                .expect("requeue"),
+            "a requeue is not a new message"
+        );
+        let again = store
+            .claim_next_gateway_message("conversation")
+            .await
+            .expect("claim again")
+            .expect("row");
+        assert_eq!(again.message_id, "m1", "m1 keeps its place ahead of m2");
+    }
+
+    #[tokio::test]
+    async fn an_inbox_with_the_old_unique_message_id_is_rebuilt_with_its_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("old.sqlite3");
+        {
+            let store = ExecutionStore::open(&path).await.expect("store");
+            // Put the table back into the shape older releases created.
+            for statement in [
+                "DROP TABLE gateway_inbox",
+                "CREATE TABLE gateway_inbox (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    conversation_key TEXT NOT NULL,
+                    message_id TEXT NOT NULL UNIQUE,
+                    payload_json TEXT NOT NULL,
+                    input_text TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    created_ms INTEGER NOT NULL,
+                    claimed_ms INTEGER
+                )",
+                "INSERT INTO gateway_inbox \
+                 (seq, conversation_key, message_id, payload_json, input_text, state, created_ms) \
+                 VALUES (7, 'discord:a:chan', 'm1', '{}', 'kept', 'queued', 1)",
+            ] {
+                sqlx::query(statement)
+                    .execute(&store.pool)
+                    .await
+                    .expect("old schema");
+            }
+            store.pool.close().await;
+        }
+        let store = ExecutionStore::open(&path).await.expect("reopen");
+        assert!(
+            store
+                .enqueue_gateway_message("discord:b:chan", "m1", "{}", "second bot")
+                .await
+                .expect("enqueue"),
+            "the rebuilt table accepts the same message for another conversation"
+        );
+        let kept = store
+            .claim_next_gateway_message("discord:a:chan")
+            .await
+            .expect("claim")
+            .expect("old row survives");
+        assert_eq!(kept.input_text, "kept");
+        let next_seq: i64 =
+            sqlx::query_scalar("SELECT seq FROM gateway_inbox WHERE conversation_key = ?")
+                .bind("discord:b:chan")
+                .fetch_one(&store.pool)
+                .await
+                .expect("seq");
+        assert!(next_seq > 7, "new rows continue after the old seq");
+    }
+
+    #[tokio::test]
     async fn gateway_ingress_queue_turns_and_delivery_are_idempotent() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = ExecutionStore::open(&dir.path().join("gateway.sqlite3"))
@@ -1863,7 +2062,7 @@ mod tests {
             .expect("queued row");
         assert_eq!(first.message_id, "m2", "inbox is FIFO");
         store
-            .finish_gateway_message(&first.message_id)
+            .finish_gateway_message("conversation", &first.message_id)
             .await
             .expect("finish message");
         assert_eq!(

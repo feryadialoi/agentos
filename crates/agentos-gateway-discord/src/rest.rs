@@ -217,6 +217,9 @@ impl HttpDiscordApi {
                 "agentos-gateway (discord) v{}",
                 env!("CARGO_PKG_VERSION")
             ))
+            // One hung request must not block the outbox worker every bot shares.
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(60))
             .build()
             .expect("static client configuration");
         Self {
@@ -357,6 +360,20 @@ fn redact_url(url: &str) -> String {
     url.split('?').next().unwrap_or(url).to_owned()
 }
 
+/// Message text comes from a model, so it may contain `@everyone`,
+/// `@here` or a role mention. Unless the caller chose its own
+/// `allowed_mentions`, only user mentions notify anyone: a bot can still
+/// address a person or a sibling bot, and can never ping a whole server.
+fn with_safe_mentions(payload: &Value) -> Value {
+    let mut payload = payload.clone();
+    if let Some(fields) = payload.as_object_mut() {
+        fields
+            .entry("allowed_mentions")
+            .or_insert_with(|| json!({ "parse": ["users"] }));
+    }
+    payload
+}
+
 #[async_trait]
 impl DiscordApi for HttpDiscordApi {
     async fn create_message(
@@ -367,7 +384,7 @@ impl DiscordApi for HttpDiscordApi {
         self.call(
             reqwest::Method::POST,
             format!("{}/channels/{channel_id}/messages", self.base_url),
-            payload.clone(),
+            with_safe_mentions(payload),
         )
         .await
     }
@@ -417,7 +434,7 @@ impl DiscordApi for HttpDiscordApi {
                 "{}/channels/{channel_id}/messages/{message_id}",
                 self.base_url
             ),
-            payload.clone(),
+            with_safe_mentions(payload),
         )
         .await
     }
@@ -654,6 +671,16 @@ mod tests {
             .with_base_url(base)
             .create_message("c-1", &json!({ "content": "hi" }))
             .await
+    }
+
+    #[test]
+    fn a_message_only_notifies_users_unless_the_caller_says_otherwise() {
+        let defaulted = super::with_safe_mentions(&json!({ "content": "@everyone hi <@&7>" }));
+        assert_eq!(defaulted["allowed_mentions"], json!({ "parse": ["users"] }));
+        assert_eq!(defaulted["content"], "@everyone hi <@&7>");
+
+        let explicit = json!({ "content": "hi", "allowed_mentions": { "parse": [] } });
+        assert_eq!(super::with_safe_mentions(&explicit), explicit);
     }
 
     #[tokio::test]

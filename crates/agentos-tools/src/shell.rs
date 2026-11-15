@@ -132,6 +132,18 @@ impl Tool for ShellTool {
                 parsed.cwd
             )));
         }
+        // A command that starts in the state directory reads its databases
+        // by bare file name, which the command check cannot tell from a
+        // workspace file.
+        if cwd
+            .strip_prefix(&root)
+            .is_ok_and(crate::fs_safety::is_state_dir_root)
+        {
+            return Err(ToolError::InvalidInput(
+                "cwd is the server's state directory, which holds secrets; the agent may not use it"
+                    .into(),
+            ));
+        }
 
         let requested = parsed
             .timeout_secs
@@ -349,6 +361,12 @@ fn validate_shell_command(command: &str) -> Result<(), ToolError> {
 /// `/workspace/.agentos/x`).
 fn names_private_state(word: &str) -> bool {
     let parts: Vec<&str> = word.split('/').collect();
+    // The directory itself (`cd .agentos`, `cd /workspace/.agentos/`): what
+    // follows is read by bare file name.
+    let trimmed = word.trim_end_matches('/');
+    if trimmed == ".agentos" || trimmed.ends_with("/.agentos") {
+        return true;
+    }
     parts
         .iter()
         .enumerate()

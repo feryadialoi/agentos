@@ -73,6 +73,20 @@ pub fn is_private_state(relative: &Path) -> bool {
     }
 }
 
+/// Whether `relative` is the state directory itself (`.agentos`). The
+/// directory is not private as a path (its `knowledge` and `worktrees`
+/// children are workspace content), but a command that starts in it reads
+/// the databases and backups by bare file name.
+pub fn is_state_dir_root(relative: &Path) -> bool {
+    let mut parts = relative
+        .components()
+        .filter(|part| !matches!(part, std::path::Component::CurDir));
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(first), None) if first.as_os_str() == STATE_DIR
+    )
+}
+
 /// Whether the file name of `path` is protected.
 pub fn is_protected_path(path: &Path) -> bool {
     path.file_name()

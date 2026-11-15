@@ -32,6 +32,17 @@
         }
       ]
     },
+    "backup": {
+      "description": "Scheduled SQLite snapshots written by `agentos serve`. Absent = on\nwith the defaults.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BackupSection"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "code_mode": {
       "description": "Sandbox budget for Code Mode MCP execution (ADR 0027).",
       "anyOf": [
@@ -330,6 +341,49 @@
           "default": null,
           "maximum": 255,
           "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "BackupSection": {
+      "description": "`backup`: consistent snapshots of every SQLite file the server owns,\none directory per snapshot set. The sets live on the same volume as the\ndatabases: they cover corruption, a bad migration or an accidental\ndelete, not the loss of the disk.",
+      "type": "object",
+      "properties": {
+        "directory": {
+          "description": "Where the snapshot sets go, relative to the workspace\n(default `.agentos/backups`).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "enabled": {
+          "description": "Whether `agentos serve` writes snapshots on a schedule (default true).",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "interval_hours": {
+          "description": "Hours between snapshot sets (default 6, at least 1).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 1
+        },
+        "keep": {
+          "description": "Newest snapshot sets to keep; older ones are deleted\n(default 14, at least 1).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 1
         }
       },
       "additionalProperties": false

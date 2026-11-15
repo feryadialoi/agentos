@@ -114,3 +114,93 @@ From the Mac, the API and Studio are one tunnel away:
 
 Sessions, local files and the agent's workspace live in the `agentos_workspace` volume and survive
 redeploys. A config change is `docker compose -f deploy/docker-compose.yml restart agentos`.
+
+## Backups
+
+`agentos serve` snapshots its SQLite files every 6 hours into
+`/workspace/.agentos/backups/<UTC timestamp>/` and keeps the newest 14 sets (the `backup` block in
+`docs/guides/configuration.md`). On this deployment a set holds `sessions.sqlite3`,
+`reminders.sqlite3` and `coding.sqlite3`; memory is in MemoryOS, which has its own backup.
+
+These sets are in the same Docker volume, on the same disk, as the databases. They cover a corrupt
+database, a bad migration or an accidental delete. They do not cover losing the disk or the VPS.
+For that, copy them off the host (last section).
+
+```bash
+cd ~/agentos
+compose="docker compose -f deploy/docker-compose.yml"
+$compose exec agentos agentos backup list --config /workspace/agentos.jsonc
+$compose exec agentos agentos backup verify latest --config /workspace/agentos.jsonc
+$compose exec agentos agentos backup run --config /workspace/agentos.jsonc   # one set now
+curl -s -H "Authorization: Bearer $AGENTOS_API_KEY" http://127.0.0.1:4096/api/v1/gateway/health
+```
+
+`backup run` prints the new set's path and exits non-zero when a database could not be saved, so a
+deploy script can stop on it. The health report's `backup` object has `goodSets`, `lastSuccessMs`,
+`lastError` and `overdue`; the notify channel gets one message when no good set was written for 12
+hours.
+
+### Restoring
+
+Restoring is copying files while the server is stopped. There is no restore command on purpose: a
+running server would keep writing to the files being replaced.
+
+1. Stop the server and pick a set. `verify` must report every file `ok`.
+
+   ```bash
+   cd ~/agentos
+   compose="docker compose -f deploy/docker-compose.yml"
+   $compose stop agentos
+   $compose run --rm --no-deps agentos backup list --config /workspace/agentos.jsonc
+   $compose run --rm --no-deps agentos backup verify 20261115T060000Z --config /workspace/agentos.jsonc
+   ```
+
+2. Move the current databases aside and copy the snapshots in. The `-wal` and `-shm` files of the
+   old database must go with it: left behind, SQLite would replay the old log into the restored
+   file.
+
+   ```bash
+   $compose run --rm --no-deps --entrypoint sh agentos -c '
+     set -e
+     set_dir=/workspace/.agentos/backups/20261115T060000Z
+     cd /workspace/.agentos
+     mkdir before-restore
+     for snapshot in "$set_dir"/*.sqlite3; do
+       name=$(basename "$snapshot")
+       for old in "$name" "$name-wal" "$name-shm"; do
+         if [ -e "$old" ]; then mv "$old" before-restore/; fi
+       done
+       cp "$snapshot" "$name"
+     done'
+   ```
+
+   This fits the default paths, where every database is in `/workspace/.agentos`. With a custom
+   `sessions.db` or `memory.db`, copy each file to the `source` path `manifest.json` lists for it.
+   To restore one database only, copy that one file.
+
+3. Start the server and check it.
+
+   ```bash
+   $compose start agentos
+   curl -s http://127.0.0.1:4096/health/ready
+   ```
+
+   Runs that were in flight when the snapshot was taken are reported as interrupted, as after any
+   restart. Remove `/workspace/.agentos/before-restore` once the restored state is confirmed.
+
+### Copying the sets off the host
+
+Not set up by the deploy. A cron job of the `deploy` user that copies the backup directory to
+another machine or to object storage is enough, because every set in it is finished and checked
+(sets in progress are in `.tmp-` directories, which the copy skips):
+
+```bash
+# crontab -e, as deploy: every 6 hours, 30 minutes after the hour
+30 */6 * * * docker run --rm -v agentos_workspace:/workspace:ro -v /home/deploy/agentos-backups:/out alpine sh -c 'apk add -q rsync && rsync -a --delete --exclude ".tmp-*" /workspace/.agentos/backups/ /out/' && rsync -a --delete /home/deploy/agentos-backups/ backup-host:agentos-backups/
+```
+
+The first half copies the sets out of the Docker volume without touching the running container;
+the second half sends them to another host over SSH. For object storage, replace the second half
+with `rclone sync /home/deploy/agentos-backups remote:agentos-backups`. The sets hold conversation
+history and audit rows, so the destination must be private. `--delete` mirrors the retention of
+the source: for a longer history off the host, drop it there and prune by age instead.

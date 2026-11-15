@@ -1014,6 +1014,89 @@ memory stays paused until the server answers. A `user:` scope needs a
 MemoryOS key with `user` trust; with an agent key, facts saved there wait
 for admin approval. Design: ADR 0040.
 
+### SQLite backups (`backup`)
+
+`agentos serve` writes a consistent snapshot of every SQLite file it owns
+into one directory per snapshot set. With no `backup` block it is on with
+the defaults:
+
+```jsonc
+{
+  "backup": {
+    "enabled": true,                  // default
+    "directory": ".agentos/backups",  // relative to the workspace, or absolute
+    "interval_hours": 6,              // time between sets, at least 1
+    "keep": 14                        // newest sets kept, at least 1
+  }
+}
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `backup.enabled` | `true` | Whether `agentos serve` writes sets on a schedule. `agentos backup run` works either way. |
+| `backup.directory` | `.agentos/backups` | Where the sets go. A relative path is resolved against the workspace. |
+| `backup.interval_hours` | `6` | Hours between sets. `0` is a startup error. |
+| `backup.keep` | `14` | Newest sets kept; older ones are deleted. `0` is a startup error. |
+
+The files covered are the ones the server opens for the configuration:
+
+| File in the set | Database | Covered when |
+|---|---|---|
+| `sessions.sqlite3` | `sessions.db` (default `.agentos/sessions.sqlite3`): sessions, executions, the gateway outbox and audit log, workflows, the provider registry | always |
+| `reminders.sqlite3` | `.agentos/reminders.sqlite3` | always |
+| `coding.sqlite3` | `.agentos/coding.sqlite3` | `coding.workers` is not empty |
+| `memory.sqlite3` | `memory.db` (default `.agentos/memory.sqlite3`) | the memory backend is `local` |
+
+Not covered: a PostgreSQL session store (`sessions.database_url_env`) and a
+MemoryOS server, which have their own backups, and the workflow store of
+the standalone `agentos team` command (`.agentos/workflows.sqlite3`),
+which the server does not open.
+
+A set looks like this:
+
+```text
+.agentos/backups/20261115T060000Z/manifest.json
+.agentos/backups/20261115T060000Z/sessions.sqlite3
+.agentos/backups/20261115T060000Z/reminders.sqlite3
+```
+
+Each file is written with `VACUUM INTO` over its own connection, so it is
+one consistent view of the database while the server keeps writing, and
+then checked with `PRAGMA integrity_check`. A set is built in a `.tmp-`
+directory and renamed into place when it is finished; a `.tmp-` directory
+older than an hour is from a run that died and is removed. A database that
+could not be saved leaves no file in the set and is named with its error
+in `manifest.json` (`"ok": false`); such a set is a failed set and never
+counts as a good one. Retention keeps the newest `keep` sets. When none of
+those is good, the newest good older set is kept as well.
+
+The first set after a start is written only when the newest set is older
+than `interval_hours`, so a restart loop does not write a set per restart.
+
+A failed run is logged at WARN with the file and the error, and `GET
+/api/v1/gateway/health` reports `backup.sets`, `backup.goodSets`,
+`backup.lastSuccessMs`, `backup.lastError` and `backup.overdue`. With a
+notify channel configured, the owner is told once when no good set has
+been written for two intervals and once when backups work again.
+
+```bash
+agentos backup run --config /workspace/agentos.jsonc     # one set now; prints its path
+agentos backup list --config /workspace/agentos.jsonc    # sets, newest first, good or FAILED
+agentos backup verify latest --config /workspace/agentos.jsonc   # or a set name or path
+```
+
+`backup run` works from a separate process while the server runs (it does
+not use the server's API), applies the same retention, and exits non-zero
+when any database could not be saved. `backup verify` runs the integrity
+check on every file of a set and exits non-zero when one fails. `--config`
+takes the same file or directory as `agentos serve --config`, so both
+resolve the same databases and the same backup directory.
+
+The sets are on the same disk as the databases. They cover corruption, a
+bad migration or an accidental delete. They do not cover losing the disk:
+copy the backup directory off the host for that. Restore steps and an
+off-host copy are in `docs/guides/vps-deployment.md`.
+
 ## CLI
 
 ```bash
@@ -1024,6 +1107,7 @@ agentos models list                         # enumerates inventories where avail
 agentos models list --provider openai
 agentos run --model anthropic/claude-sonnet-4-5 "Explain this repo"
 agentos doctor                              # provider-neutral checks
+agentos backup list                         # SQLite snapshot sets (see "SQLite backups")
 ```
 
 `provider add` only creates `agentos.jsonc` when it doesn't exist and

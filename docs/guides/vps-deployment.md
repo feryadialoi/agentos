@@ -77,8 +77,9 @@ come from GateOS's VPS setup.
 
 The deploy job runs `deploy/release-deploy.sh <tag> <previous commit>` on the VPS. In order:
 
-1. Snapshots the databases with the version that is still running (`agentos backup run`). If the
-   snapshot fails, the deploy stops there and nothing is changed.
+1. Snapshots the databases with the version that is still running (`agentos backup run`). A
+   snapshot that fails is printed as a warning and the deploy goes on, because stopping would
+   also stop the release that fixes it.
 2. Pulls the new images and starts them. Stopping the old server gives running turns 30 seconds
    to finish (`stop_grace_period` in the compose file); a turn cut off anyway gets the "restarted,
    please resend" notice from the new server.

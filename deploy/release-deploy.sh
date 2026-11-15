@@ -112,8 +112,8 @@ check_release() {
 }
 
 # Snapshots the databases with the version that is running, so a release that damages them can be
-# undone. A server too old to have the command is skipped; a snapshot that fails stops the deploy
-# before anything changed.
+# undone. A server too old to have the command is skipped; a snapshot that fails is reported and
+# the deploy goes on.
 backup_before() {
   [ -n "$(compose ps -q agentos 2>/dev/null | head -n 1)" ] || return 0
   if ! compose exec -T agentos agentos backup --help >/dev/null 2>&1; then
@@ -121,7 +121,12 @@ backup_before() {
     return 0
   fi
   say "snapshotting the databases before the deploy"
-  compose exec -T agentos agentos backup run --config /workspace/agentos.jsonc
+  if ! compose exec -T agentos agentos backup run --config /workspace/agentos.jsonc; then
+    # Stopping here would also stop the release that fixes the snapshot, so the deploy goes on.
+    # The scheduled snapshots are still there, and the owner alert reports a backup that keeps
+    # failing.
+    say "WARNING: the pre-deploy snapshot failed; deploying without a fresh one"
+  fi
 }
 
 start() {

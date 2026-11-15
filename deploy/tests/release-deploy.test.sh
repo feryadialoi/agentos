@@ -157,9 +157,9 @@ expect "old server without the backup command: exit" 0 "$status"
 expect "old server without the backup command: running" "$new" "$(running)"
 
 run backup_fails v0.1.1
-expect "snapshot fails: exit" 1 "$status"
-expect "snapshot fails: nothing started" 0 "$(logged '^up ')"
-expect "snapshot fails: old version untouched" "$old" "$(running)"
+expect "snapshot fails: exit" 0 "$status"
+expect "snapshot fails: the release still deploys" "$new" "$(running)"
+expect "snapshot fails: says so" 1 "$(printf '%s' "$output" | grep -c 'WARNING: the pre-deploy snapshot failed')"
 
 run unhealthy v0.1.1
 expect "never healthy: exit" 1 "$status"

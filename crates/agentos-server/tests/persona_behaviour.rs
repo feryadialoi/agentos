@@ -979,9 +979,19 @@ async fn a_bot_to_bot_chain_stops_at_the_hop_limit() {
     bots.say(hop(MAX_BOT_HOPS + 1));
     bots.say(hop(MAX_BOT_HOPS + 2));
     // An ignored message leaves nothing to wait for, and each bot reads its
-    // own socket: without this pause one bot could count the person's
-    // message below (which resets the hops) before another counted these.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // own socket: one bot could count the person's message below (which
+    // resets the hops) before another counted these two. Each socket
+    // delivers in order, so once both bots have answered a message sent
+    // after them, in another thread, both have counted them.
+    bots.say(message(
+        "hops-elsewhere",
+        "thr-hops-elsewhere",
+        ADA,
+        false,
+        &format!("<@{MOX}> <@{PEBBLE}> a word in another thread"),
+        &BOTS[..2],
+    ));
+    bots.replied("hops-elsewhere", 2).await;
     // A person speaks, which is answered and resets the count.
     bots.say(message(
         "hops-person",

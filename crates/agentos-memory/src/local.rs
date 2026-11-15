@@ -606,37 +606,61 @@ impl Memory for LocalMemory {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(backend)?;
+        // Facts this one replaces without the model having said so.
+        let mut reworded: Vec<String> = Vec::new();
         if fact.supersedes.is_none() {
             // Only the caller's own facts count as a repeat: a new write
             // always lands in the per-user scope, never on a legacy row.
-            let existing: Option<String> = sqlx::query_scalar(
-                "SELECT id FROM memory_facts
+            let same_subject = sqlx::query(
+                "SELECT id, kind, value FROM memory_facts
                  WHERE installation_id = ?1 AND principal_id = ?2 AND guild_id = ?3
-                   AND user_id = ?8
+                   AND user_id = ?4
                    AND status = 'active'
-                   AND (expires_at_ms IS NULL OR expires_at_ms > ?4)
-                   AND lower(trim(subject)) = lower(trim(?5))
-                   AND lower(trim(kind)) = lower(trim(?6))
-                   AND lower(trim(value)) = lower(trim(?7))
-                 LIMIT 1",
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?5)
+                   AND lower(trim(subject)) = lower(trim(?6))",
             )
             .bind(&scope.installation_id)
             .bind(&scope.principal_id)
             .bind(&guild)
+            .bind(&scope.user_id)
             .bind(now)
             .bind(&fact.subject)
-            .bind(&fact.kind)
-            .bind(&fact.value)
-            .bind(&scope.user_id)
-            .fetch_optional(&mut *transaction)
+            .fetch_all(&mut *transaction)
             .await
             .map_err(backend)?;
-            if let Some(id) = existing {
-                return Ok(Remembered {
-                    id,
-                    status: "corroborated".into(),
-                });
+            let kind = fact.kind.trim().to_lowercase();
+            let letters = alphanumerics(&fact.value);
+            let words = content_tokens(&fact.value);
+            for row in &same_subject {
+                let other_kind: String = row.try_get("kind").map_err(backend)?;
+                if other_kind.trim().to_lowercase() != kind {
+                    continue;
+                }
+                let other_value: String = row.try_get("value").map_err(backend)?;
+                let id: String = row.try_get("id").map_err(backend)?;
+                // Same words, other case, spacing or punctuation: a repeat.
+                if alphanumerics(&other_value) == letters {
+                    return Ok(Remembered {
+                        id,
+                        status: "corroborated".into(),
+                    });
+                }
+                // Mostly the same words with something changed: a
+                // correction the model saved without `supersedes`.
+                if jaccard(&words, &content_tokens(&other_value)) >= SAME_FACT {
+                    reworded.push(id);
+                }
             }
+        }
+        for old in &reworded {
+            sqlx::query(
+                "UPDATE memory_facts SET status = 'superseded', updated_at_ms = ?2 WHERE id = ?1",
+            )
+            .bind(old)
+            .bind(now)
+            .execute(&mut *transaction)
+            .await
+            .map_err(backend)?;
         }
         if let Some(previous) = &fact.supersedes {
             let updated = sqlx::query(
@@ -674,7 +698,7 @@ impl Memory for LocalMemory {
         .bind(fact.kind.trim())
         .bind(fact.value.trim())
         .bind(fact.importance.clamp(0.0, 1.0))
-        .bind(&fact.supersedes)
+        .bind(fact.supersedes.as_ref().or(reworded.first()))
         .bind(fact.expires_at_ms.map(|v| v as i64))
         .bind(now)
         .bind(&scope.user_id)
@@ -699,28 +723,56 @@ impl Memory for LocalMemory {
             .map_err(backend)?;
         // Own facts, or a legacy (user-less) fact when the caller is the
         // owner: a legacy row has no user, so no one else can claim it.
-        let target = sqlx::query(
-            "SELECT subject, value, user_id FROM memory_facts
-             WHERE id = ?1 AND installation_id = ?2 AND principal_id = ?3
-               AND guild_id = ?4 AND status = 'active'
-               AND (user_id = ?5 OR (user_id IS NULL AND ?6))",
-        )
-        .bind(id)
-        .bind(&scope.installation_id)
-        .bind(&scope.principal_id)
-        .bind(&guild)
-        .bind(&scope.user_id)
-        .bind(scope.may_edit_legacy())
-        .fetch_optional(&mut *transaction)
-        .await
-        .map_err(backend)?;
-        let Some(target) = target else {
-            return Ok(false);
+        // An id that was since replaced forgets the fact that replaced it:
+        // the person means the thing, not one version of it.
+        let mut id = id.to_owned();
+        let mut hops = 0;
+        let target = loop {
+            let row = sqlx::query(
+                "SELECT status, subject, value, user_id FROM memory_facts
+                 WHERE id = ?1 AND installation_id = ?2 AND principal_id = ?3
+                   AND guild_id = ?4 AND status IN ('active', 'superseded')
+                   AND (user_id = ?5 OR (user_id IS NULL AND ?6))",
+            )
+            .bind(&id)
+            .bind(&scope.installation_id)
+            .bind(&scope.principal_id)
+            .bind(&guild)
+            .bind(&scope.user_id)
+            .bind(scope.may_edit_legacy())
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(backend)?;
+            let Some(row) = row else {
+                return Ok(false);
+            };
+            let status: String = row.try_get("status").map_err(backend)?;
+            if status == "active" {
+                break row;
+            }
+            hops += 1;
+            let next: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM memory_facts
+                 WHERE supersedes = ?1 AND installation_id = ?2 AND principal_id = ?3
+                   AND guild_id = ?4 AND status IN ('active', 'superseded')
+                 ORDER BY created_at_ms DESC, rowid DESC LIMIT 1",
+            )
+            .bind(&id)
+            .bind(&scope.installation_id)
+            .bind(&scope.principal_id)
+            .bind(&guild)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(backend)?;
+            match next {
+                Some(next) if hops < 16 => id = next,
+                _ => return Ok(false),
+            }
         };
         sqlx::query(
             "UPDATE memory_facts SET status = 'forgotten', updated_at_ms = ?2 WHERE id = ?1",
         )
-        .bind(id)
+        .bind(&id)
         .bind(now)
         .execute(&mut *transaction)
         .await
@@ -732,7 +784,7 @@ impl Memory for LocalMemory {
             owner: target
                 .try_get::<Option<String>, _>("user_id")
                 .map_err(backend)?,
-            forgotten_id: id,
+            forgotten_id: &id,
             subject: target.try_get("subject").map_err(backend)?,
             value: target.try_get("value").map_err(backend)?,
         };
@@ -770,6 +822,15 @@ fn content_tokens(text: &str) -> std::collections::HashSet<String> {
         }
     }
     tokens
+}
+
+/// Only the letters and digits of `text`, lowercased: two texts that differ
+/// in case, spacing or punctuation are the same thing said twice.
+fn alphanumerics(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 fn jaccard(a: &std::collections::HashSet<String>, b: &std::collections::HashSet<String>) -> f64 {

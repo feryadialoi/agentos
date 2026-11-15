@@ -485,6 +485,87 @@ async fn concurrent_saves_of_one_fact_store_one_row() {
 }
 
 #[tokio::test]
+async fn a_reworded_repeat_corroborates_and_a_reworded_correction_replaces() {
+    let memory = LocalMemory::in_memory().await.unwrap();
+    let tomas = user_scope("member", "tomas");
+    let first = memory
+        .remember(
+            &tomas,
+            &fact("Tomas", "needs", "Tomas needs to buy solder and flux."),
+        )
+        .await
+        .unwrap();
+    // Other case, spacing and punctuation: the same fact.
+    let again = memory
+        .remember(
+            &tomas,
+            &fact("tomas", "Needs", "tomas needs to  buy solder and flux"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (again.status.as_str(), &again.id),
+        ("corroborated", &first.id)
+    );
+
+    // Mostly the same words with one changed, no `supersedes` passed.
+    memory
+        .remember(
+            &tomas,
+            &fact("Tomas", "team", "Tomas works on the Survey crew."),
+        )
+        .await
+        .unwrap();
+    let moved = memory
+        .remember(
+            &tomas,
+            &fact("Tomas", "team", "Tomas works on the Dredging crew."),
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved.status, "active");
+    // Unrelated facts with the same subject and kind both stay.
+    memory
+        .remember(
+            &tomas,
+            &fact(
+                "Tomas",
+                "team",
+                "The standup is at 10:30 in the chart room.",
+            ),
+        )
+        .await
+        .unwrap();
+
+    // The Survey crew fact is gone; the shopping fact only pads the list.
+    assert_eq!(
+        values(&memory.recall(&tomas, "crew standup", 18).await.unwrap()),
+        vec![
+            "fact:The standup is at 10:30 in the chart room.",
+            "fact:Tomas works on the Dredging crew.",
+            "fact:Tomas needs to buy solder and flux.",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn forgetting_by_an_id_that_was_replaced_forgets_the_current_fact() {
+    let memory = LocalMemory::in_memory().await.unwrap();
+    let sari = user_scope("member", "sari");
+    let old = memory
+        .remember(&sari, &fact("Sari", "lives_in", "Sari lives in Bandung."))
+        .await
+        .unwrap();
+    let mut moved = fact("Sari", "lives_in", "Sari lives in Surabaya.");
+    moved.supersedes = Some(old.id.clone());
+    memory.remember(&sari, &moved).await.unwrap();
+    assert!(memory.forget(&sari, &old.id).await.unwrap());
+    assert!(memory.recall(&sari, "lives", 18).await.unwrap().is_empty());
+    // Nothing is left to forget under that id.
+    assert!(!memory.forget(&sari, &old.id).await.unwrap());
+}
+
+#[tokio::test]
 async fn forgetting_a_fact_also_removes_what_repeats_it() {
     let memory = LocalMemory::in_memory().await.unwrap();
     let alice = user_scope("member", "alice");
@@ -514,7 +595,7 @@ async fn forgetting_a_fact_also_removes_what_repeats_it() {
             &alice,
             &fact(
                 "alice",
-                "document",
+                "id_number",
                 "The number on Alice's passport is X4471902",
             ),
         )

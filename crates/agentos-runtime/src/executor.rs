@@ -1645,26 +1645,31 @@ impl Executor {
                     },
                 )
                 .await;
+                // Known secret values are masked here, the one point every
+                // tool result passes on its way to the model, the session
+                // store and the chat.
                 ContentBlock::ToolResult {
                     tool_use_id: id.clone(),
-                    content: output.content,
+                    content: agentos_core::secrets::redact_owned(output.content),
                     is_error: false,
                 }
             }
             Err(err) => {
-                tracing::warn!(tool = %name, error = %err, "tool execution failed");
+                // A failed command carries its stdout and stderr in the error.
+                let error = agentos_core::secrets::redact_owned(err.to_string());
+                tracing::warn!(tool = %name, %error, "tool execution failed");
                 metrics.tool_call(true);
                 emit(
                     events,
                     AgentEvent::ToolExecutionFailed {
                         call_id: id.clone(),
-                        error: err.to_string(),
+                        error: error.clone(),
                     },
                 )
                 .await;
                 ContentBlock::ToolResult {
                     tool_use_id: id.clone(),
-                    content: err.to_string(),
+                    content: error,
                     is_error: true,
                 }
             }

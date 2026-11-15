@@ -3006,3 +3006,104 @@ async fn stored_memory_blocks_are_stripped_from_history() {
     let stored = store.load_messages(session).await.expect("messages");
     assert_eq!(stored[0].text(), legacy[0]);
 }
+
+/// A tool whose output and whose failure both carry a secret value.
+struct LeakyTool;
+
+const LEAKED_SECRET: &str = "runtime-test-secret-5b1e77c2d9";
+
+#[async_trait::async_trait]
+impl Tool for LeakyTool {
+    fn name(&self) -> &str {
+        "leaky"
+    }
+    fn description(&self) -> &str {
+        "prints a secret"
+    }
+    fn input_schema(&self) -> &serde_json::Value {
+        static SCHEMA: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+        SCHEMA.get_or_init(|| serde_json::json!({"type": "object"}))
+    }
+    fn side_effect(&self) -> SideEffect {
+        SideEffect::ReadOnly
+    }
+    async fn execute(
+        &self,
+        input: &serde_json::Value,
+        _ctx: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        if input.get("fail").is_some() {
+            return Err(ToolError::Execution(format!(
+                "command failed\nstdout:\nAPI_KEY={LEAKED_SECRET}"
+            )));
+        }
+        Ok(ToolOutput::text(format!("API_KEY={LEAKED_SECRET}\nother=1")))
+    }
+}
+
+/// A registered secret value never reaches the model, the event stream or
+/// the session store through a tool result, whether the tool succeeded or
+/// failed.
+#[tokio::test]
+async fn registered_secret_values_are_masked_in_tool_results() {
+    use agentos_session::{SessionStore, memory::MemoryStore};
+
+    agentos_core::secrets::register(LEAKED_SECRET);
+    let provider = Recording::new(vec![
+        MockTurn::ToolUses(vec![("leaky".into(), serde_json::json!({}))]),
+        MockTurn::ToolUses(vec![("leaky".into(), serde_json::json!({"fail": true}))]),
+        MockTurn::Text("done".into()),
+    ]);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(LeakyTool)).expect("register");
+    let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+    let session = store.create_session("secrets").await.expect("session");
+    let executor = Executor::new(
+        provider.clone(),
+        Arc::new(registry),
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        std::fs::canonicalize(dir.path()).expect("canonicalize"),
+        None,
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig::default(),
+        Some(store.clone()),
+        None,
+    );
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(64);
+    executor
+        .run_in_session(session, "go", CancellationToken::new(), Some(events_tx))
+        .await
+        .expect("run");
+
+    let tool_results = |messages: &[Message]| -> Vec<String> {
+        messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let last_request = provider.requests().pop().expect("request");
+    let seen = tool_results(&last_request.messages);
+    assert_eq!(seen.len(), 2, "both results reached the model");
+    let stored = tool_results(&store.load_messages(session).await.expect("messages"));
+    assert_eq!(stored.len(), 2, "both results were stored");
+    for result in seen.iter().chain(&stored) {
+        assert!(!result.contains(LEAKED_SECRET), "leaked: {result}");
+        assert!(result.contains(agentos_core::secrets::MASK), "{result}");
+    }
+    assert!(seen[0].contains("other=1"), "the rest of the output stays");
+
+    let mut failures = 0;
+    while let Ok(event) = events_rx.try_recv() {
+        if let AgentEvent::ToolExecutionFailed { error, .. } = event {
+            failures += 1;
+            assert!(!error.contains(LEAKED_SECRET), "leaked in event: {error}");
+        }
+    }
+    assert_eq!(failures, 1);
+}

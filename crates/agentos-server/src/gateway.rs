@@ -4138,6 +4138,11 @@ async fn run_discord_chat(
             let mut answered = false;
             match chat_terminal(&app, &state, &surface, &entry).await {
                 Ok(final_text) => {
+                    // Tool results are masked before the model sees them. An
+                    // answer can still carry a known secret (one already in
+                    // an older session history, for example), so the text
+                    // that goes to the channel and to memory is masked too.
+                    let final_text = agentos_core::secrets::redact_owned(final_text);
                     // A model without tools sometimes writes the tool call
                     // as text. That is never an answer: a person gets the
                     // "no output" line, another bot gets silence.

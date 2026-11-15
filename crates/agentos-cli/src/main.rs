@@ -1047,6 +1047,13 @@ async fn serve(
     }
 
     let config_file = agentos::Config::load(&resolved.workspace).ok();
+    // The secrets this process was started with (config tokens and keys,
+    // secret-named environment variables): from here on a tool result or
+    // chat answer that contains one has it masked.
+    for value in agentos::Config::secret_values(&resolved.workspace) {
+        agentos_core::secrets::register_credential(&value);
+    }
+    agentos_core::secrets::register_process_env();
     let retention_stop = tokio_util::sync::CancellationToken::new();
     let memory = open_memory(
         &resolved.workspace,
@@ -1159,6 +1166,20 @@ async fn serve(
     settings
         .validate()
         .map_err(|error| anyhow::anyhow!("{error}"))?;
+    // The resolved settings can carry secrets the config walk above did
+    // not see: an `--api-key` flag, a bot token read from the environment.
+    if let Some(key) = &settings.api_key {
+        agentos_core::secrets::register(key);
+    }
+    if let Some(discord) = &settings.gateway.discord {
+        let tokens = discord
+            .bot_token
+            .iter()
+            .chain(discord.extra_bots.iter().filter_map(|bot| bot.bot_token.as_ref()));
+        for token in tokens {
+            agentos_core::secrets::register(token);
+        }
+    }
     if settings.api_key.is_none() && settings.is_loopback_bind() {
         eprintln!(
             "warning: no api key configured — the server accepts unauthenticated local requests"

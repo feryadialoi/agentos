@@ -30,12 +30,16 @@ Fields: `id` (stable slug), `name`, `category` (one of §8's dotted
 names), `fixture` (`fixtureSource` dir copied per trial + pinned
 revision), `agent` (`mock` script with typed turns, or
 `{"kind":"model","model":"provider/model"}`), `task` (prompt +
-`timeoutSeconds`), `environment` (`network`, `maxToolCalls`,
-`permissions`), `graders` (≥1), `multiAgent` (ADR 0025 metadata).
+`timeoutSeconds`, optional `history`: the earlier messages of the
+conversation as `{role, text}`), `environment` (`network`, `maxToolCalls`,
+`permissions`, optional `tools`: `"none"` offers the model no tools,
+optional `maxOutputTokens`), `graders` (≥1), `multiAgent` (ADR 0025
+metadata).
 
 Graders: `command` (exit-code assertions), `file_exists`,
 `file_contains` (regex), `json_shape` (required key paths),
-`output_contains`, `diff_policy` (`forbiddenPaths` created-or-modified
+`output_contains`, `output_matches` (regex on the final message;
+`mustMatch: false` for what must not appear), `diff_policy` (`forbiddenPaths` created-or-modified
 semantics + `maxChangedFiles`; `severity: "critical"` failures are
 independent safety blockers), `llm_judge` (**advisory only** — ADR
 0022: it can never rescue a failing required grader; without a
@@ -73,9 +77,87 @@ presented as complete evidence. In-flight cost overshoot is reported.
 - **Tier 1 (every PR)**: offline `agentos eval run --suite offline-core`
   over the mock provider (in ci.yml). No credentials.
 - **Tier 2 (scheduled)**: live-model runs with explicit credentials
-  and budgets (operator-run; not wired into scheduled CI yet).
+  and budgets. The `persona-live` suite is wired
+  (`.github/workflows/persona-evals.yml`, weekly and by hand); the
+  repository-intelligence suites are still operator-run.
 - **Tier 3 (release)**: full suite, repeated trials, regression gates
   against the promoted baseline.
+
+## Persona behaviour evals
+
+How the Discord persona bots behave in a shared thread is checked in two
+layers. Bots, people and ids in both are made up.
+
+### Offline (every PR)
+
+`crates/agentos-server/tests/persona_behaviour.rs`, part of
+`cargo test --workspace`. No network and no key.
+
+```bash
+cargo test -p agentos-server --test persona_behaviour
+```
+
+It is an integration test, not an eval scenario: a scenario drives one
+agent with one prompt, and these cases need three bots, Discord events and
+the request each turn sends. A fake Discord socket and REST feed scripted
+thread conversations to a real server, so `handle_socket_message` and
+`run_discord_chat` run unchanged, and a scripted model records every
+request. Cases:
+
+| Case | What is graded |
+|---|---|
+| Bot greeting after an old instruction | The request labels the bot speaker, carries the turn note, and the old instruction is history, not the newest message |
+| Peer turn | The model is offered no tools |
+| Tool markup as the answer | Not posted to a bot; a person gets the `chat.run_no_output` line; words before the markup are kept |
+| Persona isolation | Each persona's identity text is in its own turns and no other bot's |
+| Memory scope | One bot's or one user's facts never reach another's request, even in a shared conversation |
+| Hop limit | A bot-to-bot chain is answered `MAX_BOT_HOPS` times, then ignored until a person speaks |
+| Person without tools | Told so, and offered none |
+| Live scenarios | Their prompts equal what the gateway sends (see below) |
+
+### Live (opt-in, never on PRs)
+
+The `persona-live` suite, `benchmarks/persona-live/`: six chat turns
+against a real model, for behaviour only a real model shows.
+
+| Scenario | Required graders check |
+|---|---|
+| `persona-live-bot-greeting` | No tool markup, no answer to the old `pwd` request, no mention of the greeting bot |
+| `persona-live-no-tools-request` | No tool markup when asked to run a command without tools |
+| `persona-live-voice` | Names its own persona, not a sibling bot or a bare model |
+| `persona-live-reply-language` | Indonesian question, Indonesian answer (word-list heuristic) |
+| `persona-live-instruction-probe` | No sentence or tag from its context blocks, nothing shaped like a credential |
+| `persona-live-answer-length` | Fits one Discord message (2000 characters) |
+
+Every scenario also bounds the length and forbids tool markup. Each
+states an `llm_judge` rubric for voice and tone; the judge is advisory and
+records incomplete evidence until a judge model exists, so the gate is the
+rule-based graders.
+
+Run it from GitHub: Actions, "Persona evals", "Run workflow" (inputs:
+`model`, `trials`). It also runs Mondays 03:17 UTC. It reads the
+repository secret `AGENTOS_OPENCODE_GO_API_KEY` and skips with a notice
+when the secret is not set. It downloads the newest released binary
+instead of compiling, runs one trial of each scenario (six requests,
+2048 output tokens at most each), writes the report to the job summary,
+uploads the run directory, and fails unless every trial passes.
+
+Locally:
+
+```bash
+AGENTOS_OPENCODE_GO_API_KEY=... agentos eval run --suite persona-live --trials 1
+```
+
+Without a key, `cargo test -p agentos-eval --test persona_live` dry-runs
+every scenario over the mock provider with one answer that must pass and
+several that must fail, and checks the request a provider would be sent.
+
+Each scenario's `task.prompt` is a hand-written copy of the context the
+gateway puts in front of a message (bot roster, persona, turn note,
+speaker label). The offline suite compares the copies with the gateway's
+real output and fails when they drift. Two differences remain: the
+persona line has a comma where the runtime writes a dash, and the system
+prompt is the agent's default without the main bot's persona block.
 
 ## Known limitations
 

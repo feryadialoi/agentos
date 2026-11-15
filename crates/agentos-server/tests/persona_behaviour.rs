@@ -20,7 +20,9 @@
 //! - (e) memory is per bot and per user: one bot's or one user's facts never
 //!   reach another's request;
 //! - (f) the bot-to-bot hop limit (`MAX_BOT_HOPS` in `src/gateway.rs`) stops
-//!   a chain until a person speaks.
+//!   a chain until a person speaks;
+//! - (g) a person whose role has no tools is told so and offered none, and
+//!   the live scenarios' prompts are what the gateway sends for these turns.
 //!
 //! Not repeated here, because unit tests in `src/gateway.rs` already cover
 //! the pure functions: the wording of the note
@@ -33,8 +35,8 @@
 //! message is covered by `every_mentioned_bot_answers_the_same_message` in
 //! `tests/gateway_ws.rs`.
 //!
-//! The live layer (a real model, opt-in) is `benchmarks/persona-live`; see
-//! `docs/guides/evaluation.md`.
+//! The live layer (a real model, opt-in) is the `persona-live` suite in
+//! `benchmarks/persona-live`; see `docs/guides/evaluation.md`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -61,6 +63,8 @@ const PEBBLE_TOKEN: &str = "token-pebble";
 const QUILL_TOKEN: &str = "token-quill";
 const ADA: (&str, &str) = ("7001", "Ada");
 const BRAM: (&str, &str) = ("7002", "Bram");
+/// A person whose role has no tools.
+const CLEO: (&str, &str) = ("7003", "Cleo");
 const GUILD: &str = "guild-1";
 /// The one allowlisted channel; every `thr-*` id is a thread under it.
 const LOBBY: &str = "lobby";
@@ -309,10 +313,21 @@ fn message(
     )
 }
 
-/// An identity package: `SOUL.md` with this bot's name, role and trait.
-fn identity_package(root: &std::path::Path, id: &str, name: &str, role: &str, quality: &str) {
-    let dir = root.join(id);
+/// An identity package: `SOUL.md` with this bot's name, role, traits and
+/// the things it avoids.
+fn identity_package(
+    root: &std::path::Path,
+    name: &str,
+    role: &str,
+    traits: &[&str],
+    avoid: &[&str],
+) {
+    let id = name.to_lowercase();
+    let dir = root.join(&id);
     std::fs::create_dir_all(&dir).expect("identity dir");
+    let list =
+        |items: &[&str]| -> String { items.iter().map(|item| format!("    - {item}\n")).collect() };
+    let (traits, avoid) = (list(traits), list(avoid));
     let soul = format!(
         "---\n\
 schemaVersion: 1\n\
@@ -330,7 +345,7 @@ appearance:\n\
 \n\
 personality:\n\
 \x20 traits:\n\
-\x20   - {quality}\n\
+{traits}\
 \x20 energy: measured\n\
 \x20 warmth: neutral\n\
 \x20 humor: none\n\
@@ -344,7 +359,7 @@ communication:\n\
 \x20 distinguishFactsFromAssumptions: true\n\
 \x20 acknowledgeUncertainty: true\n\
 \x20 avoid:\n\
-\x20   - false certainty\n\
+{avoid}\
 \n\
 behavior:\n\
 \x20 onSuccess:\n\
@@ -433,8 +448,28 @@ impl Deployment {
 
         let workspace = tempfile::tempdir().expect("workspace");
         let identities = workspace.path().join("identities");
-        identity_package(&identities, "pebble", "Pebble", PEBBLE_ROLE, PEBBLE_TRAIT);
-        identity_package(&identities, "quill", "Quill", QUILL_ROLE, QUILL_TRAIT);
+        identity_package(
+            &identities,
+            "Mox",
+            "harbour master",
+            &["brisk"],
+            &["waffle"],
+        );
+        // The persona the live scenarios (`benchmarks/persona-live`) use.
+        identity_package(
+            &identities,
+            "Pebble",
+            PEBBLE_ROLE,
+            &[PEBBLE_TRAIT, "dry-witted", "fond of sea metaphors"],
+            &["false certainty", "corporate jargon"],
+        );
+        identity_package(
+            &identities,
+            "Quill",
+            QUILL_ROLE,
+            &[QUILL_TRAIT],
+            &["false certainty"],
+        );
 
         let settings = ServerSettings {
             gateway: GatewaySettings {
@@ -445,7 +480,10 @@ impl Deployment {
                     user_bindings: vec![
                         (String::new(), ADA.0.to_owned(), "member".to_owned()),
                         (String::new(), BRAM.0.to_owned(), "member".to_owned()),
+                        (String::new(), CLEO.0.to_owned(), "guest".to_owned()),
                     ],
+                    // A guest may chat but gets no tools.
+                    principal_tools: [("guest".to_owned(), Vec::new())].into(),
                     shared_thread_sessions: true,
                     extra_bots: vec![
                         agentos_server::config::ExtraBotSettings {
@@ -480,7 +518,8 @@ impl Deployment {
             .build()
             .expect("agent");
         let db_path = workspace.path().join(".agentos").join("executions.sqlite3");
-        let mut config = ServerConfig::new(agent, store, db_path, settings, Vec::new());
+        let mut config = ServerConfig::new(agent, store, db_path, settings, Vec::new())
+            .with_identity_package(identities.join("mox"));
         if let Some(memory) = memory {
             config = config.with_memory(memory);
         }
@@ -972,5 +1011,117 @@ async fn a_bot_to_bot_chain_stops_at_the_hop_limit() {
     bots.asked(&format!("passing note {} along", MAX_BOT_HOPS + 3), 1)
         .await;
     bots.replied(&format!("hop-{}", MAX_BOT_HOPS + 3), 1).await;
+    bots.stop().await;
+}
+
+/// The live scenarios as `(id, task.prompt)`.
+fn live_scenarios() -> Vec<(String, String)> {
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benchmarks/persona-live");
+    let mut scenarios: Vec<(String, String)> = std::fs::read_dir(&dir)
+        .expect("benchmarks/persona-live")
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "jsonc")
+        })
+        .map(|path| {
+            let manifest: Value =
+                json5::from_str(&std::fs::read_to_string(&path).expect("manifest"))
+                    .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            let field = |pointer: &str| -> String {
+                manifest
+                    .pointer(pointer)
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("{}: no {pointer}", path.display()))
+                    .to_owned()
+            };
+            (field("/id"), field("/task/prompt"))
+        })
+        .collect();
+    scenarios.sort();
+    scenarios
+}
+
+/// Case (g), and the link between the two layers. A person whose role has
+/// no tools is told so and offered none. And the live scenarios
+/// (`benchmarks/persona-live`) are hand-written copies of what the gateway
+/// sends: this fails when the roster, persona, note or label wording
+/// changes, so the live suite never grades a prompt production no longer
+/// sends.
+#[tokio::test]
+async fn the_live_scenarios_send_what_the_gateway_sends() {
+    let bots = Deployment::start(Vec::new(), None).await;
+    let thread = "thr-live-shape";
+
+    bots.say(message(
+        "shape-1",
+        thread,
+        CLEO,
+        false,
+        &format!("<@{PEBBLE}> who are you"),
+        &BOTS[1..2],
+    ));
+    let person = bots.asked("who are you", 1).await.remove(0);
+    bots.replied("shape-1", 1).await;
+    assert!(person.tools.is_empty(), "a guest's turn has no tools");
+
+    bots.say(message(
+        "shape-2",
+        thread,
+        (MOX, "Mox"),
+        true,
+        &format!("hello <@{PEBBLE}> <@{QUILL}>, good to see you both"),
+        &BOTS[1..],
+    ));
+    let greeting = bots
+        .asked("good to see you both", 2)
+        .await
+        .iter()
+        .map(newest)
+        .find(|text| text.contains(PEBBLE_ROLE))
+        .expect("Pebble's turn");
+    bots.replied("shape-2", 2).await;
+
+    // The scenario files hold no dash: the persona line's dash is a comma
+    // there. Nothing else differs.
+    let as_written = |text: &str| text.replace(" \u{2014} ", ", ");
+    let person = as_written(&newest(&person));
+    let (context, said) = person
+        .split_once("[Cleo] ")
+        .expect("the person is named in a shared thread");
+    assert_eq!(said, "who are you");
+    assert!(
+        context.ends_with(
+            "<turn>\nYou have no tools in this turn. Do not attempt or write out a tool call; \
+             answer in plain text only.\n</turn>\n\n"
+        ),
+        "a person without tools is told so, and nothing about a bot: {context}"
+    );
+
+    let scenarios = live_scenarios();
+    assert!(
+        scenarios
+            .iter()
+            .any(|(id, _)| id == "persona-live-bot-greeting"),
+        "{scenarios:?}"
+    );
+    for (id, prompt) in &scenarios {
+        if id == "persona-live-bot-greeting" {
+            assert_eq!(
+                prompt,
+                &as_written(&greeting),
+                "{id} is the gateway's turn for a bot's greeting"
+            );
+        } else {
+            let message = prompt.strip_prefix(context).unwrap_or_else(|| {
+                panic!("{id} starts with the gateway's context for a person without tools:\n{context}\nbut is:\n{prompt}")
+            });
+            assert!(
+                message.starts_with('[') && message.contains("] "),
+                "{id} labels the speaker the way a shared thread does: {message}"
+            );
+        }
+    }
     bots.stop().await;
 }

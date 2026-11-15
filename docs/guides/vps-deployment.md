@@ -73,6 +73,30 @@ come from GateOS's VPS setup.
    `agentos.jsonc` (see `docs/guides/configuration.md`); the `agentos` service reads both tokens
    from `.env`. The Mac side is `deploy/mac/README.md`.
 
+## What a deploy does
+
+The deploy job runs `deploy/release-deploy.sh <tag> <previous commit>` on the VPS. In order:
+
+1. Snapshots the databases with the version that is still running (`agentos backup run`). If the
+   snapshot fails, the deploy stops there and nothing is changed.
+2. Pulls the new images and starts them. Stopping the old server gives running turns 30 seconds
+   to finish (`stop_grace_period` in the compose file); a turn cut off anyway gets the "restarted,
+   please resend" notice from the new server.
+3. Checks the new server for up to 3 minutes, then once more 30 seconds later: `/health/ready`
+   reports the released version, the container has not restarted, and every Discord bot is
+   connected with no fatal close code. Bots are only required when they were all connected before
+   the deploy, so a Discord outage or a revoked token does not undo a good release.
+4. If the containers never become healthy or a check fails, starts the previous images again from
+   the previous checkout, prints the last 40 log lines of the failed server, and fails the job.
+
+A failed deploy job therefore means the VPS is back on the previous release, unless its log ends
+with "the rollback did not come up either". The release and its images still exist. After fixing
+the cause, re-run the deploy job or merge the fix. A release whose migration changed the database
+in a way the previous version cannot read is the case the snapshot from step 1 is for: restore it
+as described under backups.
+
+The script is tested against a fake `docker` in `deploy/tests/release-deploy.test.sh`, which CI runs.
+
 ## Operating it
 
 ```bash

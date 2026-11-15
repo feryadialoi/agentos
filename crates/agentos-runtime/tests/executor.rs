@@ -2550,3 +2550,131 @@ async fn steered_messages_join_the_running_turn_after_tool_results() {
     assert!(steer.close().is_empty(), "nothing is left to re-queue");
     assert!(!steer.push("too late"), "a closed queue refuses messages");
 }
+
+/// A session store whose appends of tool_result messages fail a set number
+/// of times before they succeed.
+struct FlakyResultsStore {
+    base: Arc<dyn agentos_session::SessionStore>,
+    failures_left: AtomicU32,
+}
+
+#[async_trait::async_trait]
+impl agentos_session::SessionStore for FlakyResultsStore {
+    async fn create_session(
+        &self,
+        title: &str,
+    ) -> Result<agentos_core::ids::SessionId, agentos_session::SessionError> {
+        self.base.create_session(title).await
+    }
+    async fn get_session(
+        &self,
+        id: agentos_core::ids::SessionId,
+    ) -> Result<agentos_session::SessionSummary, agentos_session::SessionError> {
+        self.base.get_session(id).await
+    }
+    async fn list_sessions(
+        &self,
+    ) -> Result<Vec<agentos_session::SessionSummary>, agentos_session::SessionError> {
+        self.base.list_sessions().await
+    }
+    async fn append_message(
+        &self,
+        session: agentos_core::ids::SessionId,
+        message: &Message,
+    ) -> Result<u32, agentos_session::SessionError> {
+        let is_results = message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolResult { .. }));
+        // Appends are sequential within one run, so load-then-store is enough.
+        let left = self.failures_left.load(Ordering::SeqCst);
+        if is_results && left > 0 {
+            self.failures_left.store(left - 1, Ordering::SeqCst);
+            return Err(agentos_session::SessionError::Backend("disk full".into()));
+        }
+        self.base.append_message(session, message).await
+    }
+    async fn load_messages(
+        &self,
+        session: agentos_core::ids::SessionId,
+    ) -> Result<Vec<Message>, agentos_session::SessionError> {
+        self.base.load_messages(session).await
+    }
+    async fn record_run(
+        &self,
+        run: &agentos_session::RunSummary,
+    ) -> Result<(), agentos_session::SessionError> {
+        self.base.record_run(run).await
+    }
+    async fn list_runs(
+        &self,
+        session: agentos_core::ids::SessionId,
+    ) -> Result<Vec<agentos_session::RunSummary>, agentos_session::SessionError> {
+        self.base.list_runs(session).await
+    }
+}
+
+async fn run_with_flaky_results(
+    failures: u32,
+) -> (
+    Result<agentos_runtime::RunResult, AgentError>,
+    Vec<Message>,
+    usize,
+) {
+    use agentos_session::SessionStore;
+
+    let (_dir, registry, root) = workspace_with_readme();
+    let mock = Arc::new(MockProvider::new(vec![
+        MockTurn::ToolUses(vec![(
+            "read_file".into(),
+            serde_json::json!({"path": "README.md"}),
+        )]),
+        MockTurn::Text("read it".into()),
+    ]));
+    let store = Arc::new(FlakyResultsStore {
+        base: Arc::new(agentos_session::memory::MemoryStore::new()),
+        failures_left: AtomicU32::new(failures),
+    });
+    let executor = Executor::new(
+        mock.clone(),
+        registry,
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        root,
+        None,
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig::default(),
+        Some(store.clone()),
+        None,
+    );
+    let result = executor
+        .run("read the readme", CancellationToken::new(), None)
+        .await;
+    let sessions = store.list_sessions().await.expect("sessions");
+    let messages = store.load_messages(sessions[0].id).await.expect("messages");
+    (result, messages, mock.request_count())
+}
+
+/// A tool_result row that cannot be stored stops the run instead of
+/// continuing with a hole the next resume would silently cut at.
+#[tokio::test]
+async fn lost_tool_result_persist_fails_the_run() {
+    let (result, messages, requests) = run_with_flaky_results(u32::MAX).await;
+    let err = result.expect_err("the run must stop");
+    assert!(
+        matches!(&err, AgentError::Internal(m) if m.contains("persist a tool message")),
+        "{err:?}"
+    );
+    assert_eq!(requests, 1, "no model request after the lost row");
+    // user + assistant tool_use: the dangling pair sits at the tail, where
+    // resume trims only it.
+    assert_eq!(messages.len(), 2);
+}
+
+/// A brief storage failure is retried and the run completes intact.
+#[tokio::test]
+async fn transient_tool_result_persist_failure_is_retried() {
+    let (result, messages, _) = run_with_flaky_results(2).await;
+    assert_eq!(result.expect("run completes").text(), "read it");
+    assert_eq!(messages.len(), 4, "user, tool_use, tool_result, answer");
+}

@@ -267,6 +267,33 @@ impl SessionHandle {
         }
     }
 
+    /// Appends a tool_use or tool_result message, retrying briefly, and
+    /// fails the run when the row still cannot be written. Losing one of
+    /// these rows breaks tool pairing in the stored history, and the next
+    /// resume (`resume_safe_tail`) would then drop every message after the
+    /// hole without a word.
+    async fn persist_required(&self, message: &Message) -> Result<(), AgentError> {
+        const ATTEMPTS: u32 = 3;
+        let mut attempt = 1;
+        loop {
+            match self.store.append_message(self.id, message).await {
+                Ok(_) => return Ok(()),
+                Err(e) if attempt < ATTEMPTS => {
+                    tracing::warn!(session = %self.id, attempt, error = %e, "retrying tool message persist");
+                    tokio::time::sleep(Duration::from_millis(100) * attempt).await;
+                    attempt += 1;
+                }
+                Err(e) => {
+                    tracing::error!(session = %self.id, error = %e, "failed to persist tool message");
+                    return Err(AgentError::Internal(format!(
+                        "could not persist a tool message after {ATTEMPTS} attempts ({e}); \
+                         the run stopped so the stored conversation stays resumable"
+                    )));
+                }
+            }
+        }
+    }
+
     async fn record(&self, run: &AgentRunSummary) {
         let summary = self.to_summary(run);
         if let Err(_e) = self.store.record_run(&summary).await {}
@@ -983,7 +1010,11 @@ impl Executor {
             };
             let assistant_message = Message::assistant(response.content);
             if let Some(handle) = session {
-                handle.persist(&assistant_message).await;
+                if tool_uses.is_empty() && cut_off_call.is_none() {
+                    handle.persist(&assistant_message).await;
+                } else {
+                    handle.persist_required(&assistant_message).await?;
+                }
             }
             messages.push(assistant_message);
 
@@ -1053,7 +1084,7 @@ impl Executor {
                 }
             }
             if let Some(handle) = session {
-                handle.persist(&results_message).await;
+                handle.persist_required(&results_message).await?;
             }
             messages.push(results_message);
             emit(

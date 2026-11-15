@@ -392,15 +392,14 @@ impl SessionStore for FaultyStore {
     }
 }
 
-/// Fault (c), case 1: every message append fails while the model runs one
-/// successful tool turn and then finishes. Pinned invariants (ADR 0007,
-/// persistence is best-effort): the run still COMPLETES; exactly one
-/// terminal event; the executed tool count is correct; the fault was really
-/// injected (>= 3 failed appends); the summary recorded by `record_run`
-/// agrees with the event stream (Completed, no success-after-error
-/// divergence).
+/// Fault (c), case 1: every message append fails while the model asks for
+/// one tool turn. Pinned invariants (ADR 0007 amendment: tool messages are
+/// not best-effort): the user message failure is tolerated, the assistant
+/// tool_use append is retried and then FAILS the run before the tool runs;
+/// exactly one terminal event; the summary recorded by `record_run` agrees
+/// with the event stream (Failed).
 #[tokio::test]
-async fn append_failures_do_not_change_the_run_outcome() {
+async fn append_failures_of_tool_messages_fail_the_run() {
     let counting = Arc::new(CountingTool::default());
     let mut registry = ToolRegistry::new();
     registry.register(counting.clone()).expect("register");
@@ -420,17 +419,17 @@ async fn append_failures_do_not_change_the_run_outcome() {
     let executor = executor_for(provider, Arc::new(registry), Some(store.clone()));
     let (result, events) = observed(&executor, "persist through faults").await;
 
-    let result = result.expect("append failures must not fail the run");
-    assert_eq!(result.text(), "finished anyway");
-    assert_eq!(terminal_counts(&events), (1, 0, 0), "{events:?}");
-    assert_eq!(result.tool_calls, 1);
-    assert_eq!(counting.executions.load(Ordering::SeqCst), 1);
+    let err = result.expect_err("a lost tool message must fail the run");
     assert!(
-        store.append_calls.load(Ordering::SeqCst) >= 3,
-        "fault must be exercised"
+        matches!(&err, AgentError::Internal(m) if m.contains("persist a tool message")),
+        "{err:?}"
     );
+    assert_eq!(terminal_counts(&events), (0, 1, 0), "{events:?}");
+    assert_eq!(counting.executions.load(Ordering::SeqCst), 0);
+    // One user message append, then three tool_use attempts.
+    assert_eq!(store.append_calls.load(Ordering::SeqCst), 4);
     let summary = recorded_run_state(&(store as Arc<dyn SessionStore>)).await;
-    assert_eq!(summary.state, AgentState::Completed);
+    assert_eq!(summary.state, AgentState::Failed);
 }
 
 /// Fault (c), case 2: `create_session` fails. Pinned invariants: the

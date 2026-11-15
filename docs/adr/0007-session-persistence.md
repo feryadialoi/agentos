@@ -20,6 +20,12 @@ storage failure means mid-run.
   Resume (`run_in_session`) is different: *loading* a session is a hard
   failure, because continuing without history would silently change
   semantics (ADR-consistent with "avoid blindly replaying side effects").
+- Amendment: an assistant message carrying tool uses and a tool-results
+  message are not best-effort. Their append is retried (3 attempts, short
+  backoff) and a final failure fails the run. A lost row breaks tool
+  pairing in the stored history, and resume (`resume_safe_tail`) would
+  then drop every message after the hole without notice. Other messages
+  and run records stay best-effort.
 - Storage is separated from transient execution state; only conversation
   messages and terminal run summaries persist, not mid-run state machine
   positions.

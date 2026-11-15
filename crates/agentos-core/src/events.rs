@@ -51,6 +51,12 @@ pub enum AgentEvent {
     ModelResponseChunk {
         text: String,
     },
+    /// A turn is answered by a fallback model because the primary failed.
+    ModelFallback {
+        from: String,
+        to: String,
+        error_class: String,
+    },
     ToolCallRequested {
         call: ToolCallView,
     },

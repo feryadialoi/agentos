@@ -1163,6 +1163,17 @@ impl Executor {
                                 deltas += 1;
                                 emit(events, AgentEvent::ModelResponseChunk { text }).await;
                             }
+                            Some(Ok(ProviderEvent::FallbackModel { primary, model, error_class })) => {
+                                emit(
+                                    events,
+                                    AgentEvent::ModelFallback {
+                                        from: primary,
+                                        to: model,
+                                        error_class,
+                                    },
+                                )
+                                .await;
+                            }
                             Some(Ok(ProviderEvent::Completed(response))) => break 'request *response,
                             Some(Ok(_)) => {}
                         }

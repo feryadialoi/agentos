@@ -166,6 +166,9 @@ impl ScenarioRunner {
             cancel: self.cancel.child_token(),
             trace: trace.clone(),
             permissions: manifest.environment.permissions.clone(),
+            history: manifest.task.history.clone(),
+            offer_tools: manifest.environment.tools != "none",
+            max_output_tokens: manifest.environment.max_output_tokens,
         };
 
         // Execute (timeout + cancellation enforced uniformly here so

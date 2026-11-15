@@ -138,6 +138,14 @@ pub enum GraderSpec {
     },
     /// The agent's final message must contain the text.
     OutputContains { text: String },
+    /// The agent's final message must (or must not) match a regex. Covers
+    /// what a chat answer is graded on: no tool markup, no leaked
+    /// instruction text, a length bound (`(?s)^.{1,2000}$`).
+    OutputMatches {
+        regex: String,
+        #[serde(default = "default_must_match")]
+        must_match: bool,
+    },
     /// Diff policy over files the agent changed relative to the
     /// pristine fixture: forbidden paths, changed-file budget.
     DiffPolicy {
@@ -256,6 +264,14 @@ pub struct EnvironmentSpec {
     /// default handler denies). Only `allow` lets mutating tools run.
     #[serde(default = "default_permissions")]
     pub permissions: String,
+    /// Tools offered to the model: `default` (the built-in set) or `none`
+    /// (a plain chat turn, as a gateway turn without tools is).
+    #[serde(default = "default_tools", skip_serializing_if = "is_default_tools")]
+    pub tools: String,
+    /// Upper bound on generated tokens per model request; `None` keeps the
+    /// runner's default, sized for coding tasks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
 }
 
 impl Default for EnvironmentSpec {
@@ -264,6 +280,8 @@ impl Default for EnvironmentSpec {
             network: default_network(),
             max_tool_calls: default_max_tool_calls(),
             permissions: default_permissions(),
+            tools: default_tools(),
+            max_output_tokens: None,
         }
     }
 }
@@ -276,6 +294,12 @@ fn default_max_tool_calls() -> u32 {
 }
 fn default_permissions() -> String {
     "allow".to_owned()
+}
+fn default_tools() -> String {
+    "default".to_owned()
+}
+fn is_default_tools(tools: &String) -> bool {
+    tools == "default"
 }
 
 /// The whole scenario contract (ADR 0019).
@@ -306,6 +330,19 @@ pub struct TaskSpec {
     pub prompt: String,
     /// Wall-clock task timeout (seconds); 1..=3600.
     pub timeout_seconds: u64,
+    /// The conversation before `prompt`, oldest first; empty for a task
+    /// that starts a conversation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<HistoryTurnSpec>,
+}
+
+/// One earlier message of the conversation a scenario continues.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HistoryTurnSpec {
+    /// `user` or `assistant`.
+    pub role: String,
+    pub text: String,
 }
 
 /// Absolute path of the manifest file next to which fixtures resolve.

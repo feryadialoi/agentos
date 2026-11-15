@@ -83,6 +83,15 @@ pub struct Config {
     /// (`name = "..."`).
     #[serde(deserialize_with = "deserialize_model_spec")]
     pub model: Option<ModelSection>,
+    /// Models tried in order when `model` fails after its retries with an
+    /// error another provider could fix (transport, timeout, 5xx, rate
+    /// limit, authentication or quota). Each entry is
+    /// `"<provider>/<model-id>"` and must resolve at startup. Empty or
+    /// absent keeps the single-model behaviour.
+    pub fallback_models: Option<Vec<String>>,
+    /// Seconds a model that failed is skipped before it is probed again
+    /// (default 300). `0` tries it first on every request.
+    pub fallback_cooldown_seconds: Option<u64>,
     #[serde(rename = "workspace")]
     pub workspace: Option<WorkspaceSection>,
     pub permissions: Option<PermissionsSection>,
@@ -107,6 +116,30 @@ pub struct Config {
     pub providers: Option<std::collections::BTreeMap<String, ProviderEntry>>,
     /// Coding workers (`agentos worker`) the agent hands coding tasks to.
     pub coding: Option<CodingSection>,
+    /// Scheduled SQLite snapshots written by `agentos serve`. Absent = on
+    /// with the defaults.
+    pub backup: Option<BackupSection>,
+}
+
+/// `backup`: consistent snapshots of every SQLite file the server owns,
+/// one directory per snapshot set. The sets live on the same volume as the
+/// databases: they cover corruption, a bad migration or an accidental
+/// delete, not the loss of the disk.
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct BackupSection {
+    /// Whether `agentos serve` writes snapshots on a schedule (default true).
+    pub enabled: Option<bool>,
+    /// Where the snapshot sets go, relative to the workspace
+    /// (default `.agentos/backups`).
+    pub directory: Option<String>,
+    /// Hours between snapshot sets (default 6, at least 1).
+    #[schemars(range(min = 1))]
+    pub interval_hours: Option<u64>,
+    /// Newest snapshot sets to keep; older ones are deleted
+    /// (default 14, at least 1).
+    #[schemars(range(min = 1))]
+    pub keep: Option<u32>,
 }
 
 /// Where coding tasks run: one or more `agentos worker` endpoints, tried
@@ -349,6 +382,28 @@ pub struct ServerSection {
     pub permissions: Option<ServerPermissionsSection>,
     /// Message Gateway (v0.13).
     pub gateway: Option<ServerGatewaySection>,
+    /// Token budgets. Absent means no limit of any kind.
+    pub budgets: Option<ServerBudgetsSection>,
+}
+
+/// Token budgets for gateway chat turns. Every limit is optional and counts
+/// input plus output tokens. Daily limits reset at 00:00 UTC.
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct ServerBudgetsSection {
+    /// Tokens one bot may use per UTC day, over all its users.
+    pub daily_tokens_per_bot: Option<u64>,
+    /// Tokens one Discord user may use per UTC day with one bot. Turns
+    /// started by peer bots share one bucket per bot under this limit.
+    pub daily_tokens_per_user: Option<u64>,
+    /// Tokens the whole process may use per UTC day, over all bots.
+    pub daily_tokens_global: Option<u64>,
+    /// Tokens one execution may use before it is stopped. Checked after
+    /// each model response, for every execution the server runs.
+    pub max_tokens_per_turn: Option<u64>,
+    /// Exempt the `operator` principal from `daily_tokens_per_user`
+    /// (default true). The per-bot and global limits always apply.
+    pub owner_exempt: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
@@ -839,6 +894,13 @@ fn merge_layered(
         json_schema: project.json_schema.or(global.json_schema),
         agent: project.agent.clone().or_else(|| global.agent.clone()),
         model: project.model.clone().or_else(|| global.model.clone()),
+        fallback_models: project
+            .fallback_models
+            .clone()
+            .or_else(|| global.fallback_models.clone()),
+        fallback_cooldown_seconds: project
+            .fallback_cooldown_seconds
+            .or(global.fallback_cooldown_seconds),
         workspace: project
             .workspace
             .clone()
@@ -876,6 +938,7 @@ fn merge_layered(
             .clone()
             .or_else(|| global.providers.clone()),
         coding: project.coding.clone().or_else(|| global.coding.clone()),
+        backup: project.backup.clone().or_else(|| global.backup.clone()),
     })
 }
 

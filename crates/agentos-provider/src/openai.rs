@@ -654,7 +654,9 @@ fn error_from_status(status: u16, retry_after: Option<Duration>, body: &str) -> 
         Err(_) => body.to_owned(),
     };
     match status {
-        401 | 403 => ProviderError::Auth(detail),
+        // 402: the account cannot pay (expired plan, no credit). Like a bad
+        // key it belongs to the account, not to the request.
+        401..=403 => ProviderError::Auth(detail),
         400 | 404 | 405 | 422 => ProviderError::InvalidRequest(detail),
         429 => ProviderError::RateLimited { retry_after },
         500..=599 => ProviderError::Network(format!("server error {status}: {detail}")),

@@ -57,6 +57,7 @@ pub mod session {
 pub use crate::builder::AgentBuilder;
 pub use crate::config::Config;
 pub use crate::providers::ProviderRegistry;
+pub use agentos_provider::FallbackStatus;
 pub use agentos_provider::MockProvider;
 pub use agentos_provider::MockTurn;
 
@@ -69,6 +70,8 @@ pub struct Agent {
     workspace: std::path::PathBuf,
     tool_registry: Arc<ToolRegistry>,
     mcp_hub: Option<Arc<mcp_hub::McpHub>>,
+    /// The model chain, when fallback models are configured.
+    fallback: Option<Arc<agentos_provider::FallbackProvider>>,
 }
 
 impl Agent {
@@ -85,6 +88,12 @@ impl Agent {
     /// Resolved model identifier (for example `claude-sonnet-4-5`).
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    /// Whether a fallback model is answering in place of the primary.
+    /// `None` when no fallback models are configured.
+    pub fn fallback_status(&self) -> Option<FallbackStatus> {
+        self.fallback.as_ref().map(|chain| chain.status())
     }
 
     /// Canonical workspace root.

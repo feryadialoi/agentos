@@ -123,7 +123,7 @@ Event catalog (type tags in `data`, SSE event names identical):
 `message.delta`, `tool.call_requested`, `tool.started`, `tool.completed`,
 `tool.failed`, `tool.approval_requested`, `tool.resolved`,
 `permission.requested`, `permission.deciding`, `permission.decided`,
-`context.compacted`, and exactly one terminal of `execution.completed` |
+`context.compacted`, `model.fallback`, and exactly one terminal of `execution.completed` |
 `execution.failed` | `execution.cancelled` — followed by the `closed` sentinel.
 
 Reconnection: reconnect to the same URL with `Last-Event-ID: <last seq>` (or
@@ -179,7 +179,13 @@ cancelled with reason `shutdown`.
   /api/v1/gateway/health` reports the WebSocket transport (connected, last
   heartbeat ack age, last READY and RESUME, reconnects; `null` for the
   interactions transport), slash-command sync per guild, outbox counts per
-  state and whether the notifier runs. Both answer `{ "configured": false }`
+  state, whether the notifier runs, under `budgets` today's token usage
+  (UTC day, the configured limits, the process total, and each bot with its
+  five largest users; see `server.budgets` in the configuration guide), and
+  under `backup` the SQLite snapshots (`sets`, `goodSets`, `lastAttemptMs`,
+  `lastSuccessMs`, `lastError`, `overdue` after two intervals without a good
+  set; `{ "enabled": false }` when backups are off). Both answer
+  `{ "configured": false }`
   without a gateway. `GET /api/v1/audit?category=gateway&limit=&before=`
   pages audit rows newest first (`before` = the previous page's
   `nextBefore`); only the `gateway` category is served. `POST

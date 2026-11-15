@@ -63,6 +63,9 @@ pub struct ServerConfig {
     /// Pending `ask_user` questions; the gateway attaches its question
     /// cards to it. `None` = no clarifying questions.
     pub questions: Option<Arc<crate::questions::QuestionBoard>>,
+    /// Scheduled SQLite snapshots and the databases they cover. `None` or
+    /// `enabled: false` = the server writes no backups.
+    pub backup: Option<crate::backup::BackupSettings>,
 }
 
 impl ServerConfig {
@@ -88,7 +91,15 @@ impl ServerConfig {
             reminders: None,
             coding: None,
             questions: None,
+            backup: None,
         }
+    }
+
+    /// Sets the snapshot schedule and the SQLite files it covers (CLI
+    /// `serve` builds it from the `backup` config block).
+    pub fn with_backup(mut self, backup: crate::backup::BackupSettings) -> Self {
+        self.backup = Some(backup);
+        self
     }
 
     /// Sets the board the agent's `ask_user` tool waits on; the gateway
@@ -153,6 +164,8 @@ pub struct ServerState {
     /// Scoped conversational memory, whichever backend is configured.
     pub memory: Option<Arc<dyn agentos_memory::Memory>>,
     pub executions: Arc<ExecutionStore>,
+    /// Token budgets over the usage ledger in `executions`.
+    pub budgets: Arc<crate::budgets::Budgets>,
     pub supervisor: Arc<Supervisor>,
     /// Provider-neutral runtime control boundary used by gateways.
     pub runtime: Arc<dyn crate::runtime_control::ConversationRuntime>,
@@ -185,6 +198,8 @@ pub struct ServerState {
     /// Every bot of the process (the main one and the extra personas),
     /// for health and owner alerts.
     pub gateway_bots: Arc<std::sync::OnceLock<Arc<crate::gateway::BotRouter>>>,
+    /// Scheduled SQLite snapshots; `None` when backups are off.
+    pub backup: Option<Arc<crate::backup::BackupMonitor>>,
     ready: Arc<AtomicBool>,
     /// Gauge for live WebSocket subscriptions.
     pub ws_connections: Arc<AtomicU64>,
@@ -300,11 +315,26 @@ impl ServerState {
             "active identity loaded"
         );
 
+        let backup = match config.backup.clone().filter(|backup| backup.enabled) {
+            Some(backup) => {
+                backup.validate()?;
+                Some(Arc::new(crate::backup::BackupMonitor::new(
+                    backup,
+                    crate::persist::now_ms(),
+                )))
+            }
+            None => None,
+        };
+
         let state = Arc::new(Self {
             settings: settings.clone(),
             agent: config.agent.clone(),
             store: config.store.clone(),
             memory,
+            budgets: Arc::new(crate::budgets::Budgets::new(
+                settings.budgets.clone(),
+                executions.clone(),
+            )),
             executions,
             supervisor: supervisor.clone(),
             runtime: supervisor.clone(),
@@ -320,6 +350,7 @@ impl ServerState {
             gateway: Arc::new(std::sync::OnceLock::new()),
             questions: config.questions.clone(),
             gateway_bots: Arc::new(std::sync::OnceLock::new()),
+            backup: backup.clone(),
             ready: Arc::new(AtomicBool::new(true)),
             ws_connections: Arc::new(AtomicU64::new(0)),
             shutdown,
@@ -364,6 +395,9 @@ impl ServerState {
                 tokio::spawn(crate::alerts::run_watchdog(
                     bots.clone(),
                     state.executions.clone(),
+                    state.agent.clone(),
+                    state.budgets.clone(),
+                    state.backup.clone(),
                     channel,
                     state.shutdown.clone(),
                 ));
@@ -422,6 +456,11 @@ impl ServerState {
             }
         }
 
+        // SQLite snapshots: a set per interval, off the request path.
+        if let Some(backup) = state.backup.clone() {
+            tokio::spawn(crate::backup::run_scheduler(backup, state.shutdown.clone()));
+        }
+
         // Retention sweep: at startup and hourly.
         state.run_retention_sweep().await;
         let state_for_sweep = state.clone();
@@ -473,6 +512,15 @@ impl ServerState {
             }
             Ok(_) => {}
             Err(message) => tracing::error!(%message, "gateway outbox retention sweep failed"),
+        }
+        // The usage ledger keeps its own, longer window
+        // (`budgets::RETENTION_DAYS`).
+        match self.budgets.prune().await {
+            Ok(count) if count > 0 => {
+                tracing::debug!(count, "usage ledger retention sweep pruned rows");
+            }
+            Ok(_) => {}
+            Err(message) => tracing::error!(%message, "usage ledger retention sweep failed"),
         }
     }
 

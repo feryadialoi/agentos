@@ -34,8 +34,9 @@ pub use runner::{
     RunOutcome, ScenarioRunData, ScenarioRunner, SharedBudget, TrialRecord, TrialWorkspace,
 };
 pub use scenario::{
-    AgentSpec, EnvironmentSpec, FixtureSpec, GraderSpec, LoadedScenario, MockTurnSpec,
-    SCHEMA_VERSION, ScenarioCategory, ScenarioManifest, ScenarioRegistry, SuiteSpec, TaskSpec,
+    AgentSpec, EnvironmentSpec, FixtureSpec, GraderSpec, HistoryTurnSpec, LoadedScenario,
+    MockTurnSpec, SCHEMA_VERSION, ScenarioCategory, ScenarioManifest, ScenarioRegistry, SuiteSpec,
+    TaskSpec,
 };
 pub use storage::{
     LoadedRun, RunManifest, ScenarioRecord, baseline_pointer, load_baseline, load_run, persist_run,

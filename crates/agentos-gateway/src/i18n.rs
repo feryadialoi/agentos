@@ -198,6 +198,9 @@ const EN: &[(&str, &str)] = &[
         "AgentOS degraded responses served",
     ),
     ("status.field.identity", "Identity"),
+    ("status.field.tokens", "Tokens today"),
+    ("status.tokens", "{used} used"),
+    ("status.tokens.limited", "{used} of {limit} used"),
     (
         "identity.degraded",
         "identity is degraded; using neutral presentation",
@@ -697,6 +700,23 @@ const EN: &[(&str, &str)] = &[
     ("chat.run_failed", "run failed: {detail}"),
     ("chat.run_failed.no_detail", "run failed without detail"),
     ("chat.run_no_output", "run ended without output"),
+    // Token budgets. `{reset}` is the reset time in unix seconds.
+    (
+        "chat.budget.user_limit",
+        "You have used up today's token budget with this bot, so I can't take this message. The budget resets at 00:00 UTC, <t:{reset}:R>.",
+    ),
+    (
+        "chat.budget.bot_limit",
+        "This bot has used up its token budget for today, so I can't take this message. The budget resets at 00:00 UTC, <t:{reset}:R>.",
+    ),
+    (
+        "chat.budget.global_limit",
+        "Today's token budget for all bots is used up, so I can't take this message. The budget resets at 00:00 UTC, <t:{reset}:R>.",
+    ),
+    (
+        "chat.budget.turn_cap",
+        "I stopped this turn because it reached the limit of {limit} tokens for one turn. Nothing is still running in the background.",
+    ),
     ("chat.thread.default_name", "AgentOS task"),
     (
         "reset.done",

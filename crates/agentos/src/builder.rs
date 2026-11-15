@@ -12,8 +12,8 @@ use agentos_core::tool::Tool;
 use agentos_provider::anthropic::Secret;
 use agentos_provider::retry::RetryPolicy;
 use agentos_provider::{
-    AnthropicConfig, AnthropicProvider, MockProvider, OpenAiConfig, OpenAiProvider,
-    RetryingProvider,
+    AnthropicConfig, AnthropicProvider, FallbackProvider, FallbackTarget, MockProvider,
+    OpenAiConfig, OpenAiProvider, RetryingProvider,
 };
 use agentos_runtime::ExecutionConfig;
 use agentos_session::SessionStore;
@@ -63,6 +63,11 @@ pub enum BuildError {
     ToolList(String),
     #[error("invalid model specification {0:?}; use \"provider/model\" or \"model\"")]
     InvalidModelSpec(String),
+    #[error(
+        "fallback model {entry:?} cannot be used: {reason}; every `fallback_models` entry \
+         must be `<provider>/<model-id>` with a provider that resolves like the primary's"
+    )]
+    FallbackModel { entry: String, reason: String },
     #[error("config error: {0}")]
     Config(crate::config::ConfigError),
     #[error("provider registration: {0}")]
@@ -131,6 +136,8 @@ impl Provider for ProviderBox {
 pub struct AgentBuilder {
     name: String,
     model: Option<String>,
+    fallback_models: Vec<String>,
+    fallback_cooldown: std::time::Duration,
     registry: crate::providers::ProviderRegistry,
     registration_errors: Vec<crate::providers::RegistryError>,
     workspace: Option<PathBuf>,
@@ -167,6 +174,8 @@ impl Default for AgentBuilder {
         Self {
             name: "agentos-agent".into(),
             model: None,
+            fallback_models: Vec::new(),
+            fallback_cooldown: agentos_provider::fallback::DEFAULT_FALLBACK_COOLDOWN,
             registry: crate::providers::ProviderRegistry::new(),
             registration_errors: Vec::new(),
             workspace: None,
@@ -206,6 +215,23 @@ impl AgentBuilder {
     /// or a bare model id resolved against the default provider.
     pub fn model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
+        self
+    }
+
+    /// Models tried in order when the primary fails after its retries
+    /// with an error another provider could fix (transport, timeout, 5xx,
+    /// rate limit, authentication or quota). Each entry is
+    /// `"provider/model"` and must resolve at `build()`. Empty (the
+    /// default) keeps the single-model behaviour.
+    pub fn fallback_models(mut self, models: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.fallback_models = models.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// How long a model that failed is skipped before it is probed again
+    /// (default 5 minutes). Zero tries it first on every request.
+    pub fn fallback_cooldown(mut self, cooldown: std::time::Duration) -> Self {
+        self.fallback_cooldown = cooldown;
         self
     }
 
@@ -438,10 +464,31 @@ impl AgentBuilder {
             }
         };
         let (provider_inner, model) = self.resolve_provider(&spec)?;
-        let provider: Arc<dyn Provider> = Arc::new(RetryingProvider::new(
-            provider_inner,
-            self.retry_policy.unwrap_or_default(),
-        ));
+        // Every model of the chain gets its own retry budget: a model is
+        // left only after `RetryingProvider` gave up on it.
+        let retry_policy = self.retry_policy.clone().unwrap_or_default();
+        let primary = RetryingProvider::new(provider_inner, retry_policy.clone());
+        let mut fallback = None;
+        let provider: Arc<dyn Provider> = if self.fallback_models.is_empty() {
+            Arc::new(primary)
+        } else {
+            let mut targets = vec![FallbackTarget {
+                spec: spec.clone(),
+                model: model.clone(),
+                provider: Box::new(primary),
+            }];
+            for entry in &self.fallback_models {
+                let (inner, fallback_model) = self.resolve_fallback(entry)?;
+                targets.push(FallbackTarget {
+                    spec: entry.clone(),
+                    model: fallback_model,
+                    provider: Box::new(RetryingProvider::new(inner, retry_policy.clone())),
+                });
+            }
+            let chain = Arc::new(FallbackProvider::new(targets, self.fallback_cooldown));
+            fallback = Some(chain.clone());
+            chain
+        };
 
         let mut registry = ToolRegistry::new();
         if self.default_tools {
@@ -537,7 +584,29 @@ impl AgentBuilder {
             workspace,
             tool_registry: registry,
             mcp_hub: self.mcp_hub,
+            fallback,
         })
+    }
+
+    /// Resolves one `fallback_models` entry through the same registry and
+    /// family prefixes as the primary. A fallback always names its
+    /// provider: a bare model id would depend on which providers happen
+    /// to be registered.
+    fn resolve_fallback(&self, entry: &str) -> Result<(Box<dyn Provider>, String), BuildError> {
+        let invalid = |reason: String| BuildError::FallbackModel {
+            entry: entry.to_owned(),
+            reason,
+        };
+        match entry.split_once('/') {
+            Some((prefix, model)) if !prefix.is_empty() && !model.is_empty() => {}
+            _ => {
+                return Err(invalid(
+                    "it is not of the form `<provider>/<model-id>`".into(),
+                ));
+            }
+        }
+        self.resolve_provider(entry)
+            .map_err(|error| invalid(error.to_string()))
     }
 
     /// Builds the family provider for an explicitly requested

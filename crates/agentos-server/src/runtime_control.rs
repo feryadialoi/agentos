@@ -45,6 +45,8 @@ pub struct RuntimeTurnRequest {
     pub principal: String,
     pub idempotency_key: Option<String>,
     pub request_hash: String,
+    /// Whose usage ledger row the turn's tokens are charged to.
+    pub usage_account: Option<crate::budgets::UsageAccount>,
 }
 
 #[async_trait]
@@ -72,6 +74,7 @@ impl ConversationRuntime for Supervisor {
             &request.request_hash,
             tool_policy,
             request.required_files,
+            request.usage_account,
         )
         .await
     }

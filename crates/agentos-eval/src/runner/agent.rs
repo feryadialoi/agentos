@@ -56,6 +56,12 @@ pub struct RunContext {
     /// Scenario permission stance: `allow` auto-approves (unattended
     /// eval); anything else keeps the built-in deny-default handler.
     pub permissions: String,
+    /// The conversation before `prompt`, oldest first.
+    pub history: Vec<crate::scenario::HistoryTurnSpec>,
+    /// Whether the built-in tools are offered (`environment.tools`).
+    pub offer_tools: bool,
+    /// `environment.maxOutputTokens`; `None` keeps the runner's default.
+    pub max_output_tokens: Option<u32>,
 }
 
 /// The adapter a scenario manifest configures.
@@ -113,8 +119,10 @@ impl AgentRuntimeAdapter for AgentAdapter {
     async fn execute(&self, ctx: &RunContext) -> Result<RunOutcome, EvalError> {
         let mut builder = agentos::Agent::builder()
             .name("agentos-eval")
-            .workspace(&ctx.workspace)
-            .with_default_tools();
+            .workspace(&ctx.workspace);
+        if ctx.offer_tools {
+            builder = builder.with_default_tools();
+        }
         // Same opt-in elision the CLI honors (v0.7): env-only override keeps
         // scenario manifests independent of the flag while enabling A/B runs.
         if matches!(
@@ -133,8 +141,17 @@ impl AgentRuntimeAdapter for AgentAdapter {
         // Reasoning models spend output tokens on thinking; the eval
         // default (8192) can truncate mid-reasoning before any tool
         // call exists (finish=length with null content). Give
-        // scenarios room: any model run gets 24k.
-        builder = builder.max_output_tokens(24_576);
+        // scenarios room: any model run gets 24k, unless the scenario
+        // sets its own bound (a short chat answer needs far less).
+        builder = builder.max_output_tokens(ctx.max_output_tokens.unwrap_or(24_576));
+        // A scenario that continues a conversation runs in a session that
+        // already holds the earlier messages.
+        let history = (!ctx.history.is_empty()).then(|| {
+            Arc::new(agentos::session::memory::MemoryStore::new()) as Arc<dyn agentos::SessionStore>
+        });
+        if let Some(store) = &history {
+            builder = builder.with_session_store(store.clone());
+        }
         builder = match self {
             Self::Mock(_) => builder
                 .model("mock/mock")
@@ -153,30 +170,69 @@ impl AgentRuntimeAdapter for AgentAdapter {
         // fixture may declare `[mcp.servers]`); Code Mode is the default
         // agent-facing interface. Unattended: `allow` evaluates disable
         // permission gates outright; every other stance installs the
-        // fail-closed deny gate for Code Mode calls.
-        let gate: agentos_codemode::GateRef = if ctx.permissions == "allow" {
-            Arc::new(agentos_codemode::AllowAllGate)
-        } else {
-            Arc::new(agentos_codemode::DenyAllGate)
-        };
-        match agentos::mcp_registration::register_configured(builder, &ctx.workspace, gate, None)
+        // fail-closed deny gate for Code Mode calls. A scenario without
+        // tools gets none of it: the Code Mode tools are tools too.
+        if ctx.offer_tools {
+            let gate: agentos_codemode::GateRef = if ctx.permissions == "allow" {
+                Arc::new(agentos_codemode::AllowAllGate)
+            } else {
+                Arc::new(agentos_codemode::DenyAllGate)
+            };
+            match agentos::mcp_registration::register_configured(
+                builder,
+                &ctx.workspace,
+                gate,
+                None,
+            )
             .await
-        {
-            Ok((b, loaded)) => {
-                for warning in &loaded.warnings {
-                    tracing::warn!(target: "agentos_codemode", "{warning}");
+            {
+                Ok((b, loaded)) => {
+                    for warning in &loaded.warnings {
+                        tracing::warn!(target: "agentos_codemode", "{warning}");
+                    }
+                    builder = b;
                 }
-                builder = b;
-            }
-            Err(adapter_err) => {
-                return Err(EvalError::Adapter(adapter_err));
+                Err(adapter_err) => {
+                    return Err(EvalError::Adapter(adapter_err));
+                }
             }
         }
         let agent = builder
             .build()
             .map_err(|e| EvalError::Adapter(e.to_string()))?;
-        run_agent(&agent, ctx).await
+        let session = match &history {
+            Some(store) => Some(seed_history(store.as_ref(), ctx).await?),
+            None => None,
+        };
+        run_agent(&agent, ctx, session).await
     }
+}
+
+/// A new session holding the scenario's earlier conversation.
+async fn seed_history(
+    store: &dyn agentos::SessionStore,
+    ctx: &RunContext,
+) -> Result<SessionId, EvalError> {
+    use agentos_core::message::{ContentBlock, Message};
+    let failed = |e: agentos::SessionError| EvalError::Adapter(format!("task.history: {e}"));
+    let session = store
+        .create_session(&ctx.scenario_id)
+        .await
+        .map_err(failed)?;
+    for turn in &ctx.history {
+        let message = if turn.role == "assistant" {
+            Message::assistant(vec![ContentBlock::Text {
+                text: turn.text.clone(),
+            }])
+        } else {
+            Message::user_text(turn.text.clone())
+        };
+        store
+            .append_message(session, &message)
+            .await
+            .map_err(failed)?;
+    }
+    Ok(session)
 }
 
 impl AgentAdapter {
@@ -212,12 +268,16 @@ impl AgentAdapter {
 
 /// Streams one run, converting runtime events into eval traces while
 /// enforcing the scenario timeout (§13; ADR 0018).
-pub async fn run_agent(agent: &agentos::Agent, ctx: &RunContext) -> Result<RunOutcome, EvalError> {
+pub async fn run_agent(
+    agent: &agentos::Agent,
+    ctx: &RunContext,
+    session: Option<SessionId>,
+) -> Result<RunOutcome, EvalError> {
     let started = std::time::Instant::now();
     let deadline = tokio::time::Instant::now() + ctx.timeout;
     let watchdog = CancellationToken::new();
     let mut events = agent
-        .stream_with_cancel(None, &ctx.prompt, watchdog.clone())
+        .stream_with_cancel(session, &ctx.prompt, watchdog.clone())
         .map_err(|e| EvalError::Adapter(format!("failed to start execution: {e}")))?;
     let trace = ctx.trace.clone();
 

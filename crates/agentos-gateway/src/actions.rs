@@ -72,6 +72,9 @@ pub struct StatusReport {
     pub pending_approvals: usize,
     // `None` = the deployment exposed no provider list.
     pub providers: Option<Vec<ProviderReadiness>>,
+    /// Tokens the deployment used today (UTC) and its daily limit, when
+    /// it has token budgets. `None` = no line in the report.
+    pub tokens_today: Option<(u64, Option<u64>)>,
 }
 
 /// Link kinds the gateway may attach to messages (Agent Studio deep

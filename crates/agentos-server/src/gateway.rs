@@ -796,6 +796,17 @@ impl WorkflowActions for ServerWorkflowActions {
                     })
                     .collect(),
             ),
+            // Shown only when token budgets are configured.
+            tokens_today: match self.state.budgets.settings().is_configured() {
+                true => self
+                    .state
+                    .budgets
+                    .used_today()
+                    .await
+                    .ok()
+                    .map(|used| (used, self.state.budgets.settings().daily_tokens_global)),
+                false => None,
+            },
         })
     }
 
@@ -3693,6 +3704,38 @@ async fn run_discord_chat(
             return;
         }
     };
+    // Token budgets: a turn over a daily limit does not run. A stop request
+    // spends nothing, so it always goes through.
+    let usage_account =
+        crate::budgets::UsageAccount::for_caller(&installation_id, &author_id, &principal);
+    if !is_stop_request(&text) {
+        if let crate::budgets::Admission::Refused {
+            bucket,
+            notify,
+            resets_at_ms,
+        } = state.budgets.admit(&usage_account, &principal).await
+        {
+            tracing::info!(
+                bot = %usage_account.bot_id,
+                subject = %usage_account.subject,
+                ?bucket,
+                "discord chat refused: daily token budget reached"
+            );
+            if notify {
+                send_chat_reply(
+                    &app,
+                    &inbound_surface,
+                    over_budget_notice(&app.catalog, bucket, resets_at_ms),
+                )
+                .await;
+            } else if principal != "peer" {
+                // Told once already today: later messages get a reaction.
+                react(&app, &raw_channel, &message_id, true, "💤").await;
+            }
+            settle_refused_message(&app, &state, &installation_id, &message_id).await;
+            return;
+        }
+    }
     // A stop request acts on this surface's turn; it never opens a task thread.
     if guild_id.is_some()
         && thread_id.is_none()
@@ -4035,6 +4078,7 @@ async fn run_discord_chat(
             // key would replay the first bot's turn for the others.
             idempotency_key: Some(format!("{}:chat:{message_id}", app.session_prefix)),
             request_hash: message_id.clone(),
+            usage_account: Some(usage_account),
         })
         .await;
     typing_alive.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -4295,6 +4339,59 @@ async fn run_discord_chat(
     if let Err(error) = state
         .executions
         .complete_gateway_ingress("discord", &ingress_installation, &message_id)
+        .await
+    {
+        tracing::warn!(%error, "discord ingress completion failed");
+    }
+}
+
+/// The one notice a person gets when a daily token limit refuses their
+/// message. The reset is 00:00 UTC, also given as a Discord timestamp so
+/// each reader sees how far away it is.
+fn over_budget_notice(
+    catalog: &gw::Catalog,
+    bucket: crate::budgets::Bucket,
+    resets_at_ms: u64,
+) -> String {
+    let id = match bucket {
+        crate::budgets::Bucket::User => "chat.budget.user_limit",
+        crate::budgets::Bucket::Bot => "chat.budget.bot_limit",
+        crate::budgets::Bucket::Global => "chat.budget.global_limit",
+    };
+    catalog.render(id, &[("reset", &(resets_at_ms / 1000))])
+}
+
+/// Closes the durable records of a message that was refused before its
+/// turn began. A follow-up claimed from the inbox is marked done and the
+/// rest of its queue goes on, so a refused message is not run again after
+/// a restart.
+async fn settle_refused_message(
+    app: &Arc<GatewayApp>,
+    state: &Arc<ServerState>,
+    installation_id: &str,
+    message_id: &str,
+) {
+    let claimed = state
+        .executions
+        .claimed_gateway_conversations(message_id)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "discord inbox lookup failed");
+            Vec::new()
+        });
+    for key in claimed.into_iter().filter(|key| app.owns_session_key(key)) {
+        if let Err(error) = state
+            .executions
+            .finish_gateway_message(&key, message_id)
+            .await
+        {
+            tracing::warn!(%error, "discord inbox completion failed");
+        }
+        schedule_next_discord_chat(app.clone(), state.clone(), key);
+    }
+    if let Err(error) = state
+        .executions
+        .complete_gateway_ingress("discord", installation_id, message_id)
         .await
     {
         tracing::warn!(%error, "discord ingress completion failed");
@@ -4923,6 +5020,17 @@ async fn chat_terminal(
                 }
                 _ => catalog.text("chat.run_failed.no_detail"),
             }),
+            // Stopped by `budgets.max_tokens_per_turn`: the person is told.
+            crate::api::RunStatus::Cancelled
+                if terminal.cancel_reason.as_deref() == Some(crate::budgets::TOKEN_CAP_REASON) =>
+            {
+                let limit = state
+                    .settings
+                    .budgets
+                    .max_tokens_per_turn
+                    .unwrap_or_default();
+                Err(catalog.render("chat.budget.turn_cap", &[("limit", &limit)]))
+            }
             crate::api::RunStatus::Cancelled => Err(String::new()),
             _ => Err(catalog.text("chat.run_no_output")),
         },
@@ -6780,6 +6888,411 @@ mod tests {
                 .await
                 .expect("reopen");
         assert_eq!(queued_ids(&restarted, "steer-crash").await, ["c1"]);
+    }
+
+    use crate::budgets::{BudgetSettings, UsageAccount, utc_day};
+
+    /// Records what a bot posts instead of calling Discord.
+    #[derive(Default)]
+    struct FakeDiscord {
+        posts: std::sync::Mutex<Vec<String>>,
+        reactions: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakeDiscord {
+        /// Everything posted except the progress line of a running turn.
+        fn posts(&self) -> Vec<String> {
+            self.posts
+                .lock()
+                .expect("posts")
+                .iter()
+                .filter(|text| !text.starts_with('\u{23f3}'))
+                .cloned()
+                .collect()
+        }
+
+        fn reactions(&self) -> Vec<String> {
+            self.reactions.lock().expect("reactions").clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl discord::DiscordApi for FakeDiscord {
+        async fn create_message(
+            &self,
+            _channel_id: &str,
+            payload: &Value,
+        ) -> Result<Value, gw::GatewayError> {
+            let text = payload.get("content").and_then(Value::as_str);
+            self.posts
+                .lock()
+                .expect("posts")
+                .push(text.unwrap_or_default().to_owned());
+            Ok(json!({ "id": "sent" }))
+        }
+
+        async fn edit_message(
+            &self,
+            _channel_id: &str,
+            _message_id: &str,
+            _payload: &Value,
+        ) -> Result<Value, gw::GatewayError> {
+            Ok(json!({}))
+        }
+
+        async fn add_reaction(
+            &self,
+            _channel_id: &str,
+            _message_id: &str,
+            emoji: &str,
+        ) -> Result<(), gw::GatewayError> {
+            self.reactions
+                .lock()
+                .expect("reactions")
+                .push(emoji.to_owned());
+            Ok(())
+        }
+
+        async fn remove_own_reaction(
+            &self,
+            _channel_id: &str,
+            _message_id: &str,
+            _emoji: &str,
+        ) -> Result<(), gw::GatewayError> {
+            Ok(())
+        }
+
+        async fn trigger_typing(&self, _channel_id: &str) -> Result<(), gw::GatewayError> {
+            Ok(())
+        }
+
+        async fn delete_message(
+            &self,
+            _channel_id: &str,
+            _message_id: &str,
+        ) -> Result<(), gw::GatewayError> {
+            Ok(())
+        }
+
+        /// Every channel is a direct message: no guild, no task thread.
+        async fn channel_info(&self, _channel_id: &str) -> Result<Value, gw::GatewayError> {
+            Ok(json!({ "type": 1 }))
+        }
+    }
+
+    const BUDGET_BOT: &str = "budget-bot";
+
+    /// One bot over a scripted model and a recording Discord. Each scripted
+    /// answer costs 15 tokens (10 in, 5 out). `tag` keeps this test's users
+    /// and channels apart from every other test's: the chat session and
+    /// surface caches are process global.
+    struct BudgetChat {
+        app: Arc<GatewayApp>,
+        state: Arc<ServerState>,
+        discord: Arc<FakeDiscord>,
+        tag: &'static str,
+        _dir: tempfile::TempDir,
+    }
+
+    impl BudgetChat {
+        async fn start(tag: &'static str, budgets: BudgetSettings, answers: &[&str]) -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let sessions: Arc<dyn agentos::SessionStore> =
+                Arc::new(agentos::session::memory::MemoryStore::new());
+            let agent = agentos::Agent::builder()
+                .name("budget-chat")
+                .workspace(dir.path())
+                .model("mock/text")
+                .with_session_store(sessions.clone())
+                .with_mock_provider(
+                    answers
+                        .iter()
+                        .map(|text| agentos::MockTurn::Text((*text).to_owned()))
+                        .collect(),
+                )
+                .build()
+                .expect("agent");
+            let settings = crate::config::ServerSettings {
+                budgets,
+                ..Default::default()
+            };
+            let state = ServerState::start(crate::state::ServerConfig::new(
+                agent,
+                sessions,
+                dir.path().join("executions.sqlite3"),
+                settings,
+                Vec::new(),
+            ))
+            .await
+            .expect("state");
+            let bind = |user: &str, principal: &str| {
+                (String::new(), format!("{tag}-{user}"), principal.to_owned())
+            };
+            let config = crate::config::DiscordGatewaySettings {
+                application_id: Some(BUDGET_BOT.into()),
+                user_bindings: vec![
+                    bind("ann", "member"),
+                    bind("olivia", "operator"),
+                    bind("zorp", "peer"),
+                ],
+                ..Default::default()
+            };
+            let mut app = GatewayApp::build(
+                &state,
+                config,
+                state.identity.clone(),
+                None,
+                "discord".into(),
+                None,
+            )
+            .expect("gateway app");
+            let discord = Arc::new(FakeDiscord::default());
+            app.api = discord.clone();
+            Self {
+                app: Arc::new(app),
+                state,
+                discord,
+                tag,
+                _dir: dir,
+            }
+        }
+
+        fn user(&self, name: &str) -> String {
+            format!("{}-{name}", self.tag)
+        }
+
+        fn payload(&self, message_id: &str, name: &str) -> Value {
+            json!({
+                "id": message_id,
+                "channel_id": format!("{}-dm-{name}", self.tag),
+                "author": { "id": self.user(name), "username": name },
+            })
+        }
+
+        /// One direct message from `name`, run to its end.
+        async fn say(&self, message_id: &str, name: &str, text: &str) {
+            run_discord_chat(
+                self.app.clone(),
+                self.state.clone(),
+                self.payload(message_id, name),
+                text.to_owned(),
+            )
+            .await;
+        }
+
+        fn account(&self, name: &str, principal: &str) -> UsageAccount {
+            UsageAccount::for_caller(BUDGET_BOT, &self.user(name), principal)
+        }
+
+        async fn spend(&self, account: &UsageAccount, tokens: u64) {
+            self.state
+                .executions
+                .record_usage(&utc_day(crate::persist::now_ms()), account, tokens, 0)
+                .await
+                .expect("record usage");
+        }
+
+        /// Today's ledger as `(subject, tokens, turns)`.
+        async fn ledger(&self) -> Vec<(String, u64, u64)> {
+            self.state
+                .executions
+                .usage_rows(&utc_day(crate::persist::now_ms()))
+                .await
+                .expect("usage rows")
+                .into_iter()
+                .map(|row| (row.subject, row.input_tokens + row.output_tokens, row.turns))
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn without_limits_every_turn_runs_and_its_tokens_are_recorded() {
+        let chat = BudgetChat::start("nolimit", BudgetSettings::default(), &["one", "two"]).await;
+        chat.say("n1", "ann", "hello").await;
+        chat.say("n2", "ann", "again").await;
+        assert_eq!(chat.discord.posts(), ["one", "two"]);
+        assert!(!chat.discord.reactions().contains(&"💤".to_owned()));
+        assert_eq!(chat.ledger().await, [(chat.user("ann"), 30, 2)]);
+    }
+
+    #[tokio::test]
+    async fn a_person_over_budget_is_told_once_and_no_turn_runs() {
+        let limits = BudgetSettings {
+            daily_tokens_per_user: Some(15),
+            ..BudgetSettings::default()
+        };
+        // One scripted answer: a second turn would fail and say so.
+        let chat = BudgetChat::start("told", limits, &["first answer"]).await;
+        chat.say("t1", "ann", "hello").await;
+        assert_eq!(chat.discord.posts(), ["first answer"], "under the limit");
+
+        chat.say("t2", "ann", "more").await;
+        let posts = chat.discord.posts();
+        assert_eq!(posts.len(), 2, "{posts:?}");
+        let reset = crate::budgets::next_reset_ms(crate::persist::now_ms()) / 1000;
+        assert!(
+            posts[1].contains("token budget")
+                && posts[1].contains("00:00 UTC")
+                && posts[1].contains(&format!("<t:{reset}:R>")),
+            "{}",
+            posts[1]
+        );
+        assert!(!chat.discord.reactions().contains(&"💤".to_owned()));
+
+        // Later messages are not answered again: they get a reaction.
+        chat.say("t3", "ann", "and more").await;
+        chat.say("t4", "ann", "please").await;
+        assert_eq!(chat.discord.posts().len(), 2);
+        assert_eq!(
+            chat.discord
+                .reactions()
+                .iter()
+                .filter(|emoji| *emoji == "💤")
+                .count(),
+            2
+        );
+        assert_eq!(chat.ledger().await, [(chat.user("ann"), 15, 1)]);
+
+        // A follow-up that was queued before the limit was reached leaves
+        // the inbox when it is refused.
+        let key = chat
+            .app
+            .session_key(&chat.user("ann"), "told-dm-ann", None, true);
+        let payload = chat.payload("t5", "ann").to_string();
+        let store = &chat.state.executions;
+        assert!(
+            store
+                .enqueue_gateway_message(&key, "t5", &payload, "queued")
+                .await
+                .expect("enqueue")
+        );
+        let claimed = store.claim_next_gateway_message(&key).await.expect("claim");
+        assert_eq!(claimed.expect("row").message_id, "t5");
+        chat.say("t5", "ann", "queued").await;
+        assert!(
+            store
+                .claimed_gateway_conversations("t5")
+                .await
+                .expect("claimed")
+                .is_empty(),
+            "the refused follow-up is settled"
+        );
+
+        // Stopping costs nothing and is never refused.
+        chat.say("t6", "ann", "/stop").await;
+        let posts = chat.discord.posts();
+        assert_eq!(posts.len(), 3, "{posts:?}");
+        assert!(posts[2].starts_with("Nothing is running"), "{}", posts[2]);
+    }
+
+    #[tokio::test]
+    async fn a_peer_bot_over_budget_gets_silence() {
+        let limits = BudgetSettings {
+            daily_tokens_per_user: Some(15),
+            ..BudgetSettings::default()
+        };
+        let chat = BudgetChat::start("peer", limits, &["to the bot", "to ann"]).await;
+        chat.say("p1", "zorp", "hello bot").await;
+        assert_eq!(chat.discord.posts(), ["to the bot"]);
+        assert_eq!(
+            chat.ledger().await,
+            [("principal:peer".to_owned(), 15, 1)],
+            "a peer turn is charged to the bot's peer bucket"
+        );
+
+        let reactions = chat.discord.reactions().len();
+        chat.say("p2", "zorp", "hello again").await;
+        chat.say("p3", "zorp", "anyone?").await;
+        assert_eq!(chat.discord.posts(), ["to the bot"], "no notice for a bot");
+        assert_eq!(chat.discord.reactions().len(), reactions, "no reaction");
+
+        // The bot loop does not use up a person's budget.
+        chat.say("p4", "ann", "hello").await;
+        assert_eq!(chat.discord.posts(), ["to the bot", "to ann"]);
+    }
+
+    #[tokio::test]
+    async fn the_owner_passes_the_user_limit_but_not_the_global_one() {
+        let limits = BudgetSettings {
+            daily_tokens_per_user: Some(15),
+            daily_tokens_global: Some(100),
+            ..BudgetSettings::default()
+        };
+        let chat = BudgetChat::start("owner", limits, &["for the owner"]).await;
+        let owner = chat.account("olivia", "operator");
+        chat.spend(&owner, 60).await;
+        chat.say("o1", "olivia", "hello").await;
+        assert_eq!(
+            chat.discord.posts(),
+            ["for the owner"],
+            "four times the user limit, and still answered"
+        );
+
+        chat.spend(&owner, 25).await;
+        chat.say("o2", "olivia", "hello").await;
+        let posts = chat.discord.posts();
+        assert_eq!(posts.len(), 2, "{posts:?}");
+        assert!(posts[1].contains("for all bots"), "{}", posts[1]);
+    }
+
+    /// A run the per-turn cap cancelled is reported to the person; the
+    /// supervisor tests cover the cancellation itself.
+    #[tokio::test]
+    async fn a_turn_stopped_by_the_token_cap_tells_the_person() {
+        let limits = BudgetSettings {
+            max_tokens_per_turn: Some(5000),
+            ..BudgetSettings::default()
+        };
+        let chat = BudgetChat::start("cap", limits, &[]).await;
+        let cancelled = |reason: &str| {
+            let entry = Arc::new(crate::registry::ExecutionEntry::new(
+                crate::registry::ExecutionSpec {
+                    id: uuid::Uuid::now_v7().to_string(),
+                    session_id: "session".into(),
+                    input_text: "go".into(),
+                    model: "mock/text".into(),
+                    working_directory: None,
+                    created_ms: crate::persist::now_ms(),
+                    principal: "gateway:1".into(),
+                    usage_account: None,
+                },
+                crate::api::RunStatus::Queued,
+                16,
+            ));
+            let reason = reason.to_owned();
+            async move {
+                entry
+                    .transition_to(crate::api::RunStatus::Cancelled)
+                    .await
+                    .expect("cancelled");
+                *entry.terminal_snapshot.lock().await = Some(crate::registry::TerminalSnapshot {
+                    status: crate::api::RunStatus::Cancelled,
+                    finished_ms: crate::persist::now_ms(),
+                    turns: 0,
+                    tool_calls: 0,
+                    input_tokens: 4000,
+                    output_tokens: 1200,
+                    final_text: String::new(),
+                    error_class: None,
+                    error_message: None,
+                    cancel_reason: Some(reason),
+                });
+                entry
+            }
+        };
+
+        let capped = cancelled(crate::budgets::TOKEN_CAP_REASON).await;
+        let told = chat_terminal(&chat.app, &chat.state, "cap-dm", &capped)
+            .await
+            .expect_err("a cancelled turn has no answer");
+        assert!(told.contains("limit of 5000 tokens"), "{told}");
+
+        // A turn the person stopped themselves says nothing more.
+        let stopped = cancelled("cancelled").await;
+        assert_eq!(
+            chat_terminal(&chat.app, &chat.state, "cap-dm", &stopped).await,
+            Err(String::new())
+        );
     }
 }
 

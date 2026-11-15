@@ -100,6 +100,8 @@ pub struct ServerSettings {
     pub permissions: PermissionSettings,
     /// Message Gateway (v0.13): Discord adapter when configured.
     pub gateway: GatewaySettings,
+    /// Token budgets; the default sets no limit.
+    pub budgets: crate::budgets::BudgetSettings,
     /// The deployment's public origin (scheme + host), used to build the
     /// OAuth callback URL for `auth: "oauth"` MCP servers. Falls back to
     /// `AGENTOS_PUBLIC_URL`, then the local loopback default.
@@ -121,6 +123,7 @@ impl Default for ServerSettings {
             events: EventSettings::default(),
             permissions: PermissionSettings::default(),
             gateway: GatewaySettings::default(),
+            budgets: crate::budgets::BudgetSettings::default(),
             public_base_url: None,
         }
     }
@@ -258,6 +261,17 @@ impl ServerSettings {
                 settings.permissions.question_timeout =
                     std::time::Duration::from_secs(timeout.max(1));
             }
+        }
+        if let Some(budgets) = &section.budgets {
+            // A zero limit would refuse every turn; it is read as "not set".
+            let limit = |value: Option<u64>| value.filter(|tokens| *tokens > 0);
+            settings.budgets = crate::budgets::BudgetSettings {
+                daily_tokens_per_bot: limit(budgets.daily_tokens_per_bot),
+                daily_tokens_per_user: limit(budgets.daily_tokens_per_user),
+                daily_tokens_global: limit(budgets.daily_tokens_global),
+                max_tokens_per_turn: limit(budgets.max_tokens_per_turn),
+                owner_exempt: budgets.owner_exempt.unwrap_or(true),
+            };
         }
         if let Some(gateway) = &section.gateway {
             if let Some(discord) = &gateway.discord {
@@ -500,6 +514,38 @@ mod tests {
             "a zero queue can accept nothing"
         );
         assert_eq!(settings.body_limit_bytes, 1024, "below 1 KiB clamps up");
+    }
+
+    #[test]
+    fn budgets_are_off_unless_configured() {
+        use crate::budgets::BudgetSettings;
+        let none = ServerSettings::from_config_section(&ServerSection::default());
+        assert_eq!(none.budgets, BudgetSettings::default());
+        assert!(!none.budgets.is_configured());
+        assert!(none.budgets.owner_exempt);
+
+        let section = ServerSection {
+            budgets: Some(agentos::config::ServerBudgetsSection {
+                daily_tokens_per_bot: Some(2_000_000),
+                daily_tokens_per_user: Some(200_000),
+                daily_tokens_global: Some(0),
+                max_tokens_per_turn: Some(150_000),
+                owner_exempt: Some(false),
+            }),
+            ..Default::default()
+        };
+        let settings = ServerSettings::from_config_section(&section);
+        assert_eq!(
+            settings.budgets,
+            BudgetSettings {
+                daily_tokens_per_bot: Some(2_000_000),
+                daily_tokens_per_user: Some(200_000),
+                daily_tokens_global: None,
+                max_tokens_per_turn: Some(150_000),
+                owner_exempt: false,
+            },
+            "a zero limit is read as not set"
+        );
     }
 
     #[test]

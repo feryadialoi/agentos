@@ -32,6 +32,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The release deploy script against a fake docker: about 10 seconds, no server needed.
+      - name: Deploy script
+        run: |
+          shellcheck deploy/release-deploy.sh deploy/tests/release-deploy.test.sh
+          CHECK_TIMEOUT=1 bash deploy/tests/release-deploy.test.sh
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy

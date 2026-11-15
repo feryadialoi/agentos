@@ -119,6 +119,18 @@ pub fn render_status(
     if let Some(provider_line) = provider_line(catalog, report.providers.as_deref()) {
         message.fields.push(provider_line);
     }
+    if let Some((used, limit)) = report.tokens_today {
+        message.fields.push(crate::domain::MessageField {
+            label: catalog.text("status.field.tokens"),
+            value: match limit {
+                Some(limit) => catalog.render(
+                    "status.tokens.limited",
+                    &[("used", &used), ("limit", &limit)],
+                ),
+                None => catalog.render("status.tokens", &[("used", &used)]),
+            },
+        });
+    }
     if degraded_upstream {
         message.fields.push(crate::domain::MessageField {
             label: catalog.text("status.field.diagnostics"),
@@ -739,6 +751,7 @@ mod tests {
                 name: "anthropic".into(),
                 ready: true,
             }]),
+            tokens_today: None,
         };
         let message = render_status(&en(), &conversation(), &neutral_snapshot(), &report, false);
         let values: Vec<String> = message
@@ -746,6 +759,22 @@ mod tests {
             .iter()
             .map(|field| field.value.clone())
             .collect();
+        assert!(
+            !values.iter().any(|value| value.contains("used")),
+            "no token line without budgets"
+        );
+        for (tokens, line) in [
+            ((1200, Some(5000)), "1200 of 5000 used"),
+            ((1200, None), "1200 used"),
+        ] {
+            let report = StatusReport {
+                tokens_today: Some(tokens),
+                ..report.clone()
+            };
+            let message =
+                render_status(&en(), &conversation(), &neutral_snapshot(), &report, false);
+            assert!(message.fields.iter().any(|field| field.value == line));
+        }
         assert!(values.iter().any(|value| value.contains("3 total")));
         assert!(
             values

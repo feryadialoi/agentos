@@ -17,6 +17,10 @@ pub struct ResolvedConfig {
     /// `agent.profile`: which base system prompt the agent gets.
     pub agent_profile: agentos::config::AgentProfile,
     pub model: Option<String>,
+    /// `fallback_models`: tried in order when `model` fails.
+    pub fallback_models: Vec<String>,
+    /// `fallback_cooldown_seconds`; `None` keeps the builder default.
+    pub fallback_cooldown: Option<std::time::Duration>,
     pub workspace: PathBuf,
     pub max_turns: u32,
     pub permission_default: Decision,
@@ -153,6 +157,10 @@ impl ResolvedConfig {
                 .and_then(|a| a.profile)
                 .unwrap_or_default(),
             model,
+            fallback_models: config.fallback_models.clone().unwrap_or_default(),
+            fallback_cooldown: config
+                .fallback_cooldown_seconds
+                .map(std::time::Duration::from_secs),
             workspace,
             max_turns,
             permission_default,

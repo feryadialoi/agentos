@@ -69,6 +69,13 @@ pub enum ExecutionEvent {
         estimate_before: u64,
         estimate_after: u64,
     },
+    /// A turn is answered by a fallback model because the primary failed.
+    #[serde(rename = "model.fallback")]
+    ModelFallback {
+        from: String,
+        to: String,
+        error_class: String,
+    },
     /// Terminal states; emitted exactly once by the supervisor.
     #[serde(rename = "execution.completed")]
     ExecutionCompleted {
@@ -127,6 +134,7 @@ pub fn event_name(event: &ExecutionEvent) -> &'static str {
         ExecutionEvent::PermissionDeciding { .. } => "permission.deciding",
         ExecutionEvent::PermissionDecided { .. } => "permission.decided",
         ExecutionEvent::ContextCompacted { .. } => "context.compacted",
+        ExecutionEvent::ModelFallback { .. } => "model.fallback",
         ExecutionEvent::ExecutionCompleted { .. } => "execution.completed",
         ExecutionEvent::ExecutionFailed { .. } => "execution.failed",
         ExecutionEvent::ExecutionCancelled { .. } => "execution.cancelled",
@@ -153,6 +161,7 @@ pub fn legacy_event_name(event: &ExecutionEvent) -> Option<&'static str> {
         ExecutionEvent::ModelRequestStarted { .. } => "model_request_started",
         // Inputs the legacy surface did not know about.
         ExecutionEvent::ExecutionQueued
+        | ExecutionEvent::ModelFallback { .. }
         | ExecutionEvent::PermissionRequested { .. }
         | ExecutionEvent::PermissionDeciding { .. }
         | ExecutionEvent::PermissionDecided { .. } => return None,
@@ -230,6 +239,15 @@ pub fn translate(event: &agentos::AgentEvent) -> Option<ExecutionEvent> {
         },
         E::ModelResponseChunk { text } => ExecutionEvent::MessageDelta {
             delta: text.clone(),
+        },
+        E::ModelFallback {
+            from,
+            to,
+            error_class,
+        } => ExecutionEvent::ModelFallback {
+            from: from.clone(),
+            to: to.clone(),
+            error_class: error_class.clone(),
         },
         E::ToolCallRequested { call } => ExecutionEvent::ToolCallRequested { call: call.clone() },
         E::ToolApprovalRequested { call } => {

@@ -29,6 +29,9 @@ pub struct ExecutionSpec {
     pub working_directory: Option<String>,
     pub created_ms: u64,
     pub principal: String,
+    /// The usage ledger row this execution's tokens are charged to; `None`
+    /// for executions that are not gateway chat turns.
+    pub usage_account: Option<crate::budgets::UsageAccount>,
 }
 
 /// The live record of an execution known to this server process.

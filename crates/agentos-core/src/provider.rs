@@ -44,6 +44,27 @@ impl ProviderError {
                 | ProviderError::Network(_)
         )
     }
+
+    /// Whether another provider or model could plausibly serve the same
+    /// request after this error: every retryable condition (rate limit,
+    /// overload, transport, timeout, 5xx) plus authentication and quota
+    /// failures, which belong to one account. Request-shape and protocol
+    /// errors would fail the same way elsewhere, so they are not eligible.
+    pub fn is_fallback_eligible(&self) -> bool {
+        self.is_retryable() || matches!(self, ProviderError::Auth(_))
+    }
+
+    /// Stable short name of the error class, for logs and alerts.
+    pub fn class(&self) -> &'static str {
+        match self {
+            ProviderError::Auth(_) => "auth",
+            ProviderError::RateLimited { .. } => "rate_limited",
+            ProviderError::Overloaded => "overloaded",
+            ProviderError::InvalidRequest(_) => "invalid_request",
+            ProviderError::Network(_) => "network",
+            ProviderError::Protocol(_) => "protocol",
+        }
+    }
 }
 
 /// Declared capabilities of a provider instance.

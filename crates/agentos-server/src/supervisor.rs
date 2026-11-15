@@ -159,11 +159,14 @@ impl Supervisor {
             request_hash,
             RunToolPolicy::default(),
             Vec::new(),
+            None,
         )
         .await
     }
 
-    /// Submits a run with an SDK-style per-run tool allowlist.
+    /// Submits a run with an SDK-style per-run tool allowlist. With a
+    /// `usage_account`, the run's tokens are added to that ledger row when
+    /// it reaches a terminal state.
     #[allow(clippy::too_many_arguments)]
     pub async fn submit_with_images_and_policy(
         &self,
@@ -177,6 +180,7 @@ impl Supervisor {
         request_hash: &str,
         tool_policy: RunToolPolicy,
         required_files: Vec<std::path::PathBuf>,
+        usage_account: Option<crate::budgets::UsageAccount>,
     ) -> Result<Submission, ApiError> {
         if !self.accepting.load(Ordering::SeqCst) {
             return Err(ApiError::shutting_down());
@@ -231,6 +235,7 @@ impl Supervisor {
                 principal,
                 idempotency_key.clone(),
                 request_hash,
+                usage_account,
             )
             .await?;
 
@@ -338,6 +343,7 @@ impl Supervisor {
         principal: &str,
         idempotency_key: Option<String>,
         request_hash: &str,
+        usage_account: Option<crate::budgets::UsageAccount>,
     ) -> Result<Arc<ExecutionEntry>, ApiError> {
         let id = uuid::Uuid::now_v7().to_string();
         let model_final = model.unwrap_or_else(|| self.agent.model().to_owned());
@@ -396,6 +402,7 @@ impl Supervisor {
             working_directory,
             created_ms,
             principal: principal.to_owned(),
+            usage_account,
         };
         let entry = Arc::new(ExecutionEntry::new(
             spec,
@@ -706,12 +713,39 @@ async fn run_pump(
         },
     );
 
+    // Tokens used so far, as of the last finished turn. A run that fails or
+    // is cancelled still paid for them, so its terminal stamp carries them.
+    let mut usage = Usage::default();
+    let token_cap = supervisor.settings.budgets.max_tokens_per_turn;
+    let mut capped = false;
     let outcome = match stream {
         Ok(mut stream) => {
             while let Some(event) = futures::StreamExt::next(&mut stream).await {
+                if let agentos::AgentEvent::TurnCompleted { usage: so_far, .. } = &event {
+                    usage = *so_far;
+                    // The per-turn token cap stops the run through the
+                    // ordinary cancel path, before its next model request.
+                    if !capped && token_cap.is_some_and(|cap| usage.total() >= cap) {
+                        capped = true;
+                        tracing::warn!(
+                            execution = %entry.spec.id,
+                            tokens = usage.total(),
+                            "execution reached the per-turn token cap; cancelling"
+                        );
+                        let _ = supervisor.cancel(&entry.spec.id).await;
+                        entry.cancel.cancel();
+                    }
+                }
                 let Some(translation) = crate::events::translate(&event) else {
                     continue;
                 };
+                // The row keeps the model that answers, not only the one
+                // that was asked.
+                if let ExecutionEvent::ModelFallback { to, .. } = &translation {
+                    if let Err(message) = supervisor.store.set_model(&entry.spec.id, to).await {
+                        tracing::error!(execution = %entry.spec.id, %message, "recording the fallback model");
+                    }
+                }
                 publish(&entry, &writer_tx, translation).await;
             }
             stream.result().await
@@ -745,14 +779,22 @@ async fn run_pump(
                         "required artifact was not created: {}",
                         missing.join(", ")
                     )),
+                    result.usage,
                 )
                 .await
             }
         }
         Err(agent_error) if agent_error.is_cancellation() => {
-            finish_cancelled(&supervisor, &entry, finished_ms, "cancelled".into()).await
+            let reason = if capped {
+                crate::budgets::TOKEN_CAP_REASON
+            } else {
+                "cancelled"
+            };
+            finish_cancelled(&supervisor, &entry, finished_ms, reason.into(), usage).await
         }
-        Err(agent_error) => finish_failed(&supervisor, &entry, finished_ms, agent_error).await,
+        Err(agent_error) => {
+            finish_failed(&supervisor, &entry, finished_ms, agent_error, usage).await
+        }
     }
 }
 
@@ -855,6 +897,7 @@ async fn terminal_stamp(
                 error_class: snapshot.error_class.clone(),
                 error_message: snapshot.error_message.clone(),
                 cancel_reason: snapshot.cancel_reason.clone(),
+                usage_account: entry.spec.usage_account.clone(),
             };
             Some(
                 supervisor
@@ -927,14 +970,15 @@ async fn finish_cancelled(
     entry: &Arc<ExecutionEntry>,
     finished_ms: u64,
     reason: String,
+    usage: Usage,
 ) {
     let snapshot = TerminalSnapshot {
         status: RunStatus::Cancelled,
         finished_ms,
         turns: 0,
         tool_calls: 0,
-        input_tokens: 0,
-        output_tokens: 0,
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
         final_text: String::new(),
         error_class: None,
         error_message: None,
@@ -948,6 +992,7 @@ async fn finish_failed(
     entry: &Arc<ExecutionEntry>,
     finished_ms: u64,
     error: AgentError,
+    usage: Usage,
 ) {
     let class = error_class(&error).to_owned();
     let snapshot = TerminalSnapshot {
@@ -955,8 +1000,8 @@ async fn finish_failed(
         finished_ms,
         turns: 0,
         tool_calls: 0,
-        input_tokens: 0,
-        output_tokens: 0,
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
         final_text: String::new(),
         error_class: Some(class),
         error_message: Some(error.to_string()),
@@ -1021,6 +1066,7 @@ mod tests {
             working_directory: None,
             created_ms: now_ms(),
             principal: "local".into(),
+            usage_account: None,
         };
         let entry = Arc::new(ExecutionEntry::new(spec, RunStatus::Queued, 16));
         let row = crate::persist::ExecutionRow {
@@ -1105,6 +1151,125 @@ mod tests {
                 .error_class
                 .as_deref(),
             Some("execution_pump_panicked")
+        );
+    }
+
+    /// A provider whose account stopped working.
+    struct ExpiredProvider;
+
+    #[async_trait::async_trait]
+    impl agentos::prelude::Provider for ExpiredProvider {
+        fn name(&self) -> &str {
+            "expired"
+        }
+
+        async fn complete_stream(
+            &self,
+            _request: agentos_core::model::ModelRequest,
+        ) -> Result<agentos_core::provider::ModelStream, agentos::prelude::ProviderError> {
+            Err(agentos::prelude::ProviderError::Auth(
+                "402 Payment Required".into(),
+            ))
+        }
+    }
+
+    /// When a fallback answers, the execution row names the model that
+    /// answered and the durable log says why.
+    #[tokio::test]
+    async fn the_execution_records_the_fallback_model_that_answered() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db.sqlite3");
+        let session_store: Arc<dyn SessionStore> = Arc::new(
+            agentos::session::sqlite::SqliteSessionStore::open(&path)
+                .await
+                .expect("session store"),
+        );
+        let agent = Agent::builder()
+            .name("fallback-test")
+            .with_provider(Arc::new(ExpiredProvider))
+            .with_mock_provider(vec![agentos::MockTurn::Text("from the fallback".into())])
+            .model("expired/primary")
+            .fallback_models(["mock/backup"])
+            .with_session_store(session_store.clone())
+            .build()
+            .expect("agent");
+        let store = Arc::new(ExecutionStore::open(&path).await.expect("store"));
+        let supervisor = Supervisor::start(
+            ServerSettings::default(),
+            agent,
+            session_store.clone(),
+            store,
+            CancellationToken::new(),
+        )
+        .await;
+        let session = session_store
+            .create_session("fallback")
+            .await
+            .expect("session");
+
+        let submitted = supervisor
+            .submit(
+                session.to_string(),
+                "hello".into(),
+                None,
+                None,
+                "local",
+                None,
+                "hash",
+            )
+            .await;
+        let entry = match submitted {
+            Ok(Submission::Created(entry)) => entry,
+            _ => panic!("the run is accepted"),
+        };
+        let id = entry.spec.id.clone();
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !entry.status_async().await.status.is_terminal() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the run finishes");
+
+        let row = supervisor
+            .store
+            .get_execution(&id)
+            .await
+            .expect("store read")
+            .expect("row present");
+        assert_eq!(row.status, RunStatus::Completed, "{:?}", row.error_message);
+        assert_eq!(row.model.as_deref(), Some("mock/backup"));
+
+        let events = supervisor.store.load_events(&id, 0).await.expect("events");
+        let fallbacks: Vec<(String, String, String)> = events
+            .iter()
+            .filter_map(|stored| {
+                let envelope: crate::events::EventEnvelope =
+                    serde_json::from_str(&stored.event).ok()?;
+                match envelope.data.event {
+                    ExecutionEvent::ModelFallback {
+                        from,
+                        to,
+                        error_class,
+                    } => Some((from, to, error_class)),
+                    _ => None,
+                }
+            })
+            .collect();
+        assert_eq!(
+            fallbacks,
+            vec![(
+                "expired/primary".to_owned(),
+                "mock/backup".to_owned(),
+                "auth".to_owned()
+            )]
+        );
+        assert_eq!(
+            supervisor
+                .agent
+                .fallback_status()
+                .and_then(|status| status.answering),
+            Some("mock/backup".to_owned())
         );
     }
 
@@ -1222,5 +1387,256 @@ mod tests {
         ));
         // The registry entry was dropped: the session accepts work again.
         assert!(!supervisor.registry.session_is_busy(&session_id).await);
+    }
+
+    use crate::budgets::{BudgetSettings, UsageAccount, utc_day};
+    use agentos::{MockProvider, MockTurn};
+
+    /// A supervisor over a scripted provider, with the given per-turn cap.
+    async fn scripted_supervisor(
+        turns: Vec<MockTurn>,
+        max_tokens_per_turn: Option<u64>,
+    ) -> (Arc<Supervisor>, Arc<MockProvider>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("db.sqlite3");
+        let session_store: Arc<dyn SessionStore> = Arc::new(
+            agentos::session::sqlite::SqliteSessionStore::open(&path)
+                .await
+                .expect("session store"),
+        );
+        let provider = Arc::new(MockProvider::new(turns));
+        let agent = Agent::builder()
+            .name("budget-test")
+            .workspace(dir.path())
+            .model("mock/server")
+            .with_provider(provider.clone())
+            .with_tool(Arc::new(DelayTool))
+            .with_session_store(session_store.clone())
+            .build()
+            .expect("agent");
+        let store = Arc::new(ExecutionStore::open(&path).await.expect("store"));
+        let settings = ServerSettings {
+            budgets: BudgetSettings {
+                max_tokens_per_turn,
+                ..BudgetSettings::default()
+            },
+            ..ServerSettings::default()
+        };
+        let supervisor = Supervisor::start(
+            settings,
+            agent,
+            session_store,
+            store,
+            CancellationToken::new(),
+        )
+        .await;
+        (supervisor, provider, dir)
+    }
+
+    /// Submits one run and waits for its terminal row.
+    async fn run_to_end(
+        supervisor: &Supervisor,
+        account: Option<UsageAccount>,
+    ) -> crate::persist::ExecutionRow {
+        let session = supervisor
+            .session_store
+            .create_session("budget test")
+            .await
+            .expect("session");
+        let submission = supervisor
+            .submit_with_images_and_policy(
+                session.to_string(),
+                "go".into(),
+                Vec::new(),
+                None,
+                None,
+                "gateway:42",
+                None,
+                "hash",
+                RunToolPolicy::default(),
+                Vec::new(),
+                account,
+            )
+            .await;
+        let Ok(Submission::Created(entry)) = submission else {
+            panic!("submission was not accepted");
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !entry.status_async().await.status.is_terminal() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the run reaches a terminal state");
+        supervisor
+            .store
+            .get_execution(&entry.spec.id)
+            .await
+            .expect("store read")
+            .expect("row present")
+    }
+
+    /// Takes long enough for the pump to read the events before it.
+    struct DelayTool;
+
+    #[async_trait::async_trait]
+    impl agentos::Tool for DelayTool {
+        fn name(&self) -> &str {
+            "delay"
+        }
+        fn description(&self) -> &str {
+            "sleeps briefly, then reports done"
+        }
+        fn input_schema(&self) -> &serde_json::Value {
+            static EMPTY: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+            EMPTY.get_or_init(|| serde_json::json!({"type": "object"}))
+        }
+        fn side_effect(&self) -> agentos::SideEffect {
+            agentos::SideEffect::ReadOnly
+        }
+        async fn execute(
+            &self,
+            _input: &serde_json::Value,
+            _ctx: &agentos::ToolContext,
+        ) -> Result<agentos::ToolOutput, agentos::ToolError> {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            Ok(agentos::ToolOutput::text("done"))
+        }
+    }
+
+    /// One model response that calls the delay tool (30 tokens).
+    fn tool_turn(step: u32) -> MockTurn {
+        MockTurn::ToolUses(vec![("delay".into(), serde_json::json!({ "step": step }))])
+    }
+
+    async fn ledger(supervisor: &Supervisor) -> Vec<crate::persist::UsageRow> {
+        supervisor
+            .store
+            .usage_rows(&utc_day(now_ms()))
+            .await
+            .expect("usage rows")
+    }
+
+    /// Completed and failed runs are both charged to their account, each
+    /// once; a run without an account is charged to nobody.
+    #[tokio::test]
+    async fn a_finished_run_is_charged_to_its_account_whatever_its_outcome() {
+        let (supervisor, _provider, _dir) = scripted_supervisor(
+            // Run 1 answers; run 2 uses a tool and then the provider fails;
+            // run 3 has no account.
+            vec![MockTurn::Text("done".into()), tool_turn(1)],
+            None,
+        )
+        .await;
+        let account = UsageAccount::for_caller("orbi", "42", "member");
+
+        let completed = run_to_end(&supervisor, Some(account.clone())).await;
+        assert_eq!(completed.status, RunStatus::Completed);
+        let rows = ledger(&supervisor).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].input_tokens, rows[0].output_tokens, rows[0].turns),
+            (10, 5, 1)
+        );
+
+        let failed = run_to_end(&supervisor, Some(account.clone())).await;
+        assert_eq!(failed.status, RunStatus::Failed, "{failed:?}");
+        assert_eq!(
+            (failed.input_tokens, failed.output_tokens),
+            (Some(10), Some(20)),
+            "the tokens of the turn before the failure are kept"
+        );
+        let rows = ledger(&supervisor).await;
+        assert_eq!(
+            (rows[0].input_tokens, rows[0].output_tokens, rows[0].turns),
+            (20, 25, 2)
+        );
+
+        // A second terminal stamp for the same execution adds nothing.
+        supervisor
+            .store
+            .finish_and_emit(
+                &failed.id,
+                &crate::persist::TerminalOutcome {
+                    status: RunStatus::Failed,
+                    finished_ms: now_ms(),
+                    turns: 0,
+                    tool_calls: 0,
+                    input_tokens: 999,
+                    output_tokens: 999,
+                    error_class: None,
+                    error_message: None,
+                    cancel_reason: None,
+                    usage_account: Some(account.clone()),
+                },
+                &ExecutionEvent::ExecutionFailed {
+                    error_class: "test".into(),
+                    error: "again".into(),
+                },
+            )
+            .await
+            .expect("second stamp");
+        // The provider has no turns left: this run fails before any model
+        // response, spends nothing and is not counted as a turn.
+        let unpaid = run_to_end(&supervisor, Some(account)).await;
+        assert_eq!(unpaid.status, RunStatus::Failed);
+        let unaccounted = run_to_end(&supervisor, None).await;
+        assert_eq!(unaccounted.status, RunStatus::Failed);
+        let rows = ledger(&supervisor).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].input_tokens, rows[0].output_tokens, rows[0].turns),
+            (20, 25, 2)
+        );
+    }
+
+    /// The per-turn cap cancels the run once a finished step puts it at the
+    /// cap and records why; the tokens it used are still charged. The cap is
+    /// applied by the pump as it reads the run's events, so the request that
+    /// follows the step may already have been sent when the cancel lands.
+    #[tokio::test]
+    async fn the_token_cap_stops_a_run_and_the_tokens_are_still_charged() {
+        let script = || {
+            vec![
+                tool_turn(1),
+                tool_turn(2),
+                tool_turn(3),
+                MockTurn::Text("done".into()),
+            ]
+        };
+        let account = UsageAccount::for_caller("orbi", "42", "member");
+
+        // Each tool turn is 30 tokens: the second reaches a cap of 50.
+        let (supervisor, provider, _dir) = scripted_supervisor(script(), Some(50)).await;
+        let row = run_to_end(&supervisor, Some(account.clone())).await;
+        assert_eq!(row.status, RunStatus::Cancelled, "{row:?}");
+        assert_eq!(
+            row.cancel_reason.as_deref(),
+            Some(crate::budgets::TOKEN_CAP_REASON)
+        );
+        let requests = provider.request_count() as u64;
+        assert!(
+            (2..=3).contains(&requests),
+            "the run stopped before its last model request: {requests}"
+        );
+        let rows = ledger(&supervisor).await;
+        assert_eq!(
+            (rows[0].input_tokens, rows[0].output_tokens, rows[0].turns),
+            (10 * requests, 20 * requests, 1),
+            "every model response the run got is charged"
+        );
+
+        // A cap the run stays under changes nothing, and so does no cap.
+        for cap in [Some(106), None] {
+            let (supervisor, provider, _dir) = scripted_supervisor(script(), cap).await;
+            let row = run_to_end(&supervisor, Some(account.clone())).await;
+            assert_eq!(row.status, RunStatus::Completed, "cap {cap:?}: {row:?}");
+            assert_eq!(provider.request_count(), 4);
+            assert_eq!(
+                (row.input_tokens, row.output_tokens),
+                (Some(40), Some(65)),
+                "three tool turns and the answer"
+            );
+        }
     }
 }

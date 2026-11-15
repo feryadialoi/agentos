@@ -32,6 +32,17 @@
         }
       ]
     },
+    "backup": {
+      "description": "Scheduled SQLite snapshots written by `agentos serve`. Absent = on\nwith the defaults.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BackupSection"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "code_mode": {
       "description": "Sandbox budget for Code Mode MCP execution (ADR 0027).",
       "anyOf": [
@@ -63,6 +74,27 @@
           "type": "null"
         }
       ]
+    },
+    "fallback_cooldown_seconds": {
+      "description": "Seconds a model that failed is skipped before it is probed again\n(default 300). `0` tries it first on every request.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "default": null,
+      "minimum": 0
+    },
+    "fallback_models": {
+      "description": "Models tried in order when `model` fails after its retries with an\nerror another provider could fix (transport, timeout, 5xx, rate\nlimit, authentication or quota). Each entry is\n`\"<provider>/<model-id>\"` and must resolve at startup. Empty or\nabsent keeps the single-model behaviour.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "default": null,
+      "items": {
+        "type": "string"
+      }
     },
     "identity": {
       "description": "Operator companion identity (v0.12 milestone). Presentation-only;\nsee `agentos-identity`.",
@@ -309,6 +341,49 @@
           "default": null,
           "maximum": 255,
           "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "BackupSection": {
+      "description": "`backup`: consistent snapshots of every SQLite file the server owns,\none directory per snapshot set. The sets live on the same volume as the\ndatabases: they cover corruption, a bad migration or an accidental\ndelete, not the loss of the disk.",
+      "type": "object",
+      "properties": {
+        "directory": {
+          "description": "Where the snapshot sets go, relative to the workspace\n(default `.agentos/backups`).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "enabled": {
+          "description": "Whether `agentos serve` writes snapshots on a schedule (default true).",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "interval_hours": {
+          "description": "Hours between snapshot sets (default 6, at least 1).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 1
+        },
+        "keep": {
+          "description": "Newest snapshot sets to keep; older ones are deleted\n(default 14, at least 1).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 1
         }
       },
       "additionalProperties": false
@@ -1196,6 +1271,61 @@
         "end"
       ]
     },
+    "ServerBudgetsSection": {
+      "description": "Token budgets for gateway chat turns. Every limit is optional and counts\ninput plus output tokens. Daily limits reset at 00:00 UTC.",
+      "type": "object",
+      "properties": {
+        "daily_tokens_global": {
+          "description": "Tokens the whole process may use per UTC day, over all bots.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "daily_tokens_per_bot": {
+          "description": "Tokens one bot may use per UTC day, over all its users.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "daily_tokens_per_user": {
+          "description": "Tokens one Discord user may use per UTC day with one bot. Turns\nstarted by peer bots share one bucket per bot under this limit.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "max_tokens_per_turn": {
+          "description": "Tokens one execution may use before it is stopped. Checked after\neach model response, for every execution the server runs.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "owner_exempt": {
+          "description": "Exempt the `operator` principal from `daily_tokens_per_user`\n(default true). The per-bot and global limits always apply.",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
     "ServerEventsSection": {
       "type": "object",
       "properties": {
@@ -1331,6 +1461,17 @@
           "format": "uint64",
           "default": null,
           "minimum": 0
+        },
+        "budgets": {
+          "description": "Token budgets. Absent means no limit of any kind.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServerBudgetsSection"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "cors_origins": {
           "description": "Explicit CORS allow-list; empty/absent means same-origin only.",

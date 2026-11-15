@@ -44,7 +44,9 @@
 
 pub mod alerts;
 pub mod api;
+pub mod backup;
 pub mod broker;
+pub mod budgets;
 pub mod coding;
 pub mod config;
 pub mod events;

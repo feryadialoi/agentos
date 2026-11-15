@@ -818,7 +818,8 @@ keyword search. Nothing to set up.
 {
   "memory": {
     "backend": "local",                // default; "memoryos" or "off"
-    "db": ".agentos/memory.sqlite3"    // local only, relative to the workspace
+    "db": ".agentos/memory.sqlite3",   // local only, relative to the workspace
+    "recall_timeout_ms": 1500          // default; any backend
   }
 }
 ```
@@ -832,23 +833,38 @@ reranking, quarantine and history:
     "backend": "memoryos",
     "url": "http://localhost:8080",
     "api_key_env": "MEMORYOS_API_KEY", // default
-    "scope": "agent:agentos",          // default; each person gets <scope>.<app>.<principal>[.<guild>]
+    "scope": "agent:agentos",          // default; each person gets <scope>.<app>.<principal>.<guild or _>.<user>
     "timeout_ms": 5000                 // default, per request
   }
 }
 ```
 
-The Discord gateway records each message and the agent's answer, and adds
-recalled facts and earlier messages to the prompt as untrusted context. The
-agent gets `memory_remember`, `memory_recall` and `memory_forget`, scoped to
-the person it is talking to. Runs with no person behind them (CLI, TUI, HTTP
-API) get an error from these tools instead of a guessed scope.
+Memory is per bot and per Discord user: each bot keeps its own memory, and
+inside it each person (or peer bot) has their own. The Discord gateway
+records each message and the agent's answer in the background, and adds
+recalled facts and earlier messages to the prompt as untrusted context.
+Recalled messages come only from the same channel or thread; facts are
+recalled across the guild. The agent gets `memory_remember`, `memory_recall`
+and `memory_forget`, scoped to the person it is talking to. Runs with no
+person behind them (CLI, TUI, HTTP API) get an error from these tools
+instead of a guessed scope.
 
-If MemoryOS cannot be reached at startup, or the API key variable is not set,
-the server starts without memory and prints why. It does not switch to the
-local backend on its own. A `user:` scope needs a MemoryOS key with `user`
-trust; with an agent key, facts saved there wait for admin approval. Design:
-ADR 0040.
+Memory written before it was per user is kept as legacy memory: it is still
+recalled for everyone with the same role on the same bot and guild, as
+before, until it expires or is forgotten. New memory never goes there, and
+only the `owner` role can forget or replace a legacy fact.
+
+A turn waits at most `recall_timeout_ms` for recalled memory, then runs
+without it. After 3 failures or timeouts in a row, memory pauses for 60
+seconds (or the server's `Retry-After`), then tries again with one call.
+Rejected credentials (HTTP 401 or 403) pause it at once and log an error.
+
+If the API key variable is not set or `url` is missing, the server starts
+without memory and prints why. It does not switch to the local backend on
+its own. A MemoryOS server that is down at startup only prints a warning:
+memory stays paused until the server answers. A `user:` scope needs a
+MemoryOS key with `user` trust; with an agent key, facts saved there wait
+for admin approval. Design: ADR 0040.
 
 ## CLI
 

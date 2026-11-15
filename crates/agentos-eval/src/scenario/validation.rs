@@ -79,6 +79,31 @@ pub fn validate(
         )));
     }
 
+    if !matches!(manifest.environment.tools.as_str(), "default" | "none") {
+        return Err(invalid(format!(
+            "environment.tools {:?} must be \"default\" or \"none\"",
+            manifest.environment.tools
+        )));
+    }
+    if manifest.environment.max_output_tokens == Some(0) {
+        return Err(invalid(
+            "environment.maxOutputTokens must be at least 1".to_owned(),
+        ));
+    }
+    for (index, turn) in manifest.task.history.iter().enumerate() {
+        if !matches!(turn.role.as_str(), "user" | "assistant") {
+            return Err(invalid(format!(
+                "task.history[{index}].role {:?} must be \"user\" or \"assistant\"",
+                turn.role
+            )));
+        }
+        if turn.text.trim().is_empty() {
+            return Err(invalid(format!(
+                "task.history[{index}].text must be non-empty"
+            )));
+        }
+    }
+
     if manifest.fixture.fixture_source.as_os_str().is_empty() {
         return Err(invalid("fixture.fixtureSource must be set".to_owned()));
     }
@@ -130,7 +155,9 @@ fn validate_grader(
         G::DiffPolicy { severity, .. } if !KNOWN_SEVERITIES.contains(&severity.as_str()) => {
             return Err(invalid(format!("severity {severity:?} unknown")));
         }
-        G::FileContains { regex, .. } if Regex::new(regex).is_err() => {
+        G::FileContains { regex, .. } | G::OutputMatches { regex, .. }
+            if Regex::new(regex).is_err() =>
+        {
             return Err(invalid(format!("regex {regex:?} does not compile")));
         }
         G::JsonShape { required_keys, .. } if required_keys.is_empty() => {

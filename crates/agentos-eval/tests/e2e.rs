@@ -75,6 +75,7 @@ fn scenario(id: &str, graders: Vec<GraderSpec>, timeout_s: u64) -> LoadedScenari
             task: TaskSpec {
                 prompt: "fix".to_owned(),
                 timeout_seconds: timeout_s,
+                history: Vec::new(),
             },
             environment: agentos_eval::EnvironmentSpec::default(),
             graders,

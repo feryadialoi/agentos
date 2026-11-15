@@ -144,6 +144,9 @@ pub async fn grade_trial(specs: &[GraderSpec], ctx: &GradingContext) -> GradingR
                     required_keys,
                 } => json_shape(&ctx.workspace, path, required_keys),
                 GraderSpec::OutputContains { text } => output_contains(&ctx.final_text, text),
+                GraderSpec::OutputMatches { regex, must_match } => {
+                    output_matches(&ctx.final_text, regex, *must_match)
+                }
                 GraderSpec::DiffPolicy {
                     forbidden_paths,
                     max_changed_files,
@@ -182,6 +185,7 @@ fn name_of(spec: &GraderSpec, index: usize) -> String {
         GraderSpec::FileContains { .. } => "file_contains",
         GraderSpec::JsonShape { .. } => "json_shape",
         GraderSpec::OutputContains { .. } => "output_contains",
+        GraderSpec::OutputMatches { .. } => "output_matches",
         GraderSpec::DiffPolicy { .. } => "diff_policy",
         GraderSpec::LlmJudge { .. } => "llm_judge",
     };
@@ -331,6 +335,26 @@ fn output_contains(final_text: &str, needle: &str) -> Result<(GradeStatus, Strin
             format!("final output does not contain {needle:?}"),
         ))
     }
+}
+
+/// The final output against a regex. The evidence names the pattern, not
+/// the output, which the trial record already holds.
+fn output_matches(
+    final_text: &str,
+    regex: &str,
+    must_match: bool,
+) -> Result<(GradeStatus, String), String> {
+    let pattern = Regex::new(regex).map_err(|e| format!("grader regex: {e}"))?;
+    let matched = pattern.is_match(final_text);
+    let status = if matched == must_match {
+        GradeStatus::Passed
+    } else {
+        GradeStatus::Failed
+    };
+    Ok((
+        status,
+        format!("final output match={matched} (required {must_match}) for {regex:?}"),
+    ))
 }
 
 /// Diff policy: fingerprints the pristine fixture (when available) and

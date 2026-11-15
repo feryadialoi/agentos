@@ -94,6 +94,23 @@ impl SessionStore for MemoryStore {
         Ok(out)
     }
 
+    async fn latest_session_with_title(
+        &self,
+        title: &str,
+    ) -> Result<Option<SessionId>, SessionError> {
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(sessions
+            .iter()
+            .filter(|(_, data)| data.title == title)
+            .max_by(|(a_id, a), (b_id, b)| {
+                a.updated_at_ms.cmp(&b.updated_at_ms).then(a_id.cmp(b_id))
+            })
+            .map(|(id, _)| *id))
+    }
+
     async fn append_message(
         &self,
         session: SessionId,

@@ -27,3 +27,36 @@ async fn postgres_round_trip_preserves_message_identity() {
 
     store.delete_session(session).await.expect("cleanup");
 }
+
+#[tokio::test]
+#[ignore = "requires AGENTOS_TEST_DATABASE_URL with pgvector installed"]
+async fn postgres_finds_the_latest_session_by_title() {
+    let url = std::env::var("AGENTOS_TEST_DATABASE_URL").expect("AGENTOS_TEST_DATABASE_URL");
+    let store = PostgresSessionStore::connect(&url).await.expect("connect");
+    let title = format!("latest-by-title-{}", agentos_core::ids::SessionId::new());
+    let older = store.create_session(&title).await.expect("older");
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let newer = store.create_session(&title).await.expect("newer");
+    assert_eq!(
+        store
+            .latest_session_with_title(&title)
+            .await
+            .expect("found"),
+        Some(newer)
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    store
+        .append_message(older, &Message::user_text("back again"))
+        .await
+        .expect("append");
+    assert_eq!(
+        store
+            .latest_session_with_title(&title)
+            .await
+            .expect("found"),
+        Some(older)
+    );
+    for session in [older, newer] {
+        store.delete_session(session).await.expect("cleanup");
+    }
+}

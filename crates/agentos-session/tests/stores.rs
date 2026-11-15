@@ -119,6 +119,72 @@ async fn sqlite_store_roundtrip_and_reopen() {
     assert_eq!(loaded[3].text(), "Fixed it.");
 }
 
+/// The newest session by exact title, as the chat gateway re-binds a
+/// surface after a restart.
+async fn latest_by_title(store: &dyn SessionStore) {
+    assert_eq!(
+        store.latest_session_with_title("chan").await.expect("none"),
+        None
+    );
+    let older = store.create_session("chan").await.expect("older");
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let newer = store.create_session("chan").await.expect("newer");
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    store.create_session("chan2").await.expect("other title");
+    store.create_session("cha").await.expect("prefix title");
+    assert_eq!(
+        store
+            .latest_session_with_title("chan")
+            .await
+            .expect("found"),
+        Some(newer)
+    );
+
+    // A new message makes the older session the most recently updated.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    store
+        .append_message(older, &Message::user_text("back again"))
+        .await
+        .expect("append");
+    assert_eq!(
+        store
+            .latest_session_with_title("chan")
+            .await
+            .expect("found"),
+        Some(older)
+    );
+}
+
+#[tokio::test]
+async fn memory_store_finds_the_latest_session_by_title() {
+    latest_by_title(&MemoryStore::new()).await;
+}
+
+#[tokio::test]
+async fn sqlite_store_finds_the_latest_session_by_title() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = SqliteSessionStore::open(&dir.path().join("sessions.sqlite3"))
+        .await
+        .expect("open store");
+    latest_by_title(&store).await;
+    // The lookup reads the title index instead of scanning sessions.
+    let plan: Vec<String> = sqlx::query(
+        "EXPLAIN QUERY PLAN SELECT id FROM sessions WHERE title = 'chan' \
+         ORDER BY updated_at_ms DESC, created_at_ms DESC LIMIT 1",
+    )
+    .fetch_all(store.pool())
+    .await
+    .expect("plan")
+    .iter()
+    .map(|row| sqlx::Row::get::<String, _>(row, "detail"))
+    .collect();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("ix_sessions_title_updated")),
+        "{plan:?}"
+    );
+}
+
 #[tokio::test]
 async fn sqlite_creates_file_on_open() {
     let dir = tempfile::tempdir().expect("tempdir");

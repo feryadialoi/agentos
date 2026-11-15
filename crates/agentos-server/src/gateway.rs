@@ -3340,12 +3340,62 @@ async fn react(app: &GatewayApp, channel: &str, message: &str, add: bool, emoji:
 /// Discord-surface → live session id (chat continuity per channel or
 /// thread; process-lifetime cache — restart starts a fresh session;
 /// the durable mapping is a later-phase store).
-fn chat_sessions()
--> &'static std::sync::Mutex<std::collections::HashMap<String, agentos::SessionId>> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, agentos::SessionId>>,
-    > = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+fn chat_sessions() -> &'static std::sync::Mutex<SessionCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<SessionCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(SessionCache::new(CHAT_SESSION_CACHE_CAP)))
+}
+
+/// Surfaces whose session id stays cached; a surface evicted from the cache
+/// costs one indexed lookup on its next message.
+const CHAT_SESSION_CACHE_CAP: usize = 4096;
+
+/// Session key to session id, keeping at most `cap` entries and evicting
+/// the least recently used one.
+struct SessionCache {
+    entries: std::collections::HashMap<String, (agentos::SessionId, u64)>,
+    clock: u64,
+    cap: usize,
+}
+
+impl SessionCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            clock: 0,
+            cap: cap.max(1),
+        }
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    /// The cached id, marked as just used.
+    fn get(&mut self, key: &str) -> Option<&agentos::SessionId> {
+        let now = self.tick();
+        self.entries.get_mut(key).map(|(id, used)| {
+            *used = now;
+            &*id
+        })
+    }
+
+    /// Caches `id` for `key`, returning the id it replaced.
+    fn insert(&mut self, key: String, id: agentos::SessionId) -> Option<agentos::SessionId> {
+        let now = self.tick();
+        let previous = self.entries.insert(key, (id, now)).map(|(id, _)| id);
+        if self.entries.len() > self.cap {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| key.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        previous
+    }
 }
 
 /// A running chat turn's steer queue, plus the messages pushed into it so
@@ -3640,16 +3690,12 @@ async fn run_discord_chat(
         // Restart reconciliation: the durable store outlives the cache,
         // so re-bind to the newest recorded session with the same
         // deterministic key before creating a fresh one.
-        let mut recovered = None;
-        if let Ok(list) = state.store.list_sessions().await {
-            if let Some(found) = list
-                .into_iter()
-                .filter(|s| s.title == session_key)
-                .max_by_key(|s| s.updated_at_ms)
-            {
-                recovered = Some(found.id);
-            }
-        }
+        let recovered = state
+            .store
+            .latest_session_with_title(&session_key)
+            .await
+            .ok()
+            .flatten();
         let session = match recovered {
             Some(session) => session,
             None => {
@@ -6242,6 +6288,28 @@ mod tests {
         assert_eq!(siblings_prompt(&[]), None);
         let block = siblings_prompt(&[("22".into(), "Zorp".into())]).expect("block");
         assert!(block.contains("Zorp (mention: <@22>)"), "{block}");
+    }
+
+    #[test]
+    fn chat_session_cache_evicts_the_least_recently_used() {
+        let mut cache = SessionCache::new(2);
+        let (a, b, c) = (
+            agentos::SessionId::new(),
+            agentos::SessionId::new(),
+            agentos::SessionId::new(),
+        );
+        assert_eq!(cache.insert("a".into(), a), None);
+        assert_eq!(cache.insert("b".into(), b), None);
+        // Reading `a` makes `b` the least recently used.
+        assert_eq!(cache.get("a").copied(), Some(a));
+        assert_eq!(cache.insert("c".into(), c), None);
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.get("b"), None);
+        assert_eq!(cache.get("a").copied(), Some(a));
+        assert_eq!(cache.get("c").copied(), Some(c));
+        // Replacing a key returns the old id and evicts nothing.
+        assert_eq!(cache.insert("a".into(), b), Some(a));
+        assert_eq!(cache.entries.len(), 2);
     }
 
     #[test]

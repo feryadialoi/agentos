@@ -66,6 +66,9 @@ pub struct FactoryResources {
     /// Operator-registered provider instance (gateway credentials);
     /// model specs route as `<name>/<model>` when present.
     pub named_providers: Vec<(String, Arc<dyn agentos_core::provider::Provider>)>,
+    /// Fallback models and chains shared with the operator's own agent.
+    /// Not applied to scripted (offline) agents.
+    pub model_fallback: agentos::ModelFallback,
 }
 
 /// The engine's per-agent round bookkeeping (script selection).
@@ -158,6 +161,7 @@ impl agentos_multi::AgentFactory for WorkflowAgentFactory {
             for (name, provider) in &self.resources.named_providers {
                 builder = builder.with_named_provider(name, provider.clone());
             }
+            builder = builder.model_fallback(self.resources.model_fallback.clone());
         }
 
         if let Some(system) = &def.system {

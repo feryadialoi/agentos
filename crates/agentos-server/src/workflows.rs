@@ -46,6 +46,9 @@ pub struct WorkflowApi {
     /// Runtime MCP control: the server's manager view (toggle/status).
     /// `None` in tests that build the API directly.
     pub mcp_control: Option<Arc<dyn agentos::mcp_registration::McpRuntimeControl>>,
+    /// Fallback models and chains role agents share with the operator's
+    /// own agent. Empty in tests that build the API directly.
+    pub model_fallback: agentos::ModelFallback,
 }
 
 impl std::fmt::Debug for WorkflowApi {
@@ -64,6 +67,7 @@ impl WorkflowApi {
             finished: std::sync::Mutex::new(HashMap::new()),
             providers: catalog,
             mcp_control: None,
+            model_fallback: agentos::ModelFallback::default(),
         })
     }
 
@@ -109,6 +113,9 @@ impl WorkflowApi {
         // the same configured provider instances the operator's own
         // agent uses; without these, only first-party providers exist.
         config.named_providers = self.providers.snapshot();
+        // ... and the same fallback models and chains, so a primary the
+        // operator's agent found failing is skipped here too.
+        config.model_fallback = self.model_fallback.clone();
         self.launch(team, plan, config).await
     }
     async fn launch(

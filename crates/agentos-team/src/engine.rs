@@ -56,6 +56,9 @@ pub struct EngineConfig {
     /// Configured provider instances registered for all role agents
     /// (the operator's gateways); specs route as `<name>/<model>`.
     pub named_providers: Vec<(String, Arc<dyn agentos_core::provider::Provider>)>,
+    /// Fallback models and chains shared with the operator's own agent;
+    /// empty (the default) keeps role agents on a single model.
+    pub model_fallback: agentos::ModelFallback,
 }
 
 impl std::fmt::Debug for EngineConfig {
@@ -100,6 +103,7 @@ impl EngineConfig {
             mock_scripts: None,
             rounds: Arc::new(crate::factory::RoundRegistry::default()),
             named_providers: Vec::new(),
+            model_fallback: agentos::ModelFallback::default(),
         }
     }
 }
@@ -289,6 +293,7 @@ impl Engine {
                 mock_scripts: config.mock_scripts.clone(),
                 rounds: rounds.clone(),
                 named_providers: config.named_providers.clone(),
+                model_fallback: config.model_fallback.clone(),
             },
         ));
 

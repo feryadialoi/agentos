@@ -54,7 +54,7 @@ pub mod session {
     pub use agentos_session::{RunSummary, SessionError, SessionStore, SessionSummary};
 }
 
-pub use crate::builder::AgentBuilder;
+pub use crate::builder::{AgentBuilder, ModelFallback};
 pub use crate::config::Config;
 pub use crate::providers::ProviderRegistry;
 pub use agentos_provider::FallbackStatus;

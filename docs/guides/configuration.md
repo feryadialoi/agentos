@@ -76,7 +76,9 @@ rights. Conversational memory has its own setting; see
 ### Fallback models
 
 Two top-level keys next to `model` let another model answer when the
-primary cannot. Details are in [providers.md](providers.md#fallback-models).
+primary cannot. They apply to the main agent, its subagents and team workflow
+role agents, which share one health state per primary model. Details are in
+[providers.md](providers.md#fallback-models).
 
 | Key | Default | Meaning |
 |---|---|---|

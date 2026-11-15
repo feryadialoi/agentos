@@ -48,6 +48,9 @@ pub struct ServerConfig {
     /// Configured provider instances for team workflows (role-agent
     /// model specs route against these). Empty = first-party only.
     pub workflow_providers: Vec<(String, Arc<dyn agentos_core::provider::Provider>)>,
+    /// Fallback models and chains of the operator's own agent, shared with
+    /// the role agents of team workflows. Empty = no fallback for them.
+    pub model_fallback: agentos::ModelFallback,
     /// Identity package directory (contains `SOUL.md` + avatar). `None`
     /// = the built-in neutral identity is used (spec §8).
     pub identity_package: Option<PathBuf>,
@@ -86,6 +89,7 @@ impl ServerConfig {
             settings,
             skill_roots: Vec::new(),
             workflow_providers: Vec::new(),
+            model_fallback: agentos::ModelFallback::default(),
             identity_package: None,
             memory: None,
             reminders: None,
@@ -143,6 +147,14 @@ impl ServerConfig {
         providers: Vec<(String, Arc<dyn agentos_core::provider::Provider>)>,
     ) -> Self {
         self.workflow_providers = providers;
+        self
+    }
+
+    /// Sets the fallback models and chains team workflow role agents use
+    /// (CLI `serve` passes the ones the operator's own agent was built
+    /// with, so they share one health state).
+    pub fn with_model_fallback(mut self, fallback: agentos::ModelFallback) -> Self {
+        self.model_fallback = fallback;
         self
     }
 
@@ -298,6 +310,7 @@ impl ServerState {
             finished: std::sync::Mutex::new(std::collections::HashMap::new()),
             providers: providers_catalog.clone(),
             mcp_control: Some(mcp_manager.control()),
+            model_fallback: config.model_fallback.clone(),
         });
 
         // Identity loads at startup and never fails the deployment: a

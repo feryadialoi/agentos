@@ -496,7 +496,8 @@ async fn try_build_agent(
     resolved: &ResolvedConfig,
     store: Option<Arc<dyn SessionStore>>,
 ) -> Result<Option<Agent>> {
-    let builder = build_agent_builder(resolved, store, None, None).await?;
+    let builder =
+        build_agent_builder(resolved, &model_fallback_of(resolved), store, None, None).await?;
     let agent = match builder.build() {
         Ok(agent) => Some(agent),
         Err(agentos::builder::BuildError::AmbiguousModel(_)) if resolved.model.is_none() => None,
@@ -585,10 +586,23 @@ pub(crate) fn construct_provider_instances(
         .collect()
 }
 
+/// The fallback models of the configuration, with their chains. One value
+/// per process: the main agent, its subagents and team workflows all take
+/// it, so they share one health state per primary model.
+fn model_fallback_of(resolved: &ResolvedConfig) -> agentos::ModelFallback {
+    agentos::ModelFallback::new(
+        resolved.fallback_models.clone(),
+        resolved
+            .fallback_cooldown
+            .unwrap_or(agentos_provider::fallback::DEFAULT_FALLBACK_COOLDOWN),
+    )
+}
+
 /// Assembles the agent builder from resolved configuration (open-ended so
 /// `serve` can compose on top with a mock fallback).
 async fn build_agent_builder(
     resolved: &ResolvedConfig,
+    model_fallback: &agentos::ModelFallback,
     store: Option<Arc<dyn SessionStore>>,
     approvals: Option<Arc<dyn ApprovalHandler>>,
     memory: Option<Arc<dyn agentos_memory::Memory>>,
@@ -623,10 +637,7 @@ async fn build_agent_builder(
     if let Some(model) = resolved.model.clone() {
         builder = builder.model(model);
     }
-    builder = builder.fallback_models(resolved.fallback_models.clone());
-    if let Some(cooldown) = resolved.fallback_cooldown {
-        builder = builder.fallback_cooldown(cooldown);
-    }
+    builder = builder.model_fallback(model_fallback.clone());
     builder = builder.workspace(&resolved.workspace);
     builder = builder.with_default_tools().max_turns(resolved.max_turns);
 
@@ -792,11 +803,20 @@ async fn build_agent_builder(
                 tracing::warn!("agent identity {name}: {e}");
             }
         }
-        let (runtime, _) = agentos_multi::MultiAgentRuntime::with_default_factory(
+        // Subagents resolve models like the main agent and take its
+        // fallback chains: a primary the main agent found failing is
+        // skipped by them too, and a spec without a model uses the main
+        // agent's.
+        let (runtime, _) = agentos_multi::MultiAgentRuntime::with_default_factory_and_models(
             registry,
             agentos_multi::RuntimeLimits {
                 max_concurrent: agents.max_concurrent,
                 max_depth: agents.max_depth,
+            },
+            agentos_multi::ChildModels {
+                providers: construct_provider_instances(resolved)?,
+                default_model: resolved.model.clone(),
+                fallback: model_fallback.clone(),
             },
         );
         builder = builder
@@ -1037,8 +1057,12 @@ async fn serve(
     )
     .await;
 
+    // One set of fallback chains for the whole process: the main agent,
+    // its subagents and team workflow role agents all take it.
+    let model_fallback = model_fallback_of(&resolved_for_agent);
     let mut builder = build_agent_builder(
         &resolved_for_agent,
+        &model_fallback,
         Some(store.clone()),
         None,
         memory.clone(),
@@ -1194,6 +1218,7 @@ async fn serve(
         server_config
             .with_skill_roots(skill_roots_for_server(&resolved))
             .with_workflow_providers(construct_provider_instances(&resolved)?)
+            .with_model_fallback(model_fallback.clone())
             .with_identity_package(
                 resolved
                     .identity_package

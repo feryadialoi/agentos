@@ -3497,6 +3497,10 @@ impl SessionCache {
 /// A running chat turn's steer queue, plus the messages pushed into it so
 /// ones the model never saw can be re-queued durably when the turn ends.
 struct ActiveSteer {
+    /// The user whose message started the turn. The turn runs with that
+    /// user's tools, memory scope and permission cards, so only they may
+    /// add to it.
+    author: String,
     queue: Arc<agentos::SteerQueue>,
     sent: Vec<(String, String, String)>,
 }
@@ -3509,11 +3513,19 @@ fn chat_steers() -> &'static std::sync::Mutex<std::collections::HashMap<String, 
 }
 
 /// Hands a message to the conversation's running turn. `false` when no
-/// turn is running there or it already ended.
+/// turn is running there, it already ended, or it belongs to someone else.
 /// `spoken` is what the model sees; `text` is kept to re-queue the message
 /// as a normal follow-up if the turn ends before reading it.
+///
+/// In a shared thread the running turn can be another person's. It was
+/// started with their tool list and their memory scope, and its permission
+/// cards and session grants are theirs: a message from `author_id` joining
+/// it would act with all of that (a peer bot, which has no tools of its
+/// own, would direct an operator's). Such a message waits and runs as its
+/// author's own turn.
 fn steer_running_turn(
     session_key: &str,
+    author_id: &str,
     message_id: &str,
     payload: &str,
     text: &str,
@@ -3523,6 +3535,9 @@ fn steer_running_turn(
     let Some(active) = steers.get_mut(session_key) else {
         return false;
     };
+    if active.author != author_id {
+        return false;
+    }
     if !active.queue.push(spoken) {
         return false;
     }
@@ -3538,6 +3553,7 @@ fn steer_running_turn(
 async fn steer_durably(
     state: &ServerState,
     session_key: &str,
+    author_id: &str,
     message_id: &str,
     payload: &str,
     text: &str,
@@ -3555,7 +3571,7 @@ async fn steer_durably(
             return false;
         }
     }
-    if steer_running_turn(session_key, message_id, payload, text, spoken) {
+    if steer_running_turn(session_key, author_id, message_id, payload, text, spoken) {
         return true;
     }
     if let Err(error) = state
@@ -4104,6 +4120,7 @@ async fn run_discord_chat(
             chat_steers().lock().expect("chat steers").insert(
                 session_key.clone(),
                 ActiveSteer {
+                    author: author_id.clone(),
                     queue: steer.clone(),
                     sent: Vec::new(),
                 },
@@ -4290,6 +4307,7 @@ async fn run_discord_chat(
                 && steer_durably(
                     &state,
                     &session_key,
+                    &author_id,
                     &message_id,
                     &payload_json,
                     &text,
@@ -4319,7 +4337,9 @@ async fn run_discord_chat(
                             crate::runtime_control::BusyInputMode::Interrupt => {
                                 "chat.busy.interrupt"
                             }
-                            crate::runtime_control::BusyInputMode::Steer => "chat.busy.steer",
+                            // Not steered (the turn just ended, or it is
+                            // another person's): the message is queued.
+                            crate::runtime_control::BusyInputMode::Steer => "chat.busy.queue",
                         });
                         send_chat_reply(&app, &surface, notice).await;
                     }
@@ -6840,11 +6860,15 @@ mod tests {
         ids
     }
 
+    /// The user every `open_turn` turn belongs to.
+    const TURN_AUTHOR: &str = "42";
+
     fn open_turn(key: &str) -> Arc<agentos::SteerQueue> {
         let queue = Arc::new(agentos::SteerQueue::default());
         chat_steers().lock().expect("chat steers").insert(
             key.to_owned(),
             ActiveSteer {
+                author: TURN_AUTHOR.to_owned(),
                 queue: queue.clone(),
                 sent: Vec::new(),
             },
@@ -6852,12 +6876,40 @@ mod tests {
         queue
     }
 
+    /// In a shared thread, a message from someone else never joins the
+    /// running turn: that turn has its starter's tools, memory scope and
+    /// permission grants. The refused message leaves no steer record, so
+    /// the caller queues it as its author's own turn.
+    #[tokio::test]
+    async fn only_the_turns_author_can_steer_it() {
+        let (state, _dir) = test_state().await;
+        let queue = open_turn("steer-shared");
+
+        for other in ["77", "peer-bot-id", ""] {
+            assert!(
+                !steer_durably(&state, "steer-shared", other, "o1", "{}", "o1", "o1").await,
+                "{other:?} must not steer another user's turn"
+            );
+        }
+        assert!(queue.drain().is_empty(), "nothing reached the model");
+        assert!(
+            steer_durably(&state, "steer-shared", TURN_AUTHOR, "a1", "{}", "a1", "a1").await,
+            "the author still steers their own turn"
+        );
+        assert_eq!(queue.drain(), ["a1"]);
+        close_steer(&state, "steer-shared", true).await;
+        assert!(
+            queued_ids(&state.executions, "steer-shared").await.is_empty(),
+            "a refused steer leaves no record behind"
+        );
+    }
+
     #[tokio::test]
     async fn steered_messages_are_answered_by_their_turn_or_run_as_follow_ups() {
         let (state, dir) = test_state().await;
         let steer = |key: &'static str, id: &'static str| {
             let state = state.clone();
-            async move { steer_durably(&state, key, id, "{}", id, id).await }
+            async move { steer_durably(&state, key, TURN_AUTHOR, id, "{}", id, id).await }
         };
 
         assert!(!steer("steer-none", "x1").await, "no running turn");

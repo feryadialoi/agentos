@@ -786,6 +786,30 @@ impl ExecutionStore {
         Ok(rows.into_iter().map(|(key,)| key).collect())
     }
 
+    /// Whether a new message must wait behind follow-ups already queued in
+    /// its conversation. A message claimed from the inbox is the queue's
+    /// head being run now, so it never waits behind the rest.
+    pub async fn gateway_queue_ahead(
+        &self,
+        conversation_key: &str,
+        message_id: &str,
+    ) -> Result<bool, String> {
+        let ahead: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM gateway_inbox \
+                            WHERE conversation_key = ? AND state = 'queued') \
+                AND NOT EXISTS (SELECT 1 FROM gateway_inbox \
+                            WHERE conversation_key = ? AND message_id = ? \
+                              AND state = 'claimed')",
+        )
+        .bind(conversation_key)
+        .bind(conversation_key)
+        .bind(message_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(ahead)
+    }
+
     /// Atomically claims the oldest queued follow-up for one conversation.
     pub async fn claim_next_gateway_message(
         &self,
@@ -2050,6 +2074,38 @@ mod tests {
             Some("m1"),
             "bot A finishing m1 must not finish bot B's row"
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_message_waits_behind_queued_ones_but_the_queue_head_does_not() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExecutionStore::open(&dir.path().join("inbox.sqlite3"))
+            .await
+            .expect("store");
+        assert!(!store.gateway_queue_ahead("c", "new").await.expect("check"));
+        for id in ["b1", "b2"] {
+            store
+                .enqueue_gateway_message("c", id, "{}", id)
+                .await
+                .expect("enqueue");
+        }
+        assert!(store.gateway_queue_ahead("c", "new").await.expect("check"));
+        assert!(
+            !store
+                .gateway_queue_ahead("other", "new")
+                .await
+                .expect("check"),
+            "another conversation's queue is not in the way"
+        );
+        // b1 claimed from the inbox runs even though b2 is still queued.
+        let head = store
+            .claim_next_gateway_message("c")
+            .await
+            .expect("claim")
+            .expect("row");
+        assert_eq!(head.message_id, "b1");
+        assert!(!store.gateway_queue_ahead("c", "b1").await.expect("check"));
+        assert!(store.gateway_queue_ahead("c", "new").await.expect("check"));
     }
 
     #[tokio::test]

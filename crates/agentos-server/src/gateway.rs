@@ -3782,6 +3782,48 @@ async fn run_discord_chat(
     let steer = Arc::new(agentos::SteerQueue::default());
     let tool_policy = tool_policy.with_steer(steer.clone());
 
+    // A new message never overtakes follow-ups already queued here: it
+    // joins the queue, which runs oldest first.
+    let queued_ahead = state
+        .executions
+        .gateway_queue_ahead(&session_key, &message_id)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "discord inbox order check failed");
+            false
+        });
+    if queued_ahead {
+        typing_alive.store(false, std::sync::atomic::Ordering::Relaxed);
+        match state
+            .executions
+            .enqueue_gateway_message(&session_key, &message_id, &payload.to_string(), &text)
+            .await
+        {
+            Ok(true) => {
+                send_chat_reply(&app, &surface, app.catalog.text("chat.busy.queue")).await;
+            }
+            Ok(false) => {}
+            Err(queue_error) => {
+                tracing::warn!(%queue_error, "discord durable queue write failed");
+                send_chat_reply(&app, &surface, app.catalog.text("chat.busy.queue_failed")).await;
+            }
+        }
+        // With no turn running here, none will end to start the queue.
+        if state
+            .runtime
+            .active_for_session(&session.to_string())
+            .await
+            .is_empty()
+        {
+            schedule_next_discord_chat(app.clone(), state.clone(), session_key.clone());
+        }
+        let _ = state
+            .executions
+            .complete_gateway_ingress("discord", &ingress_installation, &message_id)
+            .await;
+        return;
+    }
+
     let outcome = state
         .runtime
         .submit(crate::runtime_control::RuntimeTurnRequest {

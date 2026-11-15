@@ -60,6 +60,12 @@ CREATE TABLE IF NOT EXISTS permission_requests (
     decided_by TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_perm_execution ON permission_requests(execution_id);
+CREATE TABLE IF NOT EXISTS permission_grants (
+    session_id TEXT NOT NULL,
+    grant_key TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    PRIMARY KEY (session_id, grant_key)
+);
 CREATE TABLE IF NOT EXISTS audit_log (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     ts_ms INTEGER NOT NULL,
@@ -1370,6 +1376,64 @@ impl ExecutionStore {
         .await
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Records an "Always allow" grant for a session. `grant_key` is the
+    /// broker's key (tool, plus the exact request for a built-in tool).
+    pub async fn insert_permission_grant(
+        &self,
+        session_id: &str,
+        grant_key: &str,
+    ) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        sqlx::query(
+            "INSERT OR IGNORE INTO permission_grants (session_id, grant_key, created_ms) \
+             VALUES (?, ?, ?)",
+        )
+        .bind(session_id)
+        .bind(grant_key)
+        .bind(now_ms() as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn has_permission_grant(
+        &self,
+        session_id: &str,
+        grant_key: &str,
+    ) -> Result<bool, String> {
+        let found: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM permission_grants WHERE session_id = ? AND grant_key = ?",
+        )
+        .bind(session_id)
+        .bind(grant_key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(found.is_some())
+    }
+
+    /// Removes one grant, or every grant of the session when `grant_key`
+    /// is `None`.
+    pub async fn delete_permission_grants(
+        &self,
+        session_id: &str,
+        grant_key: Option<&str>,
+    ) -> Result<u64, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let result = sqlx::query(
+            "DELETE FROM permission_grants \
+             WHERE session_id = ? AND (? IS NULL OR grant_key = ?)",
+        )
+        .bind(session_id)
+        .bind(grant_key)
+        .bind(grant_key)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(result.rows_affected())
     }
 
     pub async fn get_permission(

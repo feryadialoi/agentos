@@ -91,8 +91,9 @@ pub struct PermissionBroker {
     /// removed by the resolving task, so clients can never decide twice.
     pending: tokio::sync::Mutex<HashMap<String, Arc<PendingGrip>>>,
     /// Session-scoped approvals serving `allow_session` (see [`grant_key`]);
-    /// consulted before a request becomes pending. In-memory: a restart
-    /// clears them, so the next call asks again.
+    /// consulted before a request becomes pending. A cache over the
+    /// `permission_grants` table: a grant survives a restart and is read
+    /// back the first time its session asks again.
     session_cache: tokio::sync::Mutex<HashMap<String, ()>>,
 }
 
@@ -141,18 +142,56 @@ impl PermissionBroker {
         })
     }
 
-    /// Seeds the session cache after an `allow_session` decision.
-    async fn seed_session_cache(&self, key: &str) {
+    /// Seeds the session cache after an `allow_session` decision and
+    /// records the grant durably.
+    async fn seed_session_cache(&self, session_id: &str, key: &str) {
         self.session_cache.lock().await.insert(key.to_owned(), ());
+        if let Err(message) = self.store.insert_permission_grant(session_id, key).await {
+            tracing::error!(%message, "persisting session permission grant");
+        }
     }
 
-    /// Clears a session's cached approvals (session deletion).
+    /// Takes back a grant that was seeded for a decision that did not land.
+    async fn revoke_grant(&self, session_id: &str, key: &str) {
+        self.session_cache.lock().await.remove(key);
+        if let Err(message) = self
+            .store
+            .delete_permission_grants(session_id, Some(key))
+            .await
+        {
+            tracing::error!(%message, "removing session permission grant");
+        }
+    }
+
+    /// Whether the session holds this grant: the cache first, then the
+    /// store (a grant given before a restart).
+    async fn has_grant(&self, session_id: &str, key: &str) -> bool {
+        if self.session_cache.lock().await.contains_key(key) {
+            return true;
+        }
+        match self.store.has_permission_grant(session_id, key).await {
+            Ok(true) => {
+                self.session_cache.lock().await.insert(key.to_owned(), ());
+                true
+            }
+            Ok(false) => false,
+            Err(message) => {
+                tracing::error!(%message, "reading session permission grant");
+                false
+            }
+        }
+    }
+
+    /// Clears a session's approvals (session deletion and `/reset`).
     pub async fn clear_session(&self, session_id: &str) {
         let prefix = format!("{session_id}|");
         self.session_cache
             .lock()
             .await
             .retain(|key, _| !key.starts_with(&prefix));
+        if let Err(message) = self.store.delete_permission_grants(session_id, None).await {
+            tracing::error!(%message, "clearing session permission grants");
+        }
     }
 
     /// Cleanup on terminal stamping (defensive: anything still pending for
@@ -212,12 +251,13 @@ impl PermissionBroker {
         // The grant lands before the run wakes: the script's very next call
         // to this tool must find it instead of raising a second card.
         if decision == Decision::AllowSession {
-            self.seed_session_cache(&grip.grant_key).await;
+            self.seed_session_cache(&grip.session_id, &grip.grant_key)
+                .await;
         }
         if sender.send(outcome).is_err() {
             // The waiter resolved (timeout) as we claimed: nothing was
             // decided, so nothing may stay granted.
-            self.session_cache.lock().await.remove(&grip.grant_key);
+            self.revoke_grant(&grip.session_id, &grip.grant_key).await;
             return self
                 .replay_decision(execution_id, permission_id, decision)
                 .await;
@@ -502,7 +542,7 @@ impl ApprovalHandler for ScopedApproval {
         // Session-scoped approvals apply before a request becomes pending.
         let input_json = serde_json::to_string(&request.input).unwrap_or_else(|_| "{}".into());
         let key = grant_key(&self.session_id, &request.tool, &input_json);
-        if self.broker.session_cache.lock().await.contains_key(&key) {
+        if self.broker.has_grant(&self.session_id, &key).await {
             self.broker
                 .store
                 .audit(
@@ -562,5 +602,78 @@ fn grant_key(session_id: &str, tool: &str, input_json: &str) -> String {
         format!("{session_id}|{tool}")
     } else {
         format!("{session_id}|{tool}|{input_json}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn broker(store: &Arc<ExecutionStore>) -> Arc<PermissionBroker> {
+        Arc::new(PermissionBroker::new(
+            store.clone(),
+            Arc::new(ExecutionRegistry::default()),
+            PermissionSettings {
+                timeout: std::time::Duration::from_millis(300),
+            },
+        ))
+    }
+
+    fn shell(command: &str) -> PermissionRequest {
+        PermissionRequest {
+            tool: "shell".into(),
+            input: serde_json::json!({ "command": command }),
+            side_effect: SideEffect::ExternalProcess,
+        }
+    }
+
+    /// Asks through a fresh run handler; `false` means the ask was not
+    /// covered by a grant and nobody answered it before the timeout.
+    async fn covered(broker: &Arc<PermissionBroker>, request: &PermissionRequest) -> bool {
+        broker
+            .scoped(
+                "exec-2".into(),
+                "session-1".into(),
+                CancellationToken::new(),
+            )
+            .request_approval(request)
+            .await
+    }
+
+    #[tokio::test]
+    async fn always_allow_outlives_a_restart_until_the_session_is_cleared() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(
+            ExecutionStore::open(&dir.path().join("db.sqlite3"))
+                .await
+                .expect("store"),
+        );
+        let first = broker(&store);
+        let handler = first.scoped(
+            "exec-1".into(),
+            "session-1".into(),
+            CancellationToken::new(),
+        );
+        let ask = tokio::spawn(async move { handler.request_approval(&shell("ls")).await });
+        let permission_id = loop {
+            if let Some(id) = first.pending_permission_ids("exec-1").await.pop() {
+                break id;
+            }
+            tokio::task::yield_now().await;
+        };
+        first
+            .decide("exec-1", &permission_id, Decision::AllowSession)
+            .await
+            .expect("decided");
+        assert!(ask.await.expect("ask"));
+
+        // A new process over the same database: the grant still covers the
+        // exact request it was given for, and nothing wider.
+        let restarted = broker(&store);
+        assert!(covered(&restarted, &shell("ls")).await);
+        assert!(!covered(&restarted, &shell("rm -rf /")).await);
+
+        restarted.clear_session("session-1").await;
+        assert!(!covered(&broker(&store), &shell("ls")).await);
     }
 }

@@ -2986,6 +2986,28 @@ async fn reset_chat_session(
     payload: Value,
 ) -> String {
     let key = chat_session_key(&app, &payload).await;
+    // The session being retired; its "Always allow" grants end with it.
+    let cached = chat_sessions()
+        .lock()
+        .expect("chat sessions")
+        .get(&key)
+        .copied();
+    let retired = match cached {
+        Some(session) => Some(session),
+        None => state.store.list_sessions().await.ok().and_then(|list| {
+            list.into_iter()
+                .filter(|s| s.title == key)
+                .max_by_key(|s| s.updated_at_ms)
+                .map(|s| s.id)
+        }),
+    };
+    if let Some(retired) = retired {
+        state
+            .supervisor
+            .broker
+            .clear_session(&retired.to_string())
+            .await;
+    }
     let session = match state.store.create_session(&key).await {
         Ok(session) => session,
         Err(error) => {

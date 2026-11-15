@@ -42,6 +42,8 @@ pub struct SocketHealth {
     last_ready_ms: AtomicU64,
     last_resumed_ms: AtomicU64,
     reconnects: AtomicU64,
+    /// Discord close code that ended the socket for good, 0 = none.
+    fatal_close_code: AtomicU64,
 }
 
 /// A point-in-time copy of [`SocketHealth`].
@@ -54,6 +56,9 @@ pub struct SocketHealthSnapshot {
     pub last_resumed_ms: Option<u64>,
     /// Connections lost (or never made) after the first attempt.
     pub reconnects: u64,
+    /// Set when Discord closed the socket with a code that reconnecting
+    /// cannot fix (bad token, disallowed intents). The loop has stopped.
+    pub fatal_close_code: Option<u16>,
 }
 
 impl SocketHealth {
@@ -65,6 +70,8 @@ impl SocketHealth {
             last_ready_ms: stamp(&self.last_ready_ms),
             last_resumed_ms: stamp(&self.last_resumed_ms),
             reconnects: self.reconnects.load(Ordering::Relaxed),
+            fatal_close_code: Some(self.fatal_close_code.load(Ordering::Relaxed) as u16)
+                .filter(|code| *code > 0),
         }
     }
 
@@ -101,12 +108,37 @@ const OPCODE_HEARTBEAT_ACK: u8 = 11;
 
 const INTENTS_GUILDS: i64 = 1 << 9;
 const INTENTS_GUILD_MESSAGES: i64 = 1 << 10;
+/// Without this intent Discord never sends a direct message's MESSAGE_CREATE.
+const INTENTS_DIRECT_MESSAGES: i64 = 1 << 12;
 const INTENTS_MESSAGE_CONTENT: i64 = 1 << 15;
-pub const REQUIRED_INTENTS: i64 = INTENTS_GUILDS | INTENTS_GUILD_MESSAGES | INTENTS_MESSAGE_CONTENT;
+pub const REQUIRED_INTENTS: i64 =
+    INTENTS_GUILDS | INTENTS_GUILD_MESSAGES | INTENTS_DIRECT_MESSAGES | INTENTS_MESSAGE_CONTENT;
+
+/// Connect and HELLO each get this long; a hung TCP or TLS handshake
+/// would otherwise block the loop with no reconnect.
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// Floor for the heartbeat interval Discord announces.
+const MIN_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+const RECONNECT_BASE: std::time::Duration = std::time::Duration::from_millis(500);
+const RECONNECT_CAP: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Close codes after which the same token and intents can never connect:
+/// authentication failed, invalid shard, sharding required, invalid API
+/// version, invalid intents, disallowed intents. Reconnecting on these
+/// only spends the daily IDENTIFY quota.
+fn is_fatal_close(code: u16) -> bool {
+    matches!(code, 4004 | 4010..=4014)
+}
+
+/// Close codes that end the session: the next connection must IDENTIFY
+/// (invalid sequence, session timed out).
+fn close_drops_session(code: u16) -> bool {
+    matches!(code, 4007 | 4009)
+}
 
 /// Runs the gateway socket loop until `shutdown` fires. Reconnects
-/// with resume state on any transport death; only a shutdown returns
-/// `Ok`.
+/// with resume state on any transport death. Returns `Ok` on shutdown
+/// and `Err` only for a fatal close code (see [`is_fatal_close`]).
 pub async fn run(
     config: GatewaySocketConfig,
     handler: EventHandler,
@@ -119,20 +151,32 @@ pub async fn run(
     let mut url = identify_url.clone();
     let mut session: Option<(String /* resume url */, String /* session id */)> = None;
     let mut _last_sequence: Option<i64> = None;
+    // Connections in a row that died before READY or RESUMED.
+    let mut failures: u32 = 0;
 
     loop {
         if shutdown.is_cancelled() {
             tracing::info!("discord gateway socket shutting down");
             return Ok(());
         }
-        let connection = match tokio_tungstenite::connect_async(&url).await {
-            Ok((socket, _)) => socket,
-            Err(error) => {
+        let connected =
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::connect_async(&url)).await;
+        let connection = match connected {
+            Ok(Ok((socket, _))) => socket,
+            failed => {
                 // Transient connect failures (Discord restarts, local
                 // dev races) reconnect with the same backoff path.
-                tracing::warn!(%error, "discord gateway connect failed; retrying");
+                match failed {
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "discord gateway connect failed; retrying")
+                    }
+                    _ => tracing::warn!("discord gateway connect timed out; retrying"),
+                }
                 config.health.reconnects.fetch_add(1, Ordering::Relaxed);
-                sleep_before_reconnect().await;
+                if !sleep_before_reconnect(failures, &shutdown).await {
+                    return Ok(());
+                }
+                failures = failures.saturating_add(1);
                 continue;
             }
         };
@@ -146,6 +190,7 @@ pub async fn run(
             &config,
             &mut session,
             &mut _last_sequence,
+            &mut failures,
             &handler,
             &shutdown,
         )
@@ -155,14 +200,48 @@ pub async fn run(
                 config.health.connected.store(false, Ordering::Relaxed);
                 return Ok(()); // shutdown taken inside
             }
-            Err(error) => {
+            Err(SocketExit::Fatal(code)) => {
+                config.health.connected.store(false, Ordering::Relaxed);
+                config
+                    .health
+                    .fatal_close_code
+                    .store(u64::from(code), Ordering::Relaxed);
+                tracing::error!(
+                    code,
+                    "discord gateway closed with a fatal code; not reconnecting. \
+                     Check the bot token and the privileged intents in the developer portal"
+                );
+                return Err(GatewayError::Rejected {
+                    status: code,
+                    detail: "discord gateway closed with a fatal code".into(),
+                });
+            }
+            Err(SocketExit::Retry(error)) => {
                 config.health.connected.store(false, Ordering::Relaxed);
                 config.health.reconnects.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(%error, "discord gateway socket dying; reconnecting")
             }
         }
         url = reconnect_url(&identify_url, &session);
-        sleep_before_reconnect().await;
+        if !sleep_before_reconnect(failures, &shutdown).await {
+            return Ok(());
+        }
+        failures = failures.saturating_add(1);
+    }
+}
+
+/// Why one connection ended without a shutdown.
+#[derive(Debug)]
+enum SocketExit {
+    /// Transport death or a Discord request to reconnect.
+    Retry(GatewayError),
+    /// A close code that reconnecting cannot fix.
+    Fatal(u16),
+}
+
+impl From<GatewayError> for SocketExit {
+    fn from(error: GatewayError) -> Self {
+        Self::Retry(error)
     }
 }
 
@@ -184,13 +263,30 @@ fn reconnect_url(identify_url: &str, session: &Option<(String, String)>) -> Stri
     }
 }
 
-/// Bounded random backoff without pulling a rng crate: sub-second jitter.
-async fn sleep_before_reconnect() {
+/// Delay before reconnect number `failures + 1`: doubles from
+/// [`RECONNECT_BASE`] up to [`RECONNECT_CAP`].
+fn reconnect_delay(failures: u32) -> std::time::Duration {
+    RECONNECT_BASE
+        .saturating_mul(1u32 << failures.min(16))
+        .min(RECONNECT_CAP)
+}
+
+/// Exponential backoff with up to 50% jitter (clock nanos, no rng crate).
+/// Returns `false` when shutdown fired during the wait.
+async fn sleep_before_reconnect(
+    failures: u32,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> bool {
+    let delay = reconnect_delay(failures);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos() as u64)
         .unwrap_or(0);
-    tokio::time::sleep(std::time::Duration::from_millis(500 + nanos % 1500)).await;
+    let jitter_ms = nanos % (delay.as_millis() as u64 / 2).max(1);
+    tokio::select! {
+        _ = shutdown.cancelled() => false,
+        _ = tokio::time::sleep(delay + std::time::Duration::from_millis(jitter_ms)) => true,
+    }
 }
 
 type DynSink = Box<
@@ -211,18 +307,24 @@ async fn socket_loop(
     config: &GatewaySocketConfig,
     session: &mut Option<(String, String)>,
     last_sequence: &mut Option<i64>,
+    // Reset once Discord confirms the session (READY or RESUMED).
+    failures: &mut u32,
     handler: &EventHandler,
     shutdown: &tokio_util::sync::CancellationToken,
-) -> Result<(), GatewayError> {
-    let heartbeat_interval =
-        handshake(&config.bot_token, sink, stream, session, last_sequence).await?;
+) -> Result<(), SocketExit> {
+    let heartbeat_interval = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        handshake(&config.bot_token, sink, stream, session, last_sequence),
+    )
+    .await
+    .map_err(|_| GatewayError::Delivery("discord gateway sent no HELLO in time".into()))??;
     config.health.connected.store(true, Ordering::Relaxed);
 
-    let mut heartbeat = tokio::time::interval(std::cmp::max(
-        heartbeat_interval,
-        std::time::Duration::from_secs(3),
-    ));
+    let mut heartbeat =
+        tokio::time::interval(std::cmp::max(heartbeat_interval, MIN_HEARTBEAT_INTERVAL));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // A heartbeat went out and its ACK has not come back yet.
+    let mut awaiting_ack = false;
 
     loop {
         tokio::select! {
@@ -231,21 +333,39 @@ async fn socket_loop(
                 return Ok(());
             }
             _ = heartbeat.tick() => {
+                if awaiting_ack {
+                    // A full interval passed with no ACK: the connection is
+                    // half-open. Drop it and resume on a new one.
+                    return Err(GatewayError::Delivery(
+                        "discord gateway missed a heartbeat ack".into(),
+                    )
+                    .into());
+                }
                 send(sink, &serde_json::json!({
                     "op": OPCODE_HEARTBEAT,
                     "d": last_sequence,
                 })).await?;
+                awaiting_ack = true;
             }
             message = stream.next() => {
                 let Some(Ok(message)) = message else {
-                    return Err(GatewayError::Delivery("discord gateway stream ended".into()));
+                    return Err(GatewayError::Delivery("discord gateway stream ended".into()).into());
                 };
                 if let Message::Close(frame) = &message {
+                    let code = frame.as_ref().map(|close| u16::from(close.code));
+                    if let Some(code) = code.filter(|code| is_fatal_close(*code)) {
+                        return Err(SocketExit::Fatal(code));
+                    }
+                    if code.is_some_and(close_drops_session) {
+                        *session = None;
+                    }
                     let reason = frame
                         .as_ref()
                         .map(|close| format!("code={} reason={:?}", close.code, close.reason))
                         .unwrap_or_else(|| "no close frame".into());
-                    return Err(GatewayError::Delivery(format!("discord gateway closed: {reason}")));
+                    return Err(
+                        GatewayError::Delivery(format!("discord gateway closed: {reason}")).into(),
+                    );
                 }
                 let Some(frame) = decode(&message)? else { continue };
                 match frame {
@@ -256,6 +376,7 @@ async fn socket_loop(
                         match kind.as_str() {
                             "READY" => {
                                 SocketHealth::stamp(&config.health.last_ready_ms);
+                                *failures = 0;
                                 *session = Some((
                                     payload
                                         .get("resume_gateway_url")
@@ -271,6 +392,7 @@ async fn socket_loop(
                             }
                             "RESUMED" => {
                                 SocketHealth::stamp(&config.health.last_resumed_ms);
+                                *failures = 0;
                                 tracing::info!("discord gateway session resumed");
                             }
                             "MESSAGE_CREATE" | "INTERACTION_CREATE" => {
@@ -283,22 +405,32 @@ async fn socket_loop(
                     DecodedFrame::Control { opcode, payload } => match opcode {
                         OPCODE_HELLO => {} // already negotiated
                         OPCODE_HEARTBEAT_ACK => {
+                            awaiting_ack = false;
                             SocketHealth::stamp(&config.health.last_heartbeat_ack_ms);
+                        }
+                        OPCODE_HEARTBEAT => {
+                            // Discord asks for a heartbeat right now.
+                            send(sink, &serde_json::json!({
+                                "op": OPCODE_HEARTBEAT,
+                                "d": last_sequence,
+                            })).await?;
                         }
                         OPCODE_RECONNECT => {
                             return Err(GatewayError::Delivery(
                                 "discord gateway requested reconnect".into(),
-                            ));
+                            )
+                            .into());
                         }
                         OPCODE_INVALID_SESSION => {
-                            let resumable =
-                                payload.get("d").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                            // `payload` is the frame's `d`: true when the session can resume.
+                            let resumable = payload.as_bool().unwrap_or(false);
                             if !resumable {
                                 *session = None;
                             }
                             return Err(GatewayError::Delivery(
                                 "discord gateway invalid session; reconnecting".into(),
-                            ));
+                            )
+                            .into());
                         }
                         other => tracing::trace!(opcode = other, "discord gateway control frame"),
                     },
@@ -519,6 +651,110 @@ mod tests {
             reconnect_url(DEFAULT_GATEWAY_URL, &session("")),
             DEFAULT_GATEWAY_URL
         );
+    }
+
+    #[test]
+    fn reconnect_delay_doubles_up_to_the_cap() {
+        assert_eq!(reconnect_delay(0), RECONNECT_BASE);
+        assert_eq!(reconnect_delay(1), RECONNECT_BASE * 2);
+        assert_eq!(reconnect_delay(3), RECONNECT_BASE * 8);
+        assert_eq!(reconnect_delay(7), RECONNECT_CAP);
+        assert_eq!(reconnect_delay(u32::MAX), RECONNECT_CAP);
+    }
+
+    #[test]
+    fn only_unfixable_close_codes_are_fatal() {
+        for code in [4004, 4010, 4011, 4012, 4013, 4014] {
+            assert!(is_fatal_close(code), "{code}");
+        }
+        // Normal closure, unknown error, rate limited, session timed out: reconnect.
+        for code in [1000, 1001, 1006, 4000, 4007, 4008, 4009] {
+            assert!(!is_fatal_close(code), "{code}");
+        }
+    }
+
+    fn socket_config(port: u16) -> GatewaySocketConfig {
+        GatewaySocketConfig {
+            bot_token: "test-token".into(),
+            gateway_url: Some(format!("ws://127.0.0.1:{port}")),
+            health: Arc::default(),
+        }
+    }
+
+    /// Accepts one connection, sends HELLO and reads the IDENTIFY.
+    async fn accept_identified(
+        listener: &TcpListener,
+    ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut ws = tokio_tungstenite::accept_async(stream).await.expect("ws");
+        ws.send(Message::from(
+            serde_json::json!({ "op": 10, "d": { "heartbeat_interval": 1000 } }).to_string(),
+        ))
+        .await
+        .expect("hello");
+        ws.next().await.expect("identify").expect("identify frame");
+        ws
+    }
+
+    #[tokio::test]
+    async fn a_fatal_close_code_stops_the_loop() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let mut ws = accept_identified(&listener).await;
+            ws.close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                code: 4014.into(),
+                reason: "Disallowed intent(s).".into(),
+            }))
+            .await
+            .expect("close");
+            // A second connection would be the bug: the loop must have stopped.
+            tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
+                .await
+                .is_ok()
+        });
+
+        let config = socket_config(port);
+        let health = config.health.clone();
+        let handler: EventHandler = Arc::new(|_| {});
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run(config, handler, tokio_util::sync::CancellationToken::new()),
+        )
+        .await
+        .expect("the loop returns instead of reconnecting");
+        assert!(
+            matches!(result, Err(GatewayError::Rejected { status: 4014, .. })),
+            "{result:?}"
+        );
+        assert_eq!(health.snapshot().fatal_close_code, Some(4014));
+        assert!(!server.await.expect("server"), "reconnected after 4014");
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_stops_acking_heartbeats_is_replaced() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (second_tx, second_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            // First connection: read heartbeats, never ACK, never close.
+            let mut zombie = accept_identified(&listener).await;
+            let drain = tokio::spawn(async move { while zombie.next().await.is_some() {} });
+            let _second = accept_identified(&listener).await;
+            let _ = second_tx.send(());
+            drain.abort();
+        });
+
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let handler: EventHandler = Arc::new(|_| {});
+        let run_handle = tokio::spawn(run(socket_config(port), handler, shutdown.clone()));
+        // One heartbeat interval (3 s floor) with no ACK, then the backoff.
+        tokio::time::timeout(std::time::Duration::from_secs(10), second_rx)
+            .await
+            .expect("the client reconnects after a missed heartbeat ack")
+            .expect("second connection");
+        shutdown.cancel();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), run_handle).await;
     }
 
     #[tokio::test]

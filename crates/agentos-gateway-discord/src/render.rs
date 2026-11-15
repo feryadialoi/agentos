@@ -213,11 +213,13 @@ fn truncate(value: &str, max: usize) -> String {
     if value.len() <= max {
         return value.to_owned();
     }
-    let mut clipped = value[..max].to_owned();
-    while !clipped.is_char_boundary(clipped.len()) {
-        clipped.pop();
+    // Slicing at `max` panics when it falls inside a multi-byte character,
+    // so step back to the nearest boundary first.
+    let mut end = max;
+    while !value.is_char_boundary(end) {
+        end -= 1;
     }
-    clipped
+    value[..end].to_owned()
 }
 
 #[cfg(test)]
@@ -359,5 +361,16 @@ mod tests {
             payload["embeds"][0]["url"],
             "http://127.0.0.1:4096/workflows"
         );
+    }
+
+    #[test]
+    fn truncate_never_cuts_inside_a_character() {
+        // Every limit from 0 to the full length, over 1-, 2-, 3- and 4-byte characters.
+        let value = "aé兴🙂".repeat(8);
+        for max in 0..=value.len() {
+            let clipped = truncate(&value, max);
+            assert!(clipped.len() <= max);
+            assert!(value.starts_with(&clipped));
+        }
     }
 }

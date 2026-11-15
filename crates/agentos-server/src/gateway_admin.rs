@@ -128,6 +128,7 @@ pub async fn get_health(State(state): State<Arc<ServerState>>) -> Response {
             "lastReadyMs": socket.last_ready_ms,
             "lastResumedMs": socket.last_resumed_ms,
             "reconnects": socket.reconnects,
+            "fatalCloseCode": socket.fatal_close_code,
         })
     });
     let command_sync: Vec<Value> = app

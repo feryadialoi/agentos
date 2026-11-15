@@ -774,6 +774,91 @@ impl ExecutionStore {
         Ok(result.rows_affected() == 1)
     }
 
+    /// Records a message handed to the conversation's running turn as
+    /// `steered`, so it is not lost if that turn never answers it (see
+    /// [`ExecutionStore::settle_steered_gateway_message`] and the restart
+    /// recovery). A row claimed from the inbox becomes `steered` in place.
+    /// `false` when the message already has a row in another state.
+    pub async fn steer_gateway_message(
+        &self,
+        conversation_key: &str,
+        message_id: &str,
+        payload_json: &str,
+        input_text: &str,
+    ) -> Result<bool, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let claimed = sqlx::query(
+            "UPDATE gateway_inbox SET state = 'steered' \
+             WHERE conversation_key = ? AND message_id = ? AND state = 'claimed'",
+        )
+        .bind(conversation_key)
+        .bind(message_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        if claimed.rows_affected() > 0 {
+            return Ok(true);
+        }
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO gateway_inbox \
+             (conversation_key, message_id, payload_json, input_text, state, created_ms) \
+             VALUES (?, ?, ?, ?, 'steered', ?)",
+        )
+        .bind(conversation_key)
+        .bind(message_id)
+        .bind(payload_json)
+        .bind(input_text)
+        .bind(now_ms() as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Settles a `steered` row when its turn ends: `done` when the turn
+    /// completed after the model read it, otherwise back to `queued` to run
+    /// as a normal follow-up. `false` when no `steered` row was there
+    /// (`/stop` cancelled it, or it was never recorded).
+    pub async fn settle_steered_gateway_message(
+        &self,
+        conversation_key: &str,
+        message_id: &str,
+        answered: bool,
+    ) -> Result<bool, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let result = sqlx::query(
+            "UPDATE gateway_inbox SET state = ?, claimed_ms = NULL \
+             WHERE conversation_key = ? AND message_id = ? AND state = 'steered'",
+        )
+        .bind(if answered { "done" } else { "queued" })
+        .bind(conversation_key)
+        .bind(message_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Removes a `steered` row whose turn ended before it could take the
+    /// message; the caller queues it the ordinary way instead.
+    pub async fn drop_steered_gateway_message(
+        &self,
+        conversation_key: &str,
+        message_id: &str,
+    ) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        sqlx::query(
+            "DELETE FROM gateway_inbox \
+             WHERE conversation_key = ? AND message_id = ? AND state = 'steered'",
+        )
+        .bind(conversation_key)
+        .bind(message_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
     /// Conversations that still hold queued follow-ups, oldest first.
     pub async fn queued_gateway_conversations(&self) -> Result<Vec<String>, String> {
         let rows: Vec<(String,)> = sqlx::query_as(
@@ -868,12 +953,13 @@ impl ExecutionStore {
         Ok(())
     }
 
-    /// Cancels only messages that have not started yet.
+    /// Cancels messages that have not started yet, and steered ones: the
+    /// turn they were handed to is the one being stopped.
     pub async fn cancel_gateway_queue(&self, conversation_key: &str) -> Result<u64, String> {
         let _guard = agentos_session::sqlite::global_write_lock().lock().await;
         let result = sqlx::query(
             "UPDATE gateway_inbox SET state = 'cancelled' \
-             WHERE conversation_key = ? AND state = 'queued'",
+             WHERE conversation_key = ? AND state IN ('queued', 'steered')",
         )
         .bind(conversation_key)
         .execute(&self.pool)
@@ -1841,6 +1927,8 @@ async fn migrate_turns(pool: &SqlitePool) -> Result<(), String> {
 /// - A claimed inbox message whose turn had started is `interrupted` too.
 /// - A claimed inbox message whose turn never started goes back to
 ///   `queued`: nothing ran, so running it is safe.
+/// - A `steered` message was handed to a turn that never finished, so it
+///   was never answered: it goes back to `queued` as a normal follow-up.
 /// - `processing` ingress rows are dropped so a redelivery is accepted.
 async fn recover_gateway(pool: &SqlitePool) -> Result<(), String> {
     for statement in [
@@ -1852,6 +1940,7 @@ async fn recover_gateway(pool: &SqlitePool) -> Result<(), String> {
              AND t.source_message_id = gateway_inbox.message_id \
              AND t.status = 'interrupted')",
         "UPDATE gateway_inbox SET state = 'queued' WHERE state = 'claimed'",
+        "UPDATE gateway_inbox SET state = 'queued' WHERE state = 'steered'",
     ] {
         sqlx::query(statement)
             .execute(pool)

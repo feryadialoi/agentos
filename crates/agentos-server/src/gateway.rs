@@ -3386,19 +3386,76 @@ fn steer_running_turn(
     true
 }
 
-/// Ends the turn's steering: messages that arrived after its last model
-/// request become ordinary queued follow-ups, in order.
-async fn close_steer(state: &ServerState, session_key: &str) {
-    let leftovers = {
+/// Hands a message to the running turn only once it is recorded as
+/// `steered` in the inbox, so a crash or a failed turn cannot lose it.
+/// `false` (nothing recorded) when it must be queued the ordinary way.
+async fn steer_durably(
+    state: &ServerState,
+    session_key: &str,
+    message_id: &str,
+    payload: &str,
+    text: &str,
+    spoken: &str,
+) -> bool {
+    match state
+        .executions
+        .steer_gateway_message(session_key, message_id, payload, text)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(error) => {
+            tracing::warn!(%error, %message_id, "steered message could not be recorded");
+            return false;
+        }
+    }
+    if steer_running_turn(session_key, message_id, payload, text, spoken) {
+        return true;
+    }
+    if let Err(error) = state
+        .executions
+        .drop_steered_gateway_message(session_key, message_id)
+        .await
+    {
+        tracing::warn!(%error, %message_id, "unused steer record could not be removed");
+    }
+    false
+}
+
+/// Ends the turn's steering. Messages the model read are done when the
+/// turn `answered` (completed); otherwise, and for messages that arrived
+/// after its last model request, they become ordinary queued follow-ups,
+/// in order.
+async fn close_steer(state: &ServerState, session_key: &str, answered: bool) {
+    let (seen, unseen) = {
         let mut steers = chat_steers().lock().expect("chat steers");
-        let Some(active) = steers.remove(session_key) else {
+        let Some(mut active) = steers.remove(session_key) else {
             return;
         };
         let unseen = active.queue.close().len();
         let skip = active.sent.len().saturating_sub(unseen);
-        active.sent.into_iter().skip(skip).collect::<Vec<_>>()
+        let unseen = active.sent.split_off(skip);
+        (active.sent, unseen)
     };
-    for (message_id, payload, text) in leftovers {
+    let settle = seen
+        .into_iter()
+        .map(|message| (message, answered))
+        .chain(unseen.into_iter().map(|message| (message, false)));
+    for ((message_id, payload, text), done) in settle {
+        let settled = state
+            .executions
+            .settle_steered_gateway_message(session_key, &message_id, done)
+            .await;
+        let requeue = match settled {
+            Ok(settled) => !settled && !done,
+            Err(error) => {
+                tracing::warn!(%error, %message_id, "steered message could not be settled");
+                !done
+            }
+        };
+        if !requeue {
+            continue;
+        }
         if let Err(error) = state
             .executions
             .enqueue_gateway_message(session_key, &message_id, &payload, &text)
@@ -3885,6 +3942,8 @@ async fn run_discord_chat(
             // "(edited)" noise — the bubble IS the progress indicator).
             react(&app, &raw_channel, &message_id, false, ACK).await;
             react(&app, &raw_channel, &message_id, true, WORKING).await;
+            // Whether the run completed, which settles the messages it read.
+            let mut answered = false;
             match chat_terminal(&app, &state, &surface, &entry).await {
                 Ok(final_text) => {
                     if let Some(path) = &expected_artifact {
@@ -3905,7 +3964,7 @@ async fn run_discord_chat(
                                 .executions
                                 .finish_gateway_message(&session_key, &message_id)
                                 .await;
-                            close_steer(&state, &session_key).await;
+                            close_steer(&state, &session_key, false).await;
                             schedule_next_discord_chat(
                                 app.clone(),
                                 state.clone(),
@@ -3987,6 +4046,7 @@ async fn run_discord_chat(
                             .finish_gateway_turn(&session_key, generation, "completed")
                             .await;
                     }
+                    answered = true;
                 }
                 Err(error) => {
                     tracing::warn!(%error, "discord chat run ended abnormally");
@@ -4013,7 +4073,7 @@ async fn run_discord_chat(
             {
                 tracing::warn!(%error, "discord inbox completion failed");
             }
-            close_steer(&state, &session_key).await;
+            close_steer(&state, &session_key, answered).await;
             schedule_next_discord_chat(app.clone(), state.clone(), session_key.clone());
         }
         Err(error) if error.code == "session_busy" => {
@@ -4022,7 +4082,15 @@ async fn run_discord_chat(
                 app.settings.busy_input_mode.as_deref(),
             );
             if busy_mode == crate::runtime_control::BusyInputMode::Steer
-                && steer_running_turn(&session_key, &message_id, &payload_json, &text, &spoken)
+                && steer_durably(
+                    &state,
+                    &session_key,
+                    &message_id,
+                    &payload_json,
+                    &text,
+                    &spoken,
+                )
+                .await
             {
                 react(&app, &raw_channel, &message_id, false, ACK).await;
                 react(&app, &raw_channel, &message_id, true, "↪️").await;
@@ -6327,5 +6395,81 @@ mod tests {
             .expect("claim")
             .expect("row");
         assert_eq!(next.message_id, "m-2");
+    }
+
+    /// Message ids a conversation would run next, in order.
+    async fn queued_ids(store: &crate::persist::ExecutionStore, key: &str) -> Vec<String> {
+        let mut ids = Vec::new();
+        while let Some(row) = store.claim_next_gateway_message(key).await.expect("claim") {
+            ids.push(row.message_id);
+        }
+        ids
+    }
+
+    fn open_turn(key: &str) -> Arc<agentos::SteerQueue> {
+        let queue = Arc::new(agentos::SteerQueue::default());
+        chat_steers().lock().expect("chat steers").insert(
+            key.to_owned(),
+            ActiveSteer {
+                queue: queue.clone(),
+                sent: Vec::new(),
+            },
+        );
+        queue
+    }
+
+    #[tokio::test]
+    async fn steered_messages_are_answered_by_their_turn_or_run_as_follow_ups() {
+        let (state, dir) = test_state().await;
+        let steer = |key: &'static str, id: &'static str| {
+            let state = state.clone();
+            async move { steer_durably(&state, key, id, "{}", id, id).await }
+        };
+
+        assert!(!steer("steer-none", "x1").await, "no running turn");
+        assert!(queued_ids(&state.executions, "steer-none").await.is_empty());
+
+        // A completed turn answered what it read; what came after its last
+        // model request runs next.
+        let queue = open_turn("steer-ok");
+        assert!(steer("steer-ok", "a1").await && steer("steer-ok", "a2").await);
+        assert_eq!(queue.drain().len(), 2);
+        assert!(steer("steer-ok", "a3").await);
+        close_steer(&state, "steer-ok", true).await;
+        assert_eq!(queued_ids(&state.executions, "steer-ok").await, ["a3"]);
+
+        // A failed, cancelled or cut-short turn answered nothing it read.
+        let queue = open_turn("steer-failed");
+        assert!(steer("steer-failed", "b1").await);
+        assert_eq!(queue.drain().len(), 1);
+        close_steer(&state, "steer-failed", false).await;
+        assert_eq!(queued_ids(&state.executions, "steer-failed").await, ["b1"]);
+
+        // `/stop` stops the turn and drops what was handed to it.
+        let _queue = open_turn("steer-stop");
+        assert!(steer("steer-stop", "d1").await);
+        assert_eq!(
+            state
+                .executions
+                .cancel_gateway_queue("steer-stop")
+                .await
+                .expect("cancel"),
+            1
+        );
+        close_steer(&state, "steer-stop", false).await;
+        assert!(queued_ids(&state.executions, "steer-stop").await.is_empty());
+
+        // The process dies before the turn ends: the restart queues it.
+        let _queue = open_turn("steer-crash");
+        assert!(steer("steer-crash", "c1").await);
+        chat_steers()
+            .lock()
+            .expect("chat steers")
+            .remove("steer-crash");
+        let restarted =
+            crate::persist::ExecutionStore::open(&dir.path().join("executions.sqlite3"))
+                .await
+                .expect("reopen");
+        assert_eq!(queued_ids(&restarted, "steer-crash").await, ["c1"]);
     }
 }

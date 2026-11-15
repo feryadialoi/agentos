@@ -638,6 +638,7 @@ mod tests {
             Arc::new(ExecutionRegistry::default()),
             PermissionSettings {
                 timeout: std::time::Duration::from_millis(300),
+                ..Default::default()
             },
         ))
     }
@@ -713,6 +714,7 @@ mod tests {
             Arc::new(ExecutionRegistry::default()),
             PermissionSettings {
                 timeout: std::time::Duration::from_secs(3600),
+                ..Default::default()
             },
         ));
         let handler = broker.scoped(

@@ -6661,3 +6661,7 @@ mod tests {
         assert_eq!(queued_ids(&restarted, "steer-crash").await, ["c1"]);
     }
 }
+
+#[cfg(test)]
+#[path = "gateway_props.rs"]
+mod props;

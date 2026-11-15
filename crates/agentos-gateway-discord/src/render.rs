@@ -374,3 +374,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "render_props.rs"]
+mod props;

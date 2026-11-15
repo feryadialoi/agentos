@@ -13,6 +13,14 @@
 	// 	"url": "http://localhost:8080"
 	// },
 	"server": {
+		// Token budgets for chat turns (tokens, not money). All optional; daily limits reset at
+		// 00:00 UTC. See "Token budgets" in docs/guides/configuration.md.
+		// "budgets": {
+		// 	"daily_tokens_per_bot": 2000000,
+		// 	"daily_tokens_per_user": 200000,
+		// 	"daily_tokens_global": 5000000,
+		// 	"max_tokens_per_turn": 150000
+		// },
 		"gateway": {
 			"discord": {
 				// from the Discord Developer portal:

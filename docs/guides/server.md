@@ -179,7 +179,10 @@ cancelled with reason `shutdown`.
   /api/v1/gateway/health` reports the WebSocket transport (connected, last
   heartbeat ack age, last READY and RESUME, reconnects; `null` for the
   interactions transport), slash-command sync per guild, outbox counts per
-  state and whether the notifier runs. Both answer `{ "configured": false }`
+  state, whether the notifier runs, and under `budgets` today's token usage
+  (UTC day, the configured limits, the process total, and each bot with its
+  five largest users; see `server.budgets` in the configuration guide). Both
+  answer `{ "configured": false }`
   without a gateway. `GET /api/v1/audit?category=gateway&limit=&before=`
   pages audit rows newest first (`before` = the previous page's
   `nextBefore`); only the `gateway` category is served. `POST

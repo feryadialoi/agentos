@@ -1217,6 +1217,61 @@
         "end"
       ]
     },
+    "ServerBudgetsSection": {
+      "description": "Token budgets for gateway chat turns. Every limit is optional and counts\ninput plus output tokens. Daily limits reset at 00:00 UTC.",
+      "type": "object",
+      "properties": {
+        "daily_tokens_global": {
+          "description": "Tokens the whole process may use per UTC day, over all bots.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "daily_tokens_per_bot": {
+          "description": "Tokens one bot may use per UTC day, over all its users.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "daily_tokens_per_user": {
+          "description": "Tokens one Discord user may use per UTC day with one bot. Turns\nstarted by peer bots share one bucket per bot under this limit.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "max_tokens_per_turn": {
+          "description": "Tokens one execution may use before it is stopped. Checked after\neach model response, for every execution the server runs.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "owner_exempt": {
+          "description": "Exempt the `operator` principal from `daily_tokens_per_user`\n(default true). The per-bot and global limits always apply.",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
     "ServerEventsSection": {
       "type": "object",
       "properties": {
@@ -1352,6 +1407,17 @@
           "format": "uint64",
           "default": null,
           "minimum": 0
+        },
+        "budgets": {
+          "description": "Token budgets. Absent means no limit of any kind.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServerBudgetsSection"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "cors_origins": {
           "description": "Explicit CORS allow-list; empty/absent means same-origin only.",

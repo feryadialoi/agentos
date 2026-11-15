@@ -651,11 +651,14 @@ pub struct MemorySection {
     pub url: Option<String>,
     /// `memoryos`: environment variable holding the API key.
     pub api_key_env: Option<String>,
-    /// `memoryos`: base scope (default `agent:agentos`). Each caller gets
-    /// `<scope>.<installation>.<principal>[.<guild>]`.
+    /// `memoryos`: base scope (default `agent:agentos`). Each person gets
+    /// `<scope>.<installation>.<principal>.<guild or _>.<user>`.
     pub scope: Option<String>,
     /// `memoryos`: per-request timeout in milliseconds (default 5000).
     pub timeout_ms: Option<u64>,
+    /// How long a chat turn waits for recalled memory before it runs
+    /// without it, in milliseconds (default 1500). Any backend.
+    pub recall_timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]

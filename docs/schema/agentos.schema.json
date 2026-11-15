@@ -971,8 +971,18 @@
           ],
           "default": null
         },
+        "recall_timeout_ms": {
+          "description": "How long a chat turn waits for recalled memory before it runs\nwithout it, in milliseconds (default 1500). Any backend.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
         "scope": {
-          "description": "`memoryos`: base scope (default `agent:agentos`). Each caller gets\n`<scope>.<installation>.<principal>[.<guild>]`.",
+          "description": "`memoryos`: base scope (default `agent:agentos`). Each person gets\n`<scope>.<installation>.<principal>.<guild or _>.<user>`.",
           "type": [
             "string",
             "null"

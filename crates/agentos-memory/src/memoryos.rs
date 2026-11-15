@@ -3,7 +3,10 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Memory, MemoryError, MemoryScope, NewFact, Recalled, Remembered, Turn};
+use crate::{
+    MAX_RECORDED_CHARS, Memory, MemoryError, MemoryScope, NewFact, Recalled, Remembered, Turn,
+    clip_chars,
+};
 
 /// Connection settings for a MemoryOS server.
 #[derive(Debug, Clone)]
@@ -12,7 +15,8 @@ pub struct MemoryOsConfig {
     pub url: String,
     pub api_key: String,
     /// Base MemoryOS scope, such as `agent:agentos`. Each caller gets
-    /// `<base>.<installation>.<principal>[.<guild>]`.
+    /// `<base>.<installation>.<principal>.<guild or _>.<user>`; see
+    /// [`MemoryOsMemory::scope_for`].
     pub scope: String,
     /// Per request. A slow MemoryOS never stalls a turn past this.
     pub timeout: Duration,
@@ -29,10 +33,12 @@ pub struct MemoryOsMemory {
 }
 
 impl MemoryOsMemory {
-    /// Builds the client and checks `/readyz`. An unreachable server is an
-    /// error: callers decide to run without memory, never to fall back
-    /// silently to another backend.
-    pub async fn connect(config: MemoryOsConfig) -> Result<Self, MemoryError> {
+    /// Builds the client. Only a malformed configuration is an error; a
+    /// server that is down now is not, since it may come back. Check
+    /// [`Self::ready`] for a health signal and wrap the backend in
+    /// [`crate::GuardedMemory`] so outages pause memory instead of
+    /// stalling turns.
+    pub fn new(config: MemoryOsConfig) -> Result<Self, MemoryError> {
         let (scope_kind, scope_base) = config
             .scope
             .split_once(':')
@@ -50,30 +56,62 @@ impl MemoryOsMemory {
             .timeout(config.timeout)
             .build()
             .map_err(backend)?;
-        let memory = Self {
+        Ok(Self {
             http,
             base: config.url.trim_end_matches('/').to_owned(),
             api_key: config.api_key,
             scope_kind,
             scope_base,
-        };
-        let response = memory
+        })
+    }
+
+    /// Checks `/readyz`. A health signal only: memory keeps working (or
+    /// pausing) through the breaker whatever this says at startup.
+    pub async fn ready(&self) -> Result<(), MemoryError> {
+        let response = self
             .http
-            .get(format!("{}/readyz", memory.base))
+            .get(format!("{}/readyz", self.base))
             .send()
             .await
-            .map_err(|error| MemoryError::Backend(format!("memoryos is not reachable: {error}")))?;
+            .map_err(|error| {
+                MemoryError::Unavailable(format!("memoryos is not reachable: {error}"))
+            })?;
         if !response.status().is_success() {
-            return Err(MemoryError::Backend(format!(
+            return Err(MemoryError::Unavailable(format!(
                 "memoryos is not ready: HTTP {}",
                 response.status()
             )));
         }
-        Ok(memory)
+        Ok(())
     }
 
-    /// The MemoryOS scope string for an AgentOS caller.
+    /// The MemoryOS scope every new write of this caller goes to:
+    /// `<kind>:<base>.<installation>.<principal>.<guild or _>.<user>`.
+    ///
+    /// Parts are sanitized to `[A-Za-z0-9_-]`, so the dots split them
+    /// unambiguously. It always has four parts after the base, while the
+    /// legacy scope ([`Self::legacy_scope_for`]) has two or three, so the
+    /// two never collide. `_` is never a Discord guild id.
     pub fn scope_for(&self, scope: &MemoryScope) -> Result<String, MemoryError> {
+        scope.check()?;
+        let guild = scope
+            .guild_id
+            .as_deref()
+            .map_or_else(|| "_".into(), sanitize);
+        self.scope_id(format!(
+            "{}.{}.{}.{guild}.{}",
+            self.scope_base,
+            sanitize(&scope.installation_id),
+            sanitize(&scope.principal_id),
+            sanitize(&scope.user_id)
+        ))
+    }
+
+    /// The scope used before memory was per user:
+    /// `<kind>:<base>.<installation>.<principal>[.<guild>]`. Read-only:
+    /// recall still reads it, every write goes to [`Self::scope_for`], and
+    /// only the owner principal may forget or supersede a fact in it.
+    pub fn legacy_scope_for(&self, scope: &MemoryScope) -> Result<String, MemoryError> {
         let mut id = format!(
             "{}.{}.{}",
             self.scope_base,
@@ -84,12 +122,37 @@ impl MemoryOsMemory {
             id.push('.');
             id.push_str(&sanitize(guild));
         }
+        self.scope_id(id)
+    }
+
+    fn scope_id(&self, id: String) -> Result<String, MemoryError> {
         if id.len() > 128 {
             return Err(MemoryError::InvalidInput(format!(
                 "memoryos scope id is longer than 128 characters: {id}"
             )));
         }
         Ok(format!("{}:{id}", self.scope_kind))
+    }
+
+    /// Fetches a fact and returns it only when this caller may change it:
+    /// active, and either in the caller's own scope or, for the owner
+    /// principal, in the legacy scope. The API key may cover every caller's
+    /// scope, so this check is the boundary.
+    async fn editable_fact(
+        &self,
+        scope: &MemoryScope,
+        id: &str,
+    ) -> Result<Option<FactBody>, MemoryError> {
+        if uuid::Uuid::parse_str(id).is_err() {
+            return Ok(None);
+        }
+        let Some(fact) = self.get(&format!("/v1/facts/{id}")).await? else {
+            return Ok(None);
+        };
+        let fact: FactBody = serde_json::from_value(fact).map_err(backend)?;
+        let own = fact.scope == self.scope_for(scope)?;
+        let legacy = scope.may_edit_legacy() && fact.scope == self.legacy_scope_for(scope)?;
+        Ok(((own || legacy) && fact.status == "active").then_some(fact))
     }
 
     async fn post(&self, path: &str, body: &Value) -> Result<Value, MemoryError> {
@@ -100,7 +163,7 @@ impl MemoryOsMemory {
             .json(body)
             .send()
             .await
-            .map_err(backend)?;
+            .map_err(transport)?;
         read(response).await
     }
 
@@ -111,7 +174,7 @@ impl MemoryOsMemory {
             .bearer_auth(&self.api_key)
             .send()
             .await
-            .map_err(backend)?;
+            .map_err(transport)?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -162,7 +225,12 @@ impl Memory for MemoryOsMemory {
         let body = json!({
             "scope": scope,
             "source": "chat",
-            "content": format!("{} ({}): {}", turn.author_id, turn.role, turn.content),
+            "content": format!(
+                "{} ({}): {}",
+                turn.author_id,
+                turn.role,
+                clip_chars(&turn.content, MAX_RECORDED_CHARS)
+            ),
             "idempotency_key": format!("agentos:turn:{scope}:{}", turn.id),
             "facts": [],
         });
@@ -178,16 +246,21 @@ impl Memory for MemoryOsMemory {
         if query.trim().is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
+        // The caller's own scope plus the read-only legacy scope.
+        let scopes = [self.scope_for(scope)?, self.legacy_scope_for(scope)?];
         let body = json!({
-            "scopes": [self.scope_for(scope)?],
+            "scopes": scopes,
             "query": query,
             "limit": limit.clamp(1, 100),
         });
         let response: RecallResponse =
             serde_json::from_value(self.post("/v1/recall", &body).await?).map_err(backend)?;
+        // The server should only answer from the requested scopes; checked
+        // here too, since one API key may cover every caller.
         Ok(response
             .facts
             .into_iter()
+            .filter(|scored| scored.fact.status == "active" && scopes.contains(&scored.fact.scope))
             .map(|scored| Recalled::Fact {
                 id: scored.fact.id,
                 subject: String::new(),
@@ -212,7 +285,7 @@ impl Memory for MemoryOsMemory {
             entry["expires_at"] = json!(rfc3339_utc(expires));
         }
         if let Some(previous) = &fact.supersedes {
-            if uuid::Uuid::parse_str(previous).is_err() {
+            if self.editable_fact(scope, previous).await?.is_none() {
                 return Err(MemoryError::UnknownFact(previous.clone()));
             }
             entry["supersedes"] = json!(previous);
@@ -241,16 +314,9 @@ impl Memory for MemoryOsMemory {
     }
 
     async fn forget(&self, scope: &MemoryScope, id: &str) -> Result<bool, MemoryError> {
-        if uuid::Uuid::parse_str(id).is_err() {
-            return Ok(false);
-        }
         // The API key may cover every caller's scope, so the fact's own
         // scope is checked here before it is retracted.
-        let Some(fact) = self.get(&format!("/v1/facts/{id}")).await? else {
-            return Ok(false);
-        };
-        let fact: FactBody = serde_json::from_value(fact).map_err(backend)?;
-        if fact.scope != self.scope_for(scope)? || fact.status != "active" {
+        if self.editable_fact(scope, id).await?.is_none() {
             return Ok(false);
         }
         self.post(
@@ -262,8 +328,17 @@ impl Memory for MemoryOsMemory {
     }
 }
 
+/// Sorts an HTTP answer into the error classes the breaker acts on:
+/// 401/403 auth, 429 rate limit (with `Retry-After` in seconds), 5xx
+/// transient, 400 caller error.
 async fn read(response: reqwest::Response) -> Result<Value, MemoryError> {
     let status = response.status();
+    let retry_after = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(Duration::from_secs);
     let body: Value = response.json().await.unwrap_or(Value::Null);
     if status.is_success() {
         return Ok(body);
@@ -272,12 +347,20 @@ async fn read(response: reqwest::Response) -> Result<Value, MemoryError> {
         .pointer("/error/message")
         .and_then(Value::as_str)
         .unwrap_or("no error message");
-    if status == reqwest::StatusCode::BAD_REQUEST {
-        return Err(MemoryError::InvalidInput(message.to_owned()));
-    }
-    Err(MemoryError::Backend(format!(
-        "memoryos HTTP {status}: {message}"
-    )))
+    let detail = format!("memoryos HTTP {status}: {message}");
+    Err(match status.as_u16() {
+        400 => MemoryError::InvalidInput(message.to_owned()),
+        401 | 403 => MemoryError::Unauthorized(detail),
+        429 => MemoryError::RateLimited { retry_after },
+        500..=599 => MemoryError::Unavailable(detail),
+        _ => MemoryError::Backend(detail),
+    })
+}
+
+/// A request that got no HTTP answer (timeout, refused connection) is a
+/// transient outage.
+fn transport(error: reqwest::Error) -> MemoryError {
+    MemoryError::Unavailable(error.to_string())
 }
 
 fn valid_id(id: &str) -> bool {

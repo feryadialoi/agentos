@@ -1209,9 +1209,12 @@ look something up and memory_forget when they ask you to forget a fact or it tur
 Do not save secrets or the task at hand.\n";
 
 /// Builds conversational memory from the `memory` block (v0.15, ADR 0040).
-/// Absent means standalone `LocalMemory`. A backend that cannot start
-/// leaves the server running without memory; it never falls back to
-/// another backend silently.
+/// Absent means standalone `LocalMemory`. A misconfigured backend (no URL,
+/// no key, a local database that cannot open) leaves the server running
+/// without memory; it never falls back to another backend silently. A
+/// MemoryOS server that is down at startup is only a warning: the client
+/// is built anyway and the circuit breaker in `GuardedMemory` handles the
+/// outage. Every backend is wrapped in `GuardedMemory`.
 async fn open_memory(
     workspace: &std::path::Path,
     section: Option<&agentos::config::MemorySection>,
@@ -1240,17 +1243,24 @@ async fn open_memory(
                 (None, _) => Err("memory.url is required for the memoryos backend".into()),
                 (_, Err(_)) => Err(format!("{key_env} is not set")),
                 (Some(url), Ok(api_key)) => {
-                    agentos_memory::MemoryOsMemory::connect(agentos_memory::MemoryOsConfig {
+                    match agentos_memory::MemoryOsMemory::new(agentos_memory::MemoryOsConfig {
                         url,
                         api_key,
                         scope: section.scope.unwrap_or_else(|| "agent:agentos".into()),
                         timeout: std::time::Duration::from_millis(
                             section.timeout_ms.unwrap_or(5_000),
                         ),
-                    })
-                    .await
-                    .map(|memory| Arc::new(memory) as Arc<dyn agentos_memory::Memory>)
-                    .map_err(|error| error.to_string())
+                    }) {
+                        Ok(memory) => {
+                            if let Err(error) = memory.ready().await {
+                                eprintln!(
+                                    "warning: memory: {error}; memory pauses until it answers"
+                                );
+                            }
+                            Ok(Arc::new(memory) as Arc<dyn agentos_memory::Memory>)
+                        }
+                        Err(error) => Err(error.to_string()),
+                    }
                 }
             }
         }
@@ -1258,7 +1268,11 @@ async fn open_memory(
     match opened {
         Ok(memory) => {
             eprintln!("memory: {} backend", memory.backend());
-            Some(memory)
+            let mut guard = agentos_memory::GuardConfig::default();
+            if let Some(ms) = section.and_then(|section| section.recall_timeout_ms) {
+                guard.recall_timeout = std::time::Duration::from_millis(ms);
+            }
+            Some(Arc::new(agentos_memory::GuardedMemory::new(memory, guard)))
         }
         Err(error) => {
             eprintln!("warning: running without memory: {error}");

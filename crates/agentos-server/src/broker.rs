@@ -142,24 +142,10 @@ impl PermissionBroker {
         })
     }
 
-    /// Seeds the session cache after an `allow_session` decision and
-    /// records the grant durably.
-    async fn seed_session_cache(&self, session_id: &str, key: &str) {
-        self.session_cache.lock().await.insert(key.to_owned(), ());
+    /// Records durably a grant that is already in the session cache.
+    async fn persist_grant(&self, session_id: &str, key: &str) {
         if let Err(message) = self.store.insert_permission_grant(session_id, key).await {
             tracing::error!(%message, "persisting session permission grant");
-        }
-    }
-
-    /// Takes back a grant that was seeded for a decision that did not land.
-    async fn revoke_grant(&self, session_id: &str, key: &str) {
-        self.session_cache.lock().await.remove(key);
-        if let Err(message) = self
-            .store
-            .delete_permission_grants(session_id, Some(key))
-            .await
-        {
-            tracing::error!(%message, "removing session permission grant");
         }
     }
 
@@ -281,19 +267,34 @@ impl PermissionBroker {
                 .replay_decision(execution_id, permission_id, decision)
                 .await;
         }
-        // The grant lands before the run wakes: the script's very next call
-        // to this tool must find it instead of raising a second card.
-        if decision == Decision::AllowSession {
-            self.seed_session_cache(&grip.session_id, &grip.grant_key)
-                .await;
-        }
-        if sender.send(outcome).is_err() {
-            // The waiter resolved (timeout) as we claimed: nothing was
-            // decided, so nothing may stay granted.
-            self.revoke_grant(&grip.session_id, &grip.grant_key).await;
+        let landed = if decision == Decision::AllowSession {
+            // One critical section over the grant cache: the grant goes in,
+            // the decision is sent, and the grant comes back out if the
+            // waiter had given up. `has_grant` reads under the same lock,
+            // so no other request can see a grant whose decision did not
+            // land. The run's very next call to this tool finds the grant
+            // instead of raising a second card: it is in the cache before
+            // the send wakes the run.
+            let mut cache = self.session_cache.lock().await;
+            cache.insert(grip.grant_key.clone(), ());
+            let landed = sender.send(outcome).is_ok();
+            if !landed {
+                cache.remove(&grip.grant_key);
+            }
+            landed
+        } else {
+            sender.send(outcome).is_ok()
+        };
+        if !landed {
+            // The waiter resolved (timeout) as we claimed: nothing was decided.
             return self
                 .replay_decision(execution_id, permission_id, decision)
                 .await;
+        }
+        if decision == Decision::AllowSession {
+            // Durable only once the decision landed, so a restart cannot
+            // bring back a grant that was never given.
+            self.persist_grant(&grip.session_id, &grip.grant_key).await;
         }
         let _ = self
             .store

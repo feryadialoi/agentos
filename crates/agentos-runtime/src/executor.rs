@@ -902,17 +902,14 @@ impl Executor {
                     _ = cancel.cancelled() => return Err(AgentError::Cancelled),
                     established = self.provider.complete_stream(request.clone()) => established,
                 };
+                // An establishment error is final here: the provider layer
+                // (`RetryingProvider`) already spent its own retry budget on
+                // it, honoring `retry_after`. Retrying again would multiply
+                // the attempts (5 x 5 requests for one 429).
                 let mut stream = match established {
                     Ok(stream) => stream,
                     Err(e) => {
                         metrics.provider_error();
-                        if e.is_retryable() && attempt <= self.config.midstream_retry_attempts {
-                            warn_midstream_retry(self.provider.as_ref(), attempt, &e);
-                            midstream_wait(&cancel, attempt).await?;
-                            // Retry means a NEW stream: continue the outer
-                            // attempt loop, never poll the dead stream.
-                            continue;
-                        }
                         return Err(AgentError::from(e));
                     }
                 };

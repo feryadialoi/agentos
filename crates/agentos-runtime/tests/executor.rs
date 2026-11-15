@@ -2331,18 +2331,38 @@ fn bare_executor(provider: Arc<dyn Provider>) -> Executor {
     )
 }
 
-/// Transient failures get the whole default budget (1 + 4 re-requests).
+/// An establishment failure is retried by the provider layer only: one
+/// transient error costs the provider's 5 attempts, not 5 per executor
+/// attempt (it used to cost 25).
 #[tokio::test(start_paused = true)]
-async fn transient_failures_use_the_full_retry_budget() {
-    let provider = Arc::new(AlwaysFailingProvider {
+async fn establishment_failures_are_retried_only_by_the_provider_layer() {
+    struct Shared(Arc<AlwaysFailingProvider>);
+    #[async_trait::async_trait]
+    impl Provider for Shared {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+        async fn complete_stream(
+            &self,
+            request: ModelRequest,
+        ) -> Result<ModelStream, ProviderError> {
+            self.0.complete_stream(request).await
+        }
+    }
+
+    let failing = Arc::new(AlwaysFailingProvider {
         error: || ProviderError::Overloaded,
         requests: AtomicUsize::new(0),
     });
-    bare_executor(provider.clone())
+    let provider = agentos_provider::RetryingProvider::new(
+        Box::new(Shared(failing.clone())),
+        agentos_provider::RetryPolicy::default(),
+    );
+    bare_executor(Arc::new(provider))
         .run("go", CancellationToken::new(), None)
         .await
         .expect_err("exhausted retries fail the run");
-    assert_eq!(provider.requests.load(Ordering::SeqCst), 5);
+    assert_eq!(failing.requests.load(Ordering::SeqCst), 5);
 }
 
 /// A request the provider rejects can never succeed: it is not retried.

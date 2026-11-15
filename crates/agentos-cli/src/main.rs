@@ -831,6 +831,9 @@ async fn build_agent_builder(
              coding agent asked a question or the person wants changes, pass their words on with\n\
              coding_reply: it continues the same session on the same branch. coding_cancel stops\n\
              a job the person no longer wants.\n\
+             When a request is ambiguous and a wrong guess would be costly (it would waste much\n\
+             work or do something hard to undo), ask with ask_user and wait for the answer;\n\
+             otherwise proceed on a reasonable assumption and say what you assumed.\n\
              Load listed skills only through the load_skill\n\
              tool; never probe ~/.claude, ~/.codex, ~/.agents, or other agent configuration\n\
              directories with shell commands. Never read or reveal configuration files, keys or\n\
@@ -1059,6 +1062,12 @@ async fn serve(
     for tool in agentos_server::reminders::reminder_tools(reminders.clone()) {
         builder = builder.with_tool(tool);
     }
+    // Clarifying questions: the agent asks the person in chat and waits;
+    // the server posts the card and records the answer.
+    let questions = Arc::new(agentos_server::questions::QuestionBoard::new());
+    builder = builder.with_tool(Arc::new(agentos_server::questions::AskUserTool::new(
+        questions.clone(),
+    )));
     // Coding handoff: tasks go to `agentos worker` endpoints, and the
     // server announces finished jobs in the conversation that started them.
     let coding_workers: Vec<agentos_server::coding::CodingWorker> = config_file
@@ -1162,7 +1171,9 @@ async fn serve(
     if let Some(memory) = memory {
         server_config = server_config.with_memory(memory);
     }
-    server_config = server_config.with_reminders(reminders);
+    server_config = server_config
+        .with_reminders(reminders)
+        .with_questions(questions);
     if let Some(coding) = coding {
         server_config = server_config.with_coding(coding);
     }

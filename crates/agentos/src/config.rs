@@ -378,6 +378,9 @@ pub struct ServerEventsSection {
 pub struct ServerPermissionsSection {
     /// Headless approval timeout seconds; default deny (default 300).
     pub timeout_seconds: Option<u64>,
+    /// Seconds an `ask_user` question waits for an answer before the
+    /// model is told nobody answered (default 900).
+    pub question_timeout_seconds: Option<u64>,
 }
 
 /// Message Gateway settings (v0.13 §3). The Discord adapter is the

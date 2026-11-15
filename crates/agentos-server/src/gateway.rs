@@ -19,6 +19,9 @@ use serde_json::{Value, json};
 
 use crate::state::ServerState;
 
+mod question_cards;
+pub use question_cards::DiscordQuestionCards;
+
 use agentos_gateway::adapter::MessageAdapter;
 use agentos_gateway::audit::{GatewayAudit, GatewayAuditRecord};
 use agentos_gateway::authorize::AuthorizationService;
@@ -1205,6 +1208,9 @@ async fn component_click_reply(
     let Some((kind, token)) = parse_custom_id(custom_id) else {
         return sticky_response(&app.catalog.text("click.refused.unknown_button"));
     };
+    if matches!(kind.as_str(), "qa" | "qtext") {
+        return question_cards::click_reply(app, state, interaction, &kind, &token).await;
+    }
     // Permission-grant buttons rejoin the approval flow code-wise below
     // (approval cards decide a workflow; these decide a tool gate).
     let permission_flow = matches!(kind.as_str(), "pmallow" | "pmsession" | "pmdeny");
@@ -1491,6 +1497,9 @@ async fn modal_submit_reply(
     let Some((kind, token)) = parse_custom_id(custom_id) else {
         return sticky_response(&app.catalog.text("modal.refused.unknown_form"));
     };
+    if kind == "qmodal" {
+        return question_cards::modal_reply(app, state, interaction, &token, fields).await;
+    }
     if kind != "rsn" {
         return sticky_response(&app.catalog.text("modal.refused.unknown_form"));
     }
@@ -2509,11 +2518,17 @@ async fn handle_socket_interaction(app: Arc<GatewayApp>, state: Arc<ServerState>
                 _ => unreachable!("matched above"),
             };
             let degraded = !state.ready();
-            let reply = if command == "skill" {
-                start_skill_turn(&app, &state, &interaction, &options).await
-            } else {
-                slash_reply(&app, &interaction, &command, options, degraded).await
-            };
+            if command == "skill" {
+                // `/skill` reads the channel, scans skills and writes a claim
+                // before it knows its answer, which can outlast Discord's 3 s
+                // window: acknowledge first (ephemeral, as every `/skill`
+                // reply is), then edit the answer in.
+                defer_interaction(&app, &interaction, 5).await;
+                let reply = start_skill_turn(&app, &state, &interaction, &options).await;
+                finish_deferred(&app, &interaction, &reply, false).await;
+                return;
+            }
+            let reply = slash_reply(&app, &interaction, &command, options, degraded).await;
             if let Err(error) = app
                 .api
                 .interaction_callback(&interaction.interaction_id, &interaction.token, &reply)
@@ -2524,9 +2539,18 @@ async fn handle_socket_interaction(app: Arc<GatewayApp>, state: Arc<ServerState>
         }
         discord::ParsedRequest::ComponentClick { custom_id } => {
             // The WS transport answers through the REST callback (the
-            // socket stream itself is not a reply surface).
+            // socket stream itself is not a reply surface). A decision can
+            // take longer than Discord's 3 s window, so the click is
+            // acknowledged first, except one that opens a modal: a modal
+            // must be the first response.
+            let deferred = !click_opens_modal(custom_id);
+            if deferred {
+                defer_interaction(&app, &interaction, 6).await;
+            }
             let reply = component_click_reply(&app, &state, &interaction, custom_id).await;
-            if let Err(error) = app
+            if deferred {
+                finish_deferred(&app, &interaction, &reply, true).await;
+            } else if let Err(error) = app
                 .api
                 .interaction_callback(&interaction.interaction_id, &interaction.token, &reply)
                 .await
@@ -2535,16 +2559,77 @@ async fn handle_socket_interaction(app: Arc<GatewayApp>, state: Arc<ServerState>
             }
         }
         discord::ParsedRequest::ModalSubmit { custom_id, fields } => {
+            // Every modal here opens from a card's button, so the submit
+            // may defer as an update of that card.
+            defer_interaction(&app, &interaction, 6).await;
             let reply = modal_submit_reply(&app, &state, &interaction, custom_id, fields).await;
-            if let Err(error) = app
-                .api
-                .interaction_callback(&interaction.interaction_id, &interaction.token, &reply)
-                .await
-            {
-                tracing::warn!(%error, "discord socket modal reply failed");
-            }
+            finish_deferred(&app, &interaction, &reply, true).await;
         }
         _ => { /* pings are HTTP-only; components land in a later phase */ }
+    }
+}
+
+/// Buttons whose answer is a modal (the reject reason, a typed answer to a
+/// question). A modal cannot follow a deferral, so these answer directly.
+fn click_opens_modal(custom_id: &str) -> bool {
+    parse_custom_id(custom_id).is_some_and(|(kind, _)| matches!(kind.as_str(), "rej" | "qtext"))
+}
+
+/// Acknowledges an interaction before slow work: `5` (a command; the
+/// answer will be ephemeral, so the placeholder is too) or `6` (a
+/// component or modal; the card is edited later).
+async fn defer_interaction(app: &GatewayApp, interaction: &discord::DiscordInteraction, kind: u8) {
+    let ack = if kind == 5 {
+        json!({ "type": 5, "data": { "flags": 64 } })
+    } else {
+        json!({ "type": kind })
+    };
+    if let Err(error) = app
+        .api
+        .interaction_callback(&interaction.interaction_id, &interaction.token, &ack)
+        .await
+    {
+        tracing::warn!(%error, "discord deferred acknowledgement failed");
+    }
+}
+
+/// Delivers the reply of a deferred interaction. An update (type 7) edits
+/// the card the component sits on; a message (type 4) replaces a deferred
+/// command's placeholder, or after a deferred click goes out as an
+/// ephemeral follow-up, since editing the original would overwrite the card.
+async fn finish_deferred(
+    app: &GatewayApp,
+    interaction: &discord::DiscordInteraction,
+    reply: &Value,
+    on_card: bool,
+) {
+    let Some(application_id) = app.settings.application_id.as_deref() else {
+        tracing::warn!("deferred discord reply dropped: no application id");
+        return;
+    };
+    let mut data = reply.get("data").cloned().unwrap_or_else(|| json!({}));
+    let delivered = match (reply.get("type").and_then(Value::as_u64), on_card) {
+        (Some(4), true) => {
+            app.api
+                .create_followup_message(application_id, &interaction.token, &data)
+                .await
+        }
+        (Some(4), false) | (Some(7), _) => {
+            // The ephemeral flag was set by the acknowledgement already.
+            if let Some(fields) = data.as_object_mut() {
+                fields.remove("flags");
+            }
+            app.api
+                .edit_original_interaction_response(application_id, &interaction.token, &data)
+                .await
+        }
+        (kind, _) => {
+            tracing::warn!(?kind, "deferred discord reply has no deferred form");
+            return;
+        }
+    };
+    if let Err(error) = delivered {
+        tracing::warn!(%error, "deferred discord reply failed");
     }
 }
 
@@ -5008,6 +5093,7 @@ fn generic_tool_activity(catalog: &gw::Catalog, tool: &str) -> String {
         "glob" | "list_files" => "progress.tool.find",
         "grep" => "progress.tool.search",
         "git_status" | "git_diff" => "progress.tool.git",
+        crate::questions::TOOL_NAME => "progress.waiting_answer",
         _ => "progress.tool.other",
     })
 }
@@ -6413,6 +6499,7 @@ mod tests {
             .expect("error_text body");
         let sources = [
             include_str!("gateway.rs"),
+            include_str!("gateway/question_cards.rs"),
             include_str!("mcp_status.rs"),
             include_str!("quiet_hours.rs"),
             include_str!("outbox.rs"),

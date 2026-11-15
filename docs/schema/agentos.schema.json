@@ -1289,6 +1289,16 @@
     "ServerPermissionsSection": {
       "type": "object",
       "properties": {
+        "question_timeout_seconds": {
+          "description": "Seconds an `ask_user` question waits for an answer before the\nmodel is told nobody answered (default 900).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
         "timeout_seconds": {
           "description": "Headless approval timeout seconds; default deny (default 300).",
           "type": [

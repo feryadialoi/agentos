@@ -578,6 +578,20 @@ it is out of date.
 | `permission.summary.call.no_arguments` | `{tool}` | none |
 | `permission.summary.call` | `{tool}`, `{arguments}` | none |
 | `permission.redacted` | none | none |
+| `question.card.title` | none | none |
+| `question.card.body` | `{question}`, `{minutes}` | none |
+| `question.button.answer` | none | 80 chars |
+| `question.modal.title` | none | 45 chars |
+| `question.modal.label` | none | 45 chars |
+| `question.answered.title` | none | none |
+| `question.answered.body` | `{question}`, `{user}`, `{answer}` | none |
+| `question.expired.title` | none | none |
+| `question.expired.body` | `{question}` | none |
+| `question.withdrawn.title` | none | none |
+| `question.withdrawn.body` | `{question}` | none |
+| `question.refused.answered` | none | none |
+| `question.refused.not_requester` | none | none |
+| `question.refused.empty` | none | none |
 | `chat.identity_unverified` | none | none |
 | `chat.internal_error` | `{error}` | none |
 | `chat.output_dir_failed` | `{error}` | none |
@@ -608,6 +622,7 @@ it is out of date.
 | `progress.adjusting` | none | none |
 | `progress.compacting` | none | none |
 | `progress.waiting_approval` | `{request}` | none |
+| `progress.waiting_answer` | none | none |
 | `progress.tool.command` | none | none |
 | `progress.tool.read` | none | none |
 | `progress.tool.read.path` | `{path}` | none |

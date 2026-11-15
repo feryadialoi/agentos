@@ -54,6 +54,7 @@ pub mod mcp_status;
 pub mod outbox;
 pub mod persist;
 pub mod providers;
+pub mod questions;
 pub mod quiet_hours;
 pub mod registry;
 pub mod reminders;

@@ -60,6 +60,9 @@ pub struct ServerConfig {
     /// Coding workers; the server tells people in chat when a coding job
     /// they started ends. `None` = no coding handoff.
     pub coding: Option<Arc<crate::coding::CodingRouter>>,
+    /// Pending `ask_user` questions; the gateway attaches its question
+    /// cards to it. `None` = no clarifying questions.
+    pub questions: Option<Arc<crate::questions::QuestionBoard>>,
 }
 
 impl ServerConfig {
@@ -84,7 +87,15 @@ impl ServerConfig {
             memory: None,
             reminders: None,
             coding: None,
+            questions: None,
         }
+    }
+
+    /// Sets the board the agent's `ask_user` tool waits on; the gateway
+    /// posts its questions as cards and records the answers.
+    pub fn with_questions(mut self, questions: Arc<crate::questions::QuestionBoard>) -> Self {
+        self.questions = Some(questions);
+        self
     }
 
     /// Sets the reminder store the agent's reminder tools write to; the
@@ -169,6 +180,8 @@ pub struct ServerState {
     /// a provider adapter (Discord) is configured. `OnceLock` because
     /// other handles may already hold the state Arc by then.
     pub gateway: Arc<std::sync::OnceLock<Arc<crate::gateway::GatewayApp>>>,
+    /// Pending `ask_user` questions (answer buttons resolve here).
+    pub questions: Option<Arc<crate::questions::QuestionBoard>>,
     ready: Arc<AtomicBool>,
     /// Gauge for live WebSocket subscriptions.
     pub ws_connections: Arc<AtomicU64>,
@@ -302,6 +315,7 @@ impl ServerState {
             skill_roots: config.skill_roots,
             identity,
             gateway: Arc::new(std::sync::OnceLock::new()),
+            questions: config.questions.clone(),
             ready: Arc::new(AtomicBool::new(true)),
             ws_connections: Arc::new(AtomicU64::new(0)),
             shutdown,
@@ -332,6 +346,13 @@ impl ServerState {
             crate::outbox::spawn_worker(app.outbox.clone(), bots.clone(), state.shutdown.clone());
             if app.settings.notify_channel.is_some() {
                 tokio::spawn(crate::gateway::run_notifier(app.clone(), state.clone()));
+            }
+            if let Some(questions) = &config.questions {
+                // Each question card is posted by the bot whose turn asks.
+                questions.attach(
+                    Arc::new(crate::gateway::DiscordQuestionCards { bots: bots.clone() }),
+                    state.settings.permissions.question_timeout,
+                );
             }
             if let Some(reminders) = config.reminders.clone() {
                 let bots = bots.clone();

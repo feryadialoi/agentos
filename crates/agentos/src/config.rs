@@ -358,6 +358,28 @@ pub struct ServerSection {
     pub permissions: Option<ServerPermissionsSection>,
     /// Message Gateway (v0.13).
     pub gateway: Option<ServerGatewaySection>,
+    /// Token budgets. Absent means no limit of any kind.
+    pub budgets: Option<ServerBudgetsSection>,
+}
+
+/// Token budgets for gateway chat turns. Every limit is optional and counts
+/// input plus output tokens. Daily limits reset at 00:00 UTC.
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct ServerBudgetsSection {
+    /// Tokens one bot may use per UTC day, over all its users.
+    pub daily_tokens_per_bot: Option<u64>,
+    /// Tokens one Discord user may use per UTC day with one bot. Turns
+    /// started by peer bots share one bucket per bot under this limit.
+    pub daily_tokens_per_user: Option<u64>,
+    /// Tokens the whole process may use per UTC day, over all bots.
+    pub daily_tokens_global: Option<u64>,
+    /// Tokens one execution may use before it is stopped. Checked after
+    /// each model response, for every execution the server runs.
+    pub max_tokens_per_turn: Option<u64>,
+    /// Exempt the `operator` principal from `daily_tokens_per_user`
+    /// (default true). The per-bot and global limits always apply.
+    pub owner_exempt: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]

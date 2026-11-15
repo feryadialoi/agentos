@@ -287,6 +287,63 @@ names such jobs. A job whose worker stays unreachable for 6 hours is reported
 lost, then checked every 10 minutes, and its real outcome is posted when the
 worker returns.
 
+### Token budgets (`server.budgets`)
+
+`server.budgets` limits how many tokens chat turns may use. Every key is
+optional. Without the block nothing is limited and nothing changes.
+
+```jsonc
+"server": { "budgets": {
+  "daily_tokens_per_bot": 2000000,
+  "daily_tokens_per_user": 200000,
+  "daily_tokens_global": 5000000,
+  "max_tokens_per_turn": 150000,
+  "owner_exempt": true
+} }
+```
+
+| Key | Default | Limits |
+|---|---|---|
+| `daily_tokens_per_bot` | off | Tokens one bot may use per day, over all its users. |
+| `daily_tokens_per_user` | off | Tokens one Discord user may use per day with one bot. |
+| `daily_tokens_global` | off | Tokens the whole process may use per day, over all bots. |
+| `max_tokens_per_turn` | off | Tokens one execution may use before it is stopped. |
+| `owner_exempt` | `true` | Whether the `operator` principal skips `daily_tokens_per_user`. |
+
+- **Tokens, not money.** A budget counts input plus output tokens as the model
+  provider reports them. Prices differ per model and AgentOS does not know
+  them. A limit of `0` is read as not set.
+- **The ledger.** Each finished chat turn adds its tokens to a row for the UTC
+  day, the bot and the Discord user, in the same SQLite database as the
+  sessions. Failed and cancelled turns count too. The ledger survives restarts
+  and rows older than 90 days are deleted. It is written whether or not a
+  limit is set.
+- **Days.** Daily limits reset at 00:00 UTC.
+- **When a limit is reached.** The check runs before a turn starts. A turn is
+  refused when the tokens already recorded for the day are at or over a limit,
+  so the turn that crosses a limit still finishes, and turns that run at the
+  same time are each admitted. A refused person gets one message a day per bot
+  saying the limit is reached and when it resets; later messages that day only
+  get a 💤 reaction. `/stop` is never refused.
+- **Bots.** Turns started by a peer bot (`peer_bots`, `extra_bots`) count
+  against the bot that runs them and share one bucket per bot, held to
+  `daily_tokens_per_user`. A loop between bots therefore stops at that limit.
+  A refused bot gets no reply at all.
+- **The owner.** A user bound to the `operator` principal is not held to
+  `daily_tokens_per_user` unless `owner_exempt` is `false`. The per-bot and
+  global limits apply to everyone.
+- **`max_tokens_per_turn`.** Applies to every execution the server runs, also
+  those started over HTTP. It is checked after each model response and the
+  tool calls that follow it; a run at or over the cap is cancelled, and in
+  Discord the person is told. The run stops before or during its next model
+  request, so it can exceed the cap by one response.
+- **Alerts.** With a `notify_channel`, the channel gets one message when a bot
+  or the whole process passes 80% of its daily limit and one when it reaches
+  the limit.
+- **Reading usage.** `GET /api/v1/gateway/health` returns today's usage under
+  `budgets` (the limits, the process total, each bot and its five largest
+  users). `/status` shows the tokens used today when a limit is set.
+
 ### Discord quiet hours
 
 `server.gateway.discord.quiet_hours` holds back low-urgency notify-channel
@@ -430,6 +487,9 @@ it is out of date.
 | `status.field.diagnostics` | none | none |
 | `status.diagnostics.degraded` | none | none |
 | `status.field.identity` | none | none |
+| `status.field.tokens` | none | none |
+| `status.tokens` | `{used}` | none |
+| `status.tokens.limited` | `{used}`, `{limit}` | none |
 | `identity.degraded` | none | none |
 | `workflows.title` | none | none |
 | `workflows.empty` | none | none |
@@ -625,6 +685,10 @@ it is out of date.
 | `chat.run_failed` | `{detail}` | none |
 | `chat.run_failed.no_detail` | none | none |
 | `chat.run_no_output` | none | none |
+| `chat.budget.user_limit` | `{reset}` | none |
+| `chat.budget.bot_limit` | `{reset}` | none |
+| `chat.budget.global_limit` | `{reset}` | none |
+| `chat.budget.turn_cap` | `{limit}` | none |
 | `chat.thread.default_name` | none | none |
 | `reset.done` | none | none |
 | `reset.nothing` | `{session}` | none |

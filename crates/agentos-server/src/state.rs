@@ -153,6 +153,8 @@ pub struct ServerState {
     /// Scoped conversational memory, whichever backend is configured.
     pub memory: Option<Arc<dyn agentos_memory::Memory>>,
     pub executions: Arc<ExecutionStore>,
+    /// Token budgets over the usage ledger in `executions`.
+    pub budgets: Arc<crate::budgets::Budgets>,
     pub supervisor: Arc<Supervisor>,
     /// Provider-neutral runtime control boundary used by gateways.
     pub runtime: Arc<dyn crate::runtime_control::ConversationRuntime>,
@@ -305,6 +307,10 @@ impl ServerState {
             agent: config.agent.clone(),
             store: config.store.clone(),
             memory,
+            budgets: Arc::new(crate::budgets::Budgets::new(
+                settings.budgets.clone(),
+                executions.clone(),
+            )),
             executions,
             supervisor: supervisor.clone(),
             runtime: supervisor.clone(),
@@ -365,6 +371,7 @@ impl ServerState {
                     bots.clone(),
                     state.executions.clone(),
                     state.agent.clone(),
+                    state.budgets.clone(),
                     channel,
                     state.shutdown.clone(),
                 ));
@@ -474,6 +481,15 @@ impl ServerState {
             }
             Ok(_) => {}
             Err(message) => tracing::error!(%message, "gateway outbox retention sweep failed"),
+        }
+        // The usage ledger keeps its own, longer window
+        // (`budgets::RETENTION_DAYS`).
+        match self.budgets.prune().await {
+            Ok(count) if count > 0 => {
+                tracing::debug!(count, "usage ledger retention sweep pruned rows");
+            }
+            Ok(_) => {}
+            Err(message) => tracing::error!(%message, "usage ledger retention sweep failed"),
         }
     }
 

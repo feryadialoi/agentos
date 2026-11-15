@@ -142,8 +142,15 @@ pub async fn get_health(State(state): State<Arc<ServerState>>) -> Response {
         Ok(counts) => counts,
         Err(error) => return ApiError::internal(error).into_response(),
     };
+    // Today's token usage: limits, the process total, and each bot with its
+    // largest users.
+    let budgets = match state.budgets.report().await {
+        Ok(report) => report,
+        Err(error) => return ApiError::internal(error).into_response(),
+    };
     Json(json!({
         "configured": true,
+        "budgets": budgets,
         "transport": transport,
         "websocket": websocket,
         // One entry per bot of the process; `websocket` above is the main bot only.

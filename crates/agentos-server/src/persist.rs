@@ -145,7 +145,60 @@ CREATE TABLE IF NOT EXISTS gateway_outbox (
 );
 CREATE INDEX IF NOT EXISTS ix_gateway_outbox_due
     ON gateway_outbox(state, next_attempt_ms, id);
+CREATE TABLE IF NOT EXISTS gateway_usage (
+    day TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    turns INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, bot_id, subject)
+);
+CREATE TABLE IF NOT EXISTS gateway_usage_marks (
+    day TEXT NOT NULL,
+    mark TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    PRIMARY KEY (day, mark)
+);
 "#;
+
+/// One usage ledger row: what one subject used with one bot on one UTC day.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageRow {
+    pub bot_id: String,
+    pub subject: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub turns: u64,
+}
+
+/// Adds one finished execution to the usage ledger. The single statement
+/// adds to the stored counters, so concurrent writers never lose an update.
+async fn add_usage(
+    conn: &mut sqlx::SqliteConnection,
+    day: &str,
+    account: &crate::budgets::UsageAccount,
+    input_tokens: u64,
+    output_tokens: u64,
+) -> Result<(), String> {
+    sqlx::query(
+        "INSERT INTO gateway_usage (day, bot_id, subject, input_tokens, output_tokens, turns) \
+         VALUES (?, ?, ?, ?, ?, 1) \
+         ON CONFLICT (day, bot_id, subject) DO UPDATE SET \
+            input_tokens = input_tokens + excluded.input_tokens, \
+            output_tokens = output_tokens + excluded.output_tokens, \
+            turns = turns + 1",
+    )
+    .bind(day)
+    .bind(&account.bot_id)
+    .bind(&account.subject)
+    .bind(input_tokens as i64)
+    .bind(output_tokens as i64)
+    .execute(conn)
+    .await
+    .map_err(|e| format!("recording usage: {e}"))?;
+    Ok(())
+}
 
 /// One `audit_log` row as the audit read API returns it.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -317,6 +370,10 @@ pub struct TerminalOutcome {
     pub error_class: Option<String>,
     pub error_message: Option<String>,
     pub cancel_reason: Option<String>,
+    /// Whose usage ledger row the tokens are added to, in the same
+    /// transaction as the terminal row. `None` for executions that are
+    /// not gateway chat turns.
+    pub usage_account: Option<crate::budgets::UsageAccount>,
 }
 
 /// A stored replayable event.
@@ -1391,7 +1448,7 @@ impl ExecutionStore {
             .await
             .map_err(|e| format!("beginning terminal stamp: {e}"))?;
         let work = async {
-            sqlx::query(
+            let stamped = sqlx::query(
                 "UPDATE executions SET \
                     status = ?, finished_ms = ?, turns = ?, tool_calls = ?, \
                     input_tokens = ?, output_tokens = ?, error_class = ?, \
@@ -1411,6 +1468,23 @@ impl ExecutionStore {
             .execute(&mut *conn)
             .await
             .map_err(|e| format!("stamping terminal row: {e}"))?;
+            // The ledger is charged only by the stamp that made the row
+            // terminal, so an execution is counted exactly once. A run that
+            // never reached the model (queue full, shutdown) is not a turn.
+            let spent = outcome.input_tokens > 0 || outcome.output_tokens > 0;
+            if let Some(account) = &outcome.usage_account
+                && stamped.rows_affected() == 1
+                && (spent || outcome.status == RunStatus::Completed)
+            {
+                add_usage(
+                    &mut conn,
+                    &crate::budgets::utc_day(outcome.finished_ms),
+                    account,
+                    outcome.input_tokens,
+                    outcome.output_tokens,
+                )
+                .await?;
+            }
             let last_seq: Option<i64> =
                 sqlx::query_scalar("SELECT MAX(seq) FROM execution_events WHERE execution_id = ?")
                     .bind(id)
@@ -1863,6 +1937,127 @@ impl ExecutionStore {
             .map_err(|e| e.to_string())?;
         Ok(result.rows_affected())
     }
+
+    /// Adds one finished turn to the usage ledger for `day` (`YYYY-MM-DD`,
+    /// UTC). Gateway turns are charged by [`Self::finish_and_emit`]; this is
+    /// the same write on its own.
+    pub async fn record_usage(
+        &self,
+        day: &str,
+        account: &crate::budgets::UsageAccount,
+        input_tokens: u64,
+        output_tokens: u64,
+    ) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| format!("acquiring connection: {e}"))?;
+        add_usage(&mut conn, day, account, input_tokens, output_tokens).await
+    }
+
+    /// Tokens used on `day` by the whole process, by the account's bot and
+    /// by the account's subject with that bot.
+    pub async fn usage_totals(
+        &self,
+        day: &str,
+        account: &crate::budgets::UsageAccount,
+    ) -> Result<crate::budgets::UsageTotals, String> {
+        let (global, bot, subject): (i64, i64, i64) = sqlx::query_as(
+            "SELECT COALESCE(SUM(input_tokens + output_tokens), 0), \
+                    COALESCE(SUM(CASE WHEN bot_id = ?1 \
+                        THEN input_tokens + output_tokens END), 0), \
+                    COALESCE(SUM(CASE WHEN bot_id = ?1 AND subject = ?2 \
+                        THEN input_tokens + output_tokens END), 0) \
+             FROM gateway_usage WHERE day = ?3",
+        )
+        .bind(&account.bot_id)
+        .bind(&account.subject)
+        .bind(day)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(crate::budgets::UsageTotals {
+            global: global.max(0) as u64,
+            bot: bot.max(0) as u64,
+            subject: subject.max(0) as u64,
+        })
+    }
+
+    /// Every ledger row of `day`, largest first.
+    pub async fn usage_rows(&self, day: &str) -> Result<Vec<UsageRow>, String> {
+        let rows: Vec<(String, String, i64, i64, i64)> = sqlx::query_as(
+            "SELECT bot_id, subject, input_tokens, output_tokens, turns FROM gateway_usage \
+             WHERE day = ? ORDER BY input_tokens + output_tokens DESC, bot_id, subject",
+        )
+        .bind(day)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|(bot_id, subject, input, output, turns)| UsageRow {
+                bot_id,
+                subject,
+                input_tokens: input.max(0) as u64,
+                output_tokens: output.max(0) as u64,
+                turns: turns.max(0) as u64,
+            })
+            .collect())
+    }
+
+    /// Claims a once-per-day marker (an over-budget notice, a budget
+    /// alert). `true` for the first claim of `mark` on `day` only.
+    pub async fn claim_usage_mark(&self, day: &str, mark: &str) -> Result<bool, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO gateway_usage_marks (day, mark, created_ms) VALUES (?, ?, ?)",
+        )
+        .bind(day)
+        .bind(mark)
+        .bind(now_ms() as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Retention sweep for the usage ledger and its markers: drops every
+    /// day before `first_kept_day`. Returns rows pruned.
+    pub async fn prune_usage(&self, first_kept_day: &str) -> Result<u64, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let mut pruned = 0;
+        for statement in [
+            "DELETE FROM gateway_usage WHERE day < ?",
+            "DELETE FROM gateway_usage_marks WHERE day < ?",
+        ] {
+            let result = sqlx::query(statement)
+                .bind(first_kept_day)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            pruned += result.rows_affected();
+        }
+        Ok(pruned)
+    }
+
+    /// Conversations holding `message_id` as a claimed follow-up, for a
+    /// claimed message that is refused before its turn begins.
+    pub async fn claimed_gateway_conversations(
+        &self,
+        message_id: &str,
+    ) -> Result<Vec<String>, String> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT conversation_key FROM gateway_inbox \
+             WHERE message_id = ? AND state = 'claimed'",
+        )
+        .bind(message_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(rows.into_iter().map(|(key,)| key).collect())
+    }
 }
 
 struct ExecRowRaw {
@@ -2259,6 +2454,7 @@ mod tests {
                     error_class: Some("queue_full".into()),
                     error_message: Some("rejected".into()),
                     cancel_reason: None,
+                    usage_account: None,
                 },
                 &ExecutionEvent::ExecutionFailed {
                     error_class: "queue_full".into(),
@@ -2305,6 +2501,7 @@ mod tests {
                     error_class: None,
                     error_message: None,
                     cancel_reason: Some("shutdown".into()),
+                    usage_account: None,
                 },
                 &ExecutionEvent::ExecutionCancelled {
                     reason: "shutdown".into(),

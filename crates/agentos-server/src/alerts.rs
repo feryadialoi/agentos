@@ -7,6 +7,8 @@
 //! - a model provider that fails every run (expired key, no credit, outage);
 //! - a primary model that is failing while a fallback model answers.
 //!
+//! The same tick posts the token budget alerts of [`crate::budgets`].
+//!
 //! Each condition is posted once when it starts and once when it clears.
 //! The state is in memory: after a restart a condition that still holds is
 //! posted again, which is the wanted behaviour for a problem nobody fixed.
@@ -189,6 +191,7 @@ pub async fn run_watchdog(
     bots: Arc<BotRouter>,
     executions: Arc<ExecutionStore>,
     agent: agentos::Agent,
+    budgets: Arc<crate::budgets::Budgets>,
     channel: String,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
@@ -210,6 +213,12 @@ pub async fn run_watchdog(
         let posts =
             tracker.observe_with_fallback(&bot_statuses(&bots), &provider, fallback.as_ref());
         for text in posts {
+            post(&bots, &channel, &text).await;
+        }
+        // Token budgets: one post at 80% of a daily limit and one at the
+        // limit. The ledger remembers what was posted, so unlike the
+        // conditions above these are not repeated after a restart.
+        for text in budgets.due_alerts().await {
             post(&bots, &channel, &text).await;
         }
     }

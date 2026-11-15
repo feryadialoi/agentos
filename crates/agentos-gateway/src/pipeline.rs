@@ -579,6 +579,7 @@ mod tests {
                 blocked_count: 0,
                 pending_approvals: 0,
                 providers: None,
+                tokens_today: None,
             })
         }
         async fn list_workflows(

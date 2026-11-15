@@ -116,6 +116,30 @@ pub struct Config {
     pub providers: Option<std::collections::BTreeMap<String, ProviderEntry>>,
     /// Coding workers (`agentos worker`) the agent hands coding tasks to.
     pub coding: Option<CodingSection>,
+    /// Scheduled SQLite snapshots written by `agentos serve`. Absent = on
+    /// with the defaults.
+    pub backup: Option<BackupSection>,
+}
+
+/// `backup`: consistent snapshots of every SQLite file the server owns,
+/// one directory per snapshot set. The sets live on the same volume as the
+/// databases: they cover corruption, a bad migration or an accidental
+/// delete, not the loss of the disk.
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct BackupSection {
+    /// Whether `agentos serve` writes snapshots on a schedule (default true).
+    pub enabled: Option<bool>,
+    /// Where the snapshot sets go, relative to the workspace
+    /// (default `.agentos/backups`).
+    pub directory: Option<String>,
+    /// Hours between snapshot sets (default 6, at least 1).
+    #[schemars(range(min = 1))]
+    pub interval_hours: Option<u64>,
+    /// Newest snapshot sets to keep; older ones are deleted
+    /// (default 14, at least 1).
+    #[schemars(range(min = 1))]
+    pub keep: Option<u32>,
 }
 
 /// Where coding tasks run: one or more `agentos worker` endpoints, tried
@@ -914,6 +938,7 @@ fn merge_layered(
             .clone()
             .or_else(|| global.providers.clone()),
         coding: project.coding.clone().or_else(|| global.coding.clone()),
+        backup: project.backup.clone().or_else(|| global.backup.clone()),
     })
 }
 

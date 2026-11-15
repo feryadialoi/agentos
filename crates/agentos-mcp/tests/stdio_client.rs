@@ -303,3 +303,61 @@ async fn cancellation_maps_to_cancelled_error() {
     assert!(matches!(err, ToolError::Cancelled), "{err:?}");
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }
+
+/// A tool call whose future is dropped before the reply (the adapter's
+/// cancel branch, or the executor dropping the tool) sends the MCP
+/// `notifications/cancelled` with the request id, so the server can stop.
+#[tokio::test]
+async fn cancelled_call_sends_cancelled_notification() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("cancelled.jsonl");
+    let config = McpServerConfig {
+        name: "fake_cancel_notice".into(),
+        command: env!("CARGO_BIN_EXE_fake-mcp-server").into(),
+        args: vec![],
+        env: [("FAKE_MCP_CANCEL_LOG".to_owned(), log.display().to_string())]
+            .into_iter()
+            .collect(),
+    };
+    let (client, _) = Client::connect(&config).await.expect("connect");
+    let hang = agentos_mcp::tool::McpToolAdapter::from_descriptor(
+        client.clone(),
+        &serde_json::json!({"name": "hang", "inputSchema": {"type": "object"}}),
+    )
+    .expect("adapter");
+    let token = CancellationToken::new();
+    let ctx = ToolContext {
+        workspace: std::path::PathBuf::default(),
+        approval: None,
+        caller: None,
+        cancellation: token.clone(),
+    };
+    let trigger = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        trigger.cancel();
+    });
+    let err = hang
+        .execute(&serde_json::json!({}), &ctx)
+        .await
+        .expect_err("cancelled");
+    assert!(matches!(err, ToolError::Cancelled), "{err:?}");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let notice: Value = loop {
+        if let Some(line) = std::fs::read_to_string(&log)
+            .ok()
+            .and_then(|text| text.lines().next().map(str::to_owned))
+        {
+            break serde_json::from_str(&line).expect("json line");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no notifications/cancelled reached the server"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    // initialize is id 1, tools/list id 2, the cancelled tools/call id 3.
+    assert_eq!(notice["requestId"], 3, "{notice}");
+    assert!(notice["reason"].is_string(), "{notice}");
+}

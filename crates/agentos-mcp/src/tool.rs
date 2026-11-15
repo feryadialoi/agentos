@@ -209,7 +209,8 @@ impl Tool for McpToolAdapter {
         // promptly as `Cancelled` (same pattern as the shell tool). The
         // abandoned request loses its pending entry, so any late reply is
         // dropped by the multiplexer's reader; the server itself stays up
-        // for concurrent callers on the same connection.
+        // for concurrent callers on the same connection. Dropping the call
+        // sends `notifications/cancelled` so the server can stop the work.
         let result = tokio::select! {
             response = &mut call => {
                 response.map_err(|error| transport_failure(&error))?

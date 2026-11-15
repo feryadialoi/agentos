@@ -18,6 +18,34 @@ use tokio::net::{TcpListener, TcpStream};
 
 const SESSION_ID: &str = "sess-42";
 
+/// Every notification any puppet received, keyed by the puppet's port so
+/// tests running in parallel only see their own.
+static NOTIFICATIONS: std::sync::Mutex<Vec<(u16, Value)>> = std::sync::Mutex::new(Vec::new());
+
+/// Waits up to two seconds for the puppet on `addr` to receive a
+/// `notifications/cancelled`, returning its params.
+async fn cancelled_notice(addr: std::net::SocketAddr) -> Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let found = NOTIFICATIONS
+            .lock()
+            .expect("notifications lock")
+            .iter()
+            .find(|(port, body)| {
+                *port == addr.port() && body["method"] == "notifications/cancelled"
+            })
+            .map(|(_, body)| body["params"].clone());
+        if let Some(params) = found {
+            return params;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no notifications/cancelled reached the server"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// One accepted request, decoded for routing.
 struct HttpRequest {
     body: Value,
@@ -144,6 +172,12 @@ async fn handle_conn(mut stream: TcpStream, capabilities: Value) {
     }
 
     if method.starts_with("notifications/") {
+        if let Ok(local) = stream.local_addr() {
+            NOTIFICATIONS
+                .lock()
+                .expect("notifications lock")
+                .push((local.port(), request.body.clone()));
+        }
         // 202 Accepted, empty body: notification-only turn.
         let _ = stream
             .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
@@ -545,6 +579,27 @@ async fn timeout_fails_one_call_and_the_next_call_still_works() {
         Some("echo: again")
     );
     assert!(started.elapsed() < Duration::from_secs(10), "no hang");
+    // The timed-out call (initialize 1, tools/list 2, hang 3) is cancelled
+    // on the server too.
+    assert_eq!(cancelled_notice(addr).await["requestId"], 3);
+    client.shutdown().await;
+}
+
+/// A call whose future is dropped before the reply sends the MCP
+/// `notifications/cancelled` with its request id.
+#[tokio::test]
+async fn dropped_call_sends_cancelled_notification() {
+    let addr = spawn_puppet(&["tools", "resources", "prompts"]).await;
+    let client = connect_full(addr, "drop").await;
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(200),
+        client.call_tool("hang", json!({})),
+    )
+    .await;
+    assert!(dropped.is_err(), "hang must still be pending");
+    let notice = cancelled_notice(addr).await;
+    assert_eq!(notice["requestId"], 3, "{notice}");
+    assert!(notice["reason"].is_string(), "{notice}");
     client.shutdown().await;
 }
 

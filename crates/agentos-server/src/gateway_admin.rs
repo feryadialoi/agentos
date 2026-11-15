@@ -146,6 +146,19 @@ pub async fn get_health(State(state): State<Arc<ServerState>>) -> Response {
         "configured": true,
         "transport": transport,
         "websocket": websocket,
+        // One entry per bot of the process; `websocket` above is the main bot only.
+        "bots": state
+            .gateway_bots
+            .get()
+            .map(|bots| crate::alerts::bot_statuses(bots))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|bot| json!({
+                "applicationId": bot.application_id,
+                "connected": bot.connected,
+                "fatalCloseCode": bot.fatal_close_code,
+            }))
+            .collect::<Vec<_>>(),
         "commandSync": command_sync,
         "outbox": { "counts": counts },
         "notifier": {

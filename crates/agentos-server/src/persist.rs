@@ -1722,6 +1722,37 @@ impl ExecutionStore {
     }
 
     /// Startup recovery: in-flight executions are marked
+    /// Runs that finished at or after `since_ms`: how many failed at the
+    /// model provider, how many completed, and the newest provider error.
+    pub async fn provider_window(
+        &self,
+        since_ms: u64,
+    ) -> Result<crate::alerts::ProviderWindow, String> {
+        let (failed, completed): (Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT SUM(status = 'failed' AND error_class = 'provider'), \
+                    SUM(status = 'completed') \
+             FROM executions WHERE finished_ms >= ?",
+        )
+        .bind(since_ms as i64)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        let last_error: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT error_message FROM executions \
+             WHERE status = 'failed' AND error_class = 'provider' AND finished_ms >= ? \
+             ORDER BY finished_ms DESC LIMIT 1",
+        )
+        .bind(since_ms as i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(crate::alerts::ProviderWindow {
+            failed: failed.unwrap_or(0).max(0) as u64,
+            completed: completed.unwrap_or(0).max(0) as u64,
+            last_error: last_error.flatten(),
+        })
+    }
+
     /// `failed`/`interrupted_by_restart` — no silent restart of side-effecting
     /// tools. Returns the number recovered, plus appends an
     /// `execution.failed` event per row.
@@ -2127,6 +2158,62 @@ mod tests {
             output_tokens: None,
             working_directory: None,
         }
+    }
+
+    #[tokio::test]
+    async fn the_provider_window_counts_only_recent_provider_failures_and_successes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExecutionStore::open(&dir.path().join("window.sqlite3"))
+            .await
+            .expect("store");
+        // (id, status, error class, error message, finished at)
+        let runs = [
+            ("old", "failed", Some("provider"), Some("old outage"), 100),
+            ("auth-1", "failed", Some("provider"), Some("first"), 1_000),
+            (
+                "auth-2",
+                "failed",
+                Some("provider"),
+                Some("402 Payment Required"),
+                2_000,
+            ),
+            (
+                "turns",
+                "failed",
+                Some("max_turns"),
+                Some("too many turns"),
+                2_500,
+            ),
+            ("fine", "completed", None, None, 1_500),
+        ];
+        for (id, status, class, message, finished) in runs {
+            store
+                .insert_execution(&row(id, RunStatus::Queued), "tester", None, None)
+                .await
+                .expect("insert");
+            sqlx::query(
+                "UPDATE executions SET status = ?, error_class = ?, error_message = ?, \
+                 finished_ms = ? WHERE id = ?",
+            )
+            .bind(status)
+            .bind(class)
+            .bind(message)
+            .bind(finished)
+            .bind(id)
+            .execute(&store.pool)
+            .await
+            .expect("finish");
+        }
+        let window = store.provider_window(500).await.expect("window");
+        assert_eq!(
+            window.failed, 2,
+            "the old failure and the max_turns one are not counted"
+        );
+        assert_eq!(window.completed, 1);
+        assert_eq!(window.last_error.as_deref(), Some("402 Payment Required"));
+
+        let empty = store.provider_window(10_000).await.expect("empty window");
+        assert_eq!(empty, crate::alerts::ProviderWindow::default());
     }
 
     /// The transactional terminal stamp writes the row and the terminal

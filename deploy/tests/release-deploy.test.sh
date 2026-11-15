@@ -81,9 +81,11 @@ case "$1" in
         if on_new && [ "$scenario" = bot_fatal ]; then fatal=4004; fi
         if [ "$scenario" = bots_down_before ]; then connected=false; fi
         if [ "$scenario" = no_bots ]; then
-          echo '{"configured":true,"bots":[],"checkedAtMs":1}'
+          echo '{"bots":[],"budgets":{"bots":[]},"checkedAtMs":1,"configured":true}'
         else
-          echo "{\"configured\":true,\"websocket\":{\"connected\":true},\"bots\":[{\"applicationId\":\"1\",\"connected\":true,\"fatalCloseCode\":null},{\"applicationId\":\"2\",\"connected\":$connected,\"fatalCloseCode\":$fatal}],\"checkedAtMs\":1}"
+          # Keys in the server's order (sorted), with the other `bots` list of the real answer
+          # after the one that matters: token usage per bot, empty on a quiet day.
+          echo "{\"backup\":{\"sets\":1},\"bots\":[{\"applicationId\":\"1\",\"connected\":true,\"fatalCloseCode\":null},{\"applicationId\":\"2\",\"connected\":$connected,\"fatalCloseCode\":$fatal}],\"budgets\":{\"bots\":[],\"day\":\"2026-11-15\"},\"checkedAtMs\":1,\"configured\":true,\"websocket\":{\"connected\":true,\"fatalCloseCode\":null,\"reconnects\":0}}"
         fi
         ;;
     esac

@@ -1,0 +1,114 @@
+name: Persona evals
+
+# The live layer of the persona behaviour evals: the `persona-live` suite (benchmarks/persona-live)
+# against a real model. It costs money and its answers vary, so it never runs on pull requests:
+# only by hand or once a week. The offline layer (crates/agentos-server/tests/persona_behaviour.rs)
+# runs on every pull request as part of `cargo test --workspace`.
+#
+# Nothing is compiled here. The run uses the newest released binary (release.yml publishes one for
+# every merge to main) against the scenarios of the checked-out ref. A ref whose scenarios need an
+# evaluation feature that is not released yet fails when the manifests load.
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "Model as provider/model; empty uses the model the scenarios name. The provider prefix must be opencode."
+        required: false
+        default: ""
+      trials:
+        description: "Trials per scenario, 1 to 3. Six scenarios, so each trial is six short model requests."
+        required: false
+        default: "1"
+  schedule:
+    # Mondays 03:17 UTC.
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: read
+
+# One paid run at a time; a second one waits instead of doubling the spend.
+concurrency:
+  group: persona-evals
+  cancel-in-progress: false
+
+# Named explicitly so every step runs with `-eo pipefail`: a failed run piped into `tee` fails.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  key:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      present: ${{ steps.check.outputs.present }}
+    steps:
+      # A secret cannot be read in a job-level `if`, so a step reports whether it is set.
+      - id: check
+        env:
+          KEY: ${{ secrets.AGENTOS_OPENCODE_GO_API_KEY }}
+        run: |
+          if [ -n "$KEY" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Persona evals skipped::The repository secret AGENTOS_OPENCODE_GO_API_KEY is not set, so the live suite did not run."
+          fi
+
+  live:
+    needs: key
+    if: needs.key.outputs.present == 'true'
+    runs-on: ubuntu-24.04
+    # Six requests bounded at 90 seconds each, plus a download. Without this the limit is 6 hours.
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download the released binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern 'agentos-linux-x86_64.tar.gz*' --dir dist
+          (cd dist && sha256sum --check agentos-linux-x86_64.tar.gz.sha256)
+          tar -xzf dist/agentos-linux-x86_64.tar.gz -C dist
+          ./dist/agentos --version
+      - name: Run the persona-live suite
+        env:
+          AGENTOS_OPENCODE_GO_API_KEY: ${{ secrets.AGENTOS_OPENCODE_GO_API_KEY }}
+          MODEL: ${{ inputs.model }}
+          TRIALS: ${{ inputs.trials || '1' }}
+        run: |
+          case "$TRIALS" in
+            1|2|3) ;;
+            *) echo "::error::trials must be 1, 2 or 3, got '$TRIALS'"; exit 1 ;;
+          esac
+          # The trial budget is exactly what was asked for: six scenarios times the trials.
+          args=(eval run --suite persona-live --trials "$TRIALS" --max-trials "$((6 * TRIALS))")
+          if [ -n "$MODEL" ]; then
+            args+=(--model "$MODEL")
+          fi
+          ./dist/agentos "${args[@]}" | tee run.log
+          run_id=$(sed -n 's/^run \(run-[^ ]*\) persisted.*/\1/p' run.log)
+          if [ -z "$run_id" ]; then
+            echo "::error::the run did not report its id"
+            exit 1
+          fi
+          echo "RUN_ID=$run_id" >> "$GITHUB_ENV"
+          ./dist/agentos eval report "$run_id" >> "$GITHUB_STEP_SUMMARY"
+          ./dist/agentos eval report "$run_id" --format json > report.json
+          # `eval run` exits 0 whatever the grades are, so the gate is here: every trial of every
+          # scenario must pass. A provider outage fails the run too, which is the honest result.
+          failed=$(jq '[.per_scenario[] | select(.successes < .trials)] | length' report.json)
+          if [ "$failed" != "0" ]; then
+            echo "::error::$failed of 6 persona scenarios did not pass every trial; see the job summary"
+            exit 1
+          fi
+      # Grades with their evidence and the per-scenario traces.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && env.RUN_ID != ''
+        with:
+          name: persona-evals-${{ env.RUN_ID }}
+          path: .agentos/eval/runs/${{ env.RUN_ID }}
+          include-hidden-files: true
+          retention-days: 14
+          if-no-files-found: warn

@@ -159,3 +159,86 @@ async fn shell_output_truncated() {
         .expect("execute");
     assert!(out.content.contains("truncated"));
 }
+
+/// True while `pid` names a live (non-zombie) process.
+fn process_alive(pid: u32) -> bool {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps");
+    let stat = String::from_utf8_lossy(&out.stdout);
+    let stat = stat.trim();
+    !stat.is_empty() && !stat.starts_with('Z')
+}
+
+/// Starts `command` (which writes the pid to watch into `pid`), drops the
+/// tool future once the pid is known, and returns that pid.
+async fn drop_shell_future_and_read_pid(
+    command: &str,
+    config: ShellConfig,
+) -> (tempfile::TempDir, u32) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tool = ShellTool::with_config(dir.path(), config).expect("tool");
+    let pid_file = dir.path().join("pid");
+    let input = serde_json::json!({ "command": command });
+    let context = ctx();
+    let fut = tool.execute(&input, &context);
+    let pid = tokio::select! {
+        _ = fut => panic!("command must still be running"),
+        pid = async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                    if let Ok(pid) = text.trim().parse::<u32>() {
+                        return pid;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        } => pid,
+    };
+    // The select above dropped the tool future, as the executor does when
+    // its cancel or timeout branch wins.
+    (dir, pid)
+}
+
+async fn assert_gone_soon(pid: u32) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while process_alive(pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "process {pid} still running after the tool future was dropped"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn dropping_the_future_kills_the_command() {
+    let (_dir, pid) =
+        drop_shell_future_and_read_pid("echo $$ > pid; exec sleep 300", ShellConfig::default())
+            .await;
+    assert_gone_soon(pid).await;
+}
+
+#[tokio::test]
+async fn dropping_the_future_kills_grandchildren() {
+    let (_dir, pid) =
+        drop_shell_future_and_read_pid("sleep 300 & echo $! > pid; wait", ShellConfig::default())
+            .await;
+    assert_gone_soon(pid).await;
+}
+
+#[tokio::test]
+async fn dropping_the_future_kills_seatbelt_grandchildren() {
+    if !std::path::Path::new("/usr/bin/sandbox-exec").is_file() {
+        eprintln!("sandbox-exec not present; skipping seatbelt test");
+        return;
+    }
+    let config = ShellConfig {
+        sandbox: agentos_tools::SandboxPreference::Seatbelt,
+        ..ShellConfig::default()
+    };
+    let (_dir, pid) =
+        drop_shell_future_and_read_pid("sleep 300 & echo $! > pid; wait", config).await;
+    assert_gone_soon(pid).await;
+}

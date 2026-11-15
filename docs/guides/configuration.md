@@ -547,6 +547,7 @@ it is out of date.
 | `chat.busy.interrupt` | none | none |
 | `chat.busy.steer` | none | none |
 | `chat.busy.queue_failed` | none | none |
+| `chat.restarted` | none | none |
 | `chat.command_failed` | `{error}` | none |
 | `chat.permission_expired` | none | none |
 | `chat.run_failed` | `{detail}` | none |

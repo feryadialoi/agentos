@@ -3885,10 +3885,14 @@ async fn run_discord_chat(
                 Err(error) => {
                     tracing::warn!(%error, "discord chat run ended abnormally");
                     react(&app, &raw_channel, &message_id, false, WORKING).await;
+                    // A turn cancelled because the process is stopping says
+                    // nothing now. It stays `running` in the store, so the
+                    // next boot reports it with `chat.restarted`.
+                    let stopping = error.is_empty() && state.is_shutting_down();
                     if !error.is_empty() {
                         send_chat_reply(&app, &surface, error).await;
                     }
-                    if generation > 0 {
+                    if generation > 0 && !stopping {
                         let _ = state
                             .executions
                             .finish_gateway_turn(&session_key, generation, "failed")

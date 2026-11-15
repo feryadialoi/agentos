@@ -176,6 +176,11 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    /// Whether the process has begun its shutdown.
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutdown.is_cancelled()
+    }
+
     /// Starts the full state machine: validates settings, opens the
     /// durable execution store, runs startup recovery + retention, then
     /// starts the execution supervisor.

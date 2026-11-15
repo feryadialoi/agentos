@@ -32,6 +32,22 @@ CREATE INDEX IF NOT EXISTS reminders_due ON reminders (state, due_ms);
 /// Empty means the main bot (rows written before the column existed).
 const ADD_BOT: &str = "ALTER TABLE reminders ADD COLUMN bot TEXT NOT NULL DEFAULT ''";
 
+/// Failed deliveries so far, and the earliest time of the next one. A
+/// reminder that cannot be posted (channel deleted, bot removed) used to be
+/// tried every tick forever, and 50 of them filled the scan and blocked
+/// every later reminder.
+const ADD_ATTEMPTS: &str = "ALTER TABLE reminders ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0";
+const ADD_NEXT_MS: &str = "ALTER TABLE reminders ADD COLUMN next_ms INTEGER NOT NULL DEFAULT 0";
+
+/// Failed deliveries after which a reminder is `dead`. With the backoff
+/// below that is about 3.4 hours of trying.
+const MAX_ATTEMPTS: i64 = 10;
+
+/// Wait before delivery attempt `attempts + 1`: 20 s doubling, capped at 1 h.
+fn retry_delay_ms(attempts: i64) -> i64 {
+    (20_000_i64 << attempts.clamp(0, 20)).min(3_600_000)
+}
+
 /// How often the dispatcher looks for due reminders.
 const TICK: std::time::Duration = std::time::Duration::from_secs(20);
 /// The furthest ahead a reminder may be set.
@@ -79,6 +95,8 @@ impl ReminderStore {
             .await
             .map_err(|e| e.to_string())?;
         add_column(&pool, ADD_BOT).await?;
+        add_column(&pool, ADD_ATTEMPTS).await?;
+        add_column(&pool, ADD_NEXT_MS).await?;
         Ok(Self { pool })
     }
 
@@ -135,8 +153,10 @@ impl ReminderStore {
     pub async fn due(&self, now_ms: i64) -> Result<Vec<Reminder>, String> {
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT id, user_id, bot, conversation, text, due_ms FROM reminders \
-             WHERE state = 'pending' AND due_ms <= ? ORDER BY due_ms LIMIT 50",
+             WHERE state = 'pending' AND due_ms <= ? AND next_ms <= ? \
+             ORDER BY due_ms LIMIT 50",
         )
+        .bind(now_ms)
         .bind(now_ms)
         .fetch_all(&self.pool)
         .await
@@ -165,6 +185,30 @@ impl ReminderStore {
             .await
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Records one failed delivery. The reminder waits out a growing delay
+    /// before the next try, and becomes `dead` after [`MAX_ATTEMPTS`].
+    /// Returns whether it is dead now.
+    pub async fn mark_failed(&self, id: i64, now_ms: i64) -> Result<bool, String> {
+        let attempts: i64 = sqlx::query_scalar(
+            "UPDATE reminders SET attempts = attempts + 1 WHERE id = ? RETURNING attempts",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        let dead = attempts >= MAX_ATTEMPTS;
+        sqlx::query(
+            "UPDATE reminders SET state = ?, next_ms = ? WHERE id = ? AND state = 'pending'",
+        )
+        .bind(if dead { "dead" } else { "pending" })
+        .bind(now_ms + retry_delay_ms(attempts - 1))
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(dead)
     }
 }
 
@@ -453,10 +497,19 @@ pub async fn run_dispatcher<F, Fut>(
                             tracing::warn!(%error, id = reminder.id, "reminder sent but not marked");
                         }
                     } else {
-                        tracing::warn!(
-                            id = reminder.id,
-                            "reminder delivery failed; retrying next tick"
-                        );
+                        match store.mark_failed(reminder.id, now_ms()).await {
+                            Ok(true) => tracing::error!(
+                                id = reminder.id,
+                                "reminder could not be delivered and was given up"
+                            ),
+                            Ok(false) => tracing::warn!(
+                                id = reminder.id,
+                                "reminder delivery failed; retrying later"
+                            ),
+                            Err(error) => {
+                                tracing::warn!(%error, id = reminder.id, "reminder failure not recorded")
+                            }
+                        }
                     }
                 }
             }
@@ -521,5 +574,43 @@ mod tests {
         assert!(due.iter().any(|r| r.id == soon));
         store.mark_sent(soon).await.unwrap();
         assert_eq!(store.due(5_000).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_reminder_that_keeps_failing_backs_off_then_dies_without_blocking_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ReminderStore::open(&dir.path().join("r.sqlite3"))
+            .await
+            .unwrap();
+        let broken = store.add("u1", "", "gone", "broken", 1_000).await.unwrap();
+        let fine = store.add("u1", "", "chan", "fine", 2_000).await.unwrap();
+
+        let mut now = 5_000;
+        assert!(!store.mark_failed(broken, now).await.unwrap());
+        let due: Vec<i64> = store.due(now).await.unwrap().iter().map(|r| r.id).collect();
+        assert_eq!(
+            due,
+            vec![fine],
+            "a failed reminder waits before its next try"
+        );
+        now += retry_delay_ms(0);
+        assert_eq!(
+            store.due(now).await.unwrap().len(),
+            2,
+            "then it is tried again"
+        );
+
+        let mut dead = false;
+        for _ in 1..MAX_ATTEMPTS {
+            now += 3_600_000;
+            dead = store.mark_failed(broken, now).await.unwrap();
+        }
+        assert!(dead, "it is given up after {MAX_ATTEMPTS} failures");
+        now += 10 * 3_600_000;
+        let due: Vec<i64> = store.due(now).await.unwrap().iter().map(|r| r.id).collect();
+        assert_eq!(due, vec![fine], "a dead reminder is never scanned again");
+        assert_eq!(retry_delay_ms(0), 20_000);
+        assert_eq!(retry_delay_ms(1), 40_000);
+        assert_eq!(retry_delay_ms(50), 3_600_000);
     }
 }

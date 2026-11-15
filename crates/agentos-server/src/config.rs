@@ -62,7 +62,10 @@ pub struct PermissionSettings {
 impl Default for PermissionSettings {
     fn default() -> Self {
         Self {
-            timeout: std::time::Duration::from_secs(24 * 60 * 60),
+            // An unanswered request holds one of the global run slots, so
+            // the default is short: four ignored cards must not stall every
+            // other conversation for a day.
+            timeout: std::time::Duration::from_secs(15 * 60),
         }
     }
 }

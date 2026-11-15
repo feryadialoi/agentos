@@ -31,7 +31,10 @@ services:
       - default
       - memoryos
     mem_limit: ${AGENTOS_MEM_LIMIT:-1024m}
-    stop_grace_period: 30s
+    # Longer than the server's own shutdown: 30 s for running turns to
+    # finish, 5 s to cancel the rest. A shorter period kills the process
+    # before it has cancelled them.
+    stop_grace_period: 45s
     security_opt:
       - no-new-privileges:true
 

@@ -106,7 +106,8 @@ pub async fn get_settings(State(state): State<Arc<ServerState>>) -> Response {
 }
 
 /// `GET /api/v1/gateway/health`: live transport state, command sync,
-/// outbox counts by state, and whether the notifier pump is running.
+/// outbox counts by state, whether the notifier pump is running, and the
+/// state of the SQLite backups.
 pub async fn get_health(State(state): State<Arc<ServerState>>) -> Response {
     let Some(app) = state.gateway.get() else {
         return not_configured();
@@ -148,6 +149,10 @@ pub async fn get_health(State(state): State<Arc<ServerState>>) -> Response {
         Ok(report) => report,
         Err(error) => return ApiError::internal(error).into_response(),
     };
+    let backup = match &state.backup {
+        Some(backup) => json!(backup.health(now).await),
+        None => json!({ "enabled": false }),
+    };
     Json(json!({
         "configured": true,
         "budgets": budgets,
@@ -172,6 +177,8 @@ pub async fn get_health(State(state): State<Arc<ServerState>>) -> Response {
             "notifyChannelConfigured": app.settings.notify_channel.is_some(),
             "running": app.notifier_running.load(Ordering::Relaxed),
         },
+        // SQLite snapshots: set counts, last success and last error.
+        "backup": backup,
         "checkedAtMs": now,
     }))
     .into_response()

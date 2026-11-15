@@ -89,9 +89,7 @@ impl BackupSettings {
             .and_then(|section| section.interval_hours)
             .unwrap_or(DEFAULT_INTERVAL_HOURS);
         let settings = Self {
-            enabled: section
-                .and_then(|section| section.enabled)
-                .unwrap_or(true),
+            enabled: section.and_then(|section| section.enabled).unwrap_or(true),
             directory,
             interval: Duration::from_secs(interval_hours.saturating_mul(3600)),
             keep: section
@@ -118,10 +116,16 @@ impl BackupSettings {
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
             if !plain {
-                return Err(format!("backup source name {:?} is not usable", source.name));
+                return Err(format!(
+                    "backup source name {:?} is not usable",
+                    source.name
+                ));
             }
             if self.sources[..index].iter().any(|s| s.name == source.name) {
-                return Err(format!("backup source name {:?} is used twice", source.name));
+                return Err(format!(
+                    "backup source name {:?} is used twice",
+                    source.name
+                ));
             }
         }
         Ok(())
@@ -632,7 +636,10 @@ impl BackupMonitor {
             Ok(sets) => (sets, None),
             Err(error) => (Vec::new(), Some(error)),
         };
-        let newest_good = sets.iter().find(|set| set.good()).map(|set| set.created_at_ms);
+        let newest_good = sets
+            .iter()
+            .find(|set| set.good())
+            .map(|set| set.created_at_ms);
         let state = self.state.lock().expect("backup state");
         let last_success_ms = state.last_success_ms.max(newest_good);
         let since_ms = last_success_ms.unwrap_or(self.started_ms);
@@ -924,7 +931,9 @@ mod tests {
         let pool = open_wal(&db).await;
         insert_pair(&pool, 1).await;
         let corrupt = dir.path().join("corrupt.sqlite3");
-        tokio::fs::write(&corrupt, vec![0x5a_u8; 8192]).await.unwrap();
+        tokio::fs::write(&corrupt, vec![0x5a_u8; 8192])
+            .await
+            .unwrap();
         let backups = dir.path().join("backups");
         let monitor = BackupMonitor::new(
             settings(&backups, 14, &[("db", &db), ("corrupt", &corrupt)]),
@@ -1077,7 +1086,13 @@ mod tests {
             ));
             let task = tokio::spawn(run_scheduler(monitor.clone(), shutdown.clone()));
             tokio::time::sleep(Duration::from_millis(150)).await;
-            assert_eq!(monitor.health(crate::persist::now_ms()).await.last_attempt_ms, None);
+            assert_eq!(
+                monitor
+                    .health(crate::persist::now_ms())
+                    .await
+                    .last_attempt_ms,
+                None
+            );
             shutdown.cancel();
             task.await.unwrap();
         }
@@ -1176,7 +1191,9 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            assert!(BackupSettings::from_config_section(Some(&bad), workspace, Vec::new()).is_err());
+            assert!(
+                BackupSettings::from_config_section(Some(&bad), workspace, Vec::new()).is_err()
+            );
         }
         let twice = vec![
             BackupSource {

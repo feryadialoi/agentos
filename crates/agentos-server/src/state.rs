@@ -63,6 +63,9 @@ pub struct ServerConfig {
     /// Pending `ask_user` questions; the gateway attaches its question
     /// cards to it. `None` = no clarifying questions.
     pub questions: Option<Arc<crate::questions::QuestionBoard>>,
+    /// Scheduled SQLite snapshots and the databases they cover. `None` or
+    /// `enabled: false` = the server writes no backups.
+    pub backup: Option<crate::backup::BackupSettings>,
 }
 
 impl ServerConfig {
@@ -88,7 +91,15 @@ impl ServerConfig {
             reminders: None,
             coding: None,
             questions: None,
+            backup: None,
         }
+    }
+
+    /// Sets the snapshot schedule and the SQLite files it covers (CLI
+    /// `serve` builds it from the `backup` config block).
+    pub fn with_backup(mut self, backup: crate::backup::BackupSettings) -> Self {
+        self.backup = Some(backup);
+        self
     }
 
     /// Sets the board the agent's `ask_user` tool waits on; the gateway
@@ -187,6 +198,8 @@ pub struct ServerState {
     /// Every bot of the process (the main one and the extra personas),
     /// for health and owner alerts.
     pub gateway_bots: Arc<std::sync::OnceLock<Arc<crate::gateway::BotRouter>>>,
+    /// Scheduled SQLite snapshots; `None` when backups are off.
+    pub backup: Option<Arc<crate::backup::BackupMonitor>>,
     ready: Arc<AtomicBool>,
     /// Gauge for live WebSocket subscriptions.
     pub ws_connections: Arc<AtomicU64>,
@@ -302,6 +315,17 @@ impl ServerState {
             "active identity loaded"
         );
 
+        let backup = match config.backup.clone().filter(|backup| backup.enabled) {
+            Some(backup) => {
+                backup.validate()?;
+                Some(Arc::new(crate::backup::BackupMonitor::new(
+                    backup,
+                    crate::persist::now_ms(),
+                )))
+            }
+            None => None,
+        };
+
         let state = Arc::new(Self {
             settings: settings.clone(),
             agent: config.agent.clone(),
@@ -326,6 +350,7 @@ impl ServerState {
             gateway: Arc::new(std::sync::OnceLock::new()),
             questions: config.questions.clone(),
             gateway_bots: Arc::new(std::sync::OnceLock::new()),
+            backup: backup.clone(),
             ready: Arc::new(AtomicBool::new(true)),
             ws_connections: Arc::new(AtomicU64::new(0)),
             shutdown,
@@ -372,6 +397,7 @@ impl ServerState {
                     state.executions.clone(),
                     state.agent.clone(),
                     state.budgets.clone(),
+                    state.backup.clone(),
                     channel,
                     state.shutdown.clone(),
                 ));
@@ -428,6 +454,11 @@ impl ServerState {
                     state.shutdown.clone(),
                 );
             }
+        }
+
+        // SQLite snapshots: a set per interval, off the request path.
+        if let Some(backup) = state.backup.clone() {
+            tokio::spawn(crate::backup::run_scheduler(backup, state.shutdown.clone()));
         }
 
         // Retention sweep: at startup and hourly.

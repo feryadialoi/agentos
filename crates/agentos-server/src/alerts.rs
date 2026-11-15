@@ -1,11 +1,12 @@
 //! Owner alerts: the notify channel hears about a bot that stopped
 //! answering, without anyone polling `/api/v1/gateway/health`.
 //!
-//! Four conditions are watched once a minute:
+//! Five conditions are watched once a minute:
 //! - a bot whose socket Discord closed for good (bad token, disallowed intents);
 //! - a bot that has stayed disconnected for several minutes;
 //! - a model provider that fails every run (expired key, no credit, outage);
-//! - a primary model that is failing while a fallback model answers.
+//! - a primary model that is failing while a fallback model answers;
+//! - SQLite backups with no good snapshot set for two intervals.
 //!
 //! The same tick posts the token budget alerts of [`crate::budgets`].
 //!
@@ -31,6 +32,10 @@ const PROVIDER_WINDOW_MS: u64 = 10 * 60 * 1000;
 /// Failed runs in the window, with none succeeding, that mean the
 /// provider is down rather than one request being bad.
 const PROVIDER_FAILURES: u64 = 3;
+/// Backup intervals without a good snapshot set that mean backups stopped
+/// rather than one run being late.
+const BACKUP_INTERVALS: u64 = crate::backup::OVERDUE_INTERVALS;
+const HOUR_MS: u64 = 60 * 60 * 1000;
 
 /// One bot's socket as seen at a tick.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +53,30 @@ pub struct ProviderWindow {
     pub last_error: Option<String>,
 }
 
+/// The SQLite backups as seen at a tick. The default (`interval_ms` 0)
+/// means backups are off and nothing is watched.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackupWindow {
+    /// The configured time between snapshot sets; 0 = backups are off.
+    pub interval_ms: u64,
+    pub now_ms: u64,
+    /// The newest good set, or the process start when there is none yet.
+    pub since_ms: u64,
+    pub last_error: Option<String>,
+}
+
+impl BackupWindow {
+    /// What the watchdog sees of a running backup schedule.
+    pub fn from_health(health: &crate::backup::BackupHealth, now_ms: u64) -> Self {
+        Self {
+            interval_ms: health.interval_ms,
+            now_ms,
+            since_ms: health.since_ms,
+            last_error: health.last_error.clone(),
+        }
+    }
+}
+
 /// Which conditions hold now and which were already reported.
 #[derive(Debug, Default)]
 pub struct Tracker {
@@ -59,8 +88,13 @@ pub struct Tracker {
 impl Tracker {
     /// Takes one observation and returns the messages to post: a line for
     /// each condition that just started and for each that just cleared.
-    pub fn observe(&mut self, bots: &[BotStatus], provider: &ProviderWindow) -> Vec<String> {
-        self.observe_with_fallback(bots, provider, None)
+    pub fn observe(
+        &mut self,
+        bots: &[BotStatus],
+        provider: &ProviderWindow,
+        backup: &BackupWindow,
+    ) -> Vec<String> {
+        self.observe_with_fallback(bots, provider, backup, None)
     }
 
     /// Like [`Tracker::observe`], with the state of the model chain when
@@ -70,6 +104,7 @@ impl Tracker {
         &mut self,
         bots: &[BotStatus],
         provider: &ProviderWindow,
+        backup: &BackupWindow,
         fallback: Option<&agentos::FallbackStatus>,
     ) -> Vec<String> {
         // key -> (opening line, closing line)
@@ -143,6 +178,28 @@ impl Tracker {
                 ),
             );
         }
+        let backup_age_ms = backup.now_ms.saturating_sub(backup.since_ms);
+        if backup.interval_ms > 0
+            && backup_age_ms >= backup.interval_ms.saturating_mul(BACKUP_INTERVALS)
+        {
+            let detail = backup
+                .last_error
+                .as_deref()
+                .map(|error| format!(" Last error: {}", clip(error, 200)))
+                .unwrap_or_default();
+            current.insert(
+                "backup".into(),
+                (
+                    format!(
+                        "No database backup has succeeded for {} hours; one is due every {} \
+                         hours.{detail}",
+                        backup_age_ms / HOUR_MS,
+                        backup.interval_ms / HOUR_MS
+                    ),
+                    "Database backups are succeeding again.".into(),
+                ),
+            );
+        }
 
         let mut posts = Vec::new();
         let cleared: Vec<String> = self
@@ -192,6 +249,7 @@ pub async fn run_watchdog(
     executions: Arc<ExecutionStore>,
     agent: agentos::Agent,
     budgets: Arc<crate::budgets::Budgets>,
+    backup: Option<Arc<crate::backup::BackupMonitor>>,
     channel: String,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
@@ -209,9 +267,20 @@ pub async fn run_watchdog(
                 ProviderWindow::default()
             }
         };
+        let backup = match &backup {
+            Some(monitor) => {
+                let now = crate::persist::now_ms();
+                BackupWindow::from_health(&monitor.health(now).await, now)
+            }
+            None => BackupWindow::default(),
+        };
         let fallback = agent.fallback_status();
-        let posts =
-            tracker.observe_with_fallback(&bot_statuses(&bots), &provider, fallback.as_ref());
+        let posts = tracker.observe_with_fallback(
+            &bot_statuses(&bots),
+            &provider,
+            &backup,
+            fallback.as_ref(),
+        );
         for text in posts {
             post(&bots, &channel, &text).await;
         }
@@ -249,23 +318,31 @@ mod tests {
         }
     }
 
+    /// Backups switched off: nothing to watch.
+    fn no_backup() -> BackupWindow {
+        BackupWindow::default()
+    }
+
     #[test]
     fn a_condition_is_posted_once_when_it_starts_and_once_when_it_clears() {
         let mut tracker = Tracker::default();
         let healthy = ProviderWindow::default();
         assert!(
             tracker
-                .observe(&[bot("orbi", true, None)], &healthy)
+                .observe(&[bot("orbi", true, None)], &healthy, &no_backup())
                 .is_empty()
         );
 
         let dead = [bot("orbi", false, Some(4014))];
-        let posts = tracker.observe(&dead, &healthy);
+        let posts = tracker.observe(&dead, &healthy, &no_backup());
         assert_eq!(posts.len(), 1);
         assert!(posts[0].starts_with("⚠️ Bot orbi stopped") && posts[0].contains("4014"));
-        assert!(tracker.observe(&dead, &healthy).is_empty(), "not repeated");
+        assert!(
+            tracker.observe(&dead, &healthy, &no_backup()).is_empty(),
+            "not repeated"
+        );
 
-        let posts = tracker.observe(&[bot("orbi", true, None)], &healthy);
+        let posts = tracker.observe(&[bot("orbi", true, None)], &healthy, &no_backup());
         assert_eq!(posts, vec!["✅ Bot orbi is connected again.".to_owned()]);
     }
 
@@ -275,17 +352,18 @@ mod tests {
         let healthy = ProviderWindow::default();
         let down = [bot("orbi", true, None), bot("zorp", false, None)];
         for _ in 1..DOWN_TICKS {
-            assert!(tracker.observe(&down, &healthy).is_empty());
+            assert!(tracker.observe(&down, &healthy, &no_backup()).is_empty());
         }
-        let posts = tracker.observe(&down, &healthy);
+        let posts = tracker.observe(&down, &healthy, &no_backup());
         assert_eq!(posts.len(), 1, "{posts:?}");
         assert!(posts[0].contains("Bot zorp has been disconnected"));
         // A reconnect in between starts the count again.
         tracker.observe(
             &[bot("orbi", true, None), bot("zorp", true, None)],
             &healthy,
+            &no_backup(),
         );
-        assert!(tracker.observe(&down, &healthy).is_empty());
+        assert!(tracker.observe(&down, &healthy, &no_backup()).is_empty());
     }
 
     #[test]
@@ -310,11 +388,11 @@ mod tests {
         };
         assert!(
             tracker
-                .observe_with_fallback(&bots, &runs, Some(&healthy))
+                .observe_with_fallback(&bots, &runs, &no_backup(), Some(&healthy))
                 .is_empty()
         );
 
-        let posts = tracker.observe_with_fallback(&bots, &runs, Some(&degraded));
+        let posts = tracker.observe_with_fallback(&bots, &runs, &no_backup(), Some(&degraded));
         assert_eq!(posts.len(), 1, "{posts:?}");
         assert!(
             posts[0].starts_with("⚠️ The primary model openai/gpt-5 is failing (auth: ")
@@ -330,12 +408,12 @@ mod tests {
         for _ in 0..5 {
             assert!(
                 tracker
-                    .observe_with_fallback(&bots, &runs, Some(&degraded))
+                    .observe_with_fallback(&bots, &runs, &no_backup(), Some(&degraded))
                     .is_empty()
             );
         }
 
-        let posts = tracker.observe_with_fallback(&bots, &runs, Some(&healthy));
+        let posts = tracker.observe_with_fallback(&bots, &runs, &no_backup(), Some(&healthy));
         assert_eq!(
             posts,
             vec!["✅ The primary model openai/gpt-5 is answering again.".to_owned()]
@@ -351,18 +429,78 @@ mod tests {
             completed,
             last_error: Some("authentication failed: 402 Payment Required".into()),
         };
-        assert!(tracker.observe(&bots, &window(2, 0)).is_empty(), "too few");
+        let off = no_backup();
         assert!(
-            tracker.observe(&bots, &window(9, 1)).is_empty(),
+            tracker.observe(&bots, &window(2, 0), &off).is_empty(),
+            "too few"
+        );
+        assert!(
+            tracker.observe(&bots, &window(9, 1), &off).is_empty(),
             "a success in the window means the provider works"
         );
-        let posts = tracker.observe(&bots, &window(3, 0));
+        let posts = tracker.observe(&bots, &window(3, 0), &off);
         assert_eq!(posts.len(), 1);
         assert!(posts[0].contains("failed 3 runs") && posts[0].contains("402 Payment Required"));
-        let posts = tracker.observe(&bots, &window(3, 1));
+        let posts = tracker.observe(&bots, &window(3, 1), &off);
         assert_eq!(
             posts,
             vec!["✅ The model provider is answering again.".to_owned()]
         );
+    }
+
+    #[test]
+    fn the_backup_alert_needs_two_intervals_without_a_good_set() {
+        let mut tracker = Tracker::default();
+        let bots = [bot("orbi", true, None)];
+        let healthy = ProviderWindow::default();
+        const INTERVAL: u64 = 6 * HOUR_MS;
+        let window = |since_ms, now_ms, last_error: Option<&str>| BackupWindow {
+            interval_ms: INTERVAL,
+            now_ms,
+            since_ms,
+            last_error: last_error.map(str::to_owned),
+        };
+        let failed = Some("sessions: VACUUM INTO: database disk image is malformed");
+
+        // One failed run is in the health report and the log, not an alert.
+        assert!(
+            tracker
+                .observe(&bots, &healthy, &window(0, 2 * INTERVAL - 1, failed))
+                .is_empty(),
+            "late by less than two intervals"
+        );
+        let posts = tracker.observe(&bots, &healthy, &window(0, 2 * INTERVAL, failed));
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert!(
+            posts[0].starts_with("⚠️ No database backup has succeeded for 12 hours")
+                && posts[0].contains("every 6 hours")
+                && posts[0].contains("disk image is malformed"),
+            "{posts:?}"
+        );
+        assert!(
+            tracker
+                .observe(&bots, &healthy, &window(0, 3 * INTERVAL, failed))
+                .is_empty(),
+            "not repeated"
+        );
+
+        // A good set, from the server or from `agentos backup run`, clears it.
+        let posts = tracker.observe(
+            &bots,
+            &healthy,
+            &window(3 * INTERVAL, 3 * INTERVAL + 1, None),
+        );
+        assert_eq!(
+            posts,
+            vec!["✅ Database backups are succeeding again.".to_owned()]
+        );
+
+        // Backups that are off are never reported, however old the clock.
+        let mut tracker = Tracker::default();
+        let off = BackupWindow {
+            now_ms: 100 * INTERVAL,
+            ..BackupWindow::default()
+        };
+        assert!(tracker.observe(&bots, &healthy, &off).is_empty());
     }
 }

@@ -44,6 +44,15 @@ async fn fake_rest(posted: Posted) -> String {
 }
 
 async fn spawn(discord: Option<DiscordGatewaySettings>) -> (String, Arc<ServerState>) {
+    spawn_with(discord, false).await
+}
+
+/// `backup` turns on SQLite snapshots of the execution database into
+/// `<workspace>/.agentos/backups`.
+async fn spawn_with(
+    discord: Option<DiscordGatewaySettings>,
+    backup: bool,
+) -> (String, Arc<ServerState>) {
     let root = tempfile::tempdir().expect("workspace dir");
     let agent = agentos::Agent::builder()
         .name("server")
@@ -57,13 +66,25 @@ async fn spawn(discord: Option<DiscordGatewaySettings>) -> (String, Arc<ServerSt
         ..Default::default()
     };
     let db_path = root.path().join(".agentos").join("executions.sqlite3");
-    let config = ServerConfig::new(
+    let mut config = ServerConfig::new(
         agent,
         Arc::new(MemoryStore::new()),
-        db_path,
+        db_path.clone(),
         settings,
         Vec::new(),
     );
+    if backup {
+        config = config.with_backup(agentos_server::backup::BackupSettings {
+            enabled: true,
+            directory: root.path().join(".agentos").join("backups"),
+            interval: std::time::Duration::from_secs(6 * 3600),
+            keep: 14,
+            sources: vec![agentos_server::backup::BackupSource {
+                name: "sessions".into(),
+                path: db_path,
+            }],
+        });
+    }
     let state = ServerState::start(config).await.expect("server state");
     let app = routes::router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -338,4 +359,53 @@ async fn configured_gateway_settings_health_audit_and_test_message() {
     assert!(settings["notifications"]["quietHours"].is_null());
     let (_, health) = get_json(&server, "/api/v1/gateway/health").await;
     assert_eq!(health["notifier"]["running"], false);
+    assert_eq!(health["backup"], json!({ "enabled": false }));
+}
+
+#[tokio::test]
+async fn health_reports_the_sqlite_backups() {
+    let (server, state) = spawn_with(
+        Some(DiscordGatewaySettings {
+            application_id: Some("app-1".into()),
+            ..Default::default()
+        }),
+        true,
+    )
+    .await;
+
+    // No set exists, so the scheduler writes one at startup.
+    let mut backup = Value::Null;
+    for _ in 0..200 {
+        let (status, health) = get_json(&server, "/api/v1/gateway/health").await;
+        assert_eq!(status, 200);
+        backup = health["backup"].clone();
+        if backup["goodSets"] == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(backup["enabled"], true, "{backup}");
+    assert_eq!(backup["sets"], 1, "{backup}");
+    assert_eq!(backup["goodSets"], 1, "{backup}");
+    assert_eq!(backup["keep"], 14);
+    assert_eq!(backup["intervalMs"], 6 * 3600 * 1000);
+    assert!(backup["lastSuccessMs"].is_u64(), "{backup}");
+    assert!(backup["lastAttemptMs"].is_u64(), "{backup}");
+    assert!(backup["lastError"].is_null(), "{backup}");
+    assert_eq!(backup["overdue"], false);
+
+    let directory = std::path::PathBuf::from(backup["directory"].as_str().expect("directory"));
+    let sets = agentos_server::backup::list_sets(&directory)
+        .await
+        .expect("sets");
+    assert_eq!(sets.len(), 1);
+    let reports = agentos_server::backup::verify_set(&sets[0].path)
+        .await
+        .expect("manifest");
+    assert_eq!(reports.len(), 1);
+    assert!(
+        reports[0].ok && reports[0].name == "sessions",
+        "{reports:?}"
+    );
+    state.shutdown().await;
 }

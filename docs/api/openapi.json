@@ -1485,7 +1485,7 @@
     },
     "/api/v1/gateway/health": {
       "get": {
-        "summary": "Live gateway health: WebSocket transport state, slash-command sync per guild, outbox counts by state, notifier pump",
+        "summary": "Live gateway health: WebSocket transport state, slash-command sync per guild, outbox counts by state, notifier pump, SQLite backups",
         "responses": {
           "200": {
             "description": "The health report, or {\"configured\": false} when no gateway is configured",
@@ -2361,7 +2361,7 @@
         "required": [
           "configured"
         ],
-        "description": "When configured is true: transport, websocket (null for the interactions transport; else started, connected, lastHeartbeatAckMs, lastHeartbeatAckAgeMs, lastReadyMs, lastResumedMs, reconnects), commandSync[{guild, state: current|registered|failed, atMs}], outbox.counts by state, notifier {notifyChannelConfigured, running}, checkedAtMs.",
+        "description": "When configured is true: transport, websocket (null for the interactions transport; else started, connected, lastHeartbeatAckMs, lastHeartbeatAckAgeMs, lastReadyMs, lastResumedMs, reconnects), commandSync[{guild, state: current|registered|failed, atMs}], outbox.counts by state, notifier {notifyChannelConfigured, running}, backup ({enabled: false} when SQLite backups are off; else enabled, directory, intervalMs, keep, sets, goodSets, lastAttemptMs, lastSuccessMs, lastError, overdue), checkedAtMs.",
         "properties": {
           "configured": {
             "type": "boolean"
@@ -2388,6 +2388,10 @@
             "additionalProperties": true
           },
           "notifier": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "backup": {
             "type": "object",
             "additionalProperties": true
           },

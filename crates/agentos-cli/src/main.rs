@@ -2,6 +2,7 @@
 
 /// The `agentos` command-line coding agent.
 mod approval;
+mod backup_cmd;
 mod config_resolve;
 mod eval;
 mod knowledge_cmd;
@@ -129,6 +130,15 @@ enum Command {
         /// is the environment fallback.
         #[arg(long, value_enum)]
         log_format: Option<LogFormat>,
+    },
+    /// SQLite snapshots of the server's databases: run/list/verify.
+    Backup {
+        /// Explicit configuration source (a file or directory), the same
+        /// one `agentos serve --config` is given.
+        #[arg(long, global = true)]
+        config: Option<std::path::PathBuf>,
+        #[command(subcommand)]
+        command: crate::backup_cmd::CommandKind,
     },
     /// Check that the environment is ready.
     Doctor,
@@ -431,6 +441,7 @@ async fn main() -> Result<()> {
             config,
             ..
         }) => serve(host, port, api_key, acknowledge_remote_bind, config).await,
+        Some(Command::Backup { config, command }) => crate::backup_cmd::run(config, command).await,
         Some(Command::Doctor) => doctor().await,
         Some(Command::Eval { command }) => crate::eval::dispatch(command).await,
         None => {
@@ -967,22 +978,7 @@ async fn serve(
 
     // An explicit --config pins the config source: a file means its parent
     // directory is the config root; a directory is used as-is.
-    let config_root: Option<std::path::PathBuf> = match &config_flag {
-        Some(path) => {
-            let canonical = path.canonicalize().context("resolving --config")?;
-            if canonical.is_file() {
-                Some(
-                    canonical
-                        .parent()
-                        .context("config file parent")?
-                        .to_path_buf(),
-                )
-            } else {
-                Some(canonical)
-            }
-        }
-        None => None,
-    };
+    let config_root = crate::backup_cmd::config_root(config_flag.as_deref())?;
 
     // The server requires durable sessions so run events and session
     // detail are always available.
@@ -1181,6 +1177,19 @@ async fn serve(
     if let Some(coding) = coding {
         server_config = server_config.with_coding(coding);
     }
+    // SQLite snapshots of every database opened above, on a schedule.
+    let backup = crate::backup_cmd::settings(&resolved, config_file.as_ref())?;
+    if backup.enabled {
+        eprintln!(
+            "backup: every {} h into {}, keeping {}",
+            backup.interval.as_secs() / 3600,
+            backup.directory.display(),
+            backup.keep
+        );
+    } else {
+        eprintln!("warning: backup.enabled is false: no SQLite snapshots are written");
+    }
+    server_config = server_config.with_backup(backup);
     let state = ServerState::start(
         server_config
             .with_skill_roots(skill_roots_for_server(&resolved))
@@ -1250,9 +1259,7 @@ async fn open_memory(
     let opened: Result<Arc<dyn agentos_memory::Memory>, String> = match backend {
         MemoryBackend::Off => return None,
         MemoryBackend::Local => {
-            let db = section
-                .and_then(|section| section.db.as_deref())
-                .unwrap_or(".agentos/memory.sqlite3");
+            let db = crate::backup_cmd::memory_db(section);
             agentos_memory::LocalMemory::open(&workspace.join(db))
                 .await
                 .map(|memory| {

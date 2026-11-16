@@ -1199,6 +1199,26 @@ bad migration or an accidental delete. They do not cover losing the disk:
 copy the backup directory off the host for that. Restore steps and an
 off-host copy are in `docs/guides/vps-deployment.md`.
 
+### Paths the agent's tools never touch (`security.protected_paths`)
+
+`agentos serve` always keeps the agent's file tools and shell away from the
+server state directory `.agentos`, the real directory of the config file it
+loaded (symlinks followed), every database it opens and the backup
+directory. `security.protected_paths` adds more:
+
+```jsonc
+{
+  "security": {
+    "protected_paths": ["/etc/nginx/ssl", "private"]  // absolute, or relative to the config directory
+  }
+}
+```
+
+The paths are refused through symlinks, `..`, relative paths, `~`, wildcards
+and the shell's working directory. The check reads the command text; a path
+built at run time is not seen, and an approved `sudo` command can still reach
+it. See `docs/security/tool-safety-audit.md` (finding 14).
+
 ## CLI
 
 ```bash

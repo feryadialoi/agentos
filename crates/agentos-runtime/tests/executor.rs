@@ -571,6 +571,51 @@ async fn card_tools_ask_even_when_the_policy_allows() {
     );
 }
 
+/// Runs one shell command under an allow-everything policy and reports how
+/// many approval cards it raised.
+async fn cards_raised_for_shell(command: &str) -> usize {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut registry = ToolRegistry::new();
+    registry
+        .register(Arc::new(
+            agentos_tools::shell::ShellTool::new(dir.path()).expect("shell tool"),
+        ))
+        .expect("register");
+    let root = std::fs::canonicalize(dir.path()).expect("canonical workspace");
+    let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![
+        MockTurn::ToolUses(vec![(
+            "shell".into(),
+            serde_json::json!({ "command": command }),
+        )]),
+        MockTurn::Text("done".into()),
+    ]));
+    let approval = Arc::new(CountingApproval::default());
+    let executor = executor_with(
+        provider,
+        Arc::new(registry),
+        Arc::new(FixedPolicy(Decision::Allow)),
+        approval.clone(),
+        &root,
+    );
+    executor
+        .run("run it", CancellationToken::new(), None)
+        .await
+        .expect("run completes");
+    approval.0.load(Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn root_and_dangerous_shell_commands_ask_even_when_the_policy_allows() {
+    assert_eq!(cards_raised_for_shell("echo hello").await, 0);
+    assert_eq!(cards_raised_for_shell("sudo -n true").await, 1);
+    assert_eq!(
+        cards_raised_for_shell("echo x | sudo tee /dev/null").await,
+        1
+    );
+    // A pattern that matches but touches nothing: the approval handler says yes.
+    assert_eq!(cards_raised_for_shell("chmod -R 777 no-such-dir").await, 1);
+}
+
 #[tokio::test]
 async fn approval_ask_grants_execution() {
     let (_dir, registry, root) = workspace_with_readme();

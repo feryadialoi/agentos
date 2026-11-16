@@ -1469,7 +1469,12 @@ impl Executor {
                 decision = self.permission.evaluate(&request) => Some(decision),
             };
             let decision = decision.map(|decision| {
-                if decision == Decision::Allow && tool_policy.card_tools.contains(name) {
+                // A root or dangerous shell command always raises a card,
+                // whatever the policy says about the shell.
+                if decision == Decision::Allow
+                    && (tool_policy.card_tools.contains(name)
+                        || agentos_tools::command_risk::needs_fresh_approval(name, input))
+                {
                     Decision::Ask
                 } else {
                     decision

@@ -702,6 +702,12 @@ it is out of date.
 | `permission.card.title` | `{tool}` | none |
 | `permission.card.body.tool` | `{tool}` | none |
 | `permission.card.body.request` | none | none |
+| `permission.card.body.risky` | none | none |
+| `permission.warning.root` | `{matched}` | none |
+| `permission.warning.danger` | `{matched}` | none |
+| `permission.card.field.command` | none | none |
+| `permission.card.command.split` | `{count}` | none |
+| `permission.card.command.part` | `{part}`, `{count}` | none |
 | `permission.card.field.action` | none | none |
 | `permission.card.field.access` | none | none |
 | `permission.card.field.tools` | none | none |

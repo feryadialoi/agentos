@@ -522,6 +522,27 @@ const EN: &[(&str, &str)] = &[
         "permission.card.body.request",
         "Allow once runs this call only. Always allow covers this exact request for the rest of this session. An expired ask stops this turn.",
     ),
+    (
+        "permission.card.body.risky",
+        "Allow once runs this command only. There is no Always allow for it: it asks every time. An expired ask stops this turn.",
+    ),
+    (
+        "permission.warning.root",
+        "WARNING: this command runs with root privileges ({matched}). It can change or delete anything on this server. Read the whole command below before you allow it.",
+    ),
+    (
+        "permission.warning.danger",
+        "WARNING: dangerous command ({matched}). Read the whole command below before you allow it.",
+    ),
+    ("permission.card.field.command", "Command"),
+    (
+        "permission.card.command.split",
+        "The full command is in the {count} messages above this card.",
+    ),
+    (
+        "permission.card.command.part",
+        "Command part {part} of {count}",
+    ),
     ("permission.card.field.action", "Action"),
     ("permission.card.field.access", "Access"),
     ("permission.card.field.tools", "Tools"),

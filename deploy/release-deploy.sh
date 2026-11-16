@@ -162,6 +162,11 @@ smoke_state() {
 smoke_release() {
   local before=$1 after
   after=$(smoke_state)
+  # One slow model answer must not undo a release: a failure is tried once more before it counts.
+  if [ "$after" = fail ]; then
+    say "smoke test got no answer; trying once more"
+    after=$(smoke_state)
+  fi
   case "$after" in
     pass) say "smoke test passed: a bot answered in the notify channel" ;;
     notconfigured) say "smoke test not configured (no notify channel), skipping" ;;

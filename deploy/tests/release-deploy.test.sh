@@ -73,6 +73,11 @@ case "$1" in
           [ "$scenario" = smoke_new_only ] && on_new && exit 1
           [ "$scenario" = smoke_fails_after ] && on_new && exit 1
           [ "$scenario" = smoke_fails_before ] && ! on_new && exit 1
+          # smoke_flaky_once: the first smoke run on the new release gets no answer, the next does.
+          if [ "$scenario" = smoke_flaky_once ] && on_new && [ ! -e "$state/smoke_flaked" ]; then
+            touch "$state/smoke_flaked"
+            exit 1
+          fi
           exit 0
           ;;
       esac
@@ -223,6 +228,14 @@ run smoke_fails_after v0.1.1
 expect "smoke fails after deploy: exit" 1 "$status"
 expect "smoke fails after deploy: rolled back" "$old" "$(running)"
 expect "smoke fails after deploy: says why" 1 "$(printf '%s' "$output" | grep -c 'smoke test failed after the deploy')"
+
+run smoke_flaky_once v0.1.1
+expect "smoke fails once then answers: exit" 0 "$status"
+expect "smoke fails once then answers: no rollback" "$new" "$(running)"
+expect "smoke fails once then answers: tried twice on the new release" 2 "$(logged 'smoke run on v0.1.2')"
+
+run smoke_fails_after v0.1.1
+expect "smoke fails twice after deploy: tried twice before rolling back" 2 "$(logged 'smoke run on v0.1.2')"
 
 run smoke_fails_both v0.1.1
 expect "smoke fails before and after: exit" 0 "$status"

@@ -87,7 +87,16 @@ The deploy job runs `deploy/release-deploy.sh <tag> <previous commit>` on the VP
    reports the released version, the container has not restarted, and every Discord bot is
    connected with no fatal close code. Bots are only required when they were all connected before
    the deploy, so a Discord outage or a revoked token does not undo a good release.
-4. If the containers never become healthy or a check fails, starts the previous images again from
+4. Runs a smoke test, `agentos smoke`: the main bot posts `<@extra bot> deploy smoke test v<version>:
+   reply with the word ok` in the `notify_channel` and the first extra bot has to answer within 90
+   seconds. The test also runs before the deploy, against the release that is still running, and a
+   failure after the deploy only rolls the release back when it passed before. A bot that could not
+   answer already (model quota used up, wrong channel) is not this release's fault. In that case
+   the failure is a warning in the log and the release stays. The test is skipped, with a message,
+   when the running image has no `smoke` command or there is no `notify_channel` (exit code 2).
+   With one bot only there is nobody to ping, so it checks that the bot token works and the channel
+   is reachable.
+5. If the containers never become healthy or a check fails, starts the previous images again from
    the previous checkout, prints the last 40 log lines of the failed server, and fails the job.
 
 A failed deploy job therefore means the VPS is back on the previous release, unless its log ends

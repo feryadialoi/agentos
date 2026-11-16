@@ -242,3 +242,86 @@ async fn dropping_the_future_kills_seatbelt_grandchildren() {
         drop_shell_future_and_read_pid("sleep 300 & echo $! > pid; wait", config).await;
     assert_gone_soon(pid).await;
 }
+
+/// A command that starts in the state directory reads its databases by bare
+/// file name (`cat sessions.sqlite3`), which no file-name check can refuse.
+#[tokio::test]
+async fn shell_cannot_start_in_or_enter_the_state_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join(".agentos/knowledge")).expect("dirs");
+    std::fs::write(dir.path().join(".agentos/sessions.sqlite3"), "rows").expect("db");
+    let tool = ShellTool::new(dir.path()).expect("tool");
+
+    for cwd in [".agentos", "./.agentos", ".agentos/"] {
+        let err = tool
+            .execute(
+                &serde_json::json!({"command": "cat sessions.sqlite3", "cwd": cwd}),
+                &ctx(),
+            )
+            .await
+            .expect_err(cwd);
+        assert!(err.to_string().contains("state directory"), "{cwd}: {err}");
+    }
+    for command in [
+        "cd .agentos && cat sessions.sqlite3",
+        "cd /workspace/.agentos/; cat coding.sqlite3",
+        "cd .agentos/ && ls",
+    ] {
+        let input = serde_json::json!({ "command": command });
+        assert!(tool.validate_input(&input).is_err(), "{command}");
+    }
+
+    // Workspace content under the state directory stays reachable.
+    let out = tool
+        .execute(
+            &serde_json::json!({"command": "ls", "cwd": ".agentos/knowledge"}),
+            &ctx(),
+        )
+        .await
+        .expect("knowledge is workspace content");
+    assert!(out.content.contains("exit_code: 0"));
+    tool.validate_input(&serde_json::json!({ "command": "cd .agentos/knowledge && ls" }))
+        .expect("knowledge is workspace content");
+}
+
+#[tokio::test]
+async fn shell_refuses_internal_hosts_only_when_the_guard_is_on() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let guarded = ShellTool::with_config(
+        dir.path(),
+        ShellConfig {
+            block_internal_hosts: true,
+            ..ShellConfig::default()
+        },
+    )
+    .expect("tool");
+    for command in [
+        "curl http://127.0.0.1:4096/api",
+        "curl http://169.254.169.254/latest/meta-data/",
+        "curl http://memoryos:8080/health",
+        "curl http://worker:4097/mcp",
+        "wget http://mac-relay:4098/mcp",
+        "curl http://10.1.2.3/",
+    ] {
+        let input = serde_json::json!({ "command": command });
+        let error = guarded
+            .validate_input(&input)
+            .expect_err("internal host must be refused before approval");
+        assert!(matches!(error, ToolError::InvalidInput(_)), "{command}");
+    }
+    for command in [
+        "curl https://example.com/",
+        "ls worker/",
+        "echo done",
+        "git log --oneline",
+    ] {
+        guarded
+            .validate_input(&serde_json::json!({ "command": command }))
+            .unwrap_or_else(|error| panic!("{command} should pass: {error}"));
+    }
+
+    // Default config (local use): unchanged.
+    let open = ShellTool::new(dir.path()).expect("tool");
+    open.validate_input(&serde_json::json!({ "command": "curl http://localhost:3000" }))
+        .expect("local use is not restricted");
+}

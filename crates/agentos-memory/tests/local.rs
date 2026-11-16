@@ -107,7 +107,13 @@ async fn query_matches_rank_before_core_facts_and_messages_are_capped() {
         .unwrap();
     for index in 0..5 {
         memory
-            .record(&alice, &turn(&format!("m{index}"), "flying to Jakarta"))
+            .record(
+                &alice,
+                &turn(
+                    &format!("m{index}"),
+                    &format!("flying to Jakarta, leg {index}"),
+                ),
+            )
             .await
             .unwrap();
     }
@@ -482,4 +488,199 @@ async fn concurrent_saves_of_one_fact_store_one_row() {
     );
     drop(memory);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_reworded_repeat_corroborates_and_a_reworded_correction_replaces() {
+    let memory = LocalMemory::in_memory().await.unwrap();
+    let tomas = user_scope("member", "tomas");
+    let first = memory
+        .remember(
+            &tomas,
+            &fact("Tomas", "needs", "Tomas needs to buy solder and flux."),
+        )
+        .await
+        .unwrap();
+    // Other case, spacing and punctuation: the same fact.
+    let again = memory
+        .remember(
+            &tomas,
+            &fact("tomas", "Needs", "tomas needs to  buy solder and flux"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (again.status.as_str(), &again.id),
+        ("corroborated", &first.id)
+    );
+
+    // Mostly the same words with one changed, no `supersedes` passed.
+    memory
+        .remember(
+            &tomas,
+            &fact("Tomas", "team", "Tomas works on the Survey crew."),
+        )
+        .await
+        .unwrap();
+    let moved = memory
+        .remember(
+            &tomas,
+            &fact("Tomas", "team", "Tomas works on the Dredging crew."),
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved.status, "active");
+    // Unrelated facts with the same subject and kind both stay.
+    memory
+        .remember(
+            &tomas,
+            &fact(
+                "Tomas",
+                "team",
+                "The standup is at 10:30 in the chart room.",
+            ),
+        )
+        .await
+        .unwrap();
+
+    // The Survey crew fact is gone; the shopping fact only pads the list.
+    assert_eq!(
+        values(&memory.recall(&tomas, "crew standup", 18).await.unwrap()),
+        vec![
+            "fact:The standup is at 10:30 in the chart room.",
+            "fact:Tomas works on the Dredging crew.",
+            "fact:Tomas needs to buy solder and flux.",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn repeats_collapse_and_a_newer_message_outranks_an_older_equal_one() {
+    let memory = LocalMemory::in_memory().await.unwrap();
+    let lena = user_scope("member", "lena");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let day = 86_400_000;
+    let mut older = turn("m1", "the standup is at 9:00 sharp");
+    older.occurred_at_ms = now - 3 * day;
+    let mut newer = turn("m2", "the standup is at 10:30 sharp");
+    newer.occurred_at_ms = now;
+    // Older first in the table, so insertion order cannot explain the rank.
+    memory.record(&lena, &older).await.unwrap();
+    memory.record(&lena, &newer).await.unwrap();
+    for (index, text) in ["note: buy flux", "Note: buy flux.", "note:  buy flux"]
+        .into_iter()
+        .enumerate()
+    {
+        memory
+            .record(&lena, &turn(&format!("r{index}"), text))
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(
+        values(&memory.recall(&lena, "standup", 18).await.unwrap()),
+        vec![
+            "message:the standup is at 10:30 sharp",
+            "message:the standup is at 9:00 sharp"
+        ]
+    );
+    assert_eq!(
+        values(&memory.recall(&lena, "flux", 18).await.unwrap()).len(),
+        1,
+        "three spellings of one message are one item"
+    );
+}
+
+#[tokio::test]
+async fn forgetting_by_an_id_that_was_replaced_forgets_the_current_fact() {
+    let memory = LocalMemory::in_memory().await.unwrap();
+    let sari = user_scope("member", "sari");
+    let old = memory
+        .remember(&sari, &fact("Sari", "lives_in", "Sari lives in Bandung."))
+        .await
+        .unwrap();
+    let mut moved = fact("Sari", "lives_in", "Sari lives in Surabaya.");
+    moved.supersedes = Some(old.id.clone());
+    memory.remember(&sari, &moved).await.unwrap();
+    assert!(memory.forget(&sari, &old.id).await.unwrap());
+    assert!(memory.recall(&sari, "lives", 18).await.unwrap().is_empty());
+    // Nothing is left to forget under that id.
+    assert!(!memory.forget(&sari, &old.id).await.unwrap());
+}
+
+#[tokio::test]
+async fn forgetting_a_fact_also_removes_what_repeats_it() {
+    let memory = LocalMemory::in_memory().await.unwrap();
+    let alice = user_scope("member", "alice");
+    let bob = user_scope("member", "bob");
+    memory
+        .record(&alice, &turn("m1", "my passport number is X4471902"))
+        .await
+        .unwrap();
+    memory
+        .record(&alice, &turn("m2", "I need a new passport photo"))
+        .await
+        .unwrap();
+    memory
+        .record(&bob, &turn("m3", "my passport number is X4471902"))
+        .await
+        .unwrap();
+    let forgotten = memory
+        .remember(
+            &alice,
+            &fact("Alice", "document", "Alice's passport number is X4471902."),
+        )
+        .await
+        .unwrap();
+    // The same fact in other words, and an unrelated one.
+    memory
+        .remember(
+            &alice,
+            &fact(
+                "alice",
+                "id_number",
+                "The number on Alice's passport is X4471902",
+            ),
+        )
+        .await
+        .unwrap();
+    memory
+        .remember(&alice, &fact("Alice", "likes", "Alice likes jasmine tea."))
+        .await
+        .unwrap();
+    memory
+        .remember(
+            &bob,
+            &fact("Alice", "document", "Alice's passport number is X4471902."),
+        )
+        .await
+        .unwrap();
+
+    assert!(memory.forget(&alice, &forgotten.id).await.unwrap());
+
+    // Nothing of the number is left for Alice; a message that only
+    // mentions her passport and her tea fact stay.
+    assert_eq!(
+        values(
+            &memory
+                .recall(&alice, "passport X4471902", 18)
+                .await
+                .unwrap()
+        ),
+        vec![
+            "fact:Alice likes jasmine tea.",
+            "message:I need a new passport photo"
+        ]
+    );
+    // Bob's own copy is another person's memory and is untouched.
+    assert_eq!(
+        values(&memory.recall(&bob, "passport X4471902", 18).await.unwrap()),
+        vec![
+            "fact:Alice's passport number is X4471902.",
+            "message:my passport number is X4471902"
+        ]
+    );
 }

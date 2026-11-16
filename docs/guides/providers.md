@@ -153,5 +153,27 @@ when a fallback starts answering and one when the primary answers again.
 The provider failure alert stays quiet while the fallback answers,
 because those runs complete.
 
-Subagents (`agents.list`), team runs and evaluations build their own
-agents and do not use `fallback_models`.
+**Which agents use the chain.** The server builds one set of fallback
+chains per process, one chain per primary model, and these use it:
+
+| Caller | Fallback |
+|---|---|
+| The main agent (chat turns, HTTP runs) | yes |
+| Summarising compaction of a long conversation | yes, it goes through the main agent's chain |
+| Subagents (`[agents]`, the `delegate` tool) | yes, with the same chains. A subagent without a `model` uses the main agent's model |
+| Team workflow role agents (`/api/v1/workflows`) | yes, with the same chains |
+| Evaluations (`agentos-eval`) | no, they build their own agents so that a run measures one model |
+| Provider test and readiness probes, plan proposals with a model picked by the operator | no, they name the model they exercise |
+
+Agents with the same primary model share one chain, so one health
+state: when the main agent finds its primary failing, a subagent or a
+workflow role agent that uses the same primary skips it for the rest of
+the cool-down instead of failing once itself. Agents with a different
+primary have their own chain, with the same fallback entries. The SDK
+equivalent is `ModelFallback` with `AgentBuilder::model_fallback`.
+Conversation memory builds no provider and sends no completion
+request, so it has nothing to fall back from.
+
+Subagents now also resolve `providers` instances like the main agent.
+Before, a subagent model such as `ollama/qwen3-coder` resolved only
+through the environment credentials.

@@ -76,7 +76,9 @@ rights. Conversational memory has its own setting; see
 ### Fallback models
 
 Two top-level keys next to `model` let another model answer when the
-primary cannot. Details are in [providers.md](providers.md#fallback-models).
+primary cannot. They apply to the main agent, its subagents and team workflow
+role agents, which share one health state per primary model. Details are in
+[providers.md](providers.md#fallback-models).
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -132,15 +134,25 @@ in it instead of one per person; each message then carries its author's name.
 - **Permission cards.** Only the person whose message asked for the tool, or a
   user bound to the `operator` principal, can press Allow or Deny. Anyone else
   gets a private refusal and the card stays live.
-- **`principal_tools`.** Limits the tools a principal's chat turns may use. A
-  principal that is not listed keeps every tool.
+- **`principal_tools`.** Limits the tools a principal's chat turns may use. An
+  explicit entry always wins. A principal that is not listed gets every tool
+  if it is `operator` (still behind permission cards) and no tools otherwise,
+  including `member` and any other role name. List a role here to give it
+  tools. The server logs once at start which bound principals fall back to
+  which default.
 - **`peer_bots`.** Discord user ids of other bots (a second AgentOS persona)
   whose messages are handled like a person's. Each peer also needs a
   `user_bindings` row, and must @mention this bot every time. All other bots
   are ignored.
 - **Secrets.** The agent's file tools refuse `agentos.jsonc`, `agentos.json`,
   `.env`, `.env.*`, `*.key` and `*.pem`, and `grep` skips them. The shell tool
-  refuses commands that name those files before any approval is asked.
+  refuses commands that name those files before any approval is asked. Under
+  `agentos serve` it also refuses commands that name loopback, private,
+  link-local or cloud-metadata addresses or the compose service names
+  (`agentos`, `memoryos`, `worker`, `mac-relay`). This is a text check, not a
+  network policy: a command can still reach an internal host through a DNS
+  name, a redirect or a value built at run time, so block those routes at the
+  container network as well.
 
 - **`extra_bots`.** More bots served by the same process, each speaking as its
   own identity package. They share the allowlists, bindings and tool limits of
@@ -152,6 +164,19 @@ in it instead of one per person; each message then carries its author's name.
   cards, reminders, coding job notices) is posted by that bot. In a thread
   several bots have joined, a message without a mention goes only to the bots
   the last bot-mentioning message there addressed.
+
+  Bots may answer each other at most 4 times in a row (the bot-to-bot hop
+  limit) before a person has to speak in that channel or thread. The count
+  expires after 10 minutes, so a channel nobody types in, such as the
+  `notify_channel`, does not run out of hops for good.
+
+  A peer bot that @mentions a bot in the `notify_channel` is answered even when
+  that channel is not on `channel_allowlist` (the guild allowlist and the peer
+  binding still apply). `agentos smoke --config <path> [--timeout <secs>]` uses
+  this after a deploy: the main bot pings the first extra bot there and waits
+  for its reply. Exit code 0 means a reply arrived, 1 none did, 2 no
+  `notify_channel` or main bot token is configured. It posts through the
+  Discord REST API with the configured tokens and does not use the server API.
 
 ```jsonc
 "server": { "gateway": { "discord": {
@@ -182,6 +207,28 @@ worker. `agentos serve` always registers `reminder_set`, `reminder_list` and
 `reminder_cancel`. Reminders are stored in `.agentos/reminders.sqlite3` and
 posted back into the Discord conversation they were set from, mentioning the
 person, when they fall due.
+
+`reminder_set` also takes a `repeat` rule for a recurring reminder: a local
+`time` (`HH:MM`), the person's `utc_offset` (`+07:00`) and optional `weekdays`
+(`mon` to `sun`; every day when left out). `run_as_turn` makes the reminder run
+its text as a normal chat turn of the bot that set it, with that bot's tools and
+memory, and post the answer in the same conversation. That is how "every
+weekday at 08:00, give me my brief" works.
+
+- **Offsets, not time zones.** There is no time zone database in the server, so
+  the offset is fixed and daylight saving time is not followed. Set the
+  reminder again after your clocks change.
+- **Restarts.** Each occurrence is claimed in the store before it is delivered,
+  so a restart never fires one twice. An occurrence the process died on is
+  not delivered again, and occurrences missed while the server was down are not
+  replayed: one fires when it is back, then the schedule continues.
+- **Budgets.** A `run_as_turn` reminder is charged to the person who set it,
+  against `server.budgets` like any message from them. A turn the budget
+  refuses counts as a failure.
+- **Failures.** A recurring reminder whose delivery or turn fails 10 times in a
+  row is paused and its owner is told once in the conversation. A paused
+  reminder stays in `reminder_list` and can be cancelled with `reminder_cancel`.
+  A one-shot `run_as_turn` reminder runs once and is not retried.
 
 ### Coding workers (`agentos worker`)
 
@@ -320,9 +367,16 @@ optional. Without the block nothing is limited and nothing changes.
   limit is set.
 - **Days.** Daily limits reset at 00:00 UTC.
 - **When a limit is reached.** The check runs before a turn starts. A turn is
-  refused when the tokens already recorded for the day are at or over a limit,
-  so the turn that crosses a limit still finishes, and turns that run at the
-  same time are each admitted. A refused person gets one message a day per bot
+  refused when the tokens already recorded for the day, plus the tokens
+  reserved for turns still running, are at or over a limit. Each admitted turn
+  reserves an estimate against every limit that applies to it: the
+  `max_tokens_per_turn` cap when one is set, otherwise the bot's average turn
+  cost over the last 7 days, never less than 2000 tokens. The reservation is
+  replaced by the real cost when the turn ends, and released at once when the
+  turn never starts. Turns that start at the same time can therefore pass a
+  daily limit by at most one reservation, provided no turn costs more than was
+  reserved for it. Reservations are held in memory only. The turn that crosses
+  a limit still finishes. A refused person gets one message a day per bot
   saying the limit is reached and when it resets; later messages that day only
   get a 💤 reaction. `/stop` is never refused.
 - **Bots.** Turns started by a peer bot (`peer_bots`, `extra_bots`) count
@@ -333,16 +387,50 @@ optional. Without the block nothing is limited and nothing changes.
   `daily_tokens_per_user` unless `owner_exempt` is `false`. The per-bot and
   global limits apply to everyone.
 - **`max_tokens_per_turn`.** Applies to every execution the server runs, also
-  those started over HTTP. It is checked after each model response and the
-  tool calls that follow it; a run at or over the cap is cancelled, and in
-  Discord the person is told. The run stops before or during its next model
-  request, so it can exceed the cap by one response.
+  those started over HTTP. The runtime checks it before every model request:
+  a run whose tokens so far are at or over the cap sends no further request
+  and ends as cancelled with the reason `token_cap`, and in Discord the person
+  is told. The cost of a response is known only when it arrives, so the
+  response that crosses the cap is kept: a final answer still completes the
+  run, and a tool-call response still has its tool results stored before the
+  run stops. A run can therefore exceed the cap by one response, but never
+  sends a request once it is at the cap.
 - **Alerts.** With a `notify_channel`, the channel gets one message when a bot
   or the whole process passes 80% of its daily limit and one when it reaches
   the limit.
 - **Reading usage.** `GET /api/v1/gateway/health` returns today's usage under
   `budgets` (the limits, the process total, each bot and its five largest
   users). `/status` shows the tokens used today when a limit is set.
+
+### Daily owner digest (`server.digest`)
+
+With a Discord `notify_channel`, the server posts one message a day that
+summarises the previous UTC day. It is built from stored data only: no model is
+called.
+
+```jsonc
+"server": { "digest": { "enabled": true, "hour_utc": 0 } }
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | Post the digest. It needs a `notify_channel` and does nothing without one. |
+| `hour_utc` | `0` | UTC hour, 0 to 23, at which the previous day is posted. Anything else is a startup error. |
+
+- **Content.** Runs answered, failed and cancelled per bot with the top error
+  classes, median and p95 run time, tokens per bot and the top 3 users against
+  `server.budgets`, runs a fallback model answered, SQLite backup sets written
+  and the age of the newest good one, Discord reconnects, a bot that stopped,
+  messages given up and runs a restart cut off, and reminders fired, failed
+  and pending. Empty parts are left out. A day without any activity is one
+  short line. The message stays under 2000 characters.
+- **Once a day.** The day posted is remembered in the usage ledger, so a
+  restart neither skips nor repeats a day. A server that was down at the
+  scheduled hour posts when it is back, for the most recent completed day only.
+  A post Discord refuses is tried again every minute.
+- **Reconnects** are counted since the server started, not for the day.
+- **As JSON.** `GET /api/v1/gateway/digest?day=YYYY-MM-DD` returns the same
+  data for any day (default: the day the next post covers).
 
 ### Discord quiet hours
 

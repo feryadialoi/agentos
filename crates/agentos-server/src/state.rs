@@ -48,6 +48,9 @@ pub struct ServerConfig {
     /// Configured provider instances for team workflows (role-agent
     /// model specs route against these). Empty = first-party only.
     pub workflow_providers: Vec<(String, Arc<dyn agentos_core::provider::Provider>)>,
+    /// Fallback models and chains of the operator's own agent, shared with
+    /// the role agents of team workflows. Empty = no fallback for them.
+    pub model_fallback: agentos::ModelFallback,
     /// Identity package directory (contains `SOUL.md` + avatar). `None`
     /// = the built-in neutral identity is used (spec §8).
     pub identity_package: Option<PathBuf>,
@@ -86,6 +89,7 @@ impl ServerConfig {
             settings,
             skill_roots: Vec::new(),
             workflow_providers: Vec::new(),
+            model_fallback: agentos::ModelFallback::default(),
             identity_package: None,
             memory: None,
             reminders: None,
@@ -146,6 +150,14 @@ impl ServerConfig {
         self
     }
 
+    /// Sets the fallback models and chains team workflow role agents use
+    /// (CLI `serve` passes the ones the operator's own agent was built
+    /// with, so they share one health state).
+    pub fn with_model_fallback(mut self, fallback: agentos::ModelFallback) -> Self {
+        self.model_fallback = fallback;
+        self
+    }
+
     /// Sets the identity package directory (`identities/orbi`, …). The
     /// package loads (and validates) during [`ServerState::start`]; a
     /// failure falls back to the neutral identity instead of failing the
@@ -200,6 +212,8 @@ pub struct ServerState {
     pub gateway_bots: Arc<std::sync::OnceLock<Arc<crate::gateway::BotRouter>>>,
     /// Scheduled SQLite snapshots; `None` when backups are off.
     pub backup: Option<Arc<crate::backup::BackupMonitor>>,
+    /// Reminder rows; the owner digest counts them. `None` = no reminders.
+    pub reminders: Option<Arc<crate::reminders::ReminderStore>>,
     ready: Arc<AtomicBool>,
     /// Gauge for live WebSocket subscriptions.
     pub ws_connections: Arc<AtomicU64>,
@@ -298,6 +312,7 @@ impl ServerState {
             finished: std::sync::Mutex::new(std::collections::HashMap::new()),
             providers: providers_catalog.clone(),
             mcp_control: Some(mcp_manager.control()),
+            model_fallback: config.model_fallback.clone(),
         });
 
         // Identity loads at startup and never fails the deployment: a
@@ -351,6 +366,7 @@ impl ServerState {
             questions: config.questions.clone(),
             gateway_bots: Arc::new(std::sync::OnceLock::new()),
             backup: backup.clone(),
+            reminders: config.reminders.clone(),
             ready: Arc::new(AtomicBool::new(true)),
             ws_connections: Arc::new(AtomicU64::new(0)),
             shutdown,
@@ -398,28 +414,30 @@ impl ServerState {
                     state.agent.clone(),
                     state.budgets.clone(),
                     state.backup.clone(),
-                    channel,
+                    channel.clone(),
                     state.shutdown.clone(),
                 ));
+                // The daily digest of the previous UTC day, in the same channel.
+                if state.settings.digest.enabled {
+                    tokio::spawn(crate::digest::run_scheduler(
+                        crate::digest::DigestSources::from_state(&state),
+                        state.settings.digest,
+                        bots.clone(),
+                        channel,
+                        Arc::new(crate::quiet_hours::SystemClock),
+                        state.shutdown.clone(),
+                    ));
+                }
             }
             let _ = state.gateway_bots.set(bots.clone());
             if let Some(reminders) = config.reminders.clone() {
-                let bots = bots.clone();
                 tokio::spawn(crate::reminders::run_dispatcher(
                     reminders,
                     state.shutdown.clone(),
-                    move |bot, conversation, payload| {
-                        let api = bots.app(&bot).api.clone();
-                        async move {
-                            match api.create_message(&conversation, &payload).await {
-                                Ok(_) => true,
-                                Err(error) => {
-                                    tracing::warn!(%error, "reminder post failed");
-                                    false
-                                }
-                            }
-                        }
-                    },
+                    Arc::new(crate::gateway::ReminderDelivery {
+                        bots: bots.clone(),
+                        state: state.clone(),
+                    }),
                 ));
             }
             if let Some(coding) = config.coding.clone() {

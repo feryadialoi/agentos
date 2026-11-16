@@ -13,6 +13,10 @@ pub enum AgentError {
     ContextOverflow { estimate: u64, limit: u64 },
     #[error("model hit its output token limit")]
     MaxOutputTokens,
+    /// The run reached its token budget (`RunToolPolicy::token_budget`), so
+    /// its next model request was not sent.
+    #[error("run used {used} tokens, at or over its budget of {limit}")]
+    TokenBudget { used: u64, limit: u64 },
     #[error("execution cancelled")]
     Cancelled,
     #[error("internal error: {0}")]

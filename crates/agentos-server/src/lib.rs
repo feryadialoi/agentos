@@ -49,6 +49,7 @@ pub mod broker;
 pub mod budgets;
 pub mod coding;
 pub mod config;
+pub mod digest;
 pub mod events;
 pub mod gateway;
 pub mod gateway_admin;

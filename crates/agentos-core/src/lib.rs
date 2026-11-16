@@ -16,6 +16,7 @@ pub mod model;
 pub mod permission;
 pub mod prelude;
 pub mod provider;
+pub mod secrets;
 pub mod state;
 pub mod tool;
 

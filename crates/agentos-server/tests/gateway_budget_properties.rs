@@ -19,6 +19,12 @@
 //! - Totals: every day's ledger rows equal the model, so a refused turn
 //!   adds nothing, days do not leak into each other and a restart loses
 //!   nothing.
+//! - Reservations: an admitted turn reserves its estimate and nothing
+//!   stays reserved once it ended.
+//!
+//! A second property runs the turns concurrently, each in its own task
+//! (`run_concurrent`): no bucket is charged more than its limit plus one
+//! turn's reservation, and the reservations return to zero.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -189,11 +195,13 @@ async fn run(limits: BudgetSettings, ops: Vec<Op>) -> Result<(), TestCaseError> 
                     model.refusal(&limits, &day, &account.bot_id, &account.subject, principal);
                 let admission = budgets.admit(&account, principal).await;
                 match (expected, admission) {
-                    (None, Admission::Admitted) => {
+                    (None, Admission::Admitted(reservation)) => {
+                        prop_assert_eq!(budgets.reserved_tokens(), reservation.tokens());
                         store
                             .record_usage(&day, &account, input, output)
                             .await
                             .map_err(TestCaseError::fail)?;
+                        reservation.release();
                         let row = model.ledger.entry(key).or_default();
                         row.0 += input;
                         row.1 += output;
@@ -241,6 +249,170 @@ async fn run(limits: BudgetSettings, ops: Vec<Op>) -> Result<(), TestCaseError> 
             }
         }
         prop_assert_eq!(&stored, &model.ledger, "step {}: ledger differs", step);
+        // No turn is running between steps, so nothing stays reserved.
+        prop_assert_eq!(
+            budgets.reserved_tokens(),
+            0,
+            "step {}: reservation leaked",
+            step
+        );
+    }
+    Ok(())
+}
+
+/// One turn of the concurrent case: who asks, what it costs once admitted,
+/// and how many times it yields before asking and while running.
+#[derive(Debug, Clone)]
+struct ConcurrentTurn {
+    bot: usize,
+    caller: usize,
+    /// Share of the per-turn cap this turn uses, in percent.
+    cost_percent: u64,
+    yields_before: usize,
+    yields_running: usize,
+}
+
+fn concurrent_turn() -> impl Strategy<Value = ConcurrentTurn> {
+    (
+        0..BOTS.len(),
+        0..CALLERS.len(),
+        0u64..=100,
+        0usize..4,
+        0usize..6,
+    )
+        .prop_map(
+            |(bot, caller, cost_percent, yields_before, yields_running)| ConcurrentTurn {
+                bot,
+                caller,
+                cost_percent,
+                yields_before,
+                yields_running,
+            },
+        )
+}
+
+/// Every turn runs in its own task: admit, work for a while, charge the
+/// real cost (never more than the per-turn cap, which is what a turn
+/// reserves), release. Whatever the interleaving:
+/// - no bucket is charged more than its limit plus one turn's reservation;
+/// - the ledger holds exactly the admitted turns;
+/// - nothing stays reserved once every turn ended.
+async fn run_concurrent(
+    limits: BudgetSettings,
+    turns: Vec<ConcurrentTurn>,
+) -> Result<(), TestCaseError> {
+    let dir = tempfile::tempdir().map_err(|error| TestCaseError::fail(error.to_string()))?;
+    let store = open(&dir.path().join("db.sqlite3")).await?;
+    let clock = Arc::new(TestClock(AtomicU64::new(START_MS)));
+    let budgets = Arc::new(Budgets::with_clock(limits.clone(), store.clone(), clock));
+    let day = utc_day(START_MS);
+    let cap = limits.max_tokens_per_turn.expect("the case sets a cap");
+
+    let mut tasks = Vec::new();
+    for turn in turns {
+        let (budgets, store, day) = (budgets.clone(), store.clone(), day.clone());
+        tasks.push(tokio::spawn(async move {
+            let (user_id, principal) = CALLERS[turn.caller];
+            let account = UsageAccount::for_caller(BOTS[turn.bot], user_id, principal);
+            for _ in 0..turn.yields_before {
+                tokio::task::yield_now().await;
+            }
+            let Admission::Admitted(reservation) = budgets.admit(&account, principal).await else {
+                return Ok(None);
+            };
+            // With no daily limit there is nothing to reserve against.
+            let expected = if budgets.settings().has_daily_limit() {
+                cap
+            } else {
+                0
+            };
+            if reservation.tokens() != expected {
+                return Err(format!("reserved {} of {expected}", reservation.tokens()));
+            }
+            for _ in 0..turn.yields_running {
+                tokio::task::yield_now().await;
+            }
+            let cost = cap * turn.cost_percent / 100;
+            let input = cost / 2;
+            // Charged first, released second, as a finished execution is.
+            store
+                .record_usage(&day, &account, input, cost - input)
+                .await?;
+            reservation.release();
+            Ok(Some((account, principal, cost)))
+        }));
+    }
+
+    // `(tokens, turns)` per `(bot, subject)`, for the admitted turns.
+    let mut charged: HashMap<(String, String), (u64, u64)> = HashMap::new();
+    let mut owners: HashSet<(String, String)> = HashSet::new();
+    for task in tasks {
+        let outcome: Result<_, String> = task
+            .await
+            .map_err(|error| TestCaseError::fail(error.to_string()))?;
+        if let Some((account, principal, cost)) = outcome.map_err(TestCaseError::fail)? {
+            if principal == "operator" {
+                owners.insert((account.bot_id.clone(), account.subject.clone()));
+            }
+            let row = charged
+                .entry((account.bot_id, account.subject))
+                .or_default();
+            row.0 += cost;
+            row.1 += 1;
+        }
+    }
+
+    prop_assert_eq!(budgets.reserved_tokens(), 0, "a reservation leaked");
+    let mut stored: HashMap<(String, String), (u64, u64)> = HashMap::new();
+    for row in store.usage_rows(&day).await.map_err(TestCaseError::fail)? {
+        stored.insert(
+            (row.bot_id, row.subject),
+            (row.input_tokens + row.output_tokens, row.turns),
+        );
+    }
+    prop_assert_eq!(&stored, &charged, "the ledger is not the admitted turns");
+
+    let total: u64 = stored.values().map(|(tokens, _)| tokens).sum();
+    if let Some(limit) = limits.daily_tokens_global {
+        prop_assert!(
+            total <= limit + cap,
+            "global: {} of {} + {}",
+            total,
+            limit,
+            cap
+        );
+    }
+    for bot in BOTS {
+        let of_bot: u64 = stored
+            .iter()
+            .filter(|((row_bot, _), _)| row_bot == bot)
+            .map(|(_, (tokens, _))| tokens)
+            .sum();
+        if let Some(limit) = limits.daily_tokens_per_bot {
+            prop_assert!(
+                of_bot <= limit + cap,
+                "{}: {} of {} + {}",
+                bot,
+                of_bot,
+                limit,
+                cap
+            );
+        }
+    }
+    if let Some(limit) = limits.daily_tokens_per_user {
+        for (key, (tokens, _)) in &stored {
+            if limits.owner_exempt && owners.contains(key) {
+                continue;
+            }
+            prop_assert!(
+                *tokens <= limit + cap,
+                "{:?}: {} of {} + {}",
+                key,
+                tokens,
+                limit,
+                cap
+            );
+        }
     }
     Ok(())
 }
@@ -263,6 +435,33 @@ fn a_turn_is_admitted_iff_every_applicable_bucket_is_under_its_limit() {
     let result = runner.run(
         &(limits(), proptest::collection::vec(op(), 1..80)),
         |(limits, ops)| runtime.block_on(run(limits, ops)),
+    );
+    if let Err(error) = result {
+        panic!("{error}");
+    }
+}
+
+/// Concurrent admissions on a multi-threaded runtime: the limits hold to
+/// within one turn's reservation and every reservation is given back.
+#[test]
+fn concurrent_turns_overshoot_a_limit_by_at_most_one_reservation() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let mut runner = TestRunner::new(Config {
+        cases: 48,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    let capped = (limits(), 1u64..80).prop_map(|(limits, cap)| BudgetSettings {
+        max_tokens_per_turn: Some(cap),
+        ..limits
+    });
+    let result = runner.run(
+        &(capped, proptest::collection::vec(concurrent_turn(), 1..60)),
+        |(limits, turns)| runtime.block_on(run_concurrent(limits, turns)),
     );
     if let Err(error) = result {
         panic!("{error}");

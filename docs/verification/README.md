@@ -79,7 +79,15 @@ java -XX:+UseParallelGC -cp "$TLA2TOOLS" tlc2.TLC -workers auto \
 `permission_flow.cfg` checks everything in one run; pass its name to the
 script to use it.
 
-It is not part of CI.
+CI runs it in `.github/workflows/verification.yml`, a workflow of its own so
+the normal CI never waits for it. It starts on pull requests and pushes to
+main that change `docs/verification/`, `scripts/check-permission-model.sh` or
+`crates/agentos-server/src/broker.rs`, uses the runner's JDK, downloads
+`tla2tools.jar` v1.7.4 with a pinned SHA-256 (checked on every run, cached
+between runs) and fails unless all three configurations report no error. To
+move to another TLA+ release, change `TLA_VERSION` and `TLA_SHA256` together.
+The three configurations took 2 min 5 s in total with v1.7.4 on a 10-core
+laptop (Temurin 21), one after another.
 
 ## Properties and results
 

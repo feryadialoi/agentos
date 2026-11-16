@@ -1985,6 +1985,25 @@ impl ExecutionStore {
         })
     }
 
+    /// The average tokens of one finished turn of `bot_id` from `first_day`
+    /// on; `None` while the ledger holds no turn of it in that time.
+    pub async fn usage_turn_average(
+        &self,
+        first_day: &str,
+        bot_id: &str,
+    ) -> Result<Option<u64>, String> {
+        let (tokens, turns): (i64, i64) = sqlx::query_as(
+            "SELECT COALESCE(SUM(input_tokens + output_tokens), 0), COALESCE(SUM(turns), 0) \
+             FROM gateway_usage WHERE bot_id = ? AND day >= ?",
+        )
+        .bind(bot_id)
+        .bind(first_day)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok((turns > 0).then(|| tokens.max(0) as u64 / turns as u64))
+    }
+
     /// Every ledger row of `day`, largest first.
     pub async fn usage_rows(&self, day: &str) -> Result<Vec<UsageRow>, String> {
         let rows: Vec<(String, String, i64, i64, i64)> = sqlx::query_as(
@@ -2058,6 +2077,107 @@ impl ExecutionStore {
         .map_err(|e| e.to_string())?;
         Ok(rows.into_iter().map(|(key,)| key).collect())
     }
+
+    /// Whether a once-per-day marker was claimed (see
+    /// [`Self::claim_usage_mark`]).
+    pub async fn has_usage_mark(&self, day: &str, mark: &str) -> Result<bool, String> {
+        let found: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM gateway_usage_marks WHERE day = ? AND mark = ?",
+        )
+        .bind(day)
+        .bind(mark)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(found > 0)
+    }
+
+    /// Every execution that reached a terminal state in
+    /// `[from_ms, to_ms)`, for the daily digest.
+    pub async fn finished_runs(
+        &self,
+        from_ms: u64,
+        to_ms: u64,
+    ) -> Result<Vec<FinishedRun>, String> {
+        type Raw = (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            i64,
+            Option<String>,
+        );
+        let rows: Vec<Raw> = sqlx::query_as(
+            "SELECT status, model, error_class, started_ms, finished_ms, idempotency_key \
+             FROM executions \
+             WHERE finished_ms >= ? AND finished_ms < ? \
+               AND status IN ('completed', 'failed', 'cancelled')",
+        )
+        .bind(from_ms as i64)
+        .bind(to_ms as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(status, model, error_class, started_ms, finished_ms, idempotency_key)| {
+                    FinishedRun {
+                        status: status_from_text(&status),
+                        model,
+                        error_class,
+                        started_ms: started_ms.map(|value| value.max(0) as u64),
+                        finished_ms: finished_ms.max(0) as u64,
+                        idempotency_key,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    /// Outbox rows that were given up (`dead`) in `[from_ms, to_ms)`. A
+    /// dead row keeps the time it was given up in `next_attempt_ms`.
+    pub async fn outbox_given_up(&self, from_ms: u64, to_ms: u64) -> Result<u64, String> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM gateway_outbox \
+             WHERE state = 'dead' AND next_attempt_ms >= ? AND next_attempt_ms < ?",
+        )
+        .bind(from_ms as i64)
+        .bind(to_ms as i64)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(count.max(0) as u64)
+    }
+
+    /// The status of the newest execution recorded under
+    /// `idempotency_key`, `None` when there is none.
+    pub async fn run_status_by_key(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<Option<RunStatus>, String> {
+        let status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM executions WHERE idempotency_key = ? \
+             ORDER BY created_ms DESC LIMIT 1",
+        )
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(status.map(|status| status_from_text(&status)))
+    }
+}
+
+/// One terminal execution as the daily digest reads it.
+#[derive(Debug, Clone)]
+pub struct FinishedRun {
+    pub status: RunStatus,
+    pub model: Option<String>,
+    pub error_class: Option<String>,
+    pub started_ms: Option<u64>,
+    pub finished_ms: u64,
+    /// `<bot session prefix>:chat:<message id>` for a gateway chat turn.
+    pub idempotency_key: Option<String>,
 }
 
 struct ExecRowRaw {

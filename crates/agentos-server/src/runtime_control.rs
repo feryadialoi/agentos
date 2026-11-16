@@ -47,6 +47,9 @@ pub struct RuntimeTurnRequest {
     pub request_hash: String,
     /// Whose usage ledger row the turn's tokens are charged to.
     pub usage_account: Option<crate::budgets::UsageAccount>,
+    /// The tokens the turn's admission reserved. It goes with the
+    /// execution; a request that creates none releases it by dropping it.
+    pub usage_reservation: Option<crate::budgets::Reservation>,
 }
 
 #[async_trait]
@@ -75,6 +78,7 @@ impl ConversationRuntime for Supervisor {
             tool_policy,
             request.required_files,
             request.usage_account,
+            request.usage_reservation,
         )
         .await
     }

@@ -294,16 +294,17 @@ pub async fn run_watchdog(
 }
 
 /// Posts through the first bot that can: the bot the alert is about may be
-/// the one that normally posts to the channel.
-async fn post(bots: &BotRouter, channel: &str, text: &str) {
+/// the one that normally posts to the channel. `false` when no bot could.
+pub(crate) async fn post(bots: &BotRouter, channel: &str, text: &str) -> bool {
     let payload = json!({ "content": text, "allowed_mentions": { "parse": [] } });
     for app in std::iter::once(&bots.main).chain(bots.extras.iter()) {
         match app.api.create_message(channel, &payload).await {
-            Ok(_) => return,
+            Ok(_) => return true,
             Err(error) => tracing::warn!(%error, "owner alert post failed; trying the next bot"),
         }
     }
     tracing::error!(alert = text, "owner alert could not be posted by any bot");
+    false
 }
 
 #[cfg(test)]

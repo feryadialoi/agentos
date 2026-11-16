@@ -111,7 +111,21 @@ impl MultiAgentRuntime {
         registry: AgentRegistry,
         limits: RuntimeLimits,
     ) -> (Arc<Self>, Arc<crate::factory::DefaultAgentFactory>) {
-        let factory = Arc::new(crate::factory::DefaultAgentFactory::new());
+        Self::with_default_factory_and_models(
+            registry,
+            limits,
+            crate::factory::ChildModels::default(),
+        )
+    }
+
+    /// Like [`MultiAgentRuntime::with_default_factory`], with children that
+    /// use the operator's providers, default model and fallback chains.
+    pub fn with_default_factory_and_models(
+        registry: AgentRegistry,
+        limits: RuntimeLimits,
+        models: crate::factory::ChildModels,
+    ) -> (Arc<Self>, Arc<crate::factory::DefaultAgentFactory>) {
+        let factory = Arc::new(crate::factory::DefaultAgentFactory::with_models(models));
         let runtime = Arc::new(Self::new(registry, limits, factory.clone()));
         factory.set_runtime(runtime.clone());
         (runtime, factory)

@@ -47,6 +47,19 @@ pub struct RunToolPolicy {
     /// message, but it is never written to the session store and never
     /// part of the history compaction sees.
     pub ephemeral_context: Option<String>,
+    /// Tokens (input plus output) this run may use. Checked before every
+    /// model request: once the run's usage is at or over the budget, the
+    /// request is not sent and the run ends with
+    /// [`AgentError::TokenBudget`]. The cost of a response is only known
+    /// when it arrives, so the response that crosses the budget is kept:
+    /// a final answer still completes the run, and a tool-call response
+    /// still gets its tool results stored before the run stops.
+    pub token_budget: Option<u64>,
+    /// Tools that need a permission card in this run even when the
+    /// permission policy allows them (a policy `Deny` still denies). Used
+    /// for tools classed `ReadOnly` that a non-operator should not run
+    /// unprompted.
+    pub card_tools: HashSet<String>,
 }
 
 /// Messages waiting to join a running turn ("steer"). Once the run has
@@ -94,7 +107,22 @@ impl RunToolPolicy {
             caller: None,
             steer: None,
             ephemeral_context: None,
+            token_budget: None,
+            card_tools: HashSet::new(),
         }
+    }
+
+    /// Makes these tools ask for a permission card in this run (see
+    /// [`RunToolPolicy::card_tools`]).
+    pub fn with_card_tools(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.card_tools.extend(names.into_iter().map(Into::into));
+        self
+    }
+
+    /// Sets the run's token budget (see [`RunToolPolicy::token_budget`]).
+    pub fn with_token_budget(mut self, tokens: u64) -> Self {
+        self.token_budget = Some(tokens);
+        self
     }
 
     pub fn with_workspace(mut self, workspace: impl Into<std::path::PathBuf>) -> Self {
@@ -987,6 +1015,14 @@ impl Executor {
             if *turn > self.config.max_turns {
                 return Err(AgentError::MaxTurns(self.config.max_turns));
             }
+            // Token budget: checked here, ahead of compaction and the
+            // request, so a run at its budget sends nothing more.
+            if let Some(limit) = tool_policy.token_budget {
+                let used = usage.total();
+                if used >= limit {
+                    return Err(AgentError::TokenBudget { used, limit });
+                }
+            }
 
             // Context budget guard (ADR 0008): compact first when a
             // compactor is installed and the soft threshold is exceeded;
@@ -1432,6 +1468,13 @@ impl Executor {
                 _ = cancel.cancelled() => None,
                 decision = self.permission.evaluate(&request) => Some(decision),
             };
+            let decision = decision.map(|decision| {
+                if decision == Decision::Allow && tool_policy.card_tools.contains(name) {
+                    Decision::Ask
+                } else {
+                    decision
+                }
+            });
             let clearance = match decision {
                 // Cancellation won the race (also covers a cancel that
                 // landed before evaluation began): resolve as a typed
@@ -1622,26 +1665,31 @@ impl Executor {
                     },
                 )
                 .await;
+                // Known secret values are masked here, the one point every
+                // tool result passes on its way to the model, the session
+                // store and the chat.
                 ContentBlock::ToolResult {
                     tool_use_id: id.clone(),
-                    content: output.content,
+                    content: agentos_core::secrets::redact_owned(output.content),
                     is_error: false,
                 }
             }
             Err(err) => {
-                tracing::warn!(tool = %name, error = %err, "tool execution failed");
+                // A failed command carries its stdout and stderr in the error.
+                let error = agentos_core::secrets::redact_owned(err.to_string());
+                tracing::warn!(tool = %name, %error, "tool execution failed");
                 metrics.tool_call(true);
                 emit(
                     events,
                     AgentEvent::ToolExecutionFailed {
                         call_id: id.clone(),
-                        error: err.to_string(),
+                        error: error.clone(),
                     },
                 )
                 .await;
                 ContentBlock::ToolResult {
                     tool_use_id: id.clone(),
-                    content: err.to_string(),
+                    content: error,
                     is_error: true,
                 }
             }

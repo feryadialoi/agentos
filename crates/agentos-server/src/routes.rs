@@ -183,6 +183,10 @@ pub fn router(state: Arc<ServerState>) -> Router {
             get(crate::gateway_admin::get_health),
         )
         .route(
+            "/api/v1/gateway/digest",
+            get(crate::gateway_admin::get_digest),
+        )
+        .route(
             "/api/v1/gateway/test-message",
             post(crate::gateway_admin::send_test_message),
         )

@@ -384,6 +384,37 @@ pub struct ServerSection {
     pub gateway: Option<ServerGatewaySection>,
     /// Token budgets. Absent means no limit of any kind.
     pub budgets: Option<ServerBudgetsSection>,
+    /// Daily owner digest posted to the Discord `notify_channel`.
+    pub digest: Option<ServerDigestSection>,
+}
+
+/// The daily owner digest: one message a day in the Discord notify channel
+/// that summarises the previous UTC day from stored data (runs, tokens,
+/// backups, Discord health, reminders). It needs a `notify_channel`.
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct ServerDigestSection {
+    /// Post the digest (default true when a notify channel is configured).
+    pub enabled: Option<bool>,
+    /// UTC hour (0 to 23) at which the previous day's digest is posted
+    /// (default 0, just after UTC midnight).
+    #[serde(deserialize_with = "deserialize_digest_hour")]
+    #[schemars(range(min = 0, max = 23))]
+    pub hour_utc: Option<u8>,
+}
+
+/// Rejects an hour that is not on the clock while the config is parsed.
+fn deserialize_digest_hour<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let hour: Option<u8> = serde::Deserialize::deserialize(deserializer)?;
+    match hour {
+        Some(hour) if hour > 23 => Err(serde::de::Error::custom(format!(
+            "digest.hour_utc {hour} is not an hour from 0 to 23"
+        ))),
+        hour => Ok(hour),
+    }
 }
 
 /// Token budgets for gateway chat turns. Every limit is optional and counts
@@ -398,8 +429,8 @@ pub struct ServerBudgetsSection {
     pub daily_tokens_per_user: Option<u64>,
     /// Tokens the whole process may use per UTC day, over all bots.
     pub daily_tokens_global: Option<u64>,
-    /// Tokens one execution may use before it is stopped. Checked after
-    /// each model response, for every execution the server runs.
+    /// Tokens one execution may use before it is stopped. Checked before
+    /// each model request, for every execution the server runs.
     pub max_tokens_per_turn: Option<u64>,
     /// Exempt the `operator` principal from `daily_tokens_per_user`
     /// (default true). The per-bot and global limits always apply.
@@ -486,8 +517,9 @@ pub mod gateway_discord {
         pub user_bindings: Option<Vec<BindingUser>>,
         /// Tools each principal's chat turns may use: principal name to
         /// exact tool names (for example `"member": ["read_file", "grep",
-        /// "memory_recall"]`). A principal not listed here keeps every
-        /// tool, so existing deployments are unchanged.
+        /// "memory_recall"]`). A listed principal gets exactly those tools.
+        /// A principal not listed here gets every tool if it is `operator`
+        /// and none otherwise (`peer` has none too).
         pub principal_tools: Option<std::collections::BTreeMap<String, Vec<String>>>,
         /// Discord user ids of other bots (for example a second AgentOS
         /// persona) whose messages are handled like a person's. Every
@@ -1178,6 +1210,38 @@ impl Config {
         None
     }
 
+    /// The secret values the configuration under `root` carries or points
+    /// at: literal tokens and keys (`bot_token`, `apiKey`, `Authorization`
+    /// headers, secret-named MCP `env` entries) and the values of the
+    /// environment variables it names (`bot_token_env`, `apiKeyEnv`,
+    /// `token_env`). Read from the same files as [`Config::load`]. The
+    /// caller registers them with `agentos_core::secrets` so tool output
+    /// that contains one is masked. A file that does not parse yields none:
+    /// `load` reports that error.
+    pub fn secret_values(root: &Path) -> Vec<String> {
+        let files = [Self::project_config_path(root), Self::user_global_path()];
+        let mut found = Vec::new();
+        for path in files.into_iter().flatten().filter(|path| path.is_file()) {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let is_toml = path
+                .extension()
+                .is_some_and(|extension| extension == "toml");
+            let parsed: Option<serde_json::Value> = if is_toml {
+                toml::from_str::<toml::Value>(&text)
+                    .ok()
+                    .and_then(|value| serde_json::to_value(value).ok())
+            } else {
+                json5::from_str(&text).ok()
+            };
+            if let Some(value) = parsed {
+                collect_secret_values(&value, None, &|name| std::env::var(name).ok(), &mut found);
+            }
+        }
+        found
+    }
+
     fn read_jsonc(path: &Path) -> Result<Config, ConfigError> {
         let text =
             std::fs::read_to_string(path).map_err(|e| ConfigError::Read(path.to_owned(), e))?;
@@ -1308,6 +1372,128 @@ fn parse_permission(name: &str) -> Result<crate::policies::Decision, ConfigError
     }
 }
 
+/// Words that mark a configuration key as holding a secret, matched
+/// against the key in lower case with punctuation removed (`bot_token`,
+/// `apiKey`, `x-api-key`, `Authorization`, `client_secret`).
+const SECRET_KEY_WORDS: [&str; 9] = [
+    "token",
+    "apikey",
+    "secret",
+    "password",
+    "passwd",
+    "authorization",
+    "credential",
+    "privatekey",
+    "accesskey",
+];
+
+/// Walks a parsed configuration file and collects its secret values. A
+/// string under a secret-named key is a secret; when that key also ends in
+/// `env` its value is the name of an environment variable, and the secret
+/// is that variable's value. The key of a list applies to its items.
+fn collect_secret_values(
+    value: &serde_json::Value,
+    key: Option<&str>,
+    env: &dyn Fn(&str) -> Option<String>,
+    found: &mut Vec<String>,
+) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (name, inner) in map {
+                collect_secret_values(inner, Some(name), env, found);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_secret_values(item, key, env, found);
+            }
+        }
+        serde_json::Value::String(text) => {
+            let Some(key) = key else { return };
+            let key: String = key
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if !SECRET_KEY_WORDS.iter().any(|word| key.contains(word)) {
+                return;
+            }
+            if key.ends_with("env") {
+                found.extend(env(text));
+            } else {
+                found.push(text.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod secret_value_tests {
+    use super::*;
+
+    #[test]
+    fn literal_secrets_and_named_env_values_are_collected() {
+        let config: serde_json::Value = json5::from_str(
+            r#"{
+              // comments are fine
+              "model": "opencode/some-model",
+              "providers": {
+                "opencode": {
+                  "apiKeyEnv": "TEST_PROVIDER_KEY",
+                  "headers": { "Authorization": "Bearer header-secret-1", "x-trace": "plain" }
+                },
+                "other": { "api_key": "literal-provider-key" }
+              },
+              "coding": { "workers": [{ "name": "w", "url": "http://worker:4097/mcp", "token_env": "TEST_WORKER_TOKEN" }] },
+              "mcp": { "servers": { "gh": { "env": { "GITHUB_TOKEN": "mcp-env-secret", "NODE_ENV": "production" } } } },
+              "server": {
+                "budgets": { "daily_tokens_per_bot": 1000 },
+                "gateway": { "discord": {
+                  "public_key": "not-a-secret-public-key",
+                  "bot_token": "main-bot-token",
+                  "extra_bots": [{ "application_id": "1", "bot_token_env": "TEST_EXTRA_BOT" }]
+                } }
+              }
+            }"#,
+        )
+        .expect("config");
+        let env = |name: &str| match name {
+            "TEST_PROVIDER_KEY" => Some("provider-key-from-env".to_owned()),
+            "TEST_WORKER_TOKEN" => Some("worker-token-from-env".to_owned()),
+            _ => None,
+        };
+        let mut found = Vec::new();
+        collect_secret_values(&config, None, &env, &mut found);
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                "Bearer header-secret-1",
+                "literal-provider-key",
+                "main-bot-token",
+                "mcp-env-secret",
+                "provider-key-from-env",
+                "worker-token-from-env",
+            ]
+        );
+    }
+
+    #[test]
+    fn secret_values_reads_the_project_config_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("agentos.jsonc"),
+            r#"{ "server": { "gateway": { "discord": { "bot_token": "file-bot-token" } } } }"#,
+        )
+        .expect("config");
+        assert!(
+            Config::secret_values(dir.path()).contains(&"file-bot-token".to_owned()),
+            "the bot token in the project file is found"
+        );
+    }
+}
+
 #[cfg(test)]
 mod header_tests {
     use super::*;
@@ -1422,5 +1608,25 @@ mod header_tests {
             let error = quiet_hours_from(bad).expect_err(bad);
             assert!(error.contains(needle), "{bad}: {error}");
         }
+    }
+
+    #[test]
+    fn the_digest_hour_is_checked_at_load() {
+        let digest = |jsonc: &str| -> Result<ServerDigestSection, String> {
+            let text = format!(r#"{{ "server": {{ "digest": {jsonc} }} }}"#);
+            let config: Config = json5::from_str(&text).map_err(|error| error.to_string())?;
+            Ok(config
+                .server
+                .and_then(|server| server.digest)
+                .expect("digest section"))
+        };
+        let section = digest(r#"{ enabled: false, hour_utc: 23 }"#).expect("valid");
+        assert_eq!((section.enabled, section.hour_utc), (Some(false), Some(23)));
+        let section = digest("{}").expect("empty");
+        assert_eq!((section.enabled, section.hour_utc), (None, None));
+        let error = digest(r#"{ hour_utc: 24 }"#).expect_err("24 is not an hour");
+        assert!(error.contains("digest.hour_utc 24"), "{error}");
+        let error = digest(r#"{ channel: "1" }"#).expect_err("unknown key");
+        assert!(error.contains("unknown field `channel`"), "{error}");
     }
 }

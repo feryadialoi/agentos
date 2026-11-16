@@ -7,7 +7,9 @@
 #
 # Steps: snapshot the databases with the running version, start the new images, then check the
 # new server: it reports the released version, its container did not restart, and every Discord
-# bot that was connected before the deploy is connected again. If a check fails, the previous
+# bot that was connected before the deploy is connected again, and a bot answers a ping in the
+# notify channel (`agentos smoke`, skipped when the image or config has none). If a check fails,
+# or the smoke test fails after passing on the previous release, the previous
 # images (and the previous checkout, for its compose file) are started again and the script exits
 # with 1, so the workflow run fails and the release is visibly not deployed.
 #
@@ -132,6 +134,53 @@ backup_before() {
   fi
 }
 
+# Runs `agentos smoke` in the running server's container, which posts a ping in the notify channel
+# and waits for a second bot to answer it. Prints one word on stdout and the command's own output
+# on stderr: pass, fail, notconfigured (exit 2: no notify channel), unsupported (an image from
+# before the command existed) or none (no server running).
+smoke_state() {
+  local rc=0
+  [ -n "$(compose ps -q agentos 2>/dev/null | head -n 1)" ] || { echo none; return 0; }
+  if ! compose exec -T agentos agentos smoke --help >/dev/null 2>&1; then
+    echo unsupported
+    return 0
+  fi
+  compose exec -T agentos agentos smoke --config /workspace/agentos.jsonc >&2 || rc=$?
+  case "$rc" in
+    0) echo pass ;;
+    2) echo notconfigured ;;
+    *) echo fail ;;
+  esac
+}
+
+# Smoke test of the new release. It rolls the release back only when it passed on the previous
+# release (`before`, run before the deploy): a bot that could not answer before the deploy (model
+# quota used up, notify channel misconfigured) is not this release's fault and a rollback would
+# not fix it, the same reason bots are only required to be connected when they were before. With no
+# earlier pass (failed, or the old image had no smoke command) a failure is only a warning.
+# Returns 1 when the release must be rolled back.
+smoke_release() {
+  local before=$1 after
+  after=$(smoke_state)
+  # One slow model answer must not undo a release: a failure is tried once more before it counts.
+  if [ "$after" = fail ]; then
+    say "smoke test got no answer; trying once more"
+    after=$(smoke_state)
+  fi
+  case "$after" in
+    pass) say "smoke test passed: a bot answered in the notify channel" ;;
+    notconfigured) say "smoke test not configured (no notify channel), skipping" ;;
+    fail)
+      if [ "$before" = pass ]; then
+        say "smoke test failed after the deploy, and it passed before it"
+        return 1
+      fi
+      say "WARNING: smoke test failed, but it did not pass before the deploy (state: $before), so the release stays"
+      ;;
+    *) say "the new version has no smoke command, skipping the smoke test" ;;
+  esac
+}
+
 start() {
   AGENTOS_IMAGE=$1 AGENTOS_WORKER_IMAGE=$2 compose up -d --no-build --remove-orphans \
     --wait --wait-timeout 300 "${SERVICES[@]}"
@@ -158,7 +207,7 @@ rollback() {
 main() {
   local tag=${1:?usage: release-deploy.sh <tag> [previous-sha]} prev_sha=${2:-}
   local image="$REGISTRY/agentos:$tag" worker="$REGISTRY/agentos-worker:$tag"
-  local prev_image prev_worker expect_bots=no restarts_before
+  local prev_image prev_worker expect_bots=no restarts_before smoke_before
 
   prev_image=$(running_image agentos)
   prev_worker=$(running_image worker)
@@ -167,6 +216,15 @@ main() {
   if bots_healthy "$(bots_json || true)"; then
     expect_bots=yes
   fi
+
+  # The smoke test runs against the running (old) release first, to know whether it passed there.
+  smoke_before=$(smoke_state)
+  case "$smoke_before" in
+    unsupported) say "running version has no smoke command, skipping the smoke test before the deploy" ;;
+    notconfigured) say "smoke test not configured (no notify channel), skipping the smoke test before the deploy" ;;
+    pass) say "smoke test passed on the running release" ;;
+    fail) say "WARNING: smoke test fails on the running release" ;;
+  esac
 
   backup_before
 
@@ -182,6 +240,11 @@ main() {
   restarts_before=$(restart_count)
   if ! check_release "${tag#v}" "$expect_bots" "$restarts_before" ||
     ! { sleep "$SETTLE"; check_release "${tag#v}" "$expect_bots" "$restarts_before"; }; then
+    rollback "$prev_image" "$prev_worker" "$prev_sha"
+    exit 1
+  fi
+  # Last: the one check that needs a model, so it runs only on a server that passed the others.
+  if ! smoke_release "$smoke_before"; then
     rollback "$prev_image" "$prev_worker" "$prev_sha"
     exit 1
   fi

@@ -132,12 +132,77 @@ impl Provider for ProviderBox {
     }
 }
 
+/// Chains held by a [`ModelFallback`], keyed by primary model spec and
+/// fallback list.
+type SharedChains = Arc<std::sync::Mutex<HashMap<String, Arc<FallbackProvider>>>>;
+
+/// The fallback models of a process and the health of their chains, shared
+/// by every agent built with [`AgentBuilder::model_fallback`].
+///
+/// Agents with the same primary model and the same fallback list get the
+/// same [`FallbackProvider`], so a cool-down learned by one agent (a failed
+/// primary) is honoured by all of them. Clones share the chains.
+#[derive(Clone)]
+pub struct ModelFallback {
+    models: Vec<String>,
+    cooldown: std::time::Duration,
+    chains: SharedChains,
+}
+
+impl Default for ModelFallback {
+    fn default() -> Self {
+        Self::new(
+            Vec::new(),
+            agentos_provider::fallback::DEFAULT_FALLBACK_COOLDOWN,
+        )
+    }
+}
+
+impl std::fmt::Debug for ModelFallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelFallback")
+            .field("models", &self.models)
+            .field("cooldown", &self.cooldown)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ModelFallback {
+    /// Fallback entries (`"provider/model"`, in order) and the time a failed
+    /// model is skipped before it is probed again.
+    pub fn new(models: Vec<String>, cooldown: std::time::Duration) -> Self {
+        Self {
+            models,
+            cooldown,
+            chains: Arc::default(),
+        }
+    }
+
+    /// The fallback entries, in order.
+    pub fn models(&self) -> &[String] {
+        &self.models
+    }
+
+    /// Whether no fallback model is configured.
+    pub fn is_empty(&self) -> bool {
+        self.models.is_empty()
+    }
+
+    /// Number of chains built so far (one per primary model spec).
+    pub fn chain_count(&self) -> usize {
+        self.chains.lock().map_or(0, |chains| chains.len())
+    }
+}
+
 /// Builds an [`Agent`].
 pub struct AgentBuilder {
     name: String,
     model: Option<String>,
     fallback_models: Vec<String>,
     fallback_cooldown: std::time::Duration,
+    /// Set by [`AgentBuilder::model_fallback`]: where the chain of this
+    /// agent is kept, so other agents with the same primary reuse it.
+    fallback_chains: Option<SharedChains>,
     registry: crate::providers::ProviderRegistry,
     registration_errors: Vec<crate::providers::RegistryError>,
     workspace: Option<PathBuf>,
@@ -166,6 +231,7 @@ pub struct AgentBuilder {
     /// v0.7: byte-exact unchanged-read elision for the default `read_file`
     /// tool. Off by default (Jev-consulted); see ADR 0026.
     read_file_elide_unchanged: bool,
+    shell_block_internal_hosts: bool,
     mcp_hub: Option<Arc<crate::mcp_hub::McpHub>>,
 }
 
@@ -176,6 +242,7 @@ impl Default for AgentBuilder {
             model: None,
             fallback_models: Vec::new(),
             fallback_cooldown: agentos_provider::fallback::DEFAULT_FALLBACK_COOLDOWN,
+            fallback_chains: None,
             registry: crate::providers::ProviderRegistry::new(),
             registration_errors: Vec::new(),
             workspace: None,
@@ -199,6 +266,7 @@ impl Default for AgentBuilder {
             midstream_retry_attempts: 4,
             stuck_call_threshold: 0,
             read_file_elide_unchanged: false,
+            shell_block_internal_hosts: false,
             mcp_hub: None,
         }
     }
@@ -232,6 +300,18 @@ impl AgentBuilder {
     /// (default 5 minutes). Zero tries it first on every request.
     pub fn fallback_cooldown(mut self, cooldown: std::time::Duration) -> Self {
         self.fallback_cooldown = cooldown;
+        self
+    }
+
+    /// Uses the fallback models and cool-down of `fallback`, and keeps this
+    /// agent's chain in it: every agent built from the same
+    /// [`ModelFallback`] with the same primary model shares one chain and
+    /// so one health state. Replaces [`AgentBuilder::fallback_models`] and
+    /// [`AgentBuilder::fallback_cooldown`].
+    pub fn model_fallback(mut self, fallback: ModelFallback) -> Self {
+        self.fallback_models = fallback.models;
+        self.fallback_cooldown = fallback.cooldown;
+        self.fallback_chains = Some(fallback.chains);
         self
     }
 
@@ -287,6 +367,15 @@ impl AgentBuilder {
     /// content already in the conversation (default off, ADR 0026).
     pub fn read_file_elide_unchanged(mut self, enabled: bool) -> Self {
         self.read_file_elide_unchanged = enabled;
+        self
+    }
+
+    /// Makes the default `shell` tool refuse commands that name loopback,
+    /// private, link-local or metadata addresses or the deployment's service
+    /// names (default off). A lexical check, see
+    /// `agentos_tools::net_guard`; `agentos serve` turns it on.
+    pub fn shell_block_internal_hosts(mut self, enabled: bool) -> Self {
+        self.shell_block_internal_hosts = enabled;
         self
     }
 
@@ -472,20 +561,45 @@ impl AgentBuilder {
         let provider: Arc<dyn Provider> = if self.fallback_models.is_empty() {
             Arc::new(primary)
         } else {
-            let mut targets = vec![FallbackTarget {
-                spec: spec.clone(),
-                model: model.clone(),
-                provider: Box::new(primary),
-            }];
-            for entry in &self.fallback_models {
-                let (inner, fallback_model) = self.resolve_fallback(entry)?;
-                targets.push(FallbackTarget {
-                    spec: entry.clone(),
-                    model: fallback_model,
-                    provider: Box::new(RetryingProvider::new(inner, retry_policy.clone())),
-                });
-            }
-            let chain = Arc::new(FallbackProvider::new(targets, self.fallback_cooldown));
+            // An agent of a shared set reuses the chain another agent with
+            // the same primary already built: one health state per primary.
+            let key = format!("{spec}>{}", self.fallback_models.join(","));
+            let shared = self.fallback_chains.as_ref().and_then(|chains| {
+                chains
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&key)
+                    .cloned()
+            });
+            let chain = match shared {
+                Some(chain) => chain,
+                None => {
+                    let mut targets = vec![FallbackTarget {
+                        spec: spec.clone(),
+                        model: model.clone(),
+                        provider: Box::new(primary),
+                    }];
+                    for entry in &self.fallback_models {
+                        let (inner, fallback_model) = self.resolve_fallback(entry)?;
+                        targets.push(FallbackTarget {
+                            spec: entry.clone(),
+                            model: fallback_model,
+                            provider: Box::new(RetryingProvider::new(inner, retry_policy.clone())),
+                        });
+                    }
+                    let built = Arc::new(FallbackProvider::new(targets, self.fallback_cooldown));
+                    match &self.fallback_chains {
+                        // Two agents built at once: the first one stored wins.
+                        Some(chains) => chains
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .entry(key)
+                            .or_insert(built)
+                            .clone(),
+                        None => built,
+                    }
+                }
+            };
             fallback = Some(chain.clone());
             chain
         };
@@ -508,7 +622,16 @@ impl AgentBuilder {
             register_tool(&mut registry, Arc::new(GitDiffTool::new(&workspace)?))?;
             register_tool(&mut registry, Arc::new(GitCommitTool::new(&workspace)?))?;
             #[cfg(unix)]
-            register_tool(&mut registry, Arc::new(ShellTool::new(&workspace)?))?;
+            register_tool(
+                &mut registry,
+                Arc::new(ShellTool::with_config(
+                    &workspace,
+                    agentos_tools::ShellConfig {
+                        block_internal_hosts: self.shell_block_internal_hosts,
+                        ..Default::default()
+                    },
+                )?),
+            )?;
         }
         for tool in self.tools {
             registry

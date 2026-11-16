@@ -482,8 +482,16 @@ impl Deployment {
                         (String::new(), BRAM.0.to_owned(), "member".to_owned()),
                         (String::new(), CLEO.0.to_owned(), "guest".to_owned()),
                     ],
-                    // A guest may chat but gets no tools.
-                    principal_tools: [("guest".to_owned(), Vec::new())].into(),
+                    // A member is granted tools explicitly (an unlisted
+                    // member gets none); a guest may chat but gets no tools.
+                    principal_tools: [
+                        (
+                            "member".to_owned(),
+                            vec!["read_file".to_owned(), "shell".to_owned()],
+                        ),
+                        ("guest".to_owned(), Vec::new()),
+                    ]
+                    .into(),
                     shared_thread_sessions: true,
                     extra_bots: vec![
                         agentos_server::config::ExtraBotSettings {

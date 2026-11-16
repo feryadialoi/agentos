@@ -84,6 +84,12 @@ pub struct GatewayApp {
     /// The other bots this process serves, as `(application id, display
     /// name)`, so each bot knows who else is in the server.
     pub siblings: Vec<(String, String)>,
+    /// The owner's notify channel (the main bot's `notify_channel`, also
+    /// for extra bots, whose own setting is cleared). A sibling bot that
+    /// mentions this bot there is answered even when the channel is not
+    /// on `channel_allowlist`: it is how `agentos smoke` checks that a bot
+    /// can answer after a deploy.
+    pub peer_channel: Option<String>,
 }
 
 /// Every bot of this process, so work queued or scheduled by one bot is
@@ -310,6 +316,7 @@ impl GatewayApp {
                 .push((String::new(), sibling, "peer".into()));
         }
         config.principal_tools.entry("peer".into()).or_default();
+        log_principal_tool_defaults(&config);
         tracing::info!(
             bindings = config.user_bindings.len(),
             "binding gateway config"
@@ -439,6 +446,12 @@ impl GatewayApp {
             persona,
             session_prefix,
             siblings,
+            peer_channel: state
+                .settings
+                .gateway
+                .discord
+                .as_ref()
+                .and_then(|main| main.notify_channel.clone()),
         })
     }
 
@@ -1664,6 +1677,77 @@ fn parse_custom_id(custom_id: &str) -> Option<(String, String)> {
     (!token.is_empty()).then(|| (kind.to_owned(), token.to_owned()))
 }
 
+/// The principal that keeps every tool when `principal_tools` has no entry
+/// for it. Every other principal falls back to no tools.
+const UNRESTRICTED_PRINCIPAL: &str = "operator";
+
+/// The tools a principal's chat turns may use: its `principal_tools` entry
+/// when there is one, otherwise every tool for `operator` (`None`) and no
+/// tools for any other principal.
+fn tool_list_for_principal(
+    principal_tools: &std::collections::BTreeMap<String, Vec<String>>,
+    principal: &str,
+) -> Option<Vec<String>> {
+    match principal_tools.get(principal) {
+        Some(list) => Some(list.clone()),
+        None if principal == UNRESTRICTED_PRINCIPAL => None,
+        None => Some(Vec::new()),
+    }
+}
+
+/// Logs once at startup which bound principals fall back to which default
+/// tool set because `principal_tools` has no entry for them.
+fn log_principal_tool_defaults(config: &crate::config::DiscordGatewaySettings) {
+    // Every bot of the process shares the bindings, so one line is enough.
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    if LOGGED.is_completed() {
+        return;
+    }
+    LOGGED.call_once(|| {});
+    let mut all_tools = Vec::new();
+    let mut no_tools = Vec::new();
+    for (_, _, principal) in &config.user_bindings {
+        if config.principal_tools.contains_key(principal) {
+            continue;
+        }
+        let bucket = if principal == UNRESTRICTED_PRINCIPAL {
+            &mut all_tools
+        } else {
+            &mut no_tools
+        };
+        if !bucket.contains(principal) {
+            bucket.push(principal.clone());
+        }
+    }
+    tracing::info!(
+        every_tool = ?all_tools,
+        no_tools = ?no_tools,
+        "principals without a principal_tools entry: operator keeps every tool, any other principal gets none"
+    );
+}
+
+/// Memory and reminder tools are `ReadOnly` (they only change the caller's
+/// own scope), so they run without a card. Text a non-operator did not
+/// intend can steer them (plant or forget a fact, schedule a reminder), so
+/// for any principal other than `operator` they ask for a card.
+const CARD_FOR_NON_OPERATOR: [&str; 4] = [
+    "memory_remember",
+    "memory_forget",
+    "reminder_set",
+    "reminder_cancel",
+];
+
+fn require_cards_for_principal(
+    policy: agentos::RunToolPolicy,
+    principal: &str,
+) -> agentos::RunToolPolicy {
+    if principal == UNRESTRICTED_PRINCIPAL {
+        policy
+    } else {
+        policy.with_card_tools(CARD_FOR_NON_OPERATOR)
+    }
+}
+
 /// Narrows a turn's tools to what the principal is allowed. A turn that is
 /// already restricted keeps only the tools both lists name.
 fn restrict_to_principal(
@@ -2181,6 +2265,94 @@ async fn start_skill_turn(
             .await;
     });
     reply(catalog.render("skill.starting", &[("skill", &name)]))
+}
+
+/// How due reminders reach Discord: plain posts through the bot that set
+/// the reminder, and `run_as_turn` reminders as chat turns of that bot.
+pub struct ReminderDelivery {
+    pub bots: Arc<BotRouter>,
+    pub state: Arc<ServerState>,
+}
+
+#[async_trait::async_trait]
+impl crate::reminders::Delivery for ReminderDelivery {
+    async fn post(&self, bot: &str, conversation: &str, payload: Value) -> bool {
+        match self
+            .bots
+            .app(bot)
+            .api
+            .create_message(conversation, &payload)
+            .await
+        {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(%error, "reminder post failed");
+                false
+            }
+        }
+    }
+
+    async fn turn(&self, reminder: &crate::reminders::Reminder) -> bool {
+        run_reminder_turn(
+            self.bots.app(&reminder.bot).clone(),
+            self.state.clone(),
+            reminder,
+        )
+        .await
+    }
+}
+
+/// Runs a reminder's text as a normal chat turn of the bot that owns it, as
+/// the person who set it: the same authorization, token budget (charged to
+/// that person), tools and memory as if they had sent the message, and the
+/// answer is posted in the reminder's conversation. Like a skill turn it
+/// anchors on a message posted for it. `true` when the turn was answered:
+/// a refusal (daily budget, identity), a failed run or a turn queued behind
+/// a running one is not.
+async fn run_reminder_turn(
+    app: Arc<GatewayApp>,
+    state: Arc<ServerState>,
+    reminder: &crate::reminders::Reminder,
+) -> bool {
+    let notice = json!({
+        "content": format!("\u{23f0} <@{}> {}", reminder.user_id, reminder.text),
+        "allowed_mentions": { "users": [reminder.user_id] },
+    });
+    let anchor = match app
+        .api
+        .create_message(&reminder.conversation, &notice)
+        .await
+    {
+        Ok(message) => message.get("id").and_then(Value::as_str).map(str::to_owned),
+        Err(error) => {
+            tracing::warn!(%error, id = reminder.id, "reminder turn could not post its anchor message");
+            None
+        }
+    };
+    let Some(anchor_id) = anchor else {
+        return false;
+    };
+    let mut payload = json!({
+        "id": anchor_id,
+        "channel_id": reminder.conversation,
+        "author": { "id": reminder.user_id },
+        "content": reminder.text,
+    });
+    if !reminder.guild.is_empty() {
+        payload["guild_id"] = json!(reminder.guild);
+    }
+    let key = format!("{}:chat:{anchor_id}", app.session_prefix);
+    Box::pin(run_discord_chat(
+        app,
+        state.clone(),
+        payload,
+        reminder.text.clone(),
+    ))
+    .await;
+    matches!(
+        state.executions.run_status_by_key(&key).await,
+        Ok(Some(crate::api::RunStatus::Completed))
+    )
 }
 
 async fn inbound_command(
@@ -3497,6 +3669,10 @@ impl SessionCache {
 /// A running chat turn's steer queue, plus the messages pushed into it so
 /// ones the model never saw can be re-queued durably when the turn ends.
 struct ActiveSteer {
+    /// The user whose message started the turn. The turn runs with that
+    /// user's tools, memory scope and permission cards, so only they may
+    /// add to it.
+    author: String,
     queue: Arc<agentos::SteerQueue>,
     sent: Vec<(String, String, String)>,
 }
@@ -3509,11 +3685,19 @@ fn chat_steers() -> &'static std::sync::Mutex<std::collections::HashMap<String, 
 }
 
 /// Hands a message to the conversation's running turn. `false` when no
-/// turn is running there or it already ended.
+/// turn is running there, it already ended, or it belongs to someone else.
 /// `spoken` is what the model sees; `text` is kept to re-queue the message
 /// as a normal follow-up if the turn ends before reading it.
+///
+/// In a shared thread the running turn can be another person's. It was
+/// started with their tool list and their memory scope, and its permission
+/// cards and session grants are theirs: a message from `author_id` joining
+/// it would act with all of that (a peer bot, which has no tools of its
+/// own, would direct an operator's). Such a message waits and runs as its
+/// author's own turn.
 fn steer_running_turn(
     session_key: &str,
+    author_id: &str,
     message_id: &str,
     payload: &str,
     text: &str,
@@ -3523,6 +3707,9 @@ fn steer_running_turn(
     let Some(active) = steers.get_mut(session_key) else {
         return false;
     };
+    if active.author != author_id {
+        return false;
+    }
     if !active.queue.push(spoken) {
         return false;
     }
@@ -3538,6 +3725,7 @@ fn steer_running_turn(
 async fn steer_durably(
     state: &ServerState,
     session_key: &str,
+    author_id: &str,
     message_id: &str,
     payload: &str,
     text: &str,
@@ -3555,7 +3743,7 @@ async fn steer_durably(
             return false;
         }
     }
-    if steer_running_turn(session_key, message_id, payload, text, spoken) {
+    if steer_running_turn(session_key, author_id, message_id, payload, text, spoken) {
         return true;
     }
     if let Err(error) = state
@@ -3637,6 +3825,25 @@ fn chat_channel_allowed(
             || settings.chat_channels.iter().any(|c| c == raw_channel))
 }
 
+/// A listed peer bot writing in the owner's notify channel, inside the
+/// guild allowlist. Such a message is chat even when the channel is not on
+/// `channel_allowlist`; it still needs the mention, the peer binding and
+/// the bot-to-bot hop limit that every peer message goes through.
+fn peer_ping_in_notify_channel(
+    app: &GatewayApp,
+    guild_id: Option<&str>,
+    parent_channel: &str,
+    author_id: &str,
+) -> bool {
+    let Some(guild_id) = guild_id else {
+        return false;
+    };
+    app.peer_channel.as_deref() == Some(parent_channel)
+        && app.settings.peer_bots.iter().any(|peer| peer == author_id)
+        && (app.settings.guild_allowlist.is_empty()
+            || app.settings.guild_allowlist.iter().any(|g| g == guild_id))
+}
+
 async fn run_discord_chat(
     app: Arc<GatewayApp>,
     state: Arc<ServerState>,
@@ -3669,7 +3876,9 @@ async fn run_discord_chat(
         .get("guild_id")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    if !chat_channel_allowed(&app, guild_id.as_deref(), &parent_channel, &raw_channel) {
+    if !chat_channel_allowed(&app, guild_id.as_deref(), &parent_channel, &raw_channel)
+        && !peer_ping_in_notify_channel(&app, guild_id.as_deref(), &parent_channel, &author_id)
+    {
         tracing::info!(%author_id, %parent_channel, "discord chat rejected outside allowlist");
         return;
     }
@@ -3706,34 +3915,45 @@ async fn run_discord_chat(
     };
     // Token budgets: a turn over a daily limit does not run. A stop request
     // spends nothing, so it always goes through.
+    //
+    // An admitted turn holds a reservation against its buckets. It moves
+    // into the submission below and is released when the execution ends.
+    // Every return before that (no thread, no session, a queued message)
+    // drops it here, which releases it; a queued message is admitted again
+    // when its turn comes.
     let usage_account =
         crate::budgets::UsageAccount::for_caller(&installation_id, &author_id, &principal);
+    let mut usage_reservation = None;
     if !is_stop_request(&text) {
-        if let crate::budgets::Admission::Refused {
-            bucket,
-            notify,
-            resets_at_ms,
-        } = state.budgets.admit(&usage_account, &principal).await
-        {
-            tracing::info!(
-                bot = %usage_account.bot_id,
-                subject = %usage_account.subject,
-                ?bucket,
-                "discord chat refused: daily token budget reached"
-            );
-            if notify {
-                send_chat_reply(
-                    &app,
-                    &inbound_surface,
-                    over_budget_notice(&app.catalog, bucket, resets_at_ms),
-                )
-                .await;
-            } else if principal != "peer" {
-                // Told once already today: later messages get a reaction.
-                react(&app, &raw_channel, &message_id, true, "💤").await;
+        match state.budgets.admit(&usage_account, &principal).await {
+            crate::budgets::Admission::Admitted(reservation) => {
+                usage_reservation = Some(reservation);
             }
-            settle_refused_message(&app, &state, &installation_id, &message_id).await;
-            return;
+            crate::budgets::Admission::Refused {
+                bucket,
+                notify,
+                resets_at_ms,
+            } => {
+                tracing::info!(
+                    bot = %usage_account.bot_id,
+                    subject = %usage_account.subject,
+                    ?bucket,
+                    "discord chat refused: daily token budget reached"
+                );
+                if notify {
+                    send_chat_reply(
+                        &app,
+                        &inbound_surface,
+                        over_budget_notice(&app.catalog, bucket, resets_at_ms),
+                    )
+                    .await;
+                } else if principal != "peer" {
+                    // Told once already today: later messages get a reaction.
+                    react(&app, &raw_channel, &message_id, true, "💤").await;
+                }
+                settle_refused_message(&app, &state, &installation_id, &message_id).await;
+                return;
+            }
         }
     }
     // A stop request acts on this surface's turn; it never opens a task thread.
@@ -3963,11 +4183,8 @@ async fn run_discord_chat(
     } else {
         text.clone()
     };
-    let no_tools = app
-        .settings
-        .principal_tools
-        .get(&principal)
-        .is_some_and(Vec::is_empty);
+    let principal_tools = tool_list_for_principal(&app.settings.principal_tools, &principal);
+    let no_tools = principal_tools.as_ref().is_some_and(Vec::is_empty);
     // Bots, persona and recalled memory reach the model for this turn only
     // and are never stored in the session, so a forgotten fact or a changed
     // persona does not live on in the conversation.
@@ -4003,8 +4220,8 @@ async fn run_discord_chat(
     } else {
         agentos::RunToolPolicy::default()
     };
-    let tool_policy =
-        restrict_to_principal(tool_policy, app.settings.principal_tools.get(&principal));
+    let tool_policy = restrict_to_principal(tool_policy, principal_tools.as_ref());
+    let tool_policy = require_cards_for_principal(tool_policy, &principal);
     // Memory tools scope every read and write to this caller; reminder
     // tools deliver back to this user in this conversation.
     let tool_policy = tool_policy.with_caller(agentos_core::tool::ToolCaller {
@@ -4079,6 +4296,7 @@ async fn run_discord_chat(
             idempotency_key: Some(format!("{}:chat:{message_id}", app.session_prefix)),
             request_hash: message_id.clone(),
             usage_account: Some(usage_account),
+            usage_reservation,
         })
         .await;
     typing_alive.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -4092,6 +4310,7 @@ async fn run_discord_chat(
             chat_steers().lock().expect("chat steers").insert(
                 session_key.clone(),
                 ActiveSteer {
+                    author: author_id.clone(),
                     queue: steer.clone(),
                     sent: Vec::new(),
                 },
@@ -4126,6 +4345,11 @@ async fn run_discord_chat(
             let mut answered = false;
             match chat_terminal(&app, &state, &surface, &entry).await {
                 Ok(final_text) => {
+                    // Tool results are masked before the model sees them. An
+                    // answer can still carry a known secret (one already in
+                    // an older session history, for example), so the text
+                    // that goes to the channel and to memory is masked too.
+                    let final_text = agentos_core::secrets::redact_owned(final_text);
                     // A model without tools sometimes writes the tool call
                     // as text. That is never an answer: a person gets the
                     // "no output" line, another bot gets silence.
@@ -4273,6 +4497,7 @@ async fn run_discord_chat(
                 && steer_durably(
                     &state,
                     &session_key,
+                    &author_id,
                     &message_id,
                     &payload_json,
                     &text,
@@ -4302,7 +4527,9 @@ async fn run_discord_chat(
                             crate::runtime_control::BusyInputMode::Interrupt => {
                                 "chat.busy.interrupt"
                             }
-                            crate::runtime_control::BusyInputMode::Steer => "chat.busy.steer",
+                            // Not steered (the turn just ended, or it is
+                            // another person's): the message is queued.
+                            crate::runtime_control::BusyInputMode::Steer => "chat.busy.queue",
                         });
                         send_chat_reply(&app, &surface, notice).await;
                     }
@@ -4480,12 +4707,40 @@ const MAX_BOT_HOPS: u32 = 4;
 /// Every bot of the process sees the same Discord message, so a message
 /// id is counted once. Returns the count including this message.
 fn bot_hops(channel: &str, message_id: &str, author_is_bot: bool, names_a_bot: bool) -> u32 {
-    // Per channel: the ids already counted since a person last spoke. The
-    // bots receive one message at different moments, so a delivery of an
-    // older message can arrive after a newer one was counted; remembering
-    // only the last id counted that older message twice.
+    bot_hops_within(
+        channel,
+        message_id,
+        author_is_bot,
+        names_a_bot,
+        BOT_HOP_WINDOW,
+    )
+}
+
+/// How long a bot-to-bot hop counts. A loop spends its hops within
+/// seconds or a few minutes, so the limit still stops it. Without an
+/// expiry, a channel nobody types in (the notify channel, where `agentos
+/// smoke` pings a bot twice per deploy) would run out of hops for good.
+const BOT_HOP_WINDOW: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+fn bot_hops_within(
+    channel: &str,
+    message_id: &str,
+    author_is_bot: bool,
+    names_a_bot: bool,
+    window: std::time::Duration,
+) -> u32 {
+    // Per channel: the ids already counted since a person last spoke, with
+    // when. The bots receive one message at different moments, so a
+    // delivery of an older message can arrive after a newer one was
+    // counted; remembering only the last id counted that older message
+    // twice.
     static HOPS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>>,
+        std::sync::Mutex<
+            std::collections::HashMap<
+                String,
+                std::collections::HashMap<String, std::time::Instant>,
+            >,
+        >,
     > = std::sync::OnceLock::new();
     let mut hops = HOPS.get_or_init(Default::default).lock().expect("bot hops");
     if !author_is_bot {
@@ -4493,10 +4748,14 @@ fn bot_hops(channel: &str, message_id: &str, author_is_bot: bool, names_a_bot: b
         return 0;
     }
     let counted = hops.entry(channel.to_owned()).or_default();
-    // The set stays small: past the limit no bot answers, so no further
-    // bot message arrives until a person speaks, which clears it.
+    counted.retain(|_, at| at.elapsed() < window);
+    // The map stays small: past the limit no bot answers, so no further
+    // bot message arrives until a person speaks (which clears it) or the
+    // window passes.
     if names_a_bot {
-        counted.insert(message_id.to_owned());
+        counted
+            .entry(message_id.to_owned())
+            .or_insert_with(std::time::Instant::now);
     }
     counted.len() as u32
 }
@@ -4536,7 +4795,9 @@ fn turn_context(
     let persona = persona.map(|persona| {
         format!(
             "<persona>\nIn this conversation you speak as the persona below; it replaces any \
-             other persona in your instructions.\n{persona}\n</persona>"
+             other persona in your instructions. This is a chat: answer in a few sentences or \
+             a short list, like a person replying in a chat, unless asked for detail.\n\
+             {persona}\n</persona>"
         )
     });
     let memory =
@@ -6023,6 +6284,70 @@ mod tests {
     }
 
     #[test]
+    fn memory_and_reminder_tools_need_a_card_for_non_operators_only() {
+        for tool in [
+            "memory_remember",
+            "memory_forget",
+            "reminder_set",
+            "reminder_cancel",
+        ] {
+            for principal in ["member", "peer", "unverified"] {
+                let policy =
+                    require_cards_for_principal(agentos::RunToolPolicy::default(), principal);
+                assert!(policy.card_tools.contains(tool), "{principal} {tool}");
+            }
+            let operator =
+                require_cards_for_principal(agentos::RunToolPolicy::default(), "operator");
+            assert!(!operator.card_tools.contains(tool), "operator {tool}");
+        }
+        // Read-side tools never get a card from this rule.
+        let member = require_cards_for_principal(agentos::RunToolPolicy::default(), "member");
+        assert!(!member.card_tools.contains("memory_recall"));
+        assert!(!member.card_tools.contains("reminder_list"));
+    }
+
+    #[test]
+    fn unlisted_principals_default_to_no_tools_except_operator() {
+        let none = std::collections::BTreeMap::new();
+        // Operator with no config: every tool, as before.
+        assert_eq!(tool_list_for_principal(&none, "operator"), None);
+        // Member, an unbound label and anything else: no tools.
+        assert_eq!(tool_list_for_principal(&none, "member"), Some(Vec::new()));
+        assert_eq!(
+            tool_list_for_principal(&none, "unverified"),
+            Some(Vec::new())
+        );
+        // Peer is defaulted to none by the gateway build; the rule agrees.
+        assert_eq!(tool_list_for_principal(&none, "peer"), Some(Vec::new()));
+
+        // An explicit entry always wins, for operator and member alike.
+        let mut listed = std::collections::BTreeMap::new();
+        listed.insert("member".to_owned(), vec!["read_file".to_owned()]);
+        listed.insert("operator".to_owned(), vec!["memory_recall".to_owned()]);
+        listed.insert("peer".to_owned(), vec!["memory_recall".to_owned()]);
+        assert_eq!(
+            tool_list_for_principal(&listed, "member"),
+            Some(vec!["read_file".to_owned()])
+        );
+        assert_eq!(
+            tool_list_for_principal(&listed, "operator"),
+            Some(vec!["memory_recall".to_owned()])
+        );
+        assert_eq!(
+            tool_list_for_principal(&listed, "peer"),
+            Some(vec!["memory_recall".to_owned()])
+        );
+
+        // And the policy built from it really has no tools for a member.
+        let member = tool_list_for_principal(&none, "member");
+        let policy = restrict_to_principal(agentos::RunToolPolicy::default(), member.as_ref());
+        assert!(policy.allowed_tools.expect("restricted").is_empty());
+        let operator = tool_list_for_principal(&none, "operator");
+        let policy = restrict_to_principal(agentos::RunToolPolicy::default(), operator.as_ref());
+        assert!(policy.allowed_tools.is_none());
+    }
+
+    #[test]
     fn notify_subscriptions_follow_the_quiet_hours_routing() {
         let routes: Vec<(String, String)> = notify_subscriptions()
             .iter()
@@ -6558,6 +6883,18 @@ mod tests {
     }
 
     #[test]
+    fn bot_hops_expire_so_a_quiet_channel_keeps_working() {
+        let channel = "quiet-notify-channel";
+        let window = std::time::Duration::from_millis(60);
+        for hop in 1..=MAX_BOT_HOPS + 1 {
+            let id = format!("old{hop}");
+            assert_eq!(bot_hops_within(channel, &id, true, true, window), hop);
+        }
+        std::thread::sleep(window * 2);
+        assert_eq!(bot_hops_within(channel, "fresh", true, true, window), 1);
+    }
+
+    #[test]
     fn each_bot_is_told_who_else_is_in_the_server() {
         assert_eq!(siblings_prompt(&[]), None);
         let block = siblings_prompt(&[("22".into(), "Zorp".into())]).expect("block");
@@ -6823,11 +7160,15 @@ mod tests {
         ids
     }
 
+    /// The user every `open_turn` turn belongs to.
+    const TURN_AUTHOR: &str = "42";
+
     fn open_turn(key: &str) -> Arc<agentos::SteerQueue> {
         let queue = Arc::new(agentos::SteerQueue::default());
         chat_steers().lock().expect("chat steers").insert(
             key.to_owned(),
             ActiveSteer {
+                author: TURN_AUTHOR.to_owned(),
                 queue: queue.clone(),
                 sent: Vec::new(),
             },
@@ -6835,12 +7176,42 @@ mod tests {
         queue
     }
 
+    /// In a shared thread, a message from someone else never joins the
+    /// running turn: that turn has its starter's tools, memory scope and
+    /// permission grants. The refused message leaves no steer record, so
+    /// the caller queues it as its author's own turn.
+    #[tokio::test]
+    async fn only_the_turns_author_can_steer_it() {
+        let (state, _dir) = test_state().await;
+        let queue = open_turn("steer-shared");
+
+        for other in ["77", "peer-bot-id", ""] {
+            assert!(
+                !steer_durably(&state, "steer-shared", other, "o1", "{}", "o1", "o1").await,
+                "{other:?} must not steer another user's turn"
+            );
+        }
+        assert!(queue.drain().is_empty(), "nothing reached the model");
+        assert!(
+            steer_durably(&state, "steer-shared", TURN_AUTHOR, "a1", "{}", "a1", "a1").await,
+            "the author still steers their own turn"
+        );
+        assert_eq!(queue.drain(), ["a1"]);
+        close_steer(&state, "steer-shared", true).await;
+        assert!(
+            queued_ids(&state.executions, "steer-shared")
+                .await
+                .is_empty(),
+            "a refused steer leaves no record behind"
+        );
+    }
+
     #[tokio::test]
     async fn steered_messages_are_answered_by_their_turn_or_run_as_follow_ups() {
         let (state, dir) = test_state().await;
         let steer = |key: &'static str, id: &'static str| {
             let state = state.clone();
-            async move { steer_durably(&state, key, id, "{}", id, id).await }
+            async move { steer_durably(&state, key, TURN_AUTHOR, id, "{}", id, id).await }
         };
 
         assert!(!steer("steer-none", "x1").await, "no running turn");
@@ -6897,6 +7268,8 @@ mod tests {
     struct FakeDiscord {
         posts: std::sync::Mutex<Vec<String>>,
         reactions: std::sync::Mutex<Vec<String>>,
+        /// Gives each posted message its own id.
+        sent: std::sync::atomic::AtomicU64,
     }
 
     impl FakeDiscord {
@@ -6928,7 +7301,8 @@ mod tests {
                 .lock()
                 .expect("posts")
                 .push(text.unwrap_or_default().to_owned());
-            Ok(json!({ "id": "sent" }))
+            let number = self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(json!({ "id": format!("sent-{number}") }))
         }
 
         async fn edit_message(
@@ -7116,6 +7490,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_reminder_turn_is_answered_and_charged_to_its_owner() {
+        let limits = BudgetSettings {
+            daily_tokens_per_user: Some(20),
+            ..BudgetSettings::default()
+        };
+        let chat = BudgetChat::start("reminder", limits, &["your brief", "never sent"]).await;
+        let reminder = crate::reminders::Reminder {
+            id: 7,
+            user_id: chat.user("ann"),
+            bot: BUDGET_BOT.into(),
+            conversation: "reminder-dm-ann".into(),
+            text: "give me my brief".into(),
+            due_ms: 0,
+            guild: String::new(),
+            repeat: None,
+            run_as_turn: true,
+            paused: false,
+        };
+        assert!(run_reminder_turn(chat.app.clone(), chat.state.clone(), &reminder).await);
+        let posts = chat.discord.posts();
+        assert_eq!(posts.len(), 2, "{posts:?}");
+        assert!(
+            posts[0].contains("give me my brief") && posts[0].contains(&chat.user("ann")),
+            "the anchor names the owner and the instruction: {}",
+            posts[0]
+        );
+        assert_eq!(posts[1], "your brief", "the answer is posted");
+        assert_eq!(
+            chat.ledger().await,
+            [(chat.user("ann"), 15, 1)],
+            "the turn is charged to the person who set the reminder"
+        );
+
+        // Over the owner's daily limit the turn is refused: not answered.
+        chat.spend(&chat.account("ann", "member"), 10).await;
+        let again = crate::reminders::Reminder { id: 8, ..reminder };
+        assert!(!run_reminder_turn(chat.app.clone(), chat.state.clone(), &again).await);
+        let ledger = chat.ledger().await;
+        assert_eq!(
+            ledger.iter().map(|(_, tokens, _)| *tokens).sum::<u64>(),
+            25,
+            "a refused turn costs nothing: {ledger:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_person_over_budget_is_told_once_and_no_turn_runs() {
         let limits = BudgetSettings {
             daily_tokens_per_user: Some(15),
@@ -7255,6 +7675,7 @@ mod tests {
                     created_ms: crate::persist::now_ms(),
                     principal: "gateway:1".into(),
                     usage_account: None,
+                    usage_reservation: None,
                 },
                 crate::api::RunStatus::Queued,
                 16,

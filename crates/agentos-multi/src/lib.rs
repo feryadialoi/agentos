@@ -23,7 +23,7 @@ pub mod tools;
 
 use agentos_core::Usage;
 pub use error::MultiAgentError;
-pub use factory::{DefaultAgentFactory, RuntimeCell};
+pub use factory::{ChildModels, DefaultAgentFactory, RuntimeCell};
 pub use mailbox::{DetachedChild, InboxReceiver, Message, Outbox, SharedInbox};
 pub use runtime::{AgentFactory, MultiAgentRuntime, RuntimeLimits, SpawnContext};
 pub use spec::{AgentRegistry, AgentSpec, Isolation};

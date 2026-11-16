@@ -39,10 +39,52 @@ pub const SKIPPED_DIRS: [&str; 7] = [
 /// material. The config file lives in the workspace root, so without this
 /// any read-only tool would hand its tokens to whoever is chatting.
 pub fn is_protected_name(name: &str) -> bool {
-    matches!(name, "agentos.jsonc" | "agentos.json" | ".env")
-        || name.starts_with(".env.")
+    matches!(
+        name,
+        "agentos.jsonc" | "agentos.json" | "agentos.toml" | "mcp-auth.json" | ".env"
+    ) || name.starts_with(".env.")
         || name.ends_with(".key")
         || name.ends_with(".pem")
+}
+
+/// The AgentOS state directory inside a workspace.
+const STATE_DIR: &str = ".agentos";
+
+/// The parts of the state directory that hold workspace content an agent
+/// works with: knowledge documents and subagent worktrees. Everything else
+/// there is the server's own state.
+const STATE_DIR_CONTENT: [&str; 2] = ["knowledge", "worktrees"];
+
+/// Whether `relative` (a path relative to the workspace root) points into
+/// the server's own state: the legacy config (`.agentos/config.toml`), the
+/// MCP OAuth token cache, the session, reminder, memory and coding
+/// databases and their backups. None of it is workspace content, and the
+/// token cache and config are plain text a read-only tool would hand over.
+pub fn is_private_state(relative: &Path) -> bool {
+    let mut parts = relative
+        .components()
+        .filter(|part| !matches!(part, std::path::Component::CurDir))
+        .map(|part| part.as_os_str().to_string_lossy());
+    match (parts.next(), parts.next()) {
+        (Some(first), Some(second)) => {
+            first == STATE_DIR && !STATE_DIR_CONTENT.contains(&second.as_ref())
+        }
+        _ => false,
+    }
+}
+
+/// Whether `relative` is the state directory itself (`.agentos`). The
+/// directory is not private as a path (its `knowledge` and `worktrees`
+/// children are workspace content), but a command that starts in it reads
+/// the databases and backups by bare file name.
+pub fn is_state_dir_root(relative: &Path) -> bool {
+    let mut parts = relative
+        .components()
+        .filter(|part| !matches!(part, std::path::Component::CurDir));
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(first), None) if first.as_os_str() == STATE_DIR
+    )
 }
 
 /// Whether the file name of `path` is protected.
@@ -52,8 +94,14 @@ pub fn is_protected_path(path: &Path) -> bool {
         .is_some_and(is_protected_name)
 }
 
-fn reject_protected(path: &Path, requested: &str) -> Result<(), ToolError> {
-    if is_protected_path(path) {
+/// Whether `path`, a path inside the workspace `root`, is off limits to
+/// agent tools: a protected file name or the server's own state.
+pub fn is_protected_in(root: &Path, path: &Path) -> bool {
+    is_protected_path(path) || path.strip_prefix(root).is_ok_and(is_private_state)
+}
+
+fn reject_protected(root: &Path, path: &Path, requested: &str) -> Result<(), ToolError> {
+    if is_protected_in(root, path) {
         return Err(ToolError::Execution(format!(
             "{requested} holds secrets and is not accessible to the agent"
         )));
@@ -102,8 +150,8 @@ pub fn resolve_in_workspace(root: &Path, requested: &str) -> Result<PathBuf, Too
     }
     // Both the requested name and the resolved target: a symlink named
     // `notes.txt` pointing at `agentos.jsonc` is still the config.
-    reject_protected(&candidate, requested)?;
-    reject_protected(&canonical, requested)?;
+    reject_protected(root, &candidate, requested)?;
+    reject_protected(root, &canonical, requested)?;
     Ok(canonical)
 }
 
@@ -153,7 +201,7 @@ pub async fn atomic_write(
         return Err(ToolError::InvalidInput("path must be a file".into()));
     }
     let candidate = root.join(normalized);
-    reject_protected(&candidate, requested)?;
+    reject_protected(root, &candidate, requested)?;
     // Callers canonicalize the root at construction, but the signature
     // takes it raw; canonicalize once per call so containment checks
     // below compare against the resolved root.
@@ -171,7 +219,7 @@ pub async fn atomic_write(
                     "path escapes workspace: {requested}"
                 )));
             }
-            reject_protected(&canonical, requested)?;
+            reject_protected(&root_canonical, &canonical, requested)?;
         }
     }
 
@@ -202,6 +250,11 @@ pub async fn atomic_write(
             return Err(ToolError::Execution(format!(
                 "path escapes workspace: {requested}"
             )));
+        }
+        // A new file under a parent that is a symlink into the server's
+        // state has no target to resolve yet: check where it would land.
+        if let Some(name) = candidate.file_name() {
+            reject_protected(&root_canonical, &parent_canonical.join(name), requested)?;
         }
     }
 
@@ -327,6 +380,77 @@ mod tests {
         assert!(resolve_in_workspace(&root, "notes.txt").is_ok());
         #[cfg(unix)]
         assert!(resolve_in_workspace(&root, "link.txt").is_err());
+    }
+
+    #[test]
+    fn server_state_is_private_but_knowledge_and_worktrees_are_not() {
+        for path in [
+            ".agentos/mcp-auth.json",
+            ".agentos/config.toml",
+            ".agentos/sessions.sqlite3",
+            ".agentos/backups/20261115T060000Z/manifest.json",
+            "./.agentos/coding.sqlite3",
+        ] {
+            assert!(is_private_state(Path::new(path)), "{path}");
+        }
+        for path in [
+            ".agentos",
+            ".agentos/knowledge/notes.md",
+            ".agentos/worktrees/a/src/main.rs",
+            "docs/.agentos/notes.md",
+            "src/main.rs",
+        ] {
+            assert!(!is_private_state(Path::new(path)), "{path}");
+        }
+        assert!(is_protected_name("agentos.toml"));
+        assert!(is_protected_name("mcp-auth.json"));
+    }
+
+    #[tokio::test]
+    async fn tools_cannot_reach_the_server_state_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".agentos/knowledge")).unwrap();
+        std::fs::write(root.join(".agentos/oauth-cache.json"), "{\"token\":\"x\"}").unwrap();
+        std::fs::write(root.join(".agentos/config.toml"), "api_key = \"x\"").unwrap();
+        std::fs::write(root.join(".agentos/knowledge/notes.md"), "notes").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join(".agentos"), root.join("state")).unwrap();
+            std::os::unix::fs::symlink(
+                root.join(".agentos/oauth-cache.json"),
+                root.join("cache.txt"),
+            )
+            .unwrap();
+        }
+
+        for path in [
+            ".agentos/oauth-cache.json",
+            ".agentos/config.toml",
+            "src/../.agentos/oauth-cache.json",
+        ] {
+            let error = resolve_in_workspace(&root, path).expect_err(path);
+            assert!(error.to_string().contains("holds secrets"), "{path}");
+        }
+        assert!(resolve_in_workspace(&root, ".agentos/knowledge/notes.md").is_ok());
+        #[cfg(unix)]
+        {
+            assert!(resolve_in_workspace(&root, "cache.txt").is_err());
+            assert!(resolve_in_workspace(&root, "state/oauth-cache.json").is_err());
+            // A new file through the symlinked directory has no target yet.
+            assert!(atomic_write(&root, "state/new.json", b"{}").await.is_err());
+            assert!(!root.join(".agentos/new.json").exists());
+        }
+        assert!(
+            atomic_write(&root, ".agentos/sessions.sqlite3", b"x")
+                .await
+                .is_err()
+        );
+        assert!(
+            atomic_write(&root, ".agentos/knowledge/new.md", b"ok")
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]

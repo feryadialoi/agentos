@@ -1,0 +1,63 @@
+name: Verification
+
+# Model checks the tool permission flow (docs/verification/permission_flow.tla) with TLC. It is a
+# separate workflow from CI, so the normal checks never wait for it, and it runs only when the
+# model, the script or the code the model follows changes. One run explores about 3 million states
+# in three configurations; on a 10 core laptop that takes about 2 minutes.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - docs/verification/**
+      - scripts/check-permission-model.sh
+      - crates/agentos-server/src/broker.rs
+      - .github/workflows/verification.yml
+  pull_request:
+    paths:
+      - docs/verification/**
+      - scripts/check-permission-model.sh
+      - crates/agentos-server/src/broker.rs
+      - .github/workflows/verification.yml
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels its older run. Runs on main always finish.
+concurrency:
+  group: verification-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # TLA+ tools release, pinned. Bump the version and the checksum together.
+  TLA_VERSION: v1.7.4
+  TLA_SHA256: 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+
+jobs:
+  permission-model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The jar is 2 MB, so saving it from pull requests costs nothing worth a split.
+      - id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/tla/tla2tools.jar
+          key: tla2tools-${{ env.TLA_VERSION }}-${{ env.TLA_SHA256 }}
+      - name: Download TLA+ tools
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/tla
+          curl -fsSL --retry 3 -o ~/tla/tla2tools.jar \
+            "https://github.com/tlaplus/tlaplus/releases/download/${TLA_VERSION}/tla2tools.jar"
+      # Checked on every run, cached or not: a jar that does not match is never executed.
+      - name: Verify checksum
+        run: echo "${TLA_SHA256}  $HOME/tla/tla2tools.jar" | sha256sum -c -
+      # The runner's preinstalled JDK is used as is.
+      - name: Check the permission model
+        run: |
+          java -version
+          out=$(TLA2TOOLS="$HOME/tla/tla2tools.jar" scripts/check-permission-model.sh | tee /dev/stderr)
+          # The script reports each configuration and does not stop at a failure, so read the result.
+          [ "$(printf '%s\n' "$out" | grep -c 'No error')" -eq 3 ]

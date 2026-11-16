@@ -8,14 +8,25 @@
 //! cancelled turns are counted too and a turn is counted exactly once.
 //!
 //! Limits: a turn is admitted only while every limit that applies to it is
-//! still above the tokens already recorded for the day. Tokens of turns
-//! still running are not known yet, so several concurrent turns can each be
-//! admitted under one limit; `max_tokens_per_turn` bounds what each adds.
+//! still above the tokens already recorded for the day plus the tokens
+//! reserved for turns still running.
+//!
+//! Reservations: the tokens of a running turn are not known yet, so an
+//! admitted turn reserves an estimate against its buckets: the per-turn
+//! cap when one is set, otherwise the bot's average turn cost over the
+//! last [`ESTIMATE_DAYS`] days, never less than [`RESERVATION_FLOOR`]. The
+//! reservation is released when the execution reaches a terminal state,
+//! right after its real cost entered the ledger, or when the turn never
+//! starts. So concurrent turns can pass a daily limit by at most one
+//! reservation, as long as no turn costs more than was reserved for it.
+//! Reservations are held in memory only: a restart ends every running turn
+//! and with it every reservation.
 //!
 //! Budgets are counted in tokens, never in currency: prices differ per
 //! model and are not part of this codebase.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
@@ -26,6 +37,11 @@ use crate::quiet_hours::{Clock, SystemClock};
 pub const RETENTION_DAYS: u64 = 90;
 /// `cancel_reason` of an execution stopped by `max_tokens_per_turn`.
 pub const TOKEN_CAP_REASON: &str = "token_cap";
+/// The least a running turn reserves when no per-turn cap is set, and what
+/// it reserves while the bot has no finished turn to average over.
+pub const RESERVATION_FLOOR: u64 = 2_000;
+/// Days of ledger (today included) the average turn cost is taken over.
+pub const ESTIMATE_DAYS: u64 = 7;
 /// Users listed per bot in the usage report.
 const TOP_USERS: usize = 5;
 const DAY_MS: u64 = 86_400_000;
@@ -119,10 +135,90 @@ pub enum Bucket {
     User,
 }
 
+/// Tokens reserved for turns that are still running, per account.
+#[derive(Default)]
+struct Book {
+    next_id: u64,
+    held: HashMap<u64, (UsageAccount, u64)>,
+    /// Counts releases, so an admission can tell that a turn ended between
+    /// its ledger read and its look at the book.
+    released: u64,
+}
+
+impl Book {
+    /// What is reserved in each bucket `account` belongs to.
+    fn reserved_for(&self, account: &UsageAccount) -> UsageTotals {
+        let mut totals = UsageTotals::default();
+        for (held, tokens) in self.held.values() {
+            totals.global = totals.global.saturating_add(*tokens);
+            if held.bot_id == account.bot_id {
+                totals.bot = totals.bot.saturating_add(*tokens);
+                if held.subject == account.subject {
+                    totals.subject = totals.subject.saturating_add(*tokens);
+                }
+            }
+        }
+        totals
+    }
+}
+
+struct Hold {
+    book: Arc<Mutex<Book>>,
+    id: u64,
+    tokens: u64,
+}
+
+impl Hold {
+    fn release(&self) {
+        let mut book = self.book.lock().expect("budget reservations");
+        if book.held.remove(&self.id).is_some() {
+            book.released += 1;
+        }
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// The tokens an admitted turn holds against its buckets until it ends.
+///
+/// Released by [`Reservation::release`], or when the last clone is dropped,
+/// whichever comes first; so a turn that is admitted and then never runs
+/// (an early return, a refused submission, a replayed message) gives its
+/// tokens back without any code on that path.
+#[derive(Clone, Default)]
+pub struct Reservation(Option<Arc<Hold>>);
+
+impl Reservation {
+    /// Gives the reserved tokens back. Calling it again does nothing.
+    pub fn release(&self) {
+        if let Some(hold) = &self.0 {
+            hold.release();
+        }
+    }
+
+    /// The tokens this reservation was made for; 0 when no daily limit is
+    /// set and nothing had to be reserved.
+    pub fn tokens(&self) -> u64 {
+        self.0.as_ref().map_or(0, |hold| hold.tokens)
+    }
+}
+
+impl std::fmt::Debug for Reservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Reservation({})", self.tokens())
+    }
+}
+
 /// The outcome of the check made before a turn starts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Admission {
-    Admitted,
+    /// The turn may run. Its reservation goes with the execution and is
+    /// released when that ends; dropping it releases it too.
+    Admitted(Reservation),
     Refused {
         bucket: Bucket,
         /// Tell the person. `true` once per subject, bot and day; always
@@ -172,6 +268,7 @@ pub struct Budgets {
     settings: BudgetSettings,
     store: Arc<ExecutionStore>,
     clock: Arc<dyn Clock>,
+    book: Arc<Mutex<Book>>,
 }
 
 impl Budgets {
@@ -189,6 +286,7 @@ impl Budgets {
             settings,
             store,
             clock,
+            book: Arc::default(),
         }
     }
 
@@ -196,23 +294,47 @@ impl Budgets {
         &self.settings
     }
 
-    /// Decides whether a turn may start. A ledger that cannot be read
-    /// admits the turn: a storage fault must not silence every bot.
+    /// Tokens reserved right now for turns that are still running.
+    pub fn reserved_tokens(&self) -> u64 {
+        let book = self.book.lock().expect("budget reservations");
+        book.held
+            .values()
+            .fold(0, |sum, (_, tokens)| sum.saturating_add(*tokens))
+    }
+
+    /// Decides whether a turn may start, and reserves its estimated cost
+    /// when it may: the turn runs iff every limit that applies to it is
+    /// above the tokens used today plus the tokens reserved for turns still
+    /// running. A ledger that cannot be read admits the turn: a storage
+    /// fault must not silence every bot.
+    ///
+    /// The ledger is read first and the book is looked at after, so a turn
+    /// that ends in between could be missed by both. The book counts its
+    /// releases and the admission starts over when one happened; each
+    /// repeat means another turn ended. A turn that ends is charged first
+    /// and released second, so for a moment it can count twice. That errs
+    /// towards refusing and never lets a turn through.
     pub async fn admit(&self, account: &UsageAccount, principal: &str) -> Admission {
         if !self.settings.has_daily_limit() {
-            return Admission::Admitted;
+            return Admission::Admitted(Reservation::default());
         }
-        let now = self.clock.now_ms();
-        let day = utc_day(now);
-        let totals = match self.store.usage_totals(&day, account).await {
-            Ok(totals) => totals,
-            Err(error) => {
-                tracing::warn!(%error, "token budget: reading the usage ledger failed");
-                return Admission::Admitted;
+        let estimate = self.turn_estimate(&account.bot_id).await;
+        let (bucket, now, day) = loop {
+            let seen = self.book.lock().expect("budget reservations").released;
+            let now = self.clock.now_ms();
+            let day = utc_day(now);
+            let used = match self.store.usage_totals(&day, account).await {
+                Ok(totals) => totals,
+                Err(error) => {
+                    tracing::warn!(%error, "token budget: reading the usage ledger failed");
+                    return Admission::Admitted(Reservation::default());
+                }
+            };
+            match self.reserve(seen, account, principal, used, estimate) {
+                None => continue,
+                Some(Ok(reservation)) => return Admission::Admitted(reservation),
+                Some(Err(bucket)) => break (bucket, now, day),
             }
-        };
-        let Some(bucket) = blocking_bucket(&self.settings, principal, totals) else {
-            return Admission::Admitted;
         };
         let notify = principal != PEER_PRINCIPAL
             && self
@@ -230,6 +352,61 @@ impl Budgets {
             bucket,
             notify,
             resets_at_ms: next_reset_ms(now),
+        }
+    }
+
+    /// The decision and the reservation in one step under the book's lock,
+    /// so two turns admitted at once see each other. `None` when a turn
+    /// ended since `seen` was read: `used` may be stale, read it again.
+    fn reserve(
+        &self,
+        seen: u64,
+        account: &UsageAccount,
+        principal: &str,
+        used: UsageTotals,
+        estimate: u64,
+    ) -> Option<Result<Reservation, Bucket>> {
+        let mut book = self.book.lock().expect("budget reservations");
+        if book.released != seen {
+            return None;
+        }
+        let reserved = book.reserved_for(account);
+        let totals = UsageTotals {
+            global: used.global.saturating_add(reserved.global),
+            bot: used.bot.saturating_add(reserved.bot),
+            subject: used.subject.saturating_add(reserved.subject),
+        };
+        if let Some(bucket) = blocking_bucket(&self.settings, principal, totals) {
+            return Some(Err(bucket));
+        }
+        let id = book.next_id;
+        book.next_id += 1;
+        book.held.insert(id, (account.clone(), estimate));
+        Some(Ok(Reservation(Some(Arc::new(Hold {
+            book: self.book.clone(),
+            id,
+            tokens: estimate,
+        })))))
+    }
+
+    /// What one turn of `bot_id` is expected to cost: the per-turn cap when
+    /// one is set, otherwise the bot's average over the last
+    /// [`ESTIMATE_DAYS`] days, never less than [`RESERVATION_FLOOR`].
+    async fn turn_estimate(&self, bot_id: &str) -> u64 {
+        if let Some(cap) = self.settings.max_tokens_per_turn {
+            return cap;
+        }
+        let first_day = utc_day(
+            self.clock
+                .now_ms()
+                .saturating_sub((ESTIMATE_DAYS - 1) * DAY_MS),
+        );
+        match self.store.usage_turn_average(&first_day, bot_id).await {
+            Ok(average) => average.unwrap_or(0).max(RESERVATION_FLOOR),
+            Err(error) => {
+                tracing::warn!(%error, "token budget: reading the average turn cost failed");
+                RESERVATION_FLOOR
+            }
         }
     }
 
@@ -447,8 +624,30 @@ mod tests {
 
     fn refused(admission: Admission) -> Option<(Bucket, bool)> {
         match admission {
-            Admission::Admitted => None,
+            Admission::Admitted(_) => None,
             Admission::Refused { bucket, notify, .. } => Some((bucket, notify)),
+        }
+    }
+
+    /// Stands for any admitted turn in `assert_eq!`, whatever it reserved.
+    #[derive(Debug)]
+    struct Admitted;
+
+    impl PartialEq<Admitted> for Admission {
+        fn eq(&self, _: &Admitted) -> bool {
+            matches!(self, Admission::Admitted(_))
+        }
+    }
+
+    /// `(bucket, notify, resets_at_ms)` of a refusal.
+    fn refusal(admission: Admission) -> Option<(Bucket, bool, u64)> {
+        match admission {
+            Admission::Admitted(_) => None,
+            Admission::Refused {
+                bucket,
+                notify,
+                resets_at_ms,
+            } => Some((bucket, notify, resets_at_ms)),
         }
     }
 
@@ -512,10 +711,7 @@ mod tests {
         let fx = fixture(BudgetSettings::default()).await;
         let account = user("orbi", "42");
         fx.spend(&account, u64::MAX / 4, u64::MAX / 4).await;
-        assert_eq!(
-            fx.budgets.admit(&account, "member").await,
-            Admission::Admitted
-        );
+        assert_eq!(fx.budgets.admit(&account, "member").await, Admitted);
         assert!(fx.budgets.due_alerts().await.is_empty());
         let day = utc_day(fx.clock.now_ms());
         assert!(
@@ -538,7 +734,7 @@ mod tests {
         fx.spend(&account, 60, 39).await;
         assert_eq!(
             fx.budgets.admit(&account, "member").await,
-            Admission::Admitted,
+            Admitted,
             "99 of 100"
         );
         fx.spend(&account, 1, 0).await;
@@ -551,11 +747,11 @@ mod tests {
         // have their own buckets.
         assert_eq!(
             fx.budgets.admit(&user("orbi", "43"), "member").await,
-            Admission::Admitted
+            Admitted
         );
         assert_eq!(
             fx.budgets.admit(&user("zorp", "42"), "member").await,
-            Admission::Admitted
+            Admitted
         );
     }
 
@@ -570,7 +766,7 @@ mod tests {
         fx.spend(&user("orbi", "43"), 0, 49).await;
         assert_eq!(
             fx.budgets.admit(&user("orbi", "44"), "member").await,
-            Admission::Admitted
+            Admitted
         );
         fx.spend(&user("orbi", "43"), 1, 0).await;
         assert_eq!(
@@ -579,7 +775,7 @@ mod tests {
         );
         assert_eq!(
             fx.budgets.admit(&user("zorp", "44"), "member").await,
-            Admission::Admitted
+            Admitted
         );
     }
 
@@ -593,7 +789,7 @@ mod tests {
         fx.spend(&user("orbi", "42"), 99, 0).await;
         assert_eq!(
             fx.budgets.admit(&user("zorp", "7"), "member").await,
-            Admission::Admitted
+            Admitted
         );
         fx.spend(&user("zorp", "7"), 0, 1).await;
         assert_eq!(
@@ -604,6 +800,118 @@ mod tests {
             refused(fx.budgets.admit(&user("zorp", "8"), "member").await),
             Some((Bucket::Global, true))
         );
+    }
+
+    fn admitted(admission: Admission) -> Reservation {
+        match admission {
+            Admission::Admitted(reservation) => reservation,
+            refused => panic!("expected an admitted turn, got {refused:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_running_turn_holds_its_estimate_against_its_buckets() {
+        let fx = fixture(BudgetSettings {
+            daily_tokens_per_bot: Some(100),
+            daily_tokens_per_user: Some(60),
+            max_tokens_per_turn: Some(40),
+            ..BudgetSettings::default()
+        })
+        .await;
+        fx.spend(&user("orbi", "1"), 15, 0).await;
+
+        // 15 used: the first turn runs and holds 40.
+        let first = admitted(fx.budgets.admit(&user("orbi", "1"), "member").await);
+        assert_eq!(first.tokens(), 40);
+        assert_eq!(fx.budgets.reserved_tokens(), 40);
+        // The same user: 15 used + 40 held = 55 of 60, admitted. A third
+        // turn of that user would stand at 95 of 60.
+        let second = admitted(fx.budgets.admit(&user("orbi", "1"), "member").await);
+        assert_eq!(
+            refused(fx.budgets.admit(&user("orbi", "1"), "member").await),
+            Some((Bucket::User, true))
+        );
+        // Another user of the bot: 15 used + 80 held = 95 of 100, admitted,
+        // and that fills the bot for everyone.
+        let third = admitted(fx.budgets.admit(&user("orbi", "2"), "member").await);
+        assert_eq!(fx.budgets.reserved_tokens(), 120);
+        assert_eq!(
+            refused(fx.budgets.admit(&user("orbi", "3"), "member").await),
+            Some((Bucket::Bot, true))
+        );
+        // Another bot has its own buckets.
+        assert_eq!(
+            fx.budgets.admit(&user("zorp", "3"), "member").await,
+            Admitted
+        );
+        assert_eq!(fx.budgets.reserved_tokens(), 120, "a dropped admission");
+
+        // A turn ends: its cost is charged, then its reservation goes.
+        fx.spend(&user("orbi", "2"), 4, 0).await;
+        third.release();
+        third.release();
+        assert_eq!(fx.budgets.reserved_tokens(), 80, "released once");
+        assert_eq!(
+            fx.budgets.admit(&user("orbi", "3"), "member").await,
+            Admitted,
+            "19 used + 80 held"
+        );
+        drop(third);
+        assert_eq!(fx.budgets.reserved_tokens(), 80);
+
+        // A clone keeps the reservation; the last one dropped releases it.
+        let clone = second.clone();
+        drop(second);
+        assert_eq!(fx.budgets.reserved_tokens(), 80);
+        drop(clone);
+        drop(first);
+        assert_eq!(fx.budgets.reserved_tokens(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_estimate_is_the_cap_or_the_recent_average_with_a_floor() {
+        let daily = BudgetSettings {
+            daily_tokens_global: Some(u64::MAX),
+            ..BudgetSettings::default()
+        };
+        let fx = fixture(daily.clone()).await;
+        let account = user("orbi", "42");
+        async fn estimate(fx: &Fixture) -> u64 {
+            admitted(fx.budgets.admit(&user("orbi", "42"), "member").await).tokens()
+        }
+        assert_eq!(estimate(&fx).await, RESERVATION_FLOOR, "no turn yet");
+        fx.spend(&account, 100, 100).await;
+        assert_eq!(estimate(&fx).await, RESERVATION_FLOOR, "a small average");
+
+        // Two more turns: (200 + 30_000 + 60_000) / 3.
+        fx.spend(&account, 20_000, 10_000).await;
+        fx.spend(&user("orbi", "43"), 50_000, 10_000).await;
+        fx.spend(&user("zorp", "42"), 900_000, 0).await;
+        assert_eq!(estimate(&fx).await, 30_066, "this bot only");
+
+        // Turns of the last ESTIMATE_DAYS days count, older ones do not.
+        fx.set_time(MIDNIGHT + (ESTIMATE_DAYS - 1) * DAY_MS);
+        assert_eq!(estimate(&fx).await, 30_066);
+        fx.set_time(MIDNIGHT + ESTIMATE_DAYS * DAY_MS);
+        assert_eq!(estimate(&fx).await, RESERVATION_FLOOR);
+
+        // A per-turn cap is the estimate, whatever the ledger says.
+        let capped = fixture(BudgetSettings {
+            max_tokens_per_turn: Some(700),
+            ..daily
+        })
+        .await;
+        capped.spend(&account, 20_000, 10_000).await;
+        assert_eq!(estimate(&capped).await, 700);
+
+        // Without a daily limit nothing is reserved.
+        let free = fixture(BudgetSettings {
+            max_tokens_per_turn: Some(700),
+            ..BudgetSettings::default()
+        })
+        .await;
+        assert_eq!(estimate(&free).await, 0);
+        assert_eq!(free.budgets.reserved_tokens(), 0);
     }
 
     #[tokio::test]
@@ -617,12 +925,8 @@ mod tests {
         fx.spend(&account, 10, 0).await;
         let first = fx.budgets.admit(&account, "member").await;
         assert_eq!(
-            first,
-            Admission::Refused {
-                bucket: Bucket::User,
-                notify: true,
-                resets_at_ms: MIDNIGHT + DAY_MS,
-            }
+            refusal(first),
+            Some((Bucket::User, true, MIDNIGHT + DAY_MS))
         );
         for _ in 0..3 {
             assert_eq!(
@@ -649,7 +953,7 @@ mod tests {
         .await;
         let peer = UsageAccount::for_caller("orbi", "900", "peer");
         fx.spend(&peer, 4, 5).await;
-        assert_eq!(fx.budgets.admit(&peer, "peer").await, Admission::Admitted);
+        assert_eq!(fx.budgets.admit(&peer, "peer").await, Admitted);
         // Another peer bot keeps the loop going: same bucket.
         fx.spend(&UsageAccount::for_caller("orbi", "901", "peer"), 1, 0)
             .await;
@@ -663,7 +967,7 @@ mod tests {
         // People talking to the same bot are not affected by the bot loop.
         assert_eq!(
             fx.budgets.admit(&user("orbi", "42"), "member").await,
-            Admission::Admitted
+            Admitted
         );
     }
 
@@ -677,10 +981,7 @@ mod tests {
         let fx = fixture(limits.clone()).await;
         let owner = UsageAccount::for_caller("orbi", "1", "operator");
         fx.spend(&owner, 50, 0).await;
-        assert_eq!(
-            fx.budgets.admit(&owner, "operator").await,
-            Admission::Admitted
-        );
+        assert_eq!(fx.budgets.admit(&owner, "operator").await, Admitted);
         assert_eq!(
             refused(fx.budgets.admit(&owner, "member").await),
             Some((Bucket::User, true)),
@@ -717,17 +1018,13 @@ mod tests {
         fx.set_time(MIDNIGHT + DAY_MS - 1);
         fx.spend(&account, 10, 0).await;
         assert_eq!(
-            fx.budgets.admit(&account, "member").await,
-            Admission::Refused {
-                bucket: Bucket::User,
-                notify: true,
-                resets_at_ms: MIDNIGHT + DAY_MS,
-            }
+            refusal(fx.budgets.admit(&account, "member").await),
+            Some((Bucket::User, true, MIDNIGHT + DAY_MS))
         );
         fx.set_time(MIDNIGHT + DAY_MS);
         assert_eq!(
             fx.budgets.admit(&account, "member").await,
-            Admission::Admitted,
+            Admitted,
             "a new day starts from zero"
         );
         // The new day has its own ledger row and its own notice.

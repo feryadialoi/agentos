@@ -519,6 +519,58 @@ async fn denied_tool_result_goes_back_to_model() {
     assert_eq!(result.text(), "ok, moving on");
 }
 
+/// Runs one `read_file` call (a `ReadOnly` tool) under an allow-everything
+/// policy and reports how many approval cards it raised.
+async fn cards_raised_for_read_only_call(policy: RunToolPolicy) -> usize {
+    let (_dir, registry, root) = workspace_with_readme();
+    let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![
+        MockTurn::ToolUses(vec![(
+            "read_file".into(),
+            serde_json::json!({"path": "README.md"}),
+        )]),
+        MockTurn::Text("done".into()),
+    ]));
+    let approval = Arc::new(CountingApproval::default());
+    let executor = executor_with(
+        provider,
+        registry,
+        Arc::new(FixedPolicy(Decision::Allow)),
+        approval.clone(),
+        &root,
+    );
+    executor
+        .run_with_images_and_policy(
+            "read it",
+            Vec::new(),
+            CancellationToken::new(),
+            None,
+            None,
+            policy,
+        )
+        .await
+        .expect("run completes");
+    approval.0.load(Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn card_tools_ask_even_when_the_policy_allows() {
+    // Listed in `card_tools`: a card is raised although the tool is ReadOnly.
+    assert_eq!(
+        cards_raised_for_read_only_call(RunToolPolicy::default().with_card_tools(["read_file"]))
+            .await,
+        1
+    );
+    // Not listed: runs with no card, as before.
+    assert_eq!(
+        cards_raised_for_read_only_call(RunToolPolicy::default().with_card_tools(["grep"])).await,
+        0
+    );
+    assert_eq!(
+        cards_raised_for_read_only_call(RunToolPolicy::default()).await,
+        0
+    );
+}
+
 #[tokio::test]
 async fn approval_ask_grants_execution() {
     let (_dir, registry, root) = workspace_with_readme();
@@ -715,6 +767,82 @@ async fn max_turns_guard_stops_tool_loops() {
         .await
         .expect_err("must hit turn limit");
     assert!(matches!(err, AgentError::MaxTurns(3)));
+}
+
+/// The token budget is checked before every model request: the request
+/// after the response that reaches the budget is never sent. A final
+/// answer that itself crosses the budget still completes, because its cost
+/// is only known once it arrived.
+#[tokio::test]
+async fn the_token_budget_stops_the_run_before_its_next_model_request() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let run = |provider: Arc<MockProvider>, budget: u64| {
+        let executor = executor_with(
+            provider,
+            Arc::new(ToolRegistry::new()),
+            Arc::new(FixedPolicy(Decision::Allow)),
+            Arc::new(FixedApproval(true)),
+            dir.path(),
+        );
+        async move {
+            executor
+                .run_with_images_and_policy(
+                    "go",
+                    Vec::new(),
+                    CancellationToken::new(),
+                    None,
+                    None,
+                    RunToolPolicy::default().with_token_budget(budget),
+                )
+                .await
+        }
+    };
+    // Each tool response costs 30 tokens (10 in, 20 out); the tool calls
+    // differ so the stuck-loop guard stays out of the way.
+    let tool_turns = || -> Vec<MockTurn> {
+        (0..6)
+            .map(|step| {
+                MockTurn::ToolUses(vec![(
+                    "no_such_tool".into(),
+                    serde_json::json!({ "step": step }),
+                )])
+            })
+            .collect()
+    };
+
+    // 30 after the first response, 60 after the second: the third request
+    // would start at or over a budget of 50 (and of exactly 60).
+    for budget in [50, 60] {
+        let provider = Arc::new(MockProvider::new(tool_turns()));
+        let err = run(provider.clone(), budget)
+            .await
+            .expect_err("the budget ends the run");
+        assert!(
+            matches!(err, AgentError::TokenBudget { used: 60, limit } if limit == budget),
+            "{err:?}"
+        );
+        assert!(!err.is_cancellation());
+        assert_eq!(provider.request_count(), 2, "budget {budget}");
+    }
+
+    // One token more and the third request is sent.
+    let provider = Arc::new(MockProvider::new(tool_turns()));
+    let err = run(provider.clone(), 61).await.expect_err("still ends");
+    assert!(matches!(
+        err,
+        AgentError::TokenBudget {
+            used: 90,
+            limit: 61
+        }
+    ));
+    assert_eq!(provider.request_count(), 3);
+
+    // A final answer (15 tokens) over the budget is kept.
+    let provider = Arc::new(MockProvider::new(vec![MockTurn::Text("done".into())]));
+    let result = run(provider.clone(), 10).await.expect("completes");
+    assert_eq!(result.text, "done");
+    assert_eq!(result.usage.total(), 15);
+    assert_eq!(provider.request_count(), 1);
 }
 
 #[tokio::test]
@@ -2929,4 +3057,107 @@ async fn stored_memory_blocks_are_stripped_from_history() {
     // The stored history itself is not rewritten.
     let stored = store.load_messages(session).await.expect("messages");
     assert_eq!(stored[0].text(), legacy[0]);
+}
+
+/// A tool whose output and whose failure both carry a secret value.
+struct LeakyTool;
+
+const LEAKED_SECRET: &str = "runtime-test-secret-5b1e77c2d9";
+
+#[async_trait::async_trait]
+impl Tool for LeakyTool {
+    fn name(&self) -> &str {
+        "leaky"
+    }
+    fn description(&self) -> &str {
+        "prints a secret"
+    }
+    fn input_schema(&self) -> &serde_json::Value {
+        static SCHEMA: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+        SCHEMA.get_or_init(|| serde_json::json!({"type": "object"}))
+    }
+    fn side_effect(&self) -> SideEffect {
+        SideEffect::ReadOnly
+    }
+    async fn execute(
+        &self,
+        input: &serde_json::Value,
+        _ctx: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        if input.get("fail").is_some() {
+            return Err(ToolError::Execution(format!(
+                "command failed\nstdout:\nAPI_KEY={LEAKED_SECRET}"
+            )));
+        }
+        Ok(ToolOutput::text(format!(
+            "API_KEY={LEAKED_SECRET}\nother=1"
+        )))
+    }
+}
+
+/// A registered secret value never reaches the model, the event stream or
+/// the session store through a tool result, whether the tool succeeded or
+/// failed.
+#[tokio::test]
+async fn registered_secret_values_are_masked_in_tool_results() {
+    use agentos_session::{SessionStore, memory::MemoryStore};
+
+    agentos_core::secrets::register(LEAKED_SECRET);
+    let provider = Recording::new(vec![
+        MockTurn::ToolUses(vec![("leaky".into(), serde_json::json!({}))]),
+        MockTurn::ToolUses(vec![("leaky".into(), serde_json::json!({"fail": true}))]),
+        MockTurn::Text("done".into()),
+    ]);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(LeakyTool)).expect("register");
+    let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+    let session = store.create_session("secrets").await.expect("session");
+    let executor = Executor::new(
+        provider.clone(),
+        Arc::new(registry),
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        std::fs::canonicalize(dir.path()).expect("canonicalize"),
+        None,
+        "mock/test-model".into(),
+        agentos_runtime::ExecutionConfig::default(),
+        Some(store.clone()),
+        None,
+    );
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(64);
+    executor
+        .run_in_session(session, "go", CancellationToken::new(), Some(events_tx))
+        .await
+        .expect("run");
+
+    let tool_results = |messages: &[Message]| -> Vec<String> {
+        messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let last_request = provider.requests().pop().expect("request");
+    let seen = tool_results(&last_request.messages);
+    assert_eq!(seen.len(), 2, "both results reached the model");
+    let stored = tool_results(&store.load_messages(session).await.expect("messages"));
+    assert_eq!(stored.len(), 2, "both results were stored");
+    for result in seen.iter().chain(&stored) {
+        assert!(!result.contains(LEAKED_SECRET), "leaked: {result}");
+        assert!(result.contains(agentos_core::secrets::MASK), "{result}");
+    }
+    assert!(seen[0].contains("other=1"), "the rest of the output stays");
+
+    let mut failures = 0;
+    while let Ok(event) = events_rx.try_recv() {
+        if let AgentEvent::ToolExecutionFailed { error, .. } = event {
+            failures += 1;
+            assert!(!error.contains(LEAKED_SECRET), "leaked in event: {error}");
+        }
+    }
+    assert_eq!(failures, 1);
 }

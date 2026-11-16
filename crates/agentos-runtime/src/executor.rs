@@ -55,6 +55,11 @@ pub struct RunToolPolicy {
     /// a final answer still completes the run, and a tool-call response
     /// still gets its tool results stored before the run stops.
     pub token_budget: Option<u64>,
+    /// Tools that need a permission card in this run even when the
+    /// permission policy allows them (a policy `Deny` still denies). Used
+    /// for tools classed `ReadOnly` that a non-operator should not run
+    /// unprompted.
+    pub card_tools: HashSet<String>,
 }
 
 /// Messages waiting to join a running turn ("steer"). Once the run has
@@ -103,7 +108,15 @@ impl RunToolPolicy {
             steer: None,
             ephemeral_context: None,
             token_budget: None,
+            card_tools: HashSet::new(),
         }
+    }
+
+    /// Makes these tools ask for a permission card in this run (see
+    /// [`RunToolPolicy::card_tools`]).
+    pub fn with_card_tools(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.card_tools.extend(names.into_iter().map(Into::into));
+        self
     }
 
     /// Sets the run's token budget (see [`RunToolPolicy::token_budget`]).
@@ -1455,6 +1468,13 @@ impl Executor {
                 _ = cancel.cancelled() => None,
                 decision = self.permission.evaluate(&request) => Some(decision),
             };
+            let decision = decision.map(|decision| {
+                if decision == Decision::Allow && tool_policy.card_tools.contains(name) {
+                    Decision::Ask
+                } else {
+                    decision
+                }
+            });
             let clearance = match decision {
                 // Cancellation won the race (also covers a cancel that
                 // landed before evaluation began): resolve as a typed

@@ -1726,6 +1726,28 @@ fn log_principal_tool_defaults(config: &crate::config::DiscordGatewaySettings) {
     );
 }
 
+/// Memory and reminder tools are `ReadOnly` (they only change the caller's
+/// own scope), so they run without a card. Text a non-operator did not
+/// intend can steer them (plant or forget a fact, schedule a reminder), so
+/// for any principal other than `operator` they ask for a card.
+const CARD_FOR_NON_OPERATOR: [&str; 4] = [
+    "memory_remember",
+    "memory_forget",
+    "reminder_set",
+    "reminder_cancel",
+];
+
+fn require_cards_for_principal(
+    policy: agentos::RunToolPolicy,
+    principal: &str,
+) -> agentos::RunToolPolicy {
+    if principal == UNRESTRICTED_PRINCIPAL {
+        policy
+    } else {
+        policy.with_card_tools(CARD_FOR_NON_OPERATOR)
+    }
+}
+
 /// Narrows a turn's tools to what the principal is allowed. A turn that is
 /// already restricted keeps only the tools both lists name.
 fn restrict_to_principal(
@@ -4199,6 +4221,7 @@ async fn run_discord_chat(
         agentos::RunToolPolicy::default()
     };
     let tool_policy = restrict_to_principal(tool_policy, principal_tools.as_ref());
+    let tool_policy = require_cards_for_principal(tool_policy, &principal);
     // Memory tools scope every read and write to this caller; reminder
     // tools deliver back to this user in this conversation.
     let tool_policy = tool_policy.with_caller(agentos_core::tool::ToolCaller {
@@ -6258,6 +6281,29 @@ mod tests {
 
         let unlisted = restrict_to_principal(agentos::RunToolPolicy::default(), None);
         assert!(unlisted.allowed_tools.is_none());
+    }
+
+    #[test]
+    fn memory_and_reminder_tools_need_a_card_for_non_operators_only() {
+        for tool in [
+            "memory_remember",
+            "memory_forget",
+            "reminder_set",
+            "reminder_cancel",
+        ] {
+            for principal in ["member", "peer", "unverified"] {
+                let policy =
+                    require_cards_for_principal(agentos::RunToolPolicy::default(), principal);
+                assert!(policy.card_tools.contains(tool), "{principal} {tool}");
+            }
+            let operator =
+                require_cards_for_principal(agentos::RunToolPolicy::default(), "operator");
+            assert!(!operator.card_tools.contains(tool), "operator {tool}");
+        }
+        // Read-side tools never get a card from this rule.
+        let member = require_cards_for_principal(agentos::RunToolPolicy::default(), "member");
+        assert!(!member.card_tools.contains("memory_recall"));
+        assert!(!member.card_tools.contains("reminder_list"));
     }
 
     #[test]

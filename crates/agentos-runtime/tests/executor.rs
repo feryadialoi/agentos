@@ -519,6 +519,58 @@ async fn denied_tool_result_goes_back_to_model() {
     assert_eq!(result.text(), "ok, moving on");
 }
 
+/// Runs one `read_file` call (a `ReadOnly` tool) under an allow-everything
+/// policy and reports how many approval cards it raised.
+async fn cards_raised_for_read_only_call(policy: RunToolPolicy) -> usize {
+    let (_dir, registry, root) = workspace_with_readme();
+    let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(vec![
+        MockTurn::ToolUses(vec![(
+            "read_file".into(),
+            serde_json::json!({"path": "README.md"}),
+        )]),
+        MockTurn::Text("done".into()),
+    ]));
+    let approval = Arc::new(CountingApproval::default());
+    let executor = executor_with(
+        provider,
+        registry,
+        Arc::new(FixedPolicy(Decision::Allow)),
+        approval.clone(),
+        &root,
+    );
+    executor
+        .run_with_images_and_policy(
+            "read it",
+            Vec::new(),
+            CancellationToken::new(),
+            None,
+            None,
+            policy,
+        )
+        .await
+        .expect("run completes");
+    approval.0.load(Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn card_tools_ask_even_when_the_policy_allows() {
+    // Listed in `card_tools`: a card is raised although the tool is ReadOnly.
+    assert_eq!(
+        cards_raised_for_read_only_call(RunToolPolicy::default().with_card_tools(["read_file"]))
+            .await,
+        1
+    );
+    // Not listed: runs with no card, as before.
+    assert_eq!(
+        cards_raised_for_read_only_call(RunToolPolicy::default().with_card_tools(["grep"])).await,
+        0
+    );
+    assert_eq!(
+        cards_raised_for_read_only_call(RunToolPolicy::default()).await,
+        0
+    );
+}
+
 #[tokio::test]
 async fn approval_ask_grants_execution() {
     let (_dir, registry, root) = workspace_with_readme();

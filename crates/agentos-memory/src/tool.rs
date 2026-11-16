@@ -238,6 +238,11 @@ fn defang(text: &str) -> String {
 }
 
 /// One recalled item as a single line, shared by the tool and the gateway.
+///
+/// Every stored field goes through [`defang`]: one line however it was
+/// written, and no wrapper tag, so a recalled message can neither fake a
+/// heading or item of the packet nor close the `<conversation-memory>`
+/// block it sits in.
 pub fn render(item: &Recalled) -> String {
     match item {
         Recalled::Fact {
@@ -245,20 +250,21 @@ pub fn render(item: &Recalled) -> String {
             subject,
             kind,
             value,
-        } if subject.is_empty() => format!("- fact {id} [{kind}] {}", defang(value)),
+        } if subject.is_empty() => format!("- fact {id} [{}] {}", defang(kind), defang(value)),
         Recalled::Fact {
             id,
             subject,
             kind,
             value,
         } => format!(
-            "- fact {id} [{kind}] {}: {}",
+            "- fact {id} [{}] {}: {}",
+            defang(kind),
             defang(subject),
             defang(value)
         ),
         Recalled::Message {
             author_id, content, ..
-        } => format!("- message from {author_id}: {}", defang(content)),
+        } => format!("- message from {}: {}", defang(author_id), defang(content)),
     }
 }
 

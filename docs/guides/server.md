@@ -186,7 +186,10 @@ cancelled with reason `shutdown`.
   `lastSuccessMs`, `lastError`, `overdue` after two intervals without a good
   set; `{ "enabled": false }` when backups are off). Both answer
   `{ "configured": false }`
-  without a gateway. `GET /api/v1/audit?category=gateway&limit=&before=`
+  without a gateway. `GET /api/v1/gateway/digest?day=YYYY-MM-DD` returns
+  the owner digest of one UTC day (runs, tokens, backups, Discord health,
+  reminders; see `server.digest` in the configuration guide), 400 for a
+  malformed day. `GET /api/v1/audit?category=gateway&limit=&before=`
   pages audit rows newest first (`before` = the previous page's
   `nextBefore`); only the `gateway` category is served. `POST
   /api/v1/gateway/test-message` with optional `{ "text": "..." }` (500

@@ -185,6 +185,28 @@ worker. `agentos serve` always registers `reminder_set`, `reminder_list` and
 posted back into the Discord conversation they were set from, mentioning the
 person, when they fall due.
 
+`reminder_set` also takes a `repeat` rule for a recurring reminder: a local
+`time` (`HH:MM`), the person's `utc_offset` (`+07:00`) and optional `weekdays`
+(`mon` to `sun`; every day when left out). `run_as_turn` makes the reminder run
+its text as a normal chat turn of the bot that set it, with that bot's tools and
+memory, and post the answer in the same conversation. That is how "every
+weekday at 08:00, give me my brief" works.
+
+- **Offsets, not time zones.** There is no time zone database in the server, so
+  the offset is fixed and daylight saving time is not followed. Set the
+  reminder again after your clocks change.
+- **Restarts.** Each occurrence is claimed in the store before it is delivered,
+  so a restart never fires one twice. An occurrence the process died on is
+  not delivered again, and occurrences missed while the server was down are not
+  replayed: one fires when it is back, then the schedule continues.
+- **Budgets.** A `run_as_turn` reminder is charged to the person who set it,
+  against `server.budgets` like any message from them. A turn the budget
+  refuses counts as a failure.
+- **Failures.** A recurring reminder whose delivery or turn fails 10 times in a
+  row is paused and its owner is told once in the conversation. A paused
+  reminder stays in `reminder_list` and can be cancelled with `reminder_cancel`.
+  A one-shot `run_as_turn` reminder runs once and is not retried.
+
 ### Coding workers (`agentos worker`)
 
 `agentos worker` runs on a machine with Claude Code or opencode installed. Each
@@ -356,6 +378,36 @@ optional. Without the block nothing is limited and nothing changes.
 - **Reading usage.** `GET /api/v1/gateway/health` returns today's usage under
   `budgets` (the limits, the process total, each bot and its five largest
   users). `/status` shows the tokens used today when a limit is set.
+
+### Daily owner digest (`server.digest`)
+
+With a Discord `notify_channel`, the server posts one message a day that
+summarises the previous UTC day. It is built from stored data only: no model is
+called.
+
+```jsonc
+"server": { "digest": { "enabled": true, "hour_utc": 0 } }
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | Post the digest. It needs a `notify_channel` and does nothing without one. |
+| `hour_utc` | `0` | UTC hour, 0 to 23, at which the previous day is posted. Anything else is a startup error. |
+
+- **Content.** Runs answered, failed and cancelled per bot with the top error
+  classes, median and p95 run time, tokens per bot and the top 3 users against
+  `server.budgets`, runs a fallback model answered, SQLite backup sets written
+  and the age of the newest good one, Discord reconnects, a bot that stopped,
+  messages given up and runs a restart cut off, and reminders fired, failed
+  and pending. Empty parts are left out. A day without any activity is one
+  short line. The message stays under 2000 characters.
+- **Once a day.** The day posted is remembered in the usage ledger, so a
+  restart neither skips nor repeats a day. A server that was down at the
+  scheduled hour posts when it is back, for the most recent completed day only.
+  A post Discord refuses is tried again every minute.
+- **Reconnects** are counted since the server started, not for the day.
+- **As JSON.** `GET /api/v1/gateway/digest?day=YYYY-MM-DD` returns the same
+  data for any day (default: the day the next post covers).
 
 ### Discord quiet hours
 

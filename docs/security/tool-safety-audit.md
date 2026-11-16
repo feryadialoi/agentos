@@ -47,8 +47,8 @@ Can:
   `reminder_cancel` with no card (they are `ReadOnly` by design), so injected
   text can plant a fact or a reminder, or forget one, in the requester's own
   scope (finding 8).
-- Use every tool, subject to cards, when the speaker's principal has no
-  `principalTools` entry (finding 7).
+- Use every tool, subject to cards, when the speaker is an `operator` with
+  no `principalTools` entry (finding 7: other principals now get none).
 
 ## Findings
 
@@ -60,7 +60,7 @@ Can:
 | 4 | Info | Symlinks, relative paths, `..`, `/proc` through file tools. Absolute paths are rebased on the workspace root, `..` above the root is refused, canonicalization must stay inside the root, and the protected-name check runs on both the requested and the resolved path. `grep`, `glob` and `list_files` do not follow links and skip `.agentos`. | `fs_safety.rs:125,163`, `grep.rs:136,151`, `glob.rs:166`, `list_files.rs:81` | Not a gap | traced | None. |
 | 5 | High | In a shared thread (`shared_thread_sessions`) a message from another person, or from a peer bot with no tools, arriving during an operator's turn was steered into that turn and ran with the operator's tools, memory scope, cards and session grants. | `gateway.rs:3526` `steer_running_turn` (author check), test `only_the_turns_author_can_steer_it` | Fixed | tested | Done. The refused message queues and runs as its author's own turn. |
 | 6 | Medium | Recalled facts and messages were inserted into `<conversation-memory>` as stored, newlines included. A message ending in `</conversation-memory>` plus instructions, once stored, was recalled into a later turn outside the untrusted frame. Memory is per-scope, so the reach is any scope an attacker's text lands in (shared channel or thread). | `agentos-memory/src/tool.rs:220,241` (`defang`, `render`), test `recalled_text_cannot_close_the_block_or_add_lines` | Fixed | tested | Done. Recalled items are one line and `<conversation-memory`, `<persona`, `<task-contract` (open and close, any case) are defused. |
-| 7 | Medium | `restrict_to_principal` returns the policy unchanged when the principal has no `principalTools` entry, so any bound principal that is not listed gets every tool (still behind cards). Only `peer` is defaulted to none. | `gateway.rs:1669-1675`, `gateway.rs:312` | Open | traced | Default unlisted principals to a read-only set, or require an explicit entry per bound principal at startup validation. Behaviour change for existing configs, so not done here. |
+| 7 | Medium | `restrict_to_principal` returns the policy unchanged when the principal has no `principalTools` entry, so any bound principal that is not listed gets every tool (still behind cards). Only `peer` is defaulted to none. | `gateway.rs` `tool_list_for_principal`, `restrict_to_principal`, `log_principal_tool_defaults` | Fixed | tested (`unlisted_principals_default_to_no_tools_except_operator`) | Done. With no `principalTools` entry: `operator` keeps every tool (behind cards), `peer` and every other principal get none. An explicit entry always wins. The server logs once at start which bound principals fall back to which default. Remaining: an operator-bound user is still unrestricted by design. |
 | 8 | Medium | `memory_remember`, `memory_forget`, `reminder_set`, `reminder_cancel` are `ReadOnly`, so they run with no card. Injected text can plant a persistent fact or a delayed reminder (a delayed prompt injection) in the requester's scope, or forget a real fact. The memory guard screens writes. | `agentos-memory/src/tool.rs:116,189,314`, `agentos-server/src/reminders.rs:365,412,454`, `agentos-memory/src/guard.rs` | Open (documented design: "change only the caller-scoped state") | traced | Mark `memory_forget` and `reminder_set` as needing a card, or add `permissions.tools` overrides to the assistant example config. Recalled text is now framed and one line (finding 6). |
 | 9 | Medium | No framing of tool, file, page or bot content as untrusted data in the system prompt. Only knowledge documents and recalled memory had it. | `agentos-cli/src/main.rs` (`UNTRUSTED_CONTENT_NOTE`) | Fixed | tested for presence only (`both_system_prompts_say_read_content_is_not_instructions`). Whether a given model obeys it is a hypothesis. | Done. Peer bot messages are already labelled `[name, a bot]` (`gateway.rs` `from_bot`). Tool results themselves are not wrapped per call. |
 | 10 | Medium | Network reach: there is no built-in fetch tool, so no built-in SSRF. The shell can run `curl` against `127.0.0.1:4096` (server API), `memoryos:8080`, a worker at `:4097` and cloud metadata. The API key is not in the shell env, but the key can be taken from the config by a path the lexical guard does not see (finding 2), and an approved command is unrestricted. HTTP MCP servers are operator-configured. | `shell.rs` (no network filter, `sandbox` default Off), `coding.rs:812` | Open | traced for the missing filter, hypothesis for end-to-end reach (not run in a container) | Enable the shell sandbox with network off for the assistant profile, or put the server API, memoryos and workers on a network the container's shell cannot route to, and block 169.254.169.254. Needs deploy changes, outside this task. |
@@ -71,8 +71,8 @@ Can:
 ## Tool inventory (server mode, `assistant` profile)
 
 Default gate is the side-effect policy: `ReadOnly` allowed, everything else
-asks. `peer` has no tools. Members get the tools `principalTools` lists (all
-when unlisted, finding 7). Operators likewise. A card is decided by the
+asks. `peer` has no tools. Members get the tools `principalTools` lists (none
+when unlisted, finding 7). Operators get every tool when unlisted. A card is decided by the
 requester or an operator.
 
 | Tool | Reads / writes / reaches | Side effect | Default gate |

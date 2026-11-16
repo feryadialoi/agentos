@@ -316,6 +316,7 @@ impl GatewayApp {
                 .push((String::new(), sibling, "peer".into()));
         }
         config.principal_tools.entry("peer".into()).or_default();
+        log_principal_tool_defaults(&config);
         tracing::info!(
             bindings = config.user_bindings.len(),
             "binding gateway config"
@@ -1674,6 +1675,55 @@ fn parse_custom_id(custom_id: &str) -> Option<(String, String)> {
     let rest = custom_id.strip_prefix("gw:")?;
     let (kind, token) = rest.split_once(':')?;
     (!token.is_empty()).then(|| (kind.to_owned(), token.to_owned()))
+}
+
+/// The principal that keeps every tool when `principal_tools` has no entry
+/// for it. Every other principal falls back to no tools.
+const UNRESTRICTED_PRINCIPAL: &str = "operator";
+
+/// The tools a principal's chat turns may use: its `principal_tools` entry
+/// when there is one, otherwise every tool for `operator` (`None`) and no
+/// tools for any other principal.
+fn tool_list_for_principal(
+    principal_tools: &std::collections::BTreeMap<String, Vec<String>>,
+    principal: &str,
+) -> Option<Vec<String>> {
+    match principal_tools.get(principal) {
+        Some(list) => Some(list.clone()),
+        None if principal == UNRESTRICTED_PRINCIPAL => None,
+        None => Some(Vec::new()),
+    }
+}
+
+/// Logs once at startup which bound principals fall back to which default
+/// tool set because `principal_tools` has no entry for them.
+fn log_principal_tool_defaults(config: &crate::config::DiscordGatewaySettings) {
+    // Every bot of the process shares the bindings, so one line is enough.
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    if LOGGED.is_completed() {
+        return;
+    }
+    LOGGED.call_once(|| {});
+    let mut all_tools = Vec::new();
+    let mut no_tools = Vec::new();
+    for (_, _, principal) in &config.user_bindings {
+        if config.principal_tools.contains_key(principal) {
+            continue;
+        }
+        let bucket = if principal == UNRESTRICTED_PRINCIPAL {
+            &mut all_tools
+        } else {
+            &mut no_tools
+        };
+        if !bucket.contains(principal) {
+            bucket.push(principal.clone());
+        }
+    }
+    tracing::info!(
+        every_tool = ?all_tools,
+        no_tools = ?no_tools,
+        "principals without a principal_tools entry: operator keeps every tool, any other principal gets none"
+    );
 }
 
 /// Narrows a turn's tools to what the principal is allowed. A turn that is
@@ -4111,11 +4161,8 @@ async fn run_discord_chat(
     } else {
         text.clone()
     };
-    let no_tools = app
-        .settings
-        .principal_tools
-        .get(&principal)
-        .is_some_and(Vec::is_empty);
+    let principal_tools = tool_list_for_principal(&app.settings.principal_tools, &principal);
+    let no_tools = principal_tools.as_ref().is_some_and(Vec::is_empty);
     // Bots, persona and recalled memory reach the model for this turn only
     // and are never stored in the session, so a forgotten fact or a changed
     // persona does not live on in the conversation.
@@ -4151,8 +4198,7 @@ async fn run_discord_chat(
     } else {
         agentos::RunToolPolicy::default()
     };
-    let tool_policy =
-        restrict_to_principal(tool_policy, app.settings.principal_tools.get(&principal));
+    let tool_policy = restrict_to_principal(tool_policy, principal_tools.as_ref());
     // Memory tools scope every read and write to this caller; reminder
     // tools deliver back to this user in this conversation.
     let tool_policy = tool_policy.with_caller(agentos_core::tool::ToolCaller {
@@ -6212,6 +6258,44 @@ mod tests {
 
         let unlisted = restrict_to_principal(agentos::RunToolPolicy::default(), None);
         assert!(unlisted.allowed_tools.is_none());
+    }
+
+    #[test]
+    fn unlisted_principals_default_to_no_tools_except_operator() {
+        let none = std::collections::BTreeMap::new();
+        // Operator with no config: every tool, as before.
+        assert_eq!(tool_list_for_principal(&none, "operator"), None);
+        // Member, an unbound label and anything else: no tools.
+        assert_eq!(tool_list_for_principal(&none, "member"), Some(Vec::new()));
+        assert_eq!(tool_list_for_principal(&none, "unverified"), Some(Vec::new()));
+        // Peer is defaulted to none by the gateway build; the rule agrees.
+        assert_eq!(tool_list_for_principal(&none, "peer"), Some(Vec::new()));
+
+        // An explicit entry always wins, for operator and member alike.
+        let mut listed = std::collections::BTreeMap::new();
+        listed.insert("member".to_owned(), vec!["read_file".to_owned()]);
+        listed.insert("operator".to_owned(), vec!["memory_recall".to_owned()]);
+        listed.insert("peer".to_owned(), vec!["memory_recall".to_owned()]);
+        assert_eq!(
+            tool_list_for_principal(&listed, "member"),
+            Some(vec!["read_file".to_owned()])
+        );
+        assert_eq!(
+            tool_list_for_principal(&listed, "operator"),
+            Some(vec!["memory_recall".to_owned()])
+        );
+        assert_eq!(
+            tool_list_for_principal(&listed, "peer"),
+            Some(vec!["memory_recall".to_owned()])
+        );
+
+        // And the policy built from it really has no tools for a member.
+        let member = tool_list_for_principal(&none, "member");
+        let policy = restrict_to_principal(agentos::RunToolPolicy::default(), member.as_ref());
+        assert!(policy.allowed_tools.expect("restricted").is_empty());
+        let operator = tool_list_for_principal(&none, "operator");
+        let policy = restrict_to_principal(agentos::RunToolPolicy::default(), operator.as_ref());
+        assert!(policy.allowed_tools.is_none());
     }
 
     #[test]

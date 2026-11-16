@@ -729,7 +729,7 @@
           }
         },
         "principal_tools": {
-          "description": "Tools each principal's chat turns may use: principal name to\nexact tool names (for example `\"member\": [\"read_file\", \"grep\",\n\"memory_recall\"]`). A principal not listed here keeps every\ntool, so existing deployments are unchanged.",
+          "description": "Tools each principal's chat turns may use: principal name to\nexact tool names (for example `\"member\": [\"read_file\", \"grep\",\n\"memory_recall\"]`). A listed principal gets exactly those tools.\nA principal not listed here gets every tool if it is `operator`\nand none otherwise (`peer` has none too).",
           "type": [
             "object",
             "null"

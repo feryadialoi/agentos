@@ -517,8 +517,9 @@ pub mod gateway_discord {
         pub user_bindings: Option<Vec<BindingUser>>,
         /// Tools each principal's chat turns may use: principal name to
         /// exact tool names (for example `"member": ["read_file", "grep",
-        /// "memory_recall"]`). A principal not listed here keeps every
-        /// tool, so existing deployments are unchanged.
+        /// "memory_recall"]`). A listed principal gets exactly those tools.
+        /// A principal not listed here gets every tool if it is `operator`
+        /// and none otherwise (`peer` has none too).
         pub principal_tools: Option<std::collections::BTreeMap<String, Vec<String>>>,
         /// Discord user ids of other bots (for example a second AgentOS
         /// persona) whose messages are handled like a person's. Every

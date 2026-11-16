@@ -134,8 +134,12 @@ in it instead of one per person; each message then carries its author's name.
 - **Permission cards.** Only the person whose message asked for the tool, or a
   user bound to the `operator` principal, can press Allow or Deny. Anyone else
   gets a private refusal and the card stays live.
-- **`principal_tools`.** Limits the tools a principal's chat turns may use. A
-  principal that is not listed keeps every tool.
+- **`principal_tools`.** Limits the tools a principal's chat turns may use. An
+  explicit entry always wins. A principal that is not listed gets every tool
+  if it is `operator` (still behind permission cards) and no tools otherwise,
+  including `member` and any other role name. List a role here to give it
+  tools. The server logs once at start which bound principals fall back to
+  which default.
 - **`peer_bots`.** Discord user ids of other bots (a second AgentOS persona)
   whose messages are handled like a person's. Each peer also needs a
   `user_bindings` row, and must @mention this bot every time. All other bots

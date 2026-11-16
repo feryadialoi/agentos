@@ -157,8 +157,8 @@ pub struct DiscordGatewaySettings {
     pub channel_allowlist: Vec<String>,
     /// `installation_id, user_id -> principal` binding rows.
     pub user_bindings: Vec<(String, String, String)>,
-    /// Principal -> the only tools its chat turns may use. Unlisted
-    /// principals are unrestricted.
+    /// Principal -> the only tools its chat turns may use. An unlisted
+    /// `operator` is unrestricted; any other unlisted principal has none.
     pub principal_tools: std::collections::BTreeMap<String, Vec<String>>,
     /// Bot user ids handled like people when they @mention this bot.
     pub peer_bots: Vec<String>,

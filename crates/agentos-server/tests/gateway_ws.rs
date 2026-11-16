@@ -346,7 +346,7 @@ async fn socket_chat_ux_thread_typing_and_replies() {
                 guild_allowlist: Vec::new(),
                 channel_allowlist: vec!["chan-1".to_owned()],
                 user_bindings: vec![
-                    ("".to_owned(), "4242".to_owned(), "operator-A".to_owned()),
+                    ("".to_owned(), "4242".to_owned(), "operator".to_owned()),
                     ("".to_owned(), "5555".to_owned(), "peer".to_owned()),
                     ("".to_owned(), "6666".to_owned(), "peer".to_owned()),
                 ],
@@ -494,8 +494,8 @@ async fn slash_skill_runs_through_the_chat_path_and_is_authorized_like_chat() {
                 guild_allowlist: Vec::new(),
                 channel_allowlist: vec!["chan-1".to_owned()],
                 user_bindings: vec![
-                    ("".to_owned(), "4242".to_owned(), "operator-A".to_owned()),
-                    ("".to_owned(), "7777".to_owned(), "operator-B".to_owned()),
+                    ("".to_owned(), "4242".to_owned(), "operator".to_owned()),
+                    ("".to_owned(), "7777".to_owned(), "operator".to_owned()),
                 ],
                 principal_tools: Default::default(),
                 peer_bots: Vec::new(),
@@ -699,7 +699,7 @@ async fn socket_chat_requires_channel_mention_and_joins_threads() {
                 bot_token: Some("bot-token".into()),
                 guild_allowlist: Vec::new(),
                 channel_allowlist: vec!["chan-1".to_owned()],
-                user_bindings: vec![("".to_owned(), "4242".to_owned(), "operator-A".to_owned())],
+                user_bindings: vec![("".to_owned(), "4242".to_owned(), "operator".to_owned())],
                 principal_tools: Default::default(),
                 peer_bots: Vec::new(),
                 shared_thread_sessions: false,
@@ -910,7 +910,7 @@ async fn every_mentioned_bot_answers_the_same_message() {
                 // process, keyed by surface and user.
                 // chan-1 is the parent of the fake REST's thr-* threads.
                 channel_allowlist: vec!["chan-both".to_owned(), "chan-1".to_owned()],
-                user_bindings: vec![("".to_owned(), "4343".to_owned(), "operator-B".to_owned())],
+                user_bindings: vec![("".to_owned(), "4343".to_owned(), "operator".to_owned())],
                 principal_tools: Default::default(),
                 peer_bots: Vec::new(),
                 shared_thread_sessions: false,
@@ -1031,7 +1031,7 @@ async fn an_extra_bots_permission_card_is_posted_by_that_bot() {
                 guild_allowlist: Vec::new(),
                 // Ids no other test uses: chat sessions are cached per process.
                 channel_allowlist: vec!["chan-card".to_owned()],
-                user_bindings: vec![("".to_owned(), "4444".to_owned(), "operator-C".to_owned())],
+                user_bindings: vec![("".to_owned(), "4444".to_owned(), "operator".to_owned())],
                 principal_tools: Default::default(),
                 peer_bots: Vec::new(),
                 shared_thread_sessions: false,
@@ -1196,7 +1196,7 @@ async fn a_question_card_is_answered_by_a_click_and_the_turn_uses_the_answer() {
                 // Ids no other test uses: chat sessions are cached per process.
                 channel_allowlist: vec!["chan-ask".to_owned()],
                 user_bindings: vec![
-                    ("".to_owned(), "4545".to_owned(), "operator-Q".to_owned()),
+                    ("".to_owned(), "4545".to_owned(), "operator".to_owned()),
                     ("".to_owned(), "4646".to_owned(), "member-Q".to_owned()),
                 ],
                 principal_tools: Default::default(),

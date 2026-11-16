@@ -2183,6 +2183,94 @@ async fn start_skill_turn(
     reply(catalog.render("skill.starting", &[("skill", &name)]))
 }
 
+/// How due reminders reach Discord: plain posts through the bot that set
+/// the reminder, and `run_as_turn` reminders as chat turns of that bot.
+pub struct ReminderDelivery {
+    pub bots: Arc<BotRouter>,
+    pub state: Arc<ServerState>,
+}
+
+#[async_trait::async_trait]
+impl crate::reminders::Delivery for ReminderDelivery {
+    async fn post(&self, bot: &str, conversation: &str, payload: Value) -> bool {
+        match self
+            .bots
+            .app(bot)
+            .api
+            .create_message(conversation, &payload)
+            .await
+        {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(%error, "reminder post failed");
+                false
+            }
+        }
+    }
+
+    async fn turn(&self, reminder: &crate::reminders::Reminder) -> bool {
+        run_reminder_turn(
+            self.bots.app(&reminder.bot).clone(),
+            self.state.clone(),
+            reminder,
+        )
+        .await
+    }
+}
+
+/// Runs a reminder's text as a normal chat turn of the bot that owns it, as
+/// the person who set it: the same authorization, token budget (charged to
+/// that person), tools and memory as if they had sent the message, and the
+/// answer is posted in the reminder's conversation. Like a skill turn it
+/// anchors on a message posted for it. `true` when the turn was answered:
+/// a refusal (daily budget, identity), a failed run or a turn queued behind
+/// a running one is not.
+async fn run_reminder_turn(
+    app: Arc<GatewayApp>,
+    state: Arc<ServerState>,
+    reminder: &crate::reminders::Reminder,
+) -> bool {
+    let notice = json!({
+        "content": format!("\u{23f0} <@{}> {}", reminder.user_id, reminder.text),
+        "allowed_mentions": { "users": [reminder.user_id] },
+    });
+    let anchor = match app
+        .api
+        .create_message(&reminder.conversation, &notice)
+        .await
+    {
+        Ok(message) => message.get("id").and_then(Value::as_str).map(str::to_owned),
+        Err(error) => {
+            tracing::warn!(%error, id = reminder.id, "reminder turn could not post its anchor message");
+            None
+        }
+    };
+    let Some(anchor_id) = anchor else {
+        return false;
+    };
+    let mut payload = json!({
+        "id": anchor_id,
+        "channel_id": reminder.conversation,
+        "author": { "id": reminder.user_id },
+        "content": reminder.text,
+    });
+    if !reminder.guild.is_empty() {
+        payload["guild_id"] = json!(reminder.guild);
+    }
+    let key = format!("{}:chat:{anchor_id}", app.session_prefix);
+    Box::pin(run_discord_chat(
+        app,
+        state.clone(),
+        payload,
+        reminder.text.clone(),
+    ))
+    .await;
+    matches!(
+        state.executions.run_status_by_key(&key).await,
+        Ok(Some(crate::api::RunStatus::Completed))
+    )
+}
+
 async fn inbound_command(
     app: &GatewayApp,
     interaction: &discord::DiscordInteraction,
@@ -6968,6 +7056,8 @@ mod tests {
     struct FakeDiscord {
         posts: std::sync::Mutex<Vec<String>>,
         reactions: std::sync::Mutex<Vec<String>>,
+        /// Gives each posted message its own id.
+        sent: std::sync::atomic::AtomicU64,
     }
 
     impl FakeDiscord {
@@ -6999,7 +7089,8 @@ mod tests {
                 .lock()
                 .expect("posts")
                 .push(text.unwrap_or_default().to_owned());
-            Ok(json!({ "id": "sent" }))
+            let number = self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(json!({ "id": format!("sent-{number}") }))
         }
 
         async fn edit_message(
@@ -7184,6 +7275,52 @@ mod tests {
         assert_eq!(chat.discord.posts(), ["one", "two"]);
         assert!(!chat.discord.reactions().contains(&"💤".to_owned()));
         assert_eq!(chat.ledger().await, [(chat.user("ann"), 30, 2)]);
+    }
+
+    #[tokio::test]
+    async fn a_reminder_turn_is_answered_and_charged_to_its_owner() {
+        let limits = BudgetSettings {
+            daily_tokens_per_user: Some(20),
+            ..BudgetSettings::default()
+        };
+        let chat = BudgetChat::start("reminder", limits, &["your brief", "never sent"]).await;
+        let reminder = crate::reminders::Reminder {
+            id: 7,
+            user_id: chat.user("ann"),
+            bot: BUDGET_BOT.into(),
+            conversation: "reminder-dm-ann".into(),
+            text: "give me my brief".into(),
+            due_ms: 0,
+            guild: String::new(),
+            repeat: None,
+            run_as_turn: true,
+            paused: false,
+        };
+        assert!(run_reminder_turn(chat.app.clone(), chat.state.clone(), &reminder).await);
+        let posts = chat.discord.posts();
+        assert_eq!(posts.len(), 2, "{posts:?}");
+        assert!(
+            posts[0].contains("give me my brief") && posts[0].contains(&chat.user("ann")),
+            "the anchor names the owner and the instruction: {}",
+            posts[0]
+        );
+        assert_eq!(posts[1], "your brief", "the answer is posted");
+        assert_eq!(
+            chat.ledger().await,
+            [(chat.user("ann"), 15, 1)],
+            "the turn is charged to the person who set the reminder"
+        );
+
+        // Over the owner's daily limit the turn is refused: not answered.
+        chat.spend(&chat.account("ann", "member"), 10).await;
+        let again = crate::reminders::Reminder { id: 8, ..reminder };
+        assert!(!run_reminder_turn(chat.app.clone(), chat.state.clone(), &again).await);
+        let ledger = chat.ledger().await;
+        assert_eq!(
+            ledger.iter().map(|(_, tokens, _)| *tokens).sum::<u64>(),
+            25,
+            "a refused turn costs nothing: {ledger:?}"
+        );
     }
 
     #[tokio::test]

@@ -212,6 +212,8 @@ pub struct ServerState {
     pub gateway_bots: Arc<std::sync::OnceLock<Arc<crate::gateway::BotRouter>>>,
     /// Scheduled SQLite snapshots; `None` when backups are off.
     pub backup: Option<Arc<crate::backup::BackupMonitor>>,
+    /// Reminder rows; the owner digest counts them. `None` = no reminders.
+    pub reminders: Option<Arc<crate::reminders::ReminderStore>>,
     ready: Arc<AtomicBool>,
     /// Gauge for live WebSocket subscriptions.
     pub ws_connections: Arc<AtomicU64>,
@@ -364,6 +366,7 @@ impl ServerState {
             questions: config.questions.clone(),
             gateway_bots: Arc::new(std::sync::OnceLock::new()),
             backup: backup.clone(),
+            reminders: config.reminders.clone(),
             ready: Arc::new(AtomicBool::new(true)),
             ws_connections: Arc::new(AtomicU64::new(0)),
             shutdown,
@@ -417,22 +420,13 @@ impl ServerState {
             }
             let _ = state.gateway_bots.set(bots.clone());
             if let Some(reminders) = config.reminders.clone() {
-                let bots = bots.clone();
                 tokio::spawn(crate::reminders::run_dispatcher(
                     reminders,
                     state.shutdown.clone(),
-                    move |bot, conversation, payload| {
-                        let api = bots.app(&bot).api.clone();
-                        async move {
-                            match api.create_message(&conversation, &payload).await {
-                                Ok(_) => true,
-                                Err(error) => {
-                                    tracing::warn!(%error, "reminder post failed");
-                                    false
-                                }
-                            }
-                        }
-                    },
+                    Arc::new(crate::gateway::ReminderDelivery {
+                        bots: bots.clone(),
+                        state: state.clone(),
+                    }),
                 ));
             }
             if let Some(coding) = config.coding.clone() {

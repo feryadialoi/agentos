@@ -234,7 +234,7 @@ expect "ok: both units restarted once" 1 "$(logged 'restart agentos agentos-work
 expect "ok: service commands run as agentos in its directory" 1 "$(grep -cx "WorkingDirectory=$work/srv/data" "$FAKE_STATE/unit_properties" | head -n 1 | sed 's/^[2-9]/1/')"
 expect "ok: service commands run as agentos with its env file" 1 "$(grep -cx "EnvironmentFile=$work/srv/etc/agentos.env" "$FAKE_STATE/unit_properties" | head -n 1 | sed 's/^[2-9]/1/')"
 expect "ok: no --config on the service commands" 0 "$(grep -c -- '--config' "$FAKE_STATE/log" || true)"
-expect "ok: identities synced" 1 "$(ls -d "$work/srv/identities/orbi" 2> /dev/null | wc -l | tr -d ' ')"
+expect "ok: identities synced" 1 "$(find "$work/srv/identities" -maxdepth 1 -name orbi -type d 2> /dev/null | wc -l | tr -d ' ')"
 expect "ok: token never printed" 0 "$(said 'test-token')"
 
 run first_deploy none

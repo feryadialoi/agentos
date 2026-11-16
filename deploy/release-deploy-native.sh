@@ -38,7 +38,7 @@ CHECK_INTERVAL=${CHECK_INTERVAL:-5}
 SETTLE=${SETTLE:-30}
 UNITS=(agentos agentos-worker)
 
-# shellcheck source=release-checks.sh
+# shellcheck source=deploy/release-checks.sh
 . "$(dirname "${BASH_SOURCE[0]}")/release-checks.sh"
 
 # Runs a command as root: directly when this is root, else through sudo. SUDO can be set to an

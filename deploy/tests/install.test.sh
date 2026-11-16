@@ -9,7 +9,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# shellcheck source=../native/install.sh
+# shellcheck source=deploy/native/install.sh
 . "$root/deploy/native/install.sh"
 
 failures=0

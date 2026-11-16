@@ -29,7 +29,7 @@ CHECK_INTERVAL=${CHECK_INTERVAL:-5}
 SETTLE=${SETTLE:-30}
 REGISTRY=${REGISTRY:-ghcr.io/feryadialoi}
 
-# shellcheck source=release-checks.sh
+# shellcheck source=deploy/release-checks.sh
 . "$(dirname "${BASH_SOURCE[0]}")/release-checks.sh"
 
 compose() {

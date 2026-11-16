@@ -4661,7 +4661,9 @@ fn turn_context(
     let persona = persona.map(|persona| {
         format!(
             "<persona>\nIn this conversation you speak as the persona below; it replaces any \
-             other persona in your instructions.\n{persona}\n</persona>"
+             other persona in your instructions. This is a chat: answer in a few sentences or \
+             a short list, like a person replying in a chat, unless asked for detail.\n\
+             {persona}\n</persona>"
         )
     });
     let memory =

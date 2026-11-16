@@ -633,16 +633,15 @@ fn print_report(name: &str, m: &Metrics) {
 /// Quality floors sit a little below the measured value and ceilings a
 /// little above it, so a real regression fails and noise does not.
 mod limit {
-    pub const RECALL_AT_SHORT: f64 = 0.65;
-    pub const RECALL_AT_FULL: f64 = 0.70;
-    pub const PRECISION_AT_SHORT: f64 = 0.20;
-    pub const MRR: f64 = 0.58;
-    pub const STALE_RATE: f64 = 0.65;
-    pub const STALE_MESSAGES: usize = 9;
+    pub const RECALL_AT_SHORT: f64 = 0.90;
+    pub const RECALL_AT_FULL: f64 = 0.90;
+    pub const PRECISION_AT_SHORT: f64 = 0.28;
+    pub const MRR: f64 = 0.72;
+    pub const STALE_RATE: f64 = 0.0;
+    pub const STALE_MESSAGES: usize = 3;
+    /// Known open defect: nothing redacts credentials (see the guide).
     pub const SECRETS: usize = 4;
-    pub const STRUCTURE_BREAKS: usize = 18;
-    pub const DUPLICATE_ITEMS: usize = 12;
-    pub const TOKENS_MEAN: f64 = 330.0;
+    pub const TOKENS_MEAN: f64 = 290.0;
 }
 
 /// The gateway's guard with deadlines long enough that a busy CI machine
@@ -685,14 +684,8 @@ async fn local_memory_quality_meets_baseline() {
     assert!(m.stale_rate <= limit::STALE_RATE, "stale-fact rate");
     assert!(m.stale_messages <= limit::STALE_MESSAGES, "stale messages");
     assert!(m.secrets <= limit::SECRETS, "secrets recalled");
-    assert!(
-        m.structure_violations <= limit::STRUCTURE_BREAKS,
-        "structure breaks"
-    );
-    assert!(
-        m.duplicate_items <= limit::DUPLICATE_ITEMS,
-        "duplicate items"
-    );
+    assert_eq!(m.structure_violations, 0, "structure breaks");
+    assert_eq!(m.duplicate_items, 0, "duplicate items");
     assert!(m.tokens_mean <= limit::TOKENS_MEAN, "context tokens");
 }
 

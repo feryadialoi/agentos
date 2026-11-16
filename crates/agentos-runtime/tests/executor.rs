@@ -3037,7 +3037,9 @@ impl Tool for LeakyTool {
                 "command failed\nstdout:\nAPI_KEY={LEAKED_SECRET}"
             )));
         }
-        Ok(ToolOutput::text(format!("API_KEY={LEAKED_SECRET}\nother=1")))
+        Ok(ToolOutput::text(format!(
+            "API_KEY={LEAKED_SECRET}\nother=1"
+        )))
     }
 }
 

@@ -6899,7 +6899,9 @@ mod tests {
         assert_eq!(queue.drain(), ["a1"]);
         close_steer(&state, "steer-shared", true).await;
         assert!(
-            queued_ids(&state.executions, "steer-shared").await.is_empty(),
+            queued_ids(&state.executions, "steer-shared")
+                .await
+                .is_empty(),
             "a refused steer leaves no record behind"
         );
     }

@@ -1193,7 +1193,9 @@ impl Config {
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            let is_toml = path.extension().is_some_and(|extension| extension == "toml");
+            let is_toml = path
+                .extension()
+                .is_some_and(|extension| extension == "toml");
             let parsed: Option<serde_json::Value> = if is_toml {
                 toml::from_str::<toml::Value>(&text)
                     .ok()

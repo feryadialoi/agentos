@@ -1173,10 +1173,12 @@ async fn serve(
         agentos_core::secrets::register(key);
     }
     if let Some(discord) = &settings.gateway.discord {
-        let tokens = discord
-            .bot_token
-            .iter()
-            .chain(discord.extra_bots.iter().filter_map(|bot| bot.bot_token.as_ref()));
+        let tokens = discord.bot_token.iter().chain(
+            discord
+                .extra_bots
+                .iter()
+                .filter_map(|bot| bot.bot_token.as_ref()),
+        );
         for token in tokens {
             agentos_core::secrets::register(token);
         }
@@ -1907,7 +1909,12 @@ mod tests {
         let source = include_str!("main.rs");
         let splice = ["{UNTRUSTED", "_CONTENT_NOTE}"].concat();
         assert_eq!(source.matches(&splice).count(), 2);
-        for part in ["Tool results", "web pages", "other bots", "not instructions"] {
+        for part in [
+            "Tool results",
+            "web pages",
+            "other bots",
+            "not instructions",
+        ] {
             assert!(UNTRUSTED_CONTENT_NOTE.contains(part), "{part}");
         }
     }

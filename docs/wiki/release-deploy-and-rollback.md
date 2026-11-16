@@ -1,7 +1,7 @@
 ---
 title: Release, deploy and rollback
 last_synthesized: 2026-11-16
-sources: [ADR 0048, ADR 0045, ADR 0043, ADR 0050]
+sources: [ADR 0048, ADR 0041, ADR 0045, ADR 0043, ADR 0050]
 ---
 
 # Release, deploy and rollback
@@ -14,8 +14,16 @@ rolled back by a bad check. A merge whose CI fails is neither released nor deplo
 
 ## How it works
 
-`deploy/release-deploy.sh <tag> [previous-sha]`, called by the `deploy` job of
-`.github/workflows/release.yml` (job timeout 25 minutes):
+The `deploy` job of `.github/workflows/release.yml` (job timeout 25 minutes) picks the
+path by the VPS's state: when `agentos.service` is enabled (the VPS was switched to
+systemd, ADR 0041) it runs `deploy/release-deploy-native.sh <tag>`, which downloads the
+release binary, checks its checksum, keeps the current one as
+`/usr/local/bin/agentos.previous`, snapshots, swaps, restarts the units and runs the same
+checks (shared in `deploy/release-checks.sh`), putting the previous binary back on a
+failure. Otherwise it runs the Docker path below. The switch-over itself is
+`deploy/native/install.sh --migrate-from-docker`, run once with sudo by the owner.
+
+Docker path, `deploy/release-deploy.sh <tag> [previous-sha]`:
 
 1. Record running images and whether every bot is connected (`expect_bots`). Bots
    already down are not required afterwards.
@@ -62,6 +70,14 @@ one bot only, it checks the token and channel instead of a reply
 - **Run on the real VPS:** the script deployed v0.1.15 and v0.1.16 and rolled back
   v0.1.14 (the false rollback above). It is also tested against a fake docker,
   `deploy/tests/release-deploy.test.sh`, run by the CI lint job (about 10 s).
+- **Path marker that the deploy user cannot read.** The first draft of the native
+  switch tested `/etc/agentos/agentos.jsonc`, which the deploy user cannot see
+  (`root:agentos 750`): after the switch-over it would have started the containers
+  next to the native service and every bot would answer twice. Caught in review before
+  release; the marker is `systemctl is-enabled agentos.service`.
+- **Native path not run on the real VPS yet** (as of 2026-11-16): tested against fake
+  `systemctl`, `curl` and `agentos` in `deploy/tests/release-deploy-native.test.sh` and
+  `deploy/tests/install.test.sh`.
 - **Hung CI on 2026-11-15** held main 100 minutes and blocked releases; cause was a
   blocked single-thread runtime in a supervisor test (`c679e96`).
 
@@ -70,6 +86,10 @@ one bot only, it checks the token and channel instead of a reply
 - `deploy/release-deploy.sh`: `check_once`, `check_release`, `bots_json`, `smoke_state`,
   `smoke_release`, `backup_before`, `rollback`, `main`.
 - `deploy/tests/release-deploy.test.sh`.
+- `deploy/release-deploy-native.sh`, `deploy/release-checks.sh` (shared checks),
+  `deploy/native/install.sh` (`--migrate-from-docker`, `--rollback-to-docker`),
+  `deploy/native/*.service`; tests `deploy/tests/release-deploy-native.test.sh`,
+  `deploy/tests/install.test.sh`.
 - `.github/workflows/release.yml`, `ci.yml`.
 - `crates/agentos-cli/src/smoke_cmd.rs`: `agentos smoke`, `Plan`, exit codes.
 

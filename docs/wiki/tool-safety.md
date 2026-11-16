@@ -1,7 +1,7 @@
 ---
 title: Tool safety
 last_synthesized: 2026-11-16
-sources: [ADR 0049, ADR 0003, ADR 0014, ADR 0043]
+sources: [ADR 0049, ADR 0041, ADR 0003, ADR 0014, ADR 0043]
 ---
 
 # Tool safety
@@ -39,6 +39,17 @@ level per finding, is `docs/security/tool-safety-audit.md`.
   pages and bots is data and only the person gives instructions. Peer messages are
   labelled `[name, a bot]`. Recalled memory is one line per item with wrapper tags
   defused. Knowledge documents are framed as untrusted.
+- **Host paths (ADR 0041).** At start `agentos serve` also protects the real
+  directory of the loaded config file (bot tokens), every database it opens and its
+  directory, the backup directory, and `security.protected_paths`. File tools check
+  the requested and the canonical path; the shell refuses a command word, wildcard
+  or cwd that reaches one. A `sudo` command the owner approves can still reach them:
+  the card is the gate there.
+- **Root and dangerous commands.** `sudo`, `su`, `doas`, recursive deletes of system
+  paths, `curl ... | sh`, `dd of=/dev/`, `mkfs`, `chmod -R 777`, sudoers and
+  `authorized_keys` writes, firewall changes, disabling ssh and account commands always
+  raise a card with a WARNING line and the full command, never offer Always allow, and
+  never match a stored grant (`crates/agentos-tools/src/command_risk.rs`).
 - **Steering.** In a shared thread only a turn's author can steer it.
 - **Tool inventory** and the default gate per tool are in the audit.
 

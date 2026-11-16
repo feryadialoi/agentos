@@ -239,6 +239,7 @@ fn openapi_document_is_well_formed() {
         "/api/v1/gateway/deliveries/{id}/retry",
         "/api/v1/gateway/settings",
         "/api/v1/gateway/health",
+        "/api/v1/gateway/digest",
         "/api/v1/gateway/test-message",
         "/api/v1/audit",
     ] {

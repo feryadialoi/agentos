@@ -1326,6 +1326,32 @@
       },
       "additionalProperties": false
     },
+    "ServerDigestSection": {
+      "description": "The daily owner digest: one message a day in the Discord notify channel\nthat summarises the previous UTC day from stored data (runs, tokens,\nbackups, Discord health, reminders). It needs a `notify_channel`.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Post the digest (default true when a notify channel is configured).",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "hour_utc": {
+          "description": "UTC hour (0 to 23) at which the previous day's digest is posted\n(default 0, just after UTC midnight).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "default": null,
+          "maximum": 23,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
     "ServerEventsSection": {
       "type": "object",
       "properties": {
@@ -1483,6 +1509,17 @@
           "items": {
             "type": "string"
           }
+        },
+        "digest": {
+          "description": "Daily owner digest posted to the Discord `notify_channel`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServerDigestSection"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "events": {
           "description": "Event pipeline and streaming behavior.",

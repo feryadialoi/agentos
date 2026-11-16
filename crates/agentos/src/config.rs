@@ -384,6 +384,37 @@ pub struct ServerSection {
     pub gateway: Option<ServerGatewaySection>,
     /// Token budgets. Absent means no limit of any kind.
     pub budgets: Option<ServerBudgetsSection>,
+    /// Daily owner digest posted to the Discord `notify_channel`.
+    pub digest: Option<ServerDigestSection>,
+}
+
+/// The daily owner digest: one message a day in the Discord notify channel
+/// that summarises the previous UTC day from stored data (runs, tokens,
+/// backups, Discord health, reminders). It needs a `notify_channel`.
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct ServerDigestSection {
+    /// Post the digest (default true when a notify channel is configured).
+    pub enabled: Option<bool>,
+    /// UTC hour (0 to 23) at which the previous day's digest is posted
+    /// (default 0, just after UTC midnight).
+    #[serde(deserialize_with = "deserialize_digest_hour")]
+    #[schemars(range(min = 0, max = 23))]
+    pub hour_utc: Option<u8>,
+}
+
+/// Rejects an hour that is not on the clock while the config is parsed.
+fn deserialize_digest_hour<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let hour: Option<u8> = serde::Deserialize::deserialize(deserializer)?;
+    match hour {
+        Some(hour) if hour > 23 => Err(serde::de::Error::custom(format!(
+            "digest.hour_utc {hour} is not an hour from 0 to 23"
+        ))),
+        hour => Ok(hour),
+    }
 }
 
 /// Token budgets for gateway chat turns. Every limit is optional and counts
@@ -1576,5 +1607,25 @@ mod header_tests {
             let error = quiet_hours_from(bad).expect_err(bad);
             assert!(error.contains(needle), "{bad}: {error}");
         }
+    }
+
+    #[test]
+    fn the_digest_hour_is_checked_at_load() {
+        let digest = |jsonc: &str| -> Result<ServerDigestSection, String> {
+            let text = format!(r#"{{ "server": {{ "digest": {jsonc} }} }}"#);
+            let config: Config = json5::from_str(&text).map_err(|error| error.to_string())?;
+            Ok(config
+                .server
+                .and_then(|server| server.digest)
+                .expect("digest section"))
+        };
+        let section = digest(r#"{ enabled: false, hour_utc: 23 }"#).expect("valid");
+        assert_eq!((section.enabled, section.hour_utc), (Some(false), Some(23)));
+        let section = digest("{}").expect("empty");
+        assert_eq!((section.enabled, section.hour_utc), (None, None));
+        let error = digest(r#"{ hour_utc: 24 }"#).expect_err("24 is not an hour");
+        assert!(error.contains("digest.hour_utc 24"), "{error}");
+        let error = digest(r#"{ channel: "1" }"#).expect_err("unknown key");
+        assert!(error.contains("unknown field `channel`"), "{error}");
     }
 }

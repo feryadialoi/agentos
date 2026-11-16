@@ -102,6 +102,8 @@ pub struct ServerSettings {
     pub gateway: GatewaySettings,
     /// Token budgets; the default sets no limit.
     pub budgets: crate::budgets::BudgetSettings,
+    /// The daily owner digest; posted only with a Discord notify channel.
+    pub digest: crate::digest::DigestSettings,
     /// The deployment's public origin (scheme + host), used to build the
     /// OAuth callback URL for `auth: "oauth"` MCP servers. Falls back to
     /// `AGENTOS_PUBLIC_URL`, then the local loopback default.
@@ -124,6 +126,7 @@ impl Default for ServerSettings {
             permissions: PermissionSettings::default(),
             gateway: GatewaySettings::default(),
             budgets: crate::budgets::BudgetSettings::default(),
+            digest: crate::digest::DigestSettings::default(),
             public_base_url: None,
         }
     }
@@ -271,6 +274,14 @@ impl ServerSettings {
                 daily_tokens_global: limit(budgets.daily_tokens_global),
                 max_tokens_per_turn: limit(budgets.max_tokens_per_turn),
                 owner_exempt: budgets.owner_exempt.unwrap_or(true),
+            };
+        }
+        if let Some(digest) = &section.digest {
+            settings.digest = crate::digest::DigestSettings {
+                enabled: digest.enabled.unwrap_or(true),
+                // Checked when the config file is parsed; a section built in
+                // code is clamped onto the clock.
+                hour_utc: digest.hour_utc.unwrap_or(0).min(23),
             };
         }
         if let Some(gateway) = &section.gateway {

@@ -414,9 +414,20 @@ impl ServerState {
                     state.agent.clone(),
                     state.budgets.clone(),
                     state.backup.clone(),
-                    channel,
+                    channel.clone(),
                     state.shutdown.clone(),
                 ));
+                // The daily digest of the previous UTC day, in the same channel.
+                if state.settings.digest.enabled {
+                    tokio::spawn(crate::digest::run_scheduler(
+                        crate::digest::DigestSources::from_state(&state),
+                        state.settings.digest,
+                        bots.clone(),
+                        channel,
+                        Arc::new(crate::quiet_hours::SystemClock),
+                        state.shutdown.clone(),
+                    ));
+                }
             }
             let _ = state.gateway_bots.set(bots.clone());
             if let Some(reminders) = config.reminders.clone() {

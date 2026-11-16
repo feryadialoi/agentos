@@ -185,6 +185,38 @@ pub async fn get_health(State(state): State<Arc<ServerState>>) -> Response {
 }
 
 #[derive(Debug, serde::Deserialize)]
+pub struct DigestQuery {
+    /// A UTC day, `YYYY-MM-DD`. Default: the day the next digest covers.
+    pub day: Option<String>,
+}
+
+/// `GET /api/v1/gateway/digest?day=YYYY-MM-DD`: the owner digest of one UTC
+/// day as JSON, built from stored data. The Discord socket part is the
+/// state now, not the state in that day.
+pub async fn get_digest(
+    State(state): State<Arc<ServerState>>,
+    Query(query): Query<DigestQuery>,
+) -> Response {
+    let now = now_ms();
+    let day = query
+        .day
+        .unwrap_or_else(|| crate::digest::target_day(now, state.settings.digest.hour_utc));
+    if crate::digest::day_start_ms(&day).is_none() {
+        return ApiError::bad_request("`day` must be a UTC day like 2026-03-01").into_response();
+    }
+    let bots = state
+        .gateway_bots
+        .get()
+        .map(|bots| crate::digest::live_bots(bots))
+        .unwrap_or_default();
+    let sources = crate::digest::DigestSources::from_state(&state);
+    match crate::digest::build(&sources, &day, now, bots).await {
+        Ok(digest) => Json(digest).into_response(),
+        Err(error) => ApiError::internal(error).into_response(),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
 pub struct AuditQuery {
     pub category: Option<String>,
     pub limit: Option<u32>,

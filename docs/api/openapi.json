@@ -1500,6 +1500,38 @@
         }
       }
     },
+    "/api/v1/gateway/digest": {
+      "get": {
+        "summary": "The owner digest of one UTC day as JSON: runs, tokens, backups, Discord health and reminders, built from stored data",
+        "parameters": [
+          {
+            "name": "day",
+            "in": "query",
+            "required": false,
+            "description": "A UTC day, YYYY-MM-DD. Default: the day the next digest post covers.",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The digest: day, runs {answered, failed, cancelled, byBot, errorClasses, interruptedByRestart, medianMs, p95Ms, fallbackRuns, primaryModel}, tokens {total, turns, daily limits, byBot, topUsers}, backups (null when off), discord {bots, outboxGivenUp} (the socket state now), reminders {fired, failed, pending, paused} (null without reminders)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "day is not a YYYY-MM-DD UTC day"
+          }
+        }
+      }
+    },
     "/api/v1/gateway/test-message": {
       "post": {
         "summary": "Queue a plain information message for the notify channel through the outbox, and audit it",

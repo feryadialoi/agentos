@@ -1,0 +1,25 @@
+# Offers the Mac worker to AgentOS as http://127.0.0.1:4098/mcp. The Mac holds
+# `ssh -R <socket>:127.0.0.1:4097` to the unix socket below (deploy/mac/README.md); AgentOS speaks
+# only HTTP over TCP to a worker, so this socat turns the socket into a loopback port. The coding
+# worker client has no unix socket support, which is why this unit stays. While the Mac is away,
+# connections fail and AgentOS reports the worker offline.
+#
+# install.sh fills in the two @...@ values: the user that owns the SSH session (and so the socket)
+# and the socket path, which is the one the Mac's tunnel script already uses.
+
+[Unit]
+Description=AgentOS Mac worker relay (unix socket to loopback)
+After=network.target
+
+[Service]
+Type=simple
+User=@TUNNEL_USER@
+ExecStart=/usr/bin/socat TCP-LISTEN:4098,bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:@TUNNEL_SOCKET@
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=no
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

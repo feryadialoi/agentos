@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Deploys one release on the VPS, checks that it really works, and puts the previous release back
-# when it does not. Called by .github/workflows/release.yml from the checkout root, after the new
-# commit is checked out:
+# Deploys one release on the VPS with Docker Compose, checks that it really works, and puts the
+# previous release back when it does not. Called by .github/workflows/release.yml from the checkout
+# root, after the new commit is checked out, while the VPS still runs Docker (the workflow runs
+# deploy/release-deploy-native.sh instead once /etc/agentos/agentos.jsonc exists):
 #
 #   deploy/release-deploy.sh <tag> [previous-sha]
 #
@@ -12,6 +13,8 @@
 # or the smoke test fails after passing on the previous release, the previous
 # images (and the previous checkout, for its compose file) are started again and the script exits
 # with 1, so the workflow run fails and the release is visibly not deployed.
+#
+# The checks themselves are in release-checks.sh, shared with the native script.
 #
 # Everything runs inside main(), so bash has read the whole file before the checkout can change it.
 
@@ -26,12 +29,11 @@ CHECK_INTERVAL=${CHECK_INTERVAL:-5}
 SETTLE=${SETTLE:-30}
 REGISTRY=${REGISTRY:-ghcr.io/feryadialoi}
 
+# shellcheck source=deploy/release-checks.sh
+. "$(dirname "${BASH_SOURCE[0]}")/release-checks.sh"
+
 compose() {
   docker compose -f "$COMPOSE_FILE" "$@"
-}
-
-say() {
-  printf '%s\n' "deploy: $*"
 }
 
 # The image a service's container runs now, or nothing when it has none.
@@ -42,6 +44,7 @@ running_image() {
   docker inspect --format '{{.Config.Image}}' "$id" 2>/dev/null || true
 }
 
+# shellcheck disable=SC2329 # called by release-checks.sh
 restart_count() {
   local id
   id=$(compose ps -q agentos 2>/dev/null | head -n 1)
@@ -50,70 +53,11 @@ restart_count() {
 }
 
 # The key stays inside the container: curl runs there and reads it from the container's env.
+# shellcheck disable=SC2329 # called by release-checks.sh
 server_get() {
   compose exec -T agentos sh -c \
     "curl -fsS -m 5 -H \"Authorization: Bearer \${AGENTOS_API_KEY:-}\" http://127.0.0.1:4096$1" \
     2>/dev/null
-}
-
-# The socket status of each bot from the gateway health answer, one object per line. Empty when
-# the server has no Discord bots or is too old to report them. The objects are matched by their
-# exact shape, not by the `bots` key: the answer has other lists with that name (token usage per
-# bot), and reading one of those rolled back a good release.
-bots_json() {
-  server_get /api/v1/gateway/health |
-    grep -o '{"applicationId":"[^"]*","connected":[a-z]*,"fatalCloseCode":[a-z0-9]*}'
-}
-
-# 0 when the list names at least one bot and each one is connected without a fatal close code.
-bots_healthy() {
-  local bots=$1
-  [ -n "$bots" ] || return 1
-  case "$bots" in
-    *'"connected":false'*) return 1 ;;
-  esac
-  if printf '%s' "$bots" | grep -q '"fatalCloseCode":[0-9]'; then
-    return 1
-  fi
-  return 0
-}
-
-# One line saying what is wrong with the new server, or nothing when every check passes.
-check_once() {
-  local want=$1 expect_bots=$2 restarts_before=$3 ready bots restarts
-  ready=$(server_get /health/ready || true)
-  case "$ready" in
-    *"\"version\":\"$want\""*) ;;
-    *) echo "server does not report version $want (got: ${ready:-no answer})"; return 0 ;;
-  esac
-  restarts=$(restart_count)
-  if [ "$restarts" != "$restarts_before" ]; then
-    echo "the container restarted ($restarts_before to $restarts restarts)"
-    return 0
-  fi
-  if [ "$expect_bots" = yes ]; then
-    bots=$(bots_json || true)
-    if ! bots_healthy "$bots"; then
-      echo "not every Discord bot is connected (bots: ${bots:-none reported})"
-      return 0
-    fi
-  fi
-}
-
-# Tries the checks until they pass or the time is up. Prints the last problem and returns 1.
-check_release() {
-  local want=$1 expect_bots=$2 restarts_before=$3 waited=0 problem=""
-  while :; do
-    problem=$(check_once "$want" "$expect_bots" "$restarts_before")
-    [ -z "$problem" ] && return 0
-    # A restart will not undo itself: no point waiting for the rest of the time.
-    case "$problem" in "the container restarted"*) break ;; esac
-    [ "$waited" -ge "$CHECK_TIMEOUT" ] && break
-    sleep "$CHECK_INTERVAL"
-    waited=$((waited + CHECK_INTERVAL))
-  done
-  say "check failed after ${waited}s: $problem"
-  return 1
 }
 
 # Snapshots the databases with the version that is running, so a release that damages them can be
@@ -138,6 +82,7 @@ backup_before() {
 # and waits for a second bot to answer it. Prints one word on stdout and the command's own output
 # on stderr: pass, fail, notconfigured (exit 2: no notify channel), unsupported (an image from
 # before the command existed) or none (no server running).
+# shellcheck disable=SC2329 # also called by release-checks.sh
 smoke_state() {
   local rc=0
   [ -n "$(compose ps -q agentos 2>/dev/null | head -n 1)" ] || { echo none; return 0; }
@@ -150,34 +95,6 @@ smoke_state() {
     0) echo pass ;;
     2) echo notconfigured ;;
     *) echo fail ;;
-  esac
-}
-
-# Smoke test of the new release. It rolls the release back only when it passed on the previous
-# release (`before`, run before the deploy): a bot that could not answer before the deploy (model
-# quota used up, notify channel misconfigured) is not this release's fault and a rollback would
-# not fix it, the same reason bots are only required to be connected when they were before. With no
-# earlier pass (failed, or the old image had no smoke command) a failure is only a warning.
-# Returns 1 when the release must be rolled back.
-smoke_release() {
-  local before=$1 after
-  after=$(smoke_state)
-  # One slow model answer must not undo a release: a failure is tried once more before it counts.
-  if [ "$after" = fail ]; then
-    say "smoke test got no answer; trying once more"
-    after=$(smoke_state)
-  fi
-  case "$after" in
-    pass) say "smoke test passed: a bot answered in the notify channel" ;;
-    notconfigured) say "smoke test not configured (no notify channel), skipping" ;;
-    fail)
-      if [ "$before" = pass ]; then
-        say "smoke test failed after the deploy, and it passed before it"
-        return 1
-      fi
-      say "WARNING: smoke test failed, but it did not pass before the deploy (state: $before), so the release stays"
-      ;;
-    *) say "the new version has no smoke command, skipping the smoke test" ;;
   esac
 }
 
@@ -219,12 +136,7 @@ main() {
 
   # The smoke test runs against the running (old) release first, to know whether it passed there.
   smoke_before=$(smoke_state)
-  case "$smoke_before" in
-    unsupported) say "running version has no smoke command, skipping the smoke test before the deploy" ;;
-    notconfigured) say "smoke test not configured (no notify channel), skipping the smoke test before the deploy" ;;
-    pass) say "smoke test passed on the running release" ;;
-    fail) say "WARNING: smoke test fails on the running release" ;;
-  esac
+  report_smoke_before "$smoke_before"
 
   backup_before
 

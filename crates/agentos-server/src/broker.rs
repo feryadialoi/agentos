@@ -102,6 +102,9 @@ struct PendingGrip {
     session_id: String,
     tool: String,
     grant_key: String,
+    /// A root or dangerous shell command: "always allow" on it is taken as
+    /// "allow once", and no grant is ever written for it.
+    no_grant: bool,
     response: StdMutex<Option<oneshot::Sender<PermissionOutcome>>>,
 }
 
@@ -245,6 +248,11 @@ impl PermissionBroker {
         if grip.execution_id != execution_id {
             return Err(ApiError::permission_unknown(permission_id));
         }
+        let decision = if grip.no_grant && decision == Decision::AllowSession {
+            Decision::AllowOnce
+        } else {
+            decision
+        };
 
         let outcome = match decision {
             Decision::AllowOnce | Decision::AllowSession => PermissionOutcome::Allowed,
@@ -387,6 +395,10 @@ impl PermissionBroker {
             session_id: session_id.to_owned(),
             tool: request.tool.clone(),
             grant_key: grant_key(session_id, &request.tool, &input_json),
+            no_grant: agentos_tools::command_risk::needs_fresh_approval(
+                &request.tool,
+                &request.input,
+            ),
             response: StdMutex::new(Some(tx)),
         };
         self.pending
@@ -576,7 +588,11 @@ impl ApprovalHandler for ScopedApproval {
         // Session-scoped approvals apply before a request becomes pending.
         let input_json = serde_json::to_string(&request.input).unwrap_or_else(|_| "{}".into());
         let key = grant_key(&self.session_id, &request.tool, &input_json);
-        if self.broker.has_grant(&self.session_id, &key).await {
+        // A root or dangerous command never matches a grant, even one given
+        // for the very same text before the rules got stricter.
+        if !agentos_tools::command_risk::needs_fresh_approval(&request.tool, &request.input)
+            && self.broker.has_grant(&self.session_id, &key).await
+        {
             self.broker
                 .store
                 .audit(
@@ -710,6 +726,66 @@ mod tests {
 
         restarted.clear_session("session-1").await;
         assert!(!covered(&broker(&store), &shell("ls")).await);
+    }
+
+    #[tokio::test]
+    async fn a_root_command_is_never_covered_by_a_grant() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(
+            ExecutionStore::open(&dir.path().join("db.sqlite3"))
+                .await
+                .expect("store"),
+        );
+        let first = broker(&store);
+        let handler = first.scoped(
+            "exec-1".into(),
+            "session-1".into(),
+            CancellationToken::new(),
+        );
+        let request = shell("sudo systemctl reload nginx");
+        let asked = request.clone();
+        let ask = tokio::spawn(async move { handler.request_approval(&asked).await });
+        let permission_id = loop {
+            if let Some(id) = first.pending_permission_ids("exec-1").await.pop() {
+                break id;
+            }
+            tokio::task::yield_now().await;
+        };
+        // "Always allow" runs this one command and writes no grant.
+        first
+            .decide("exec-1", &permission_id, Decision::AllowSession)
+            .await
+            .expect("decided");
+        assert!(ask.await.expect("ask"));
+        let row = store
+            .get_permission("exec-1", &permission_id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(row.state, "allowed_once");
+        assert!(!covered(&first, &request).await);
+        assert!(!covered(&broker(&store), &request).await);
+
+        // A grant stored for the same text (from before the rule) does not match either.
+        let input_json = serde_json::to_string(&request.input).expect("json");
+        let key = grant_key("session-1", "shell", &input_json);
+        store
+            .insert_permission_grant("session-1", &key)
+            .await
+            .expect("grant");
+        assert!(!covered(&broker(&store), &request).await);
+        // An ordinary command with the same kind of grant is still covered.
+        let plain = shell("ls");
+        let plain_key = grant_key(
+            "session-1",
+            "shell",
+            &serde_json::to_string(&plain.input).expect("json"),
+        );
+        store
+            .insert_permission_grant("session-1", &plain_key)
+            .await
+            .expect("grant");
+        assert!(covered(&broker(&store), &plain).await);
     }
 
     #[tokio::test]

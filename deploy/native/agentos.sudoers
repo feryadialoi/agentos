@@ -1,0 +1,15 @@
+# Installed as /etc/sudoers.d/agentos by deploy/native/install.sh (checked with visudo first).
+#
+# DECISION: the agentos user, which runs the server and so every shell command the bots run, may
+# use sudo for anything with no password. This is deliberate. The bots must be able to edit
+# /var/www, reload nginx and read root-owned logs, and the owner wants each of those approved at
+# the moment it happens, in Discord, not fixed beforehand in a list.
+#
+# THE RISK: the gate for root is the permission card, and only the card. A person who clicks
+# Allow once on a `sudo` command gives that command full root on this server. The card warns for
+# sudo, su, doas and a list of dangerous commands, shows the whole command, and never offers
+# "Always allow" for them, but it cannot judge what a command does. Read it before you click.
+# A `sudo` command always raises a card, whatever the tool policy says.
+#
+# The coding worker (agentos-worker) has no such rule and must never get one.
+agentos ALL=(ALL:ALL) NOPASSWD: ALL

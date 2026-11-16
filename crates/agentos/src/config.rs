@@ -119,6 +119,21 @@ pub struct Config {
     /// Scheduled SQLite snapshots written by `agentos serve`. Absent = on
     /// with the defaults.
     pub backup: Option<BackupSection>,
+    /// Extra host paths the agent's tools must never read or write.
+    pub security: Option<SecuritySection>,
+}
+
+/// `security`: what the agent's own tools keep away from. The server
+/// already protects its state directory, the directory of the config file
+/// it loaded, its databases and its backup directory; this lists more.
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct SecuritySection {
+    /// Absolute paths (files or directories) that file tools and the shell
+    /// refuse, also through symlinks, `..` and relative spellings. A
+    /// relative entry is taken relative to the config directory.
+    #[serde(alias = "protectedPaths")]
+    pub protected_paths: Option<Vec<String>>,
 }
 
 /// `backup`: consistent snapshots of every SQLite file the server owns,
@@ -971,6 +986,7 @@ fn merge_layered(
             .or_else(|| global.providers.clone()),
         coding: project.coding.clone().or_else(|| global.coding.clone()),
         backup: project.backup.clone().or_else(|| global.backup.clone()),
+        security: project.security.clone().or_else(|| global.security.clone()),
     })
 }
 
@@ -1240,6 +1256,17 @@ impl Config {
             }
         }
         found
+    }
+
+    /// The configuration files [`Config::load`] reads for `root`, as they
+    /// are named on disk (a symlink is not resolved here). Empty when there
+    /// is none.
+    pub fn loaded_files(root: &Path) -> Vec<PathBuf> {
+        [Self::project_config_path(root), Self::user_global_path()]
+            .into_iter()
+            .flatten()
+            .filter(|path| path.is_file())
+            .collect()
     }
 
     fn read_jsonc(path: &Path) -> Result<Config, ConfigError> {

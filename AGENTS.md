@@ -1,5 +1,7 @@
 # Coding Rules
 
+Read `docs/wiki/INDEX.md` first, then the page for the feature you touch, and update that page when behaviour changes (see `docs/wiki/CONVENTIONS.md`).
+
 ## File editing
 
 - Always use the edit tool to modify code. Do not substitute it with tricks like appending a buffer/string via a Python script, or piping text through `sed`, `awk`, `echo >>`, or similar shell workarounds.

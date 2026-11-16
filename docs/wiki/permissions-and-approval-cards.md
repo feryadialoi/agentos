@@ -1,0 +1,83 @@
+---
+title: Permissions and approval cards
+last_synthesized: 2026-11-16
+sources: [ADR 0003, ADR 0042, ADR 0049, ADR 0050]
+---
+
+# Permissions and approval cards
+
+## Purpose
+
+A tool that is not read-only asks a person before it runs. In Discord that is a
+card with Allow and Deny buttons. The rules must hold under timeouts, cancels,
+crashes and repeated clicks, so they are checked with a TLA+ model (ADR 0050).
+
+## How it works
+
+- **Default gate.** `ReadOnly` tools run; `MutatesWorkspace` and `ExternalProcess`
+  tools ask (`crates/agentos/src/policies.rs`).
+- **Request.** The executor asks the broker. A durable row in
+  `permission_requests` is `pending`, and a single-use sender sits in an
+  in-memory map. The gateway posts the card through the outbox.
+- **Who may decide.** The requester or a user bound to `operator`. Others get a
+  private refusal and the card stays live. The HTTP API decides as the operator.
+  Cards with no recorded requester (API-started turns, old cards) are decidable
+  by any bound user. Bots cannot click.
+- **First decision wins.** A decision is atomic; a repeat replays the stored
+  outcome, a different one gets `409 decision_conflict`; after expiry
+  `409 permission_expired`.
+- **Allow once or always.** "Always allow" is a session grant: built-in tools key
+  on tool plus exact input, MCP tools on the tool id for any arguments. Grants
+  are stored in `permission_grants`, survive restarts, and are removed on session
+  delete or `/reset`. A grant is visible only once its decision landed.
+- **Timeout.** Unanswered requests are denied after 15 minutes
+  (`server.permissions.timeoutSeconds` default 900). A pending request holds a
+  run slot.
+- **Cards forced for some tools.** `memory_remember`, `memory_forget`,
+  `reminder_set`, `reminder_cancel` are `ReadOnly` but `RunToolPolicy::card_tools`
+  turns an Allow into Ask for every principal except `operator`. A policy Deny
+  still denies.
+- **Undeliverable card.** If the card's outbox row goes `dead`, the request is
+  denied at once.
+- **`ask_user`.** The model can ask a clarifying question: a card with 2 to 5
+  options and an "Answer" button that opens a modal. Only the turn's author or an
+  operator may answer; the first answer wins. Timeout 900 s. It fails closed
+  outside a chat turn and for `peer`, and never raises a permission card.
+- **Crash.** A restart cancels every `pending` permission row.
+- **Deferred interactions.** On the socket transport clicks and modal submits are
+  acknowledged first (type 6; `/skill` type 5) and the content is sent as an edit.
+
+## Configuration
+
+`server.permissions.timeoutSeconds`, `server.permissions.question_timeout_seconds`,
+`user_bindings`, `principal_tools`. The side-effect policy is in
+`crates/agentos/src/policies.rs`.
+
+## Failure modes
+
+- **Grant race.** TLC found a request that could run on an "Always allow" grant
+  whose decision never landed. Two fix rounds (`d600318`, `cc88596`); the model
+  now holds over 689,948 distinct states.
+- **Pending rows forever after a crash.** Found by the model, fixed in `d600318`.
+- **Card never delivered.** Used to hold a run slot for the whole timeout; now
+  denied at once (`7c5e87d`).
+- **Grants lost on deploy.** Used to be memory only; now durable (`5350c7b`).
+- **Left out of the model:** confirmation-token expiry, the surface check, the
+  binding table, events and audit rows (`docs/verification/README.md`, "Abstracted away").
+- **Unverified against live Discord:** type 6 for modal submits, `@original` edits,
+  webhook calls without an Authorization header (PR #23).
+
+## Source pointers
+
+- `crates/agentos-server/src/broker.rs`: `request`, `decide`, `deny_undeliverable`,
+  `grant_covers_whole_tool`.
+- `crates/agentos-server/src/gateway.rs`: `send_permission_notices`,
+  `require_cards_for_principal`, the click path and `may_decide_permission`.
+- `crates/agentos-server/src/questions.rs`, `gateway/question_cards.rs`: `ask_user`.
+- `crates/agentos-runtime/src/executor.rs`: approval raced against cancel, `card_tools`.
+- `docs/verification/permission_flow.tla`, `scripts/check-permission-model.sh`.
+
+## Related
+
+[Tool safety](tool-safety.md), [Durable turns](durable-turns-and-restarts.md),
+[Evals and verification](evals-and-verification.md), ADR 0003.

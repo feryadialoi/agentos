@@ -1,7 +1,9 @@
 # Tool safety audit: what an injected prompt can reach
 
-Scope: `agentos serve` in a container, `assistant` agent profile, Discord
-gateway. "Injected prompt" means any text that steers a bot without being the
+Scope: `agentos serve`, `assistant` agent profile, Discord gateway. It was
+audited in a container; the deployment now runs natively under systemd as the
+`agentos` user, which has sudo (findings 14 and 15, ADR 0041). "Injected
+prompt" means any text that steers a bot without being the
 requester's own intent: another person in the channel, a peer bot, a file, a
 page, a tool or MCP result, a recalled memory.
 
@@ -25,6 +27,12 @@ Cannot:
 - Read the config file (bot tokens), `.env`, key material or the server state
   directory (`.agentos`: databases, backups, MCP token cache) with the file,
   glob, grep or list tools (`crates/agentos-tools/src/fs_safety.rs:41,63,125`).
+- Read or write the config directory (`/etc/agentos`), the databases or the
+  backup directory with the file tools or an unapproved shell command, also
+  through symlinks, `..`, relative paths, `~`, wildcards or `cwd`/`cd`
+  (finding 14). With `sudo`, an approved command can: the card is the gate.
+- Run a `sudo`, `su` or `doas` command, or one of the dangerous patterns,
+  without a card, or under an "Always allow" grant (finding 15).
 - Read the server's environment through the shell: the shell starts with
   `env_clear()` and six variables, `PATH HOME TMPDIR LANG SHELL TERM`
   (`crates/agentos-tools/src/shell.rs:171,413`). Nothing in the repo sets
@@ -68,6 +76,8 @@ Can:
 | 11 | Low | "Always allow" scope: built-ins are keyed on the exact input, so `shell` grants cover only the shown command. MCP ids (`server.tool`) are granted for any arguments, as the card text says. The grant is per session, and in a shared thread the session is shared between people. | `broker.rs:629-640` | Not a gap beyond documented behaviour | traced | None. If MCP grants should be narrower, key them on input too. |
 | 12 | Low | Approval integrity otherwise: a click needs a bound principal, requester or operator, a single-use token, and the first decision wins; a replayed `allow_once` cannot mint a grant. Cards with no recorded requester (API-started turns, old cards) are decidable by any bound user. | `gateway.rs:1248-1266,1693`, `broker.rs:227-313` | Not a gap | traced, unit-tested (`only_the_requester_or_an_operator_decides_a_permission`) | None. |
 | 13 | Low | Code mode (`mcp_execute`) is `ExternalProcess` (card). The JS runtime does not read `std::env`; nested MCP calls go through a gate. | `agentos-codemode/src/tools.rs:246`, grep for `env::` in the crate shows only test workspaces | Not a gap | traced (gate internals not read) | None. |
+| 14 | High | With a native deployment the config file (bot tokens, `/etc/agentos`), the env files, the databases and the backups sit on the host next to the agent. The `agentos` user can read `/etc/agentos` through its group, so only the tools' own checks stand between a plain `cat /etc/agentos/agentos.env` and the secrets. Before this, only the `.agentos` state directory and a few file names were protected. | `fs_safety.rs` (`protect_host_paths`, `host_protected`, `resolve_lenient`, `glob_may_reach_protected`), `shell.rs` (`names_host_protected`, `validate_input`), `agentos-cli/src/protect.rs`, `main.rs` (serve) | Fixed | tested (`registered_host_paths_are_refused_through_every_spelling`, `host_paths_are_refused_by_every_spelling_and_by_cwd`, `the_config_directory_behind_a_symlink_is_protected`) | Done. At startup `serve` registers the real directory of the config file that was loaded (symlink followed), every database the server opens (and its directory when outside the workspace), the backup directory and `security.protected_paths`. File tools judge the requested and the canonical path (symlinks, `..`, a new file under a symlinked parent); the walkers skip them; the shell refuses a command word that resolves to or into one (relative to the `cwd`, after `..`, `~`, `$HOME`, symlinks) and a wildcard word that could expand to one, and a `cwd` that is one. Limits: lexical, like findings 2 and 10. A path built at run time (`$(...)`, a variable, a brace list, a script written earlier) passes. With `sudo` an approved command reads and writes all of it: the card is the gate. The wildcard rule also refuses `ls /etc/*`. |
+| 15 | High | The `agentos` user has passwordless sudo (`/etc/sudoers.d/agentos`) so the bots can edit `/var/www`, reload nginx and read logs, with each step approved at runtime. An approved `sudo` command is root on the host: it can read finding 14's paths, change users, open the firewall. A hurried click, or a command the card made look harmless, is the whole defence. Before this, a shell policy of `allow`, or an "Always allow" on the same text, would have run it with no card. | `agentos-tools/src/command_risk.rs`, `executor.rs` (permission pass), `broker.rs` (`no_grant`, `request_approval`), `gateway.rs` (`permission_warning`, `send_permission_notices`), `deploy/native/agentos.sudoers` | Mitigated, risk accepted by the owner | tested (`root_and_dangerous_shell_commands_ask_even_when_the_policy_allows`, `a_root_command_is_never_covered_by_a_grant`, `a_root_command_card_warns_and_carries_the_whole_command`, `command_risk` unit tests) | A shell command with `sudo`, `su`, `doas`, `pkexec` or `run0`, or one matching a dangerous pattern (recursive delete of a system path, a download piped into a shell, `dd of=/dev/`, `mkfs`, `chmod -R 777`, sudoers or `authorized_keys` writes, `ufw`/`iptables`/`nft` changes, disabling or masking ssh, account and password commands), always raises a card. The card opens with a `WARNING` line naming the match, shows the whole command in a code block (long ones in messages ahead of the card, nothing truncated), and has no Always allow button. The broker never writes a grant for it and never matches one, even one stored earlier. Limits: the match is lexical (a command built at run time is not seen), it over-warns on a word such as `grep sudo`, and the card cannot say what a command does. The worker user has no sudo and no access to `/etc/agentos`. |
 
 ## Tool inventory (server mode, `assistant` profile)
 
@@ -80,7 +90,7 @@ requester or an operator.
 |---|---|---|---|
 | `read_file`, `list_files`, `glob`, `grep` | workspace files, minus protected names and `.agentos` | ReadOnly | allowed |
 | `write_file`, `edit_file` | workspace files, minus protected names and `.agentos` | MutatesWorkspace | card |
-| `shell` | any command as the server user, cwd in the workspace, env of 6 variables, network not restricted except a lexical refusal of internal addresses and service names (finding 10) | ExternalProcess | card, lexical secret and internal-address checks before the card |
+| `shell` | any command as the server user (which has sudo on the native deployment, finding 15), cwd in the workspace, env of 6 variables, network not restricted except a lexical refusal of internal addresses and service names (finding 10), config, data and backup paths refused (finding 14) | ExternalProcess | card (always, with a warning and no Always allow, for root and dangerous commands), lexical secret, protected-path and internal-address checks before the card |
 | `git_status`, `git_diff` (`git.rs:171,238`) | repository, env cleared | ReadOnly | allowed |
 | `git_commit` (`git.rs:310`) | commits in the repository, env cleared | ExternalProcess | card |
 | `memory_remember`, `memory_forget` | caller-scoped memory | ReadOnly | allowed for `operator`, card for other principals |
@@ -99,7 +109,8 @@ requester or an operator.
 
 | Secret | file tools | shell | glob/grep | code mode | Note |
 |---|---|---|---|---|---|
-| `/workspace/agentos.jsonc` (bot tokens) | refused by name, link and canonical target | refused by name in the command; a glob bypass is possible (finding 2) | skipped by name | no file access | value is masked in output if registered |
+| `/etc/agentos/agentos.jsonc` and `agentos.env` (bot tokens, keys; native deployment, linked from the workspace) | refused by name, link and canonical target; the directory is a protected host path | refused by path, `cwd` and `cd`; readable after an approved `sudo` command | skipped | no file access | |
+| `/workspace/agentos.jsonc` (bot tokens, Docker deployment) | refused by name, link and canonical target | refused by name in the command; a glob bypass is possible (finding 2) | skipped by name | no file access | value is masked in output if registered |
 | Environment (`AGENTOS_API_KEY`, `MEMORYOS_API_KEY`, provider keys, bot tokens) | not reachable | `env` and `printenv` show 6 variables only; `/proc/<pid>/environ` of the server is named in the command and refused, `cat /proc/$$/../1/env*` style indirection is not modelled | not reachable | no env access | values masked in output if registered |
 | `/proc/self/environ` | absolute paths are rebased on the workspace, symlinks out of it are refused | `/proc/<pid>/environ` word is refused; own environ is the filtered one | not reachable | n/a | |
 | SQLite files, backups, identity packages under `.agentos` | refused | refused by path, by `cwd` and `cd` (fixed); globs bypass | skipped | n/a | identity package location: not traced, hypothesis that it lives under `.agentos` |
@@ -108,6 +119,10 @@ requester or an operator.
 
 - Behaviour inside the real container (mounts, user, what `HOME` holds); no
   container was run.
+- The native deployment on a real host: the systemd units, `install.sh`, the
+  sudo rule and the protected-path list at startup were written and unit
+  tested, not run on the VPS. The card (warning, split command) was tested as
+  text and code, not rendered in Discord.
 - Whether masking also covers streamed tool events and the audit log (only the
   tool result and the posted answer were read).
 - Whether any deployed `agentos.jsonc` sets `principalTools` for every bound

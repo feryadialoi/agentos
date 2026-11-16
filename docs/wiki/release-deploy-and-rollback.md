@@ -55,11 +55,13 @@ one bot only, it checks the token and channel instead of a reply
   about 4 minutes). Fixed in PR #30; the fake health answer now has both lists.
 - **Slow model answer** on the smoke test: retried once before it counts.
 - **Rollback does not come up:** the script says the server needs a person.
-- **The release that introduced `agentos smoke`** skipped the smoke test (running
-  v0.1.15 had no command).
-- **Not verified:** the script on the real VPS and the smoke test against real Discord
-  (PRs #29, #31). The script is tested against a fake docker, `deploy/tests/release-deploy.test.sh`,
-  run by the CI lint job (about 10 s).
+- **The release that introduced `agentos smoke` (v0.1.16)** skipped only the smoke test
+  before the deploy (the running v0.1.15 had no command). After the deploy the smoke
+  test ran in the real notify channel and passed, so a rollback on smoke failure
+  becomes possible from the next deploy on.
+- **Run on the real VPS:** the script deployed v0.1.15 and v0.1.16 and rolled back
+  v0.1.14 (the false rollback above). It is also tested against a fake docker,
+  `deploy/tests/release-deploy.test.sh`, run by the CI lint job (about 10 s).
 - **Hung CI on 2026-11-15** held main 100 minutes and blocked releases; cause was a
   blocked single-thread runtime in a supervisor test (`c679e96`).
 

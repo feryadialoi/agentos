@@ -54,8 +54,11 @@ error. Restore steps and a cron example for off-host copies:
 - **Old WAL replayed into a restored file** if `-wal` and `-shm` are left behind.
 - **Pre-deploy snapshot fails:** the deploy goes on (stopping would also stop the
   release that fixes it); the scheduled sets and the overdue alert remain.
-- **Not verified:** the restore steps and backups inside Docker on the real VPS
-  (PR #29).
+- **Verified on the VPS (2026-11-16):** sets are written every 6 hours inside the
+  container and `agentos backup verify latest` passes. A restore drill copied the
+  newest set into a scratch workspace and `agentos session list` read the same 11
+  sessions as the live database. Not done yet: replacing the live databases of a
+  running server with a set (the documented manual restore).
 
 ## Source pointers
 

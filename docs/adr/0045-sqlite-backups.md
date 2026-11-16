@@ -68,5 +68,7 @@ the databases and remove the old `-wal` and `-shm` files
   and the standalone `agentos team` workflow store.
 - Runs in flight at snapshot time are reported as interrupted after a restore,
   as after any restart.
-- Not verified: the restore steps and backups inside Docker on the real VPS
-  (PR #29).
+- Verified on the VPS on 2026-11-16: sets are written on schedule and pass
+  `agentos backup verify`, and a restore drill into a scratch workspace read the
+  same 11 sessions as the live database. Not done: restoring over the live
+  databases of a running server.

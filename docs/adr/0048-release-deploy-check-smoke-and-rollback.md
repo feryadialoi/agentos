@@ -68,8 +68,9 @@ both lists in the server's key order.
 
 - The script is tested against a fake docker in `deploy/tests/release-deploy.test.sh`,
   run by the CI lint job (about 10 s).
-- The deploy of the release that introduced the smoke command skipped the
-  smoke test, because the running v0.1.15 had no such command.
-- Not verified: the script on the real VPS, and the smoke test against real
-  Discord (PRs #29 and #31).
+- The deploy of the release that introduced the smoke command (v0.1.16)
+  skipped the smoke test before the deploy, because the running v0.1.15 had no
+  such command. After the deploy it ran in the real notify channel and passed.
+- The script has run on the real VPS: it deployed v0.1.15 and v0.1.16 and rolled
+  back v0.1.14.
 - If the rollback does not come up, the script says the server needs a person.

@@ -1442,3 +1442,136 @@ async fn a_question_card_is_answered_by_a_click_and_the_turn_uses_the_answer() {
     );
     drop(server_state);
 }
+
+/// The deploy smoke test (`agentos smoke`): the main bot pings an extra bot
+/// in the notify channel, which is not on `channel_allowlist`. The extra bot
+/// answers once, as itself. Its answer does not mention the main bot, so the
+/// main bot stays silent and the two never start a loop. The same ping in a
+/// channel that is neither allowlisted nor the notify channel gets no reply.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the guard serializes process-wide env vars
+async fn a_sibling_bots_ping_in_the_notify_channel_is_answered_once_and_not_echoed() {
+    init_tracing();
+    let _guard = transport_lock();
+    let deliveries: DeliveryLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let aux: AuxLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rest_base = fake_rest(deliveries.clone(), aux.clone()).await;
+    let gateway_port = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind")
+        .local_addr()
+        .expect("addr")
+        .port();
+    unsafe { std::env::set_var("AGENTOS_DISCORD_API_URL", &rest_base) };
+    unsafe {
+        std::env::set_var(
+            "AGENTOS_DISCORD_GATEWAY_URL",
+            format!("ws://127.0.0.1:{gateway_port}"),
+        )
+    };
+
+    let settings = ServerSettings {
+        gateway: GatewaySettings {
+            discord: Some(agentos_server::DiscordGatewaySettings {
+                application_id: Some("app-1".into()),
+                public_key: None,
+                bot_token: Some("bot-token".into()),
+                guild_allowlist: Vec::new(),
+                // The notify channel is deliberately not here.
+                channel_allowlist: vec!["chan-smoke-allowed".to_owned()],
+                user_bindings: vec![("".to_owned(), "4747".to_owned(), "operator-S".to_owned())],
+                principal_tools: Default::default(),
+                peer_bots: Vec::new(),
+                shared_thread_sessions: false,
+                extra_bots: vec![agentos_server::config::ExtraBotSettings {
+                    application_id: "app-2".into(),
+                    bot_token: Some("bot-token-2".into()),
+                    identity_package: None,
+                }],
+                studio_base_url: None,
+                notify_channel: Some("chan-smoke-notify".into()),
+                transport: Some("ws".into()),
+                chat_channels: Vec::new(),
+                busy_input_mode: None,
+                quiet_hours: None,
+                locale: None,
+                templates: Default::default(),
+            }),
+        },
+        ..Default::default()
+    };
+
+    let root = tempfile::tempdir().expect("workspace");
+    let store: Arc<MemoryStore> = Arc::new(MemoryStore::new());
+    let agent = agentos::Agent::builder()
+        .name("server")
+        .workspace(root.path())
+        .model("mock/text")
+        .with_mock_provider(
+            (0..4)
+                .map(|turn| MockTurn::Text(format!("ok {turn}")))
+                .collect(),
+        )
+        .with_session_store(store.clone())
+        .build()
+        .expect("agent");
+    let db_path = root.path().join(".agentos").join("executions.sqlite3");
+    let server_state = ServerState::start(ServerConfig::new(
+        agent,
+        store,
+        db_path,
+        settings,
+        Vec::new(),
+    ))
+    .await
+    .expect("state");
+
+    let ping = "<@app-2> deploy smoke test v0.1.2: reply with the word ok";
+    tokio::spawn(fake_gateway_socket_for(
+        gateway_port,
+        2,
+        vec![
+            bot_event(ping, "app-1", "smoke-1", "chan-smoke-notify"),
+            // What the extra bot answered: no mention of the main bot.
+            bot_event("ok", "app-2", "smoke-2", "chan-smoke-notify"),
+            bot_event(ping, "app-1", "smoke-3", "chan-smoke-elsewhere"),
+        ],
+    ));
+
+    eventually("the extra bot's reply to the ping", || {
+        deliveries
+            .lock()
+            .expect("deliveries")
+            .iter()
+            .any(|d| d["payload"]["message_reference"]["message_id"] == "smoke-1")
+            .then_some(())
+    })
+    .await;
+    // Time for an echo or a reply to the other channel to show up.
+    tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+
+    let answered = deliveries.lock().expect("deliveries");
+    let replies = |id: &str| -> Vec<String> {
+        answered
+            .iter()
+            .filter(|d| d["payload"]["message_reference"]["message_id"] == id)
+            .map(|d| d["auth"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    let to_ping = replies("smoke-1");
+    assert_eq!(to_ping.len(), 1, "one reply to the ping: {answered:?}");
+    assert!(
+        to_ping[0].contains("bot-token-2"),
+        "the extra bot answers: {to_ping:?}"
+    );
+    assert!(
+        replies("smoke-2").is_empty(),
+        "nobody answers the answer: {answered:?}"
+    );
+    assert!(
+        replies("smoke-3").is_empty(),
+        "a channel that is neither allowlisted nor the notify channel stays closed: {answered:?}"
+    );
+    drop(answered);
+    drop(server_state);
+}

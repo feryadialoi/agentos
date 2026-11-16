@@ -84,6 +84,12 @@ pub struct GatewayApp {
     /// The other bots this process serves, as `(application id, display
     /// name)`, so each bot knows who else is in the server.
     pub siblings: Vec<(String, String)>,
+    /// The owner's notify channel (the main bot's `notify_channel`, also
+    /// for extra bots, whose own setting is cleared). A sibling bot that
+    /// mentions this bot there is answered even when the channel is not
+    /// on `channel_allowlist`: it is how `agentos smoke` checks that a bot
+    /// can answer after a deploy.
+    pub peer_channel: Option<String>,
 }
 
 /// Every bot of this process, so work queued or scheduled by one bot is
@@ -439,6 +445,12 @@ impl GatewayApp {
             persona,
             session_prefix,
             siblings,
+            peer_channel: state
+                .settings
+                .gateway
+                .discord
+                .as_ref()
+                .and_then(|main| main.notify_channel.clone()),
         })
     }
 
@@ -3741,6 +3753,25 @@ fn chat_channel_allowed(
             || settings.chat_channels.iter().any(|c| c == raw_channel))
 }
 
+/// A listed peer bot writing in the owner's notify channel, inside the
+/// guild allowlist. Such a message is chat even when the channel is not on
+/// `channel_allowlist`; it still needs the mention, the peer binding and
+/// the bot-to-bot hop limit that every peer message goes through.
+fn peer_ping_in_notify_channel(
+    app: &GatewayApp,
+    guild_id: Option<&str>,
+    parent_channel: &str,
+    author_id: &str,
+) -> bool {
+    let Some(guild_id) = guild_id else {
+        return false;
+    };
+    app.peer_channel.as_deref() == Some(parent_channel)
+        && app.settings.peer_bots.iter().any(|peer| peer == author_id)
+        && (app.settings.guild_allowlist.is_empty()
+            || app.settings.guild_allowlist.iter().any(|g| g == guild_id))
+}
+
 async fn run_discord_chat(
     app: Arc<GatewayApp>,
     state: Arc<ServerState>,
@@ -3773,7 +3804,9 @@ async fn run_discord_chat(
         .get("guild_id")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    if !chat_channel_allowed(&app, guild_id.as_deref(), &parent_channel, &raw_channel) {
+    if !chat_channel_allowed(&app, guild_id.as_deref(), &parent_channel, &raw_channel)
+        && !peer_ping_in_notify_channel(&app, guild_id.as_deref(), &parent_channel, &author_id)
+    {
         tracing::info!(%author_id, %parent_channel, "discord chat rejected outside allowlist");
         return;
     }
@@ -4605,12 +4638,40 @@ const MAX_BOT_HOPS: u32 = 4;
 /// Every bot of the process sees the same Discord message, so a message
 /// id is counted once. Returns the count including this message.
 fn bot_hops(channel: &str, message_id: &str, author_is_bot: bool, names_a_bot: bool) -> u32 {
-    // Per channel: the ids already counted since a person last spoke. The
-    // bots receive one message at different moments, so a delivery of an
-    // older message can arrive after a newer one was counted; remembering
-    // only the last id counted that older message twice.
+    bot_hops_within(
+        channel,
+        message_id,
+        author_is_bot,
+        names_a_bot,
+        BOT_HOP_WINDOW,
+    )
+}
+
+/// How long a bot-to-bot hop counts. A loop spends its hops within
+/// seconds or a few minutes, so the limit still stops it. Without an
+/// expiry, a channel nobody types in (the notify channel, where `agentos
+/// smoke` pings a bot twice per deploy) would run out of hops for good.
+const BOT_HOP_WINDOW: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+fn bot_hops_within(
+    channel: &str,
+    message_id: &str,
+    author_is_bot: bool,
+    names_a_bot: bool,
+    window: std::time::Duration,
+) -> u32 {
+    // Per channel: the ids already counted since a person last spoke, with
+    // when. The bots receive one message at different moments, so a
+    // delivery of an older message can arrive after a newer one was
+    // counted; remembering only the last id counted that older message
+    // twice.
     static HOPS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>>,
+        std::sync::Mutex<
+            std::collections::HashMap<
+                String,
+                std::collections::HashMap<String, std::time::Instant>,
+            >,
+        >,
     > = std::sync::OnceLock::new();
     let mut hops = HOPS.get_or_init(Default::default).lock().expect("bot hops");
     if !author_is_bot {
@@ -4618,10 +4679,14 @@ fn bot_hops(channel: &str, message_id: &str, author_is_bot: bool, names_a_bot: b
         return 0;
     }
     let counted = hops.entry(channel.to_owned()).or_default();
-    // The set stays small: past the limit no bot answers, so no further
-    // bot message arrives until a person speaks, which clears it.
+    counted.retain(|_, at| at.elapsed() < window);
+    // The map stays small: past the limit no bot answers, so no further
+    // bot message arrives until a person speaks (which clears it) or the
+    // window passes.
     if names_a_bot {
-        counted.insert(message_id.to_owned());
+        counted
+            .entry(message_id.to_owned())
+            .or_insert_with(std::time::Instant::now);
     }
     counted.len() as u32
 }
@@ -6682,6 +6747,18 @@ mod tests {
         // A person speaking resets the channel.
         assert_eq!(bot_hops(thread, "human", false, false), 0);
         assert_eq!(bot_hops(thread, "m9", true, true), 1);
+    }
+
+    #[test]
+    fn bot_hops_expire_so_a_quiet_channel_keeps_working() {
+        let channel = "quiet-notify-channel";
+        let window = std::time::Duration::from_millis(60);
+        for hop in 1..=MAX_BOT_HOPS + 1 {
+            let id = format!("old{hop}");
+            assert_eq!(bot_hops_within(channel, &id, true, true, window), hop);
+        }
+        std::thread::sleep(window * 2);
+        assert_eq!(bot_hops_within(channel, "fresh", true, true, window), 1);
     }
 
     #[test]

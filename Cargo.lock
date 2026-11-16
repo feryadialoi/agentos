@@ -37,6 +37,7 @@ dependencies = [
  "agentos-codemode",
  "agentos-core",
  "agentos-eval",
+ "agentos-gateway-discord",
  "agentos-identity",
  "agentos-knowledge",
  "agentos-mcp",

@@ -214,6 +214,28 @@ pub trait DiscordApi: Send + Sync {
             "channel info unsupported by this DiscordApi".into(),
         ))
     }
+
+    /// `GET /channels/{id}/messages?after={id}&limit={n}`: messages
+    /// posted after `after` (all of the newest `limit` when `None`), in
+    /// the order Discord returns them (newest first).
+    async fn messages_after(
+        &self,
+        channel_id: &str,
+        after: Option<&str>,
+        limit: u8,
+    ) -> Result<Vec<Value>, GatewayError> {
+        let _ = (channel_id, after, limit);
+        Err(GatewayError::Delivery(
+            "message listing unsupported by this DiscordApi".into(),
+        ))
+    }
+
+    /// `GET /users/@me`: the bot's own user (token check).
+    async fn current_user(&self) -> Result<Value, GatewayError> {
+        Err(GatewayError::Delivery(
+            "current user unsupported by this DiscordApi".into(),
+        ))
+    }
 }
 
 /// Percent-encodes a path segment past the ASCII unreserved set, so
@@ -693,6 +715,33 @@ impl DiscordApi for HttpDiscordApi {
         self.call(
             reqwest::Method::GET,
             format!("{}/channels/{channel_id}", self.base_url),
+            Value::Null,
+        )
+        .await
+    }
+
+    async fn messages_after(
+        &self,
+        channel_id: &str,
+        after: Option<&str>,
+        limit: u8,
+    ) -> Result<Vec<Value>, GatewayError> {
+        let mut url = format!(
+            "{}/channels/{channel_id}/messages?limit={}",
+            self.base_url,
+            limit.clamp(1, 100)
+        );
+        if let Some(after) = after {
+            url.push_str(&format!("&after={}", percent_encode(after)));
+        }
+        let value = self.call(reqwest::Method::GET, url, Value::Null).await?;
+        Ok(value.as_array().cloned().unwrap_or_default())
+    }
+
+    async fn current_user(&self) -> Result<Value, GatewayError> {
+        self.call(
+            reqwest::Method::GET,
+            format!("{}/users/@me", self.base_url),
             Value::Null,
         )
         .await

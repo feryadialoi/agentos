@@ -8,6 +8,7 @@ mod eval;
 mod knowledge_cmd;
 mod mcp_cmd;
 mod skills_cmd;
+mod smoke_cmd;
 mod team_cmd;
 mod worker;
 
@@ -139,6 +140,19 @@ enum Command {
         config: Option<std::path::PathBuf>,
         #[command(subcommand)]
         command: crate::backup_cmd::CommandKind,
+    },
+    /// Post a ping in the notify channel as the main bot and wait for an
+    /// extra bot to answer it (deploy smoke test). Exits 0 when a reply
+    /// arrives, 1 when not, 2 when no notify channel or bot token is
+    /// configured.
+    Smoke {
+        /// Explicit configuration source (a file or directory), the same
+        /// one `agentos serve --config` is given.
+        #[arg(long)]
+        config: Option<std::path::PathBuf>,
+        /// Seconds to wait for the reply.
+        #[arg(long, default_value_t = 90)]
+        timeout: u64,
     },
     /// Check that the environment is ready.
     Doctor,
@@ -442,6 +456,9 @@ async fn main() -> Result<()> {
             ..
         }) => serve(host, port, api_key, acknowledge_remote_bind, config).await,
         Some(Command::Backup { config, command }) => crate::backup_cmd::run(config, command).await,
+        Some(Command::Smoke { config, timeout }) => {
+            std::process::exit(crate::smoke_cmd::run(config, timeout).await)
+        }
         Some(Command::Doctor) => doctor().await,
         Some(Command::Eval { command }) => crate::eval::dispatch(command).await,
         None => {

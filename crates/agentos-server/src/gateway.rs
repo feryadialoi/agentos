@@ -6313,7 +6313,10 @@ mod tests {
         assert_eq!(tool_list_for_principal(&none, "operator"), None);
         // Member, an unbound label and anything else: no tools.
         assert_eq!(tool_list_for_principal(&none, "member"), Some(Vec::new()));
-        assert_eq!(tool_list_for_principal(&none, "unverified"), Some(Vec::new()));
+        assert_eq!(
+            tool_list_for_principal(&none, "unverified"),
+            Some(Vec::new())
+        );
         // Peer is defaulted to none by the gateway build; the rule agrees.
         assert_eq!(tool_list_for_principal(&none, "peer"), Some(Vec::new()));
 

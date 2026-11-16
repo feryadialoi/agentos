@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Deploys one release on a VPS that runs AgentOS as systemd services (deploy/native/install.sh),
 # checks that it really works, and puts the previous binary back when it does not. Called by
-# .github/workflows/release.yml from the checkout root, once /etc/agentos/agentos.jsonc exists:
+# .github/workflows/release.yml from the checkout root, once agentos.service is enabled:
 #
 #   deploy/release-deploy-native.sh <tag>
 #

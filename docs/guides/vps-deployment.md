@@ -172,8 +172,9 @@ AgentOS reports the worker offline.
 
 ## What a deploy does
 
-The deploy job runs `deploy/release-deploy-native.sh <tag>` on the VPS when
-`/etc/agentos/agentos.jsonc` exists, and `deploy/release-deploy.sh` (Docker) otherwise. In order:
+The deploy job runs `deploy/release-deploy-native.sh <tag>` on the VPS when `agentos.service` is
+enabled (`systemctl is-enabled agentos.service`), and `deploy/release-deploy.sh` (Docker) otherwise.
+It does not test `/etc/agentos`, because the deploy user cannot see into that directory. In order:
 
 1. Downloads `agentos-linux-x86_64.tar.gz` and its `.sha256` from the release, checks the checksum
    and that the binary reports the released version. A failure here changes nothing on the server.
@@ -366,7 +367,7 @@ copy):
    do this, coding jobs on the server worker fail with "could not start".
 
 5. Give the deploy user passwordless sudo (one-time setup, step 4). The next release deploys with
-   `release-deploy-native.sh`, because `/etc/agentos/agentos.jsonc` now exists. No workflow change.
+   `release-deploy-native.sh`, because `agentos.service` is now enabled. No workflow change.
 
 6. Check: `systemctl status agentos agentos-worker agentos-mac-relay`, a message to a bot, and the
    Mac worker (`coding_workers` in Discord shows it online).
@@ -388,8 +389,7 @@ It stops and disables the three units, copies `/var/lib/agentos` back into the `
 volume and `/var/lib/agentos-worker` into `agentos_worker-home` (so Docker has what the native
 server wrote since the switch; `--no-copy-back` skips it), and starts the stopped containers
 (`docker compose start`), which come back with the images they had. If the containers were
-removed meanwhile, deploy a release with `deploy/release-deploy.sh <tag>`. Because the native files
-stay in place, the next release deploy goes to Docker only if `/etc/agentos/agentos.jsonc` is gone:
-remove it (`sudo mv /etc/agentos/agentos.jsonc /etc/agentos/agentos.jsonc.off`) so the workflow
-picks the Docker path again. Take the sudo rule out too if you do not want the `agentos` user to
-keep it: `sudo rm /etc/sudoers.d/agentos`.
+removed meanwhile, deploy a release with `deploy/release-deploy.sh <tag>`. The rollback disables
+`agentos.service`, so the next release deploy takes the Docker path again with nothing else to
+change; the native files stay in place for a later switch. Take the sudo rule out too if you do not
+want the `agentos` user to keep it: `sudo rm /etc/sudoers.d/agentos`.

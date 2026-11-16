@@ -5,7 +5,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use agentos::prelude::*;
 use agentos::{Agent, ModelFallback};
 use agentos_core::model::{ModelRequest, ModelResponse, StopReason};
 use agentos_core::provider::{ModelStream, Provider, ProviderError};

@@ -170,6 +170,17 @@
         "$ref": "#/$defs/ProviderEntry"
       }
     },
+    "security": {
+      "description": "Extra host paths the agent's tools must never read or write.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SecuritySection"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "server": {
       "anyOf": [
         {
@@ -1270,6 +1281,24 @@
         "start",
         "end"
       ]
+    },
+    "SecuritySection": {
+      "description": "`security`: what the agent's own tools keep away from. The server\nalready protects its state directory, the directory of the config file\nit loaded, its databases and its backup directory; this lists more.",
+      "type": "object",
+      "properties": {
+        "protected_paths": {
+          "description": "Absolute paths (files or directories) that file tools and the shell\nrefuse, also through symlinks, `..` and relative spellings. A\nrelative entry is taken relative to the config directory.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
     },
     "ServerBudgetsSection": {
       "description": "Token budgets for gateway chat turns. Every limit is optional and counts\ninput plus output tokens. Daily limits reset at 00:00 UTC.",

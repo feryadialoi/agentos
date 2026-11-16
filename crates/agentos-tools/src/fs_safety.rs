@@ -94,10 +94,170 @@ pub fn is_protected_path(path: &Path) -> bool {
         .is_some_and(is_protected_name)
 }
 
+/// Host paths no agent tool may touch: the directory of the config file
+/// that was loaded (bot tokens), the data and backup directories and any
+/// `security.protected_paths`. Set once at startup by the server, so a
+/// path is judged by where it really points and not by its name.
+static HOST_PROTECTED: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::new());
+
+/// Registers host paths (files or directories) that agent tools must never
+/// read or write. Relative paths are ignored: the caller resolves them
+/// first. Both the spelling given and the path it really resolves to are
+/// kept, so a later symlink swap cannot move a path out of the set.
+pub fn protect_host_paths<I: IntoIterator<Item = PathBuf>>(paths: I) {
+    let mut set = HOST_PROTECTED
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for path in paths {
+        if !path.is_absolute() {
+            continue;
+        }
+        let lexical = normalize_absolute(&path);
+        let real = resolve_lenient(&lexical);
+        for entry in [lexical, real] {
+            if entry.parent().is_some() && !set.contains(&entry) {
+                set.push(entry);
+            }
+        }
+    }
+}
+
+/// The registered host paths.
+pub fn protected_host_paths() -> Vec<PathBuf> {
+    HOST_PROTECTED
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// Collapses `.` and `..` without touching the filesystem. `..` at the root
+/// stays at the root, as the kernel does.
+pub fn normalize_absolute(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if out.parent().is_some() {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Where `path` really points: the full path canonicalized when it exists,
+/// otherwise its deepest existing ancestor canonicalized with the rest
+/// appended. This is how a new file under a symlinked directory is
+/// followed.
+pub fn resolve_lenient(path: &Path) -> PathBuf {
+    let lexical = normalize_absolute(path);
+    if let Ok(real) = lexical.canonicalize() {
+        return real;
+    }
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = lexical.clone();
+    loop {
+        match current.canonicalize() {
+            Ok(mut real) => {
+                for part in rest.iter().rev() {
+                    real.push(part);
+                }
+                return real;
+            }
+            Err(_) => match (current.file_name(), current.parent()) {
+                (Some(name), Some(parent)) => {
+                    rest.push(name.to_owned());
+                    current = parent.to_path_buf();
+                }
+                _ => return lexical,
+            },
+        }
+    }
+}
+
+/// The registered path that holds `path` (or is `path`), judged only by
+/// the spelling. Cheap, for walkers that never follow links.
+pub fn host_protected_lexical(path: &Path) -> Option<PathBuf> {
+    let set = HOST_PROTECTED
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if set.is_empty() {
+        return None;
+    }
+    let path = normalize_absolute(path);
+    set.iter()
+        .find(|protected| path.starts_with(protected))
+        .cloned()
+}
+
+/// The registered path that holds `path`, judged by the spelling and by
+/// where the path really points (symlinks, `..`).
+pub fn host_protected(path: &Path) -> Option<PathBuf> {
+    let set = protected_host_paths();
+    if set.is_empty() || !path.is_absolute() {
+        return None;
+    }
+    let lexical = normalize_absolute(path);
+    let real = resolve_lenient(&lexical);
+    set.into_iter()
+        .find(|protected| lexical.starts_with(protected) || real.starts_with(protected))
+}
+
+/// Whether a path word with shell wildcards (`*`, `?`, `[`) could expand to
+/// a protected path or something inside one: each leading segment of the
+/// word is matched against the protected path's segments.
+pub fn glob_may_reach_protected(word: &Path) -> Option<PathBuf> {
+    let word_parts: Vec<String> = word
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    protected_host_paths().into_iter().find(|protected| {
+        let protected_parts: Vec<String> = protected
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        word_parts.len() >= protected_parts.len()
+            && protected_parts
+                .iter()
+                .zip(&word_parts)
+                .all(|(real, pattern)| segment_matches(pattern, real))
+    })
+}
+
+/// Shell-style match of one path segment: `*` any run, `?` and `[...]` one
+/// character (a class is treated as any character, which only widens it).
+fn segment_matches(pattern: &str, text: &str) -> bool {
+    fn go(p: &[char], t: &[char]) -> bool {
+        match p.split_first() {
+            None => t.is_empty(),
+            Some(('*', rest)) => (0..=t.len()).any(|skip| go(rest, &t[skip..])),
+            Some(('?', rest)) => !t.is_empty() && go(rest, &t[1..]),
+            Some(('[', rest)) => {
+                let close = rest.iter().position(|c| *c == ']');
+                match close {
+                    Some(close) => !t.is_empty() && go(&rest[close + 1..], &t[1..]),
+                    None => t.first() == Some(&'[') && go(rest, &t[1..]),
+                }
+            }
+            Some((c, rest)) => t.first() == Some(c) && go(rest, &t[1..]),
+        }
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    go(&p, &t)
+}
+
 /// Whether `path`, a path inside the workspace `root`, is off limits to
-/// agent tools: a protected file name or the server's own state.
+/// agent tools: a protected file name, the server's own state or a
+/// registered host path.
 pub fn is_protected_in(root: &Path, path: &Path) -> bool {
-    is_protected_path(path) || path.strip_prefix(root).is_ok_and(is_private_state)
+    is_protected_path(path)
+        || path.strip_prefix(root).is_ok_and(is_private_state)
+        || host_protected(path).is_some()
 }
 
 fn reject_protected(root: &Path, path: &Path, requested: &str) -> Result<(), ToolError> {
@@ -451,6 +611,56 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn registered_host_paths_are_refused_through_every_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let vault = root.join("vault");
+        std::fs::create_dir_all(vault.join("inner")).unwrap();
+        std::fs::write(vault.join("agentos.env"), "KEY=1").unwrap();
+        std::fs::write(vault.join("inner/data.txt"), "x").unwrap();
+        std::fs::write(root.join("open.txt"), "ok").unwrap();
+        std::os::unix::fs::symlink(&vault, root.join("shortcut")).unwrap();
+        std::os::unix::fs::symlink(vault.join("agentos.env"), root.join("env-link")).unwrap();
+        protect_host_paths([vault.clone()]);
+
+        for path in [
+            "vault/agentos.env",
+            "vault/inner/data.txt",
+            "vault",
+            "./vault/../vault/agentos.env",
+            "open.txt/../vault/agentos.env",
+            "shortcut/agentos.env",
+            "shortcut",
+            "env-link",
+        ] {
+            assert!(resolve_in_workspace(&root, path).is_err(), "{path}");
+        }
+        assert!(resolve_in_workspace(&root, "open.txt").is_ok());
+        for path in [
+            "vault/new.txt",
+            "shortcut/new.txt",
+            "vault/inner/deep/new.txt",
+        ] {
+            assert!(atomic_write(&root, path, b"x").await.is_err(), "{path}");
+        }
+        assert!(!vault.join("new.txt").exists());
+        assert!(!vault.join("inner/deep").exists());
+        assert!(atomic_write(&root, "fine.txt", b"x").await.is_ok());
+        assert!(host_protected_lexical(&vault.join("inner")).is_some());
+        assert!(host_protected_lexical(&root.join("open.txt")).is_none());
+    }
+
+    #[test]
+    fn wildcard_words_match_protected_segments() {
+        assert!(segment_matches("agent*", "agentos"));
+        assert!(segment_matches("a?entos", "agentos"));
+        assert!(segment_matches("[a]gentos", "agentos"));
+        assert!(segment_matches("*", "agentos"));
+        assert!(!segment_matches("agent", "agentos"));
+        assert!(!segment_matches("ag*x", "agentos"));
     }
 
     #[tokio::test]

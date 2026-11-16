@@ -7,6 +7,7 @@ mod config_resolve;
 mod eval;
 mod knowledge_cmd;
 mod mcp_cmd;
+mod protect;
 mod skills_cmd;
 mod smoke_cmd;
 mod team_cmd;
@@ -1065,6 +1066,32 @@ async fn serve(
     }
 
     let config_file = agentos::Config::load(&resolved.workspace).ok();
+    // The config directory, databases and backups are off limits to the
+    // agent's file tools and shell, resolved from the config actually loaded.
+    {
+        let backup = crate::backup_cmd::settings(&resolved, config_file.as_ref())?;
+        let databases: Vec<PathBuf> = backup
+            .sources
+            .iter()
+            .map(|source| source.path.clone())
+            .collect();
+        let extra = config_file
+            .as_ref()
+            .and_then(|config| config.security.as_ref())
+            .and_then(|security| security.protected_paths.clone())
+            .unwrap_or_default();
+        let protected = crate::protect::host_paths(
+            &resolved.workspace,
+            &agentos::Config::loaded_files(&resolved.workspace),
+            &databases,
+            &backup.directory,
+            &extra,
+        );
+        for path in &protected {
+            tracing::info!(path = %path.display(), "protected from agent tools");
+        }
+        agentos_tools::fs_safety::protect_host_paths(protected);
+    }
     // The secrets this process was started with (config tokens and keys,
     // secret-named environment variables): from here on a tool result or
     // chat answer that contains one has it masked.

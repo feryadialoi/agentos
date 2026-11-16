@@ -81,12 +81,13 @@ impl Tool for ListFilesTool {
             .follow_links(false)
             .into_iter()
             .filter_entry(|e| {
-                e.file_type().is_file()
-                    || !e
-                        .file_name()
-                        .to_str()
-                        .map(|n| SKIPPED_DIRS.contains(&n))
-                        .unwrap_or(true)
+                crate::fs_safety::host_protected_lexical(e.path()).is_none()
+                    && (e.file_type().is_file()
+                        || !e
+                            .file_name()
+                            .to_str()
+                            .map(|n| SKIPPED_DIRS.contains(&n))
+                            .unwrap_or(true))
             })
         {
             let entry = match entry {

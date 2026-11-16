@@ -117,6 +117,18 @@ impl Tool for ShellTool {
         let parsed: ShellInput = serde_json::from_value(input.clone())
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
         validate_shell_command(&parsed.command)?;
+        let base = parsed
+            .cwd
+            .as_deref()
+            .and_then(crate::fs_safety::normalize_lexical)
+            .map_or_else(|| self.root.as_ref().clone(), |cwd| self.root.join(cwd));
+        if let Some(protected) = names_host_protected(&parsed.command, &base) {
+            return Err(ToolError::InvalidInput(format!(
+                "the command names {}, which holds the server's config, data or backups; \
+                 the agent may not touch it",
+                protected.display()
+            )));
+        }
         if self.config.block_internal_hosts
             && let Some(target) = crate::net_guard::internal_target(&parsed.command)
         {
@@ -371,6 +383,58 @@ fn validate_shell_command(command: &str) -> Result<(), ToolError> {
     Ok(())
 }
 
+/// The registered host path (config directory, data, backups, extra paths)
+/// that some word of `command` points at or into, judged after resolving
+/// the word against `base` (the command's working directory), `..`, `~`,
+/// `$HOME` and symlinks. A wildcard word is refused when it could expand to
+/// such a path. Lexical, like the other command checks: a path built at run
+/// time (`$(...)`, a variable, a brace list) is not seen. With `sudo` the
+/// approval card is the only gate.
+fn names_host_protected(command: &str, base: &std::path::Path) -> Option<PathBuf> {
+    if crate::fs_safety::protected_host_paths().is_empty() {
+        return None;
+    }
+    let home = std::env::var("HOME").ok().filter(|home| !home.is_empty());
+    command
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '\'' | '"' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | '`' | '=' | '@' | ':'
+                )
+        })
+        .filter(|word| !word.is_empty() && !word.starts_with('-'))
+        .find_map(|word| {
+            let expanded = expand_home(word, home.as_deref());
+            let path = if std::path::Path::new(&expanded).is_absolute() {
+                PathBuf::from(&expanded)
+            } else {
+                base.join(&expanded)
+            };
+            if expanded.contains(['*', '?', '[']) {
+                let path = crate::fs_safety::normalize_absolute(&path);
+                crate::fs_safety::glob_may_reach_protected(&path)
+            } else {
+                crate::fs_safety::host_protected(&path)
+            }
+        })
+}
+
+/// `~`, `~/x`, `$HOME/x` and `${HOME}/x` with the home directory filled in.
+fn expand_home(word: &str, home: Option<&str>) -> String {
+    let Some(home) = home else {
+        return word.to_owned();
+    };
+    for prefix in ["${HOME}", "$HOME", "~"] {
+        if let Some(rest) = word.strip_prefix(prefix)
+            && (rest.is_empty() || rest.starts_with('/'))
+        {
+            return format!("{home}{rest}");
+        }
+    }
+    word.to_owned()
+}
+
 /// Whether a command word is a path into the server's state directory,
 /// wherever that directory sits in the path (`.agentos/x`, `./.agentos/x`,
 /// `/workspace/.agentos/x`).
@@ -505,6 +569,77 @@ mod command_validation_tests {
             "echo environ",
         ] {
             validate_shell_command(command).expect(command);
+        }
+    }
+
+    #[tokio::test]
+    async fn host_paths_are_refused_by_every_spelling_and_by_cwd() {
+        use crate::fs_safety::protect_host_paths;
+        use agentos_core::tool::{Tool, ToolContext};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let etc = root.join("etc-agentos");
+        std::fs::create_dir_all(&etc).unwrap();
+        std::fs::write(etc.join("agentos.env"), "KEY=1").unwrap();
+        std::fs::create_dir_all(root.join("work/deep")).unwrap();
+        std::os::unix::fs::symlink(&etc, root.join("work/link")).unwrap();
+        protect_host_paths([etc.clone()]);
+        let tool = super::ShellTool::new(&root).unwrap();
+
+        let abs = etc.display();
+        let refused = [
+            (format!("cat {abs}/agentos.env"), None),
+            (format!("ls {abs}/"), None),
+            (format!("cd {abs} && cat agentos.env"), None),
+            (format!("cat {abs}/../etc-agentos/agentos.env"), None),
+            (
+                format!("cat {}/etc-agentos//./agentos.env", root.display()),
+                None,
+            ),
+            ("cat ../etc-agentos/agentos.env".to_owned(), Some("work")),
+            (
+                "cat ../../etc-agentos/agentos.env".to_owned(),
+                Some("work/deep"),
+            ),
+            ("cat link/agentos.env".to_owned(), Some("work")),
+            ("cat etc-agent*/agentos.env".to_owned(), None),
+            (
+                format!("cat {}/etc-agentos/agentos.e?v", root.display()),
+                None,
+            ),
+        ];
+        for (command, cwd) in refused {
+            let mut input = json!({ "command": command });
+            if let Some(cwd) = cwd {
+                input["cwd"] = json!(cwd);
+            }
+            let error = tool.validate_input(&input).expect_err(&command);
+            assert!(
+                error.to_string().contains("config, data or backups"),
+                "{command}"
+            );
+        }
+        for command in ["ls work", "cat work/deep/../../work/x", "echo etc"] {
+            tool.validate_input(&json!({ "command": command }))
+                .expect(command);
+        }
+
+        // Starting in the directory, or in a symlink to it, is refused when it runs.
+        for cwd in ["etc-agentos", "work/link"] {
+            let result = tool
+                .execute(
+                    &json!({ "command": "ls", "cwd": cwd }),
+                    &ToolContext {
+                        workspace: std::path::PathBuf::default(),
+                        cancellation: tokio_util::sync::CancellationToken::new(),
+                        approval: None,
+                        caller: None,
+                    },
+                )
+                .await;
+            assert!(result.is_err(), "{cwd}");
         }
     }
 }

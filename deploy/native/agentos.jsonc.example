@@ -1,0 +1,59 @@
+// Copy to /etc/agentos/agentos.jsonc (root:agentos, mode 640) and fill the <...> values. It holds
+// the Discord bot token. Secrets that can come from the environment go in /etc/agentos/agentos.env.
+// install.sh --migrate-from-docker writes this file from deploy/agentos.jsonc for you.
+{
+  "model": "opencode/glm-5.3-flash",
+  "providers": {
+    "opencode": {
+      "type": "openai-compatible",
+      "baseURL": "https://opencode.ai/zen/go/v1",
+      "apiKeyEnv": "AGENTOS_OPENCODE_GO_API_KEY"
+    }
+  },
+  "sessions": {
+    "enabled": true,
+    "db": ".agentos/sessions.sqlite3"
+  },
+  // Snapshots outside the workspace. The directory is refused to the agent's tools.
+  "backup": {
+    "directory": "/var/backups/agentos"
+  },
+  // Packages copied by install.sh; "neutral" is the other one.
+  "identity": {
+    "package": "/usr/local/share/agentos/identities/orbi"
+  },
+  "memory": {
+    "backend": "memoryos",
+    // MemoryOS publishes this port on the host.
+    "url": "http://127.0.0.1:8280"
+  },
+  // Coding workers: the host worker, and the Mac through the socat relay on 127.0.0.1:4098.
+  "coding": {
+    "workers": [
+      { "name": "server", "url": "http://127.0.0.1:4097/mcp", "token_env": "AGENTOS_WORKER_TOKEN" },
+      { "name": "mac", "url": "http://127.0.0.1:4098/mcp", "token_env": "AGENTOS_MAC_WORKER_TOKEN" }
+    ]
+  },
+  // Extra paths the agent's file tools and shell must never touch. The directory of this file, the
+  // databases and the backup directory are already protected.
+  "security": {
+    "protected_paths": []
+  },
+  "server": {
+    "gateway": {
+      "discord": {
+        "application_id": "<application id>",
+        "public_key": "<public key>",
+        "bot_token": "<bot token>",
+        "guild_allowlist": ["<guild id>"],
+        "channel_allowlist": ["<channel id>"],
+        "user_bindings": [
+          { "user_id": "<discord user id>", "principal": "operator" }
+        ],
+        "notify_channel": "<channel id>",
+        "busy_input_mode": "queue",
+        "transport": "ws"
+      }
+    }
+  }
+}

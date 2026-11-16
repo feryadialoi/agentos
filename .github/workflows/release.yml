@@ -207,6 +207,17 @@ jobs:
             previous=$(git rev-parse --quiet --verify HEAD || true)
             git fetch --quiet "https://x-access-token:${GH_TOKEN}@github.com/feryadialoi/agentos.git" main
             git checkout --quiet --detach "$SHA"
+            # A VPS that was switched to systemd has /etc/agentos/agentos.jsonc (written by
+            # deploy/native/install.sh); one still on Docker does not. The switch-over needs no
+            # workflow change.
+            if [ -f /etc/agentos/agentos.jsonc ]; then
+              # Downloads the release binary with the job's token, verifies its checksum, snapshots
+              # the databases, swaps the binary, restarts both units, checks them (version,
+              # restarts, Discord bots, smoke test) and puts agentos.previous back when a check
+              # fails. A failed deploy fails this job. Needs passwordless sudo for this user.
+              bash deploy/release-deploy-native.sh "$TAG"
+              exit
+            fi
             echo "$GH_TOKEN" | docker login ghcr.io -u "$GH_USER" --password-stdin
             # Snapshots the databases, starts the release, checks it (version, restarts, Discord
             # bots) and starts the previous release again when a check fails. A failed deploy

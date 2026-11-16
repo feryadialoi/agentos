@@ -1,0 +1,40 @@
+# AgentOS coding worker: `agentos worker` hands coding jobs to opencode or Claude Code in git
+# worktrees. Installed by deploy/native/install.sh.
+#
+# It runs as its own user with no sudo, so a job (which runs repository code) cannot reach root,
+# /etc/agentos or the server's data. opencode and Claude Code are the owner's own installs, logged
+# in as this user; see docs/guides/vps-deployment.md. The CLIs must be on PATH below.
+
+[Unit]
+Description=AgentOS coding worker
+Documentation=https://github.com/feryadialoi/agentos
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agentos-worker
+Group=agentos-worker
+WorkingDirectory=/var/lib/agentos-worker
+# The worker token, model keys and AGENTOS_WORKER_REPOS. Read by systemd as root.
+EnvironmentFile=/etc/agentos/worker.env
+Environment=HOME=/var/lib/agentos-worker
+Environment=PATH=/var/lib/agentos-worker/.local/bin:/var/lib/agentos-worker/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
+Environment=OPENCODE_CONFIG=/etc/agentos-worker/opencode.json
+Environment=DISABLE_AUTOUPDATER=1
+# Clones the repositories in AGENTOS_WORKER_REPOS once, then runs `agentos worker` on loopback with
+# the same flags the worker container used (--fetch, --default-agent, one --repo per repository).
+ExecStart=/usr/local/lib/agentos/worker-entrypoint
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+UMask=0077
+MemoryMax=2G
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/agentos-worker
+
+[Install]
+WantedBy=multi-user.target

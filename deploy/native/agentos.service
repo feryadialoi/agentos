@@ -1,0 +1,39 @@
+# AgentOS server (the Discord bots). Installed by deploy/native/install.sh.
+#
+# The config file is /etc/agentos/agentos.jsonc. The server treats the directory it is started in
+# as its workspace and state root, and reads agentos.jsonc from there, so install.sh links
+# /var/lib/agentos/agentos.jsonc to the real file. State (sessions, memory, reminders) is then
+# written under /var/lib/agentos/.agentos, and /etc/agentos stays read-only for the service user.
+#
+# Hardening that would stop the bots from doing server work is left out on purpose: no
+# NoNewPrivileges (sudo is setuid), no ProtectSystem, no ProtectHome. The agentos user has sudo
+# (see agentos.sudoers), and every risky command is approved in Discord. docs/guides/vps-deployment.md
+# explains the decision and its risk.
+
+[Unit]
+Description=AgentOS server
+Documentation=https://github.com/feryadialoi/agentos
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agentos
+Group=agentos
+WorkingDirectory=/var/lib/agentos
+EnvironmentFile=/etc/agentos/agentos.env
+Environment=HOME=/var/lib/agentos
+Environment=AGENTOS_LOG_FORMAT=json
+# Loopback only: Discord runs over the outbound ws transport, and the API is reached through an
+# SSH tunnel. --acknowledge-remote-bind is not needed for a loopback address.
+ExecStart=/usr/local/bin/agentos serve --host 127.0.0.1 --port 4096
+Restart=on-failure
+RestartSec=5
+# The server drains running turns for up to 30 s and cancels the rest within 5 s, so a shorter
+# stop timeout would kill it first. Same 45 s as stop_grace_period in the Docker compose file.
+TimeoutStopSec=45
+UMask=0077
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target

@@ -54,10 +54,28 @@ case "$1" in
     # exec -T agentos <command...>
     shift 3
     if [ "$1" = agentos ]; then
-      if [ "$scenario" = no_backup_cmd ]; then exit 2; fi
-      if [ "$3" = --help ]; then exit 0; fi
-      echo "backup run on $(tag_of)" >> "$state/log"
-      [ "$scenario" = backup_fails ] && exit 1
+      case "$2" in
+        backup)
+          if [ "$scenario" = no_backup_cmd ]; then exit 2; fi
+          if [ "$3" = --help ]; then exit 0; fi
+          echo "backup run on $(tag_of)" >> "$state/log"
+          [ "$scenario" = backup_fails ] && exit 1
+          exit 0
+          ;;
+        smoke)
+          # no_smoke_cmd: no image has the command. smoke_new_only: the old image has none.
+          if [ "$scenario" = no_smoke_cmd ]; then exit 2; fi
+          if [ "$scenario" = smoke_new_only ] && ! on_new; then exit 2; fi
+          if [ "$3" = --help ]; then exit 0; fi
+          echo "smoke run on $(tag_of)" >> "$state/log"
+          [ "$scenario" = smoke_not_configured ] && exit 2
+          [ "$scenario" = smoke_fails_both ] && exit 1
+          [ "$scenario" = smoke_new_only ] && on_new && exit 1
+          [ "$scenario" = smoke_fails_after ] && on_new && exit 1
+          [ "$scenario" = smoke_fails_before ] && ! on_new && exit 1
+          exit 0
+          ;;
+      esac
       exit 0
     fi
     request=$3
@@ -195,6 +213,43 @@ expect "bot already down before: new version stays" "$new" "$(running)"
 run no_bots v0.1.1
 expect "no bots configured: exit" 0 "$status"
 expect "no bots configured: running" "$new" "$(running)"
+
+run ok v0.1.1
+expect "smoke passes: ran on the old and the new release" 2 "$(logged 'smoke run on')"
+expect "smoke passes: ran on the old one first" 1 "$(logged 'smoke run on v0.1.1')"
+expect "smoke passes: ran on the new one" 1 "$(logged 'smoke run on v0.1.2')"
+
+run smoke_fails_after v0.1.1
+expect "smoke fails after deploy: exit" 1 "$status"
+expect "smoke fails after deploy: rolled back" "$old" "$(running)"
+expect "smoke fails after deploy: says why" 1 "$(printf '%s' "$output" | grep -c 'smoke test failed after the deploy')"
+
+run smoke_fails_both v0.1.1
+expect "smoke fails before and after: exit" 0 "$status"
+expect "smoke fails before and after: no rollback" "$new" "$(running)"
+expect "smoke fails before and after: warns" 1 "$(printf '%s' "$output" | grep -c 'WARNING: smoke test failed, but it did not pass before')"
+
+run smoke_fails_before v0.1.1
+expect "smoke fails before, passes after: exit" 0 "$status"
+expect "smoke fails before, passes after: new version stays" "$new" "$(running)"
+
+run no_smoke_cmd v0.1.1
+expect "image without the smoke command: exit" 0 "$status"
+expect "image without the smoke command: running" "$new" "$(running)"
+expect "image without the smoke command: never run" 0 "$(logged 'smoke run')"
+expect "image without the smoke command: says so" 1 "$(printf '%s' "$output" | grep -c 'running version has no smoke command')"
+
+run smoke_new_only v0.1.1
+expect "smoke only on the new image, failing: exit" 0 "$status"
+expect "smoke only on the new image, failing: no baseline, no rollback" "$new" "$(running)"
+
+run smoke_not_configured v0.1.1
+expect "smoke not configured: exit" 0 "$status"
+expect "smoke not configured: running" "$new" "$(running)"
+expect "smoke not configured: skips with a message" 1 "$(printf '%s' "$output" | grep -c 'smoke test not configured (no notify channel), skipping the smoke test before')"
+
+run ok none
+expect "first deploy: no smoke test on a server that is not running" 1 "$(logged 'smoke run')"
 
 run wrong_version none
 expect "first deploy fails: exit" 1 "$status"

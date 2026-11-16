@@ -155,6 +155,19 @@ in it instead of one per person; each message then carries its author's name.
   several bots have joined, a message without a mention goes only to the bots
   the last bot-mentioning message there addressed.
 
+  Bots may answer each other at most 4 times in a row (the bot-to-bot hop
+  limit) before a person has to speak in that channel or thread. The count
+  expires after 10 minutes, so a channel nobody types in, such as the
+  `notify_channel`, does not run out of hops for good.
+
+  A peer bot that @mentions a bot in the `notify_channel` is answered even when
+  that channel is not on `channel_allowlist` (the guild allowlist and the peer
+  binding still apply). `agentos smoke --config <path> [--timeout <secs>]` uses
+  this after a deploy: the main bot pings the first extra bot there and waits
+  for its reply. Exit code 0 means a reply arrived, 1 none did, 2 no
+  `notify_channel` or main bot token is configured. It posts through the
+  Discord REST API with the configured tokens and does not use the server API.
+
 ```jsonc
 "server": { "gateway": { "discord": {
   "extra_bots": [

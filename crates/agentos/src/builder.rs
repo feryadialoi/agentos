@@ -231,6 +231,7 @@ pub struct AgentBuilder {
     /// v0.7: byte-exact unchanged-read elision for the default `read_file`
     /// tool. Off by default (Jev-consulted); see ADR 0026.
     read_file_elide_unchanged: bool,
+    shell_block_internal_hosts: bool,
     mcp_hub: Option<Arc<crate::mcp_hub::McpHub>>,
 }
 
@@ -265,6 +266,7 @@ impl Default for AgentBuilder {
             midstream_retry_attempts: 4,
             stuck_call_threshold: 0,
             read_file_elide_unchanged: false,
+            shell_block_internal_hosts: false,
             mcp_hub: None,
         }
     }
@@ -365,6 +367,15 @@ impl AgentBuilder {
     /// content already in the conversation (default off, ADR 0026).
     pub fn read_file_elide_unchanged(mut self, enabled: bool) -> Self {
         self.read_file_elide_unchanged = enabled;
+        self
+    }
+
+    /// Makes the default `shell` tool refuse commands that name loopback,
+    /// private, link-local or metadata addresses or the deployment's service
+    /// names (default off). A lexical check, see
+    /// `agentos_tools::net_guard`; `agentos serve` turns it on.
+    pub fn shell_block_internal_hosts(mut self, enabled: bool) -> Self {
+        self.shell_block_internal_hosts = enabled;
         self
     }
 
@@ -611,7 +622,16 @@ impl AgentBuilder {
             register_tool(&mut registry, Arc::new(GitDiffTool::new(&workspace)?))?;
             register_tool(&mut registry, Arc::new(GitCommitTool::new(&workspace)?))?;
             #[cfg(unix)]
-            register_tool(&mut registry, Arc::new(ShellTool::new(&workspace)?))?;
+            register_tool(
+                &mut registry,
+                Arc::new(ShellTool::with_config(
+                    &workspace,
+                    agentos_tools::ShellConfig {
+                        block_internal_hosts: self.shell_block_internal_hosts,
+                        ..Default::default()
+                    },
+                )?),
+            )?;
         }
         for tool in self.tools {
             registry

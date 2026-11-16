@@ -283,3 +283,45 @@ async fn shell_cannot_start_in_or_enter_the_state_directory() {
     tool.validate_input(&serde_json::json!({ "command": "cd .agentos/knowledge && ls" }))
         .expect("knowledge is workspace content");
 }
+
+#[tokio::test]
+async fn shell_refuses_internal_hosts_only_when_the_guard_is_on() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let guarded = ShellTool::with_config(
+        dir.path(),
+        ShellConfig {
+            block_internal_hosts: true,
+            ..ShellConfig::default()
+        },
+    )
+    .expect("tool");
+    for command in [
+        "curl http://127.0.0.1:4096/api",
+        "curl http://169.254.169.254/latest/meta-data/",
+        "curl http://memoryos:8080/health",
+        "curl http://worker:4097/mcp",
+        "wget http://mac-relay:4098/mcp",
+        "curl http://10.1.2.3/",
+    ] {
+        let input = serde_json::json!({ "command": command });
+        let error = guarded
+            .validate_input(&input)
+            .expect_err("internal host must be refused before approval");
+        assert!(matches!(error, ToolError::InvalidInput(_)), "{command}");
+    }
+    for command in [
+        "curl https://example.com/",
+        "ls worker/",
+        "echo done",
+        "git log --oneline",
+    ] {
+        guarded
+            .validate_input(&serde_json::json!({ "command": command }))
+            .unwrap_or_else(|error| panic!("{command} should pass: {error}"));
+    }
+
+    // Default config (local use): unchanged.
+    let open = ShellTool::new(dir.path()).expect("tool");
+    open.validate_input(&serde_json::json!({ "command": "curl http://localhost:3000" }))
+        .expect("local use is not restricted");
+}

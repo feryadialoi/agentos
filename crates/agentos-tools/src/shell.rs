@@ -35,6 +35,11 @@ pub struct ShellConfig {
     pub env_passthrough: Vec<String>,
     /// Sandbox backend (ADR 0014). Default off: unchanged behavior.
     pub sandbox: SandboxPreference,
+    /// Refuse commands whose text names loopback, private, link-local or
+    /// cloud-metadata addresses, or the deployment's service names. A
+    /// lexical check, see [`crate::net_guard`]. Default off, so local use
+    /// (`curl localhost:3000`) is unchanged; `agentos serve` turns it on.
+    pub block_internal_hosts: bool,
 }
 
 impl Default for ShellConfig {
@@ -45,6 +50,7 @@ impl Default for ShellConfig {
             max_output_bytes: 64 * 1024,
             env_passthrough: Vec::new(),
             sandbox: SandboxPreference::Off,
+            block_internal_hosts: false,
         }
     }
 }
@@ -110,7 +116,16 @@ impl Tool for ShellTool {
     fn validate_input(&self, input: &Value) -> Result<(), ToolError> {
         let parsed: ShellInput = serde_json::from_value(input.clone())
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
-        validate_shell_command(&parsed.command)
+        validate_shell_command(&parsed.command)?;
+        if self.config.block_internal_hosts
+            && let Some(target) = crate::net_guard::internal_target(&parsed.command)
+        {
+            return Err(ToolError::InvalidInput(format!(
+                "the command reaches {target}; the agent may not reach loopback, private or \
+                 metadata addresses or the deployment's own services from the shell"
+            )));
+        }
+        Ok(())
     }
 
     fn timeout(&self) -> Duration {

@@ -1096,6 +1096,9 @@ async fn serve(
     if fallback_mock {
         builder = builder.with_mock_provider(vec![]);
     }
+    // The server reaches its own API, MemoryOS and the workers on internal
+    // addresses; an approved shell command must not.
+    builder = builder.shell_block_internal_hosts(true);
     // Reminders: the agent sets them from chat, the server posts them back
     // into the conversation when due.
     let reminders = Arc::new(

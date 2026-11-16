@@ -146,7 +146,13 @@ in it instead of one per person; each message then carries its author's name.
   are ignored.
 - **Secrets.** The agent's file tools refuse `agentos.jsonc`, `agentos.json`,
   `.env`, `.env.*`, `*.key` and `*.pem`, and `grep` skips them. The shell tool
-  refuses commands that name those files before any approval is asked.
+  refuses commands that name those files before any approval is asked. Under
+  `agentos serve` it also refuses commands that name loopback, private,
+  link-local or cloud-metadata addresses or the compose service names
+  (`agentos`, `memoryos`, `worker`, `mac-relay`). This is a text check, not a
+  network policy: a command can still reach an internal host through a DNS
+  name, a redirect or a value built at run time, so block those routes at the
+  container network as well.
 
 - **`extra_bots`.** More bots served by the same process, each speaking as its
   own identity package. They share the allowlists, bindings and tool limits of

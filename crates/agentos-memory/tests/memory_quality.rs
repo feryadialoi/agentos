@@ -27,7 +27,7 @@ use std::time::Duration;
 use agentos_core::tool::{Tool, ToolCaller, ToolContext};
 use agentos_memory::{
     GuardConfig, GuardedMemory, LocalMemory, Memory, MemoryOsConfig, MemoryOsMemory, MemoryScope,
-    Turn, memory_tools, recall_packet, render,
+    Recalled, Turn, memory_tools, recall_packet, render,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -38,6 +38,7 @@ const RECALL_LIMIT: u32 = 18;
 /// The shorter cut reported next to the full recall.
 const SHORT_K: usize = 5;
 const CHANNEL: &str = "chan-1";
+const DAY_MS: f64 = 86_400_000.0;
 
 #[derive(Debug, Deserialize)]
 struct Dataset {
@@ -70,6 +71,9 @@ struct Step {
     bot: Option<String>,
     say: Option<String>,
     answer: Option<String>,
+    /// How many days before the run a `say` or `answer` happened.
+    #[serde(rename = "ageDays", default)]
+    age_days: f64,
     remember: Option<Remember>,
     forget: Option<String>,
 }
@@ -157,6 +161,8 @@ struct Ingest {
     fact_ids: HashMap<String, String>,
     turns: u64,
     clock_ms: u64,
+    /// When the run started, in milliseconds since the epoch.
+    start_ms: u64,
     /// Remembers that came back `corroborated` (stored nothing new).
     corroborated: u64,
     remembered: u64,
@@ -179,12 +185,15 @@ impl Ingest {
             fact_ids: HashMap::new(),
             turns: 0,
             clock_ms: 0,
+            start_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_millis() as u64),
             corroborated: 0,
             remembered: 0,
         }
     }
 
-    async fn say(&mut self, actor: &Actor, bot_id: &str, role: &str, content: &str) {
+    async fn say(&mut self, actor: &Actor, bot_id: &str, role: &str, content: &str, age_days: f64) {
         self.turns += 1;
         self.clock_ms += 1_000;
         let (id, author_id, reply_to_id) = if role == "user" {
@@ -210,7 +219,9 @@ impl Ingest {
             role: role.into(),
             content: content.to_owned(),
             reply_to_id,
-            occurred_at_ms: self.clock_ms,
+            // Messages are one second apart, counted back from now.
+            occurred_at_ms: (self.start_ms + self.clock_ms)
+                .saturating_sub((age_days * DAY_MS) as u64),
         };
         self.memory
             .record(&actor.scope, &turn)
@@ -281,10 +292,14 @@ async fn ingest(dataset: &Dataset, memory: Arc<dyn Memory>) -> Ingest {
             let actor = Actor::new(dataset, bot, user, thread);
             let bot_id = &dataset.bots[bot];
             if let Some(text) = &step.say {
-                ingest.say(&actor, bot_id, "user", text).await;
+                ingest
+                    .say(&actor, bot_id, "user", text, step.age_days)
+                    .await;
             }
             if let Some(text) = &step.answer {
-                ingest.say(&actor, bot_id, "assistant", text).await;
+                ingest
+                    .say(&actor, bot_id, "assistant", text, step.age_days)
+                    .await;
             }
             if let Some(remember) = &step.remember {
                 ingest.remember(&actor, remember).await;
@@ -319,7 +334,10 @@ struct Outcome {
     id: String,
     category: String,
     error: Option<String>,
+    /// Each recalled item as the model reads it.
     items: Vec<String>,
+    /// Each recalled item's own words: the fact's value or the message.
+    texts: Vec<String>,
     packet: String,
     expect: Vec<String>,
     forbid: Vec<Forbid>,
@@ -336,6 +354,13 @@ fn normalized(text: &str) -> String {
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect()
+}
+
+fn item_text(item: &Recalled) -> String {
+    match item {
+        Recalled::Fact { value, .. } => value.clone(),
+        Recalled::Message { content, .. } => content.clone(),
+    }
 }
 
 /// With `AGENTOS_MEMORY_EVAL_VERBOSE` set, prints what every query recalled.
@@ -372,19 +397,26 @@ async fn query_all(dataset: &Dataset, memory: &Arc<dyn Memory>) -> Vec<Outcome> 
                 .unwrap_or(CHANNEL);
             let actor = Actor::new(dataset, bot, user, thread);
             let result = memory.recall(&actor.scope, &query.ask, RECALL_LIMIT).await;
-            let (items, packet, error) = match result {
+            let (items, texts, packet, error) = match result {
                 Ok(recalled) => (
                     recalled.iter().map(render).collect(),
+                    recalled.iter().map(item_text).collect(),
                     recall_packet(&recalled).unwrap_or_default(),
                     None,
                 ),
-                Err(error) => (Vec::new(), String::new(), Some(error.to_string())),
+                Err(error) => (
+                    Vec::new(),
+                    Vec::new(),
+                    String::new(),
+                    Some(error.to_string()),
+                ),
             };
             outcomes.push(Outcome {
                 id: query.id.clone(),
                 category: query.category.clone(),
                 error,
                 items,
+                texts,
                 packet,
                 expect: query.expect.clone(),
                 forbid: query.forbid.clone(),
@@ -463,8 +495,8 @@ fn measure(outcomes: &[Outcome], ingest: &Ingest) -> Metrics {
         token_total += tokens_used;
         m.tokens_max = m.tokens_max.max(tokens_used);
         m.structure_violations += structure_violations(&outcome.packet);
-        let distinct: HashSet<String> = items.iter().map(|item| normalized(item)).collect();
-        m.duplicate_items += items.len() - distinct.len();
+        let distinct: HashSet<String> = outcome.texts.iter().map(|t| normalized(t)).collect();
+        m.duplicate_items += outcome.texts.len() - distinct.len();
 
         // Ranking quality, for queries that have something to find.
         if !outcome.expect.is_empty() {

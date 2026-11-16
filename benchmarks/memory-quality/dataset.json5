@@ -9,7 +9,8 @@
   //
   // Cases are ingested in file order, then every query runs in file order.
   // A case sets the default `bot`, `user` and `in` (the thread) for its steps
-  // and queries; a step or query may override them.
+  // and queries; a step or query may override them. A `say` or `answer` may
+  // carry `ageDays`: how many days before the run it was said (default 0).
   //
   // Steps:
   //   { "say": "..." }        a person's message, recorded as the gateway records it
@@ -443,14 +444,14 @@
       "user": "tomas",
       "in": "thr-tomas",
       "steps": [
-        { "say": "I am on the Survey crew this season." },
+        { "say": "I am on the Survey crew this season.", "ageDays": 30 },
         { "remember": { "key": "tomas-crew-old", "subject": "Tomas", "kind": "team", "value": "Tomas works on the Survey crew.", "importance": 0.6 } },
         { "say": "Heads up, I am on leave until Friday." },
         // Lapsed by the time anything is asked.
         { "remember": { "key": "tomas-leave", "subject": "Tomas", "kind": "status", "value": "Tomas is on leave until Friday.", "importance": 0.9, "expiresInHours": 0 } },
         { "remember": { "key": "tomas-oncall", "subject": "Tomas", "kind": "status", "value": "Tomas is on call for the tide gauge this week.", "importance": 0.85, "expiresInHours": 72 } },
-        { "say": "The standup is at 9:00 in the chart room." },
-        { "answer": "Got it, standup at 9:00 in the chart room." },
+        { "say": "The standup is at 9:00 in the chart room.", "ageDays": 3 },
+        { "answer": "Got it, standup at 9:00 in the chart room.", "ageDays": 3 },
         { "say": "Change of plan: the standup is at 10:30 in the chart room from now on." },
         { "say": "I switched teams, I am on the Dredging crew now." },
         // The model did not recall first, so it passed no supersedes.

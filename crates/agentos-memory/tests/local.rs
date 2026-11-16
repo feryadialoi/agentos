@@ -107,7 +107,13 @@ async fn query_matches_rank_before_core_facts_and_messages_are_capped() {
         .unwrap();
     for index in 0..5 {
         memory
-            .record(&alice, &turn(&format!("m{index}"), "flying to Jakarta"))
+            .record(
+                &alice,
+                &turn(
+                    &format!("m{index}"),
+                    &format!("flying to Jakarta, leg {index}"),
+                ),
+            )
             .await
             .unwrap();
     }
@@ -545,6 +551,46 @@ async fn a_reworded_repeat_corroborates_and_a_reworded_correction_replaces() {
             "fact:Tomas works on the Dredging crew.",
             "fact:Tomas needs to buy solder and flux.",
         ]
+    );
+}
+
+#[tokio::test]
+async fn repeats_collapse_and_a_newer_message_outranks_an_older_equal_one() {
+    let memory = LocalMemory::in_memory().await.unwrap();
+    let lena = user_scope("member", "lena");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let day = 86_400_000;
+    let mut older = turn("m1", "the standup is at 9:00 sharp");
+    older.occurred_at_ms = now - 3 * day;
+    let mut newer = turn("m2", "the standup is at 10:30 sharp");
+    newer.occurred_at_ms = now;
+    // Older first in the table, so insertion order cannot explain the rank.
+    memory.record(&lena, &older).await.unwrap();
+    memory.record(&lena, &newer).await.unwrap();
+    for (index, text) in ["note: buy flux", "Note: buy flux.", "note:  buy flux"]
+        .into_iter()
+        .enumerate()
+    {
+        memory
+            .record(&lena, &turn(&format!("r{index}"), text))
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(
+        values(&memory.recall(&lena, "standup", 18).await.unwrap()),
+        vec![
+            "message:the standup is at 10:30 sharp",
+            "message:the standup is at 9:00 sharp"
+        ]
+    );
+    assert_eq!(
+        values(&memory.recall(&lena, "flux", 18).await.unwrap()).len(),
+        1,
+        "three spellings of one message are one item"
     );
 }
 

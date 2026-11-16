@@ -292,7 +292,9 @@ impl LocalMemory {
                    AND (f.user_id = ?7 OR f.user_id IS NULL)
                    AND f.status = 'active'
                    AND (f.expires_at_ms IS NULL OR f.expires_at_ms > ?5)
-                 ORDER BY bm25(memory_facts_fts) LIMIT ?6",
+                 ORDER BY bm25(memory_facts_fts)
+                          * (1.0 + 1.0 / (1.0 + max(?5 - f.updated_at_ms, 0) / 86400000.0))
+                 LIMIT ?6",
             )
             .bind(query)
             .bind(&scope.installation_id)
@@ -433,6 +435,13 @@ impl LocalMemory {
                 Recalled::Fact { .. } => false,
             }));
         }
+        // The same message said again (other case, spacing or punctuation)
+        // is one item: the best ranked copy.
+        let mut said = std::collections::HashSet::new();
+        found.retain(|item| match item {
+            Recalled::Message { content, .. } => said.insert(alphanumerics(content)),
+            Recalled::Fact { .. } => true,
+        });
         found.truncate(limit as usize);
         Ok(found)
     }
@@ -451,15 +460,19 @@ impl LocalMemory {
                AND m.installation_id = ?2 AND m.principal_id = ?3 AND m.guild_id = ?4
                AND (m.user_id = ?6 OR m.user_id IS NULL)
                AND COALESCE(m.thread_id, m.channel_id) = ?7
-             ORDER BY bm25(memory_messages_fts) LIMIT ?5",
+             ORDER BY bm25(memory_messages_fts)
+                      * (1.0 + 1.0 / (1.0 + max(?8 - m.occurred_at_ms, 0) / 86400000.0))
+             LIMIT ?5",
         )
         .bind(query)
         .bind(&scope.installation_id)
         .bind(&scope.principal_id)
         .bind(guild(scope))
-        .bind(i64::from(limit))
+        // Repeats are dropped afterwards, so read more than `limit`.
+        .bind(i64::from(limit.saturating_mul(4)))
         .bind(&scope.user_id)
         .bind(conversation)
+        .bind(now_ms() as i64)
         .fetch_all(&self.pool)
         .await
         .map_err(backend)?;
@@ -868,7 +881,8 @@ impl Echoes<'_> {
         now: i64,
     ) -> Result<(), MemoryError> {
         let words = content_tokens(&self.value);
-        if words.is_empty() {
+        // Fewer words cannot tell "the same" from "similar".
+        if words.len() < 3 {
             return Ok(());
         }
         let subject = self.subject.trim().to_lowercase();

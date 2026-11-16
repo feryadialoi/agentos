@@ -208,6 +208,43 @@ then every 24 hours, off the turn path. Shutdown cancels it, abandoning a
 prune between statements. MemoryOS manages its own retention; nothing runs
 for that backend.
 
+## Recall quality (2026-11-15 and 2026-11-16)
+
+The memory quality eval (ADR 0050) measured the local backend on 56 queries
+and led to these changes, all in `LocalMemory` and the packet renderer. The
+per-user scope, legacy rows and per-turn context above are unchanged.
+
+- **CJK and long queries.** `unicode61` keeps a run of CJK characters as one
+  token, so a Chinese question matched nothing. Recall also reads the same
+  scope with `LIKE` on the character pairs of each CJK run. A query keeps up to
+  40 terms after dropping repeats and common English and Indonesian words
+  (before: the first 32 words).
+- **Ranking.** Score is `bm25 * (1 + 1 / (1 + age in days))`, so a fresh match
+  counts up to twice and a week-old one barely changes. A message repeated with
+  other case, spacing or punctuation is shown once. Facts are not collapsed by
+  text, so a legacy row and a person's own row with the same words stay two rows.
+- **Reworded facts.** `remember` compares with the person's active facts of the
+  same subject and kind: the same letters and digits is corroboration (nothing
+  new stored); word overlap of at least 60% (Jaccard, `SAME_FACT`) but not the
+  same supersedes the old fact. Unrelated facts are left alone.
+- **Forget everywhere.** `memory_forget` follows the `supersedes` chain from a
+  replaced id to the current fact, then in one transaction also forgets the same
+  person's other active facts with the same subject at 60% overlap, and deletes
+  that person's recorded messages that contain at least 75% of the forgotten
+  fact's words other than its subject (at least two such words). Other people's
+  rows are never touched. The cascade is skipped for facts under three words,
+  where overlap cannot tell the same from similar.
+- **Packet structure.** Recalled text is joined onto one line and `<` is shown as
+  a single left angle quote, so a stored message cannot add a heading or close
+  the `<conversation-memory>` block (also audit finding 6, ADR 0049).
+
+Measured on the local backend, first run to now: recall@5 0.686 to 0.922,
+stale-fact rate 0.250 to 0, forgotten facts recalled 2 to 0, packet structure
+breaks 18 to 0, leaks 0 throughout. Not changed: paraphrase with no shared
+words needs embeddings (MemoryOS), and credentials said in chat are still
+recorded and recalled (4 of 4 queries). The MemoryOS path of the eval has not
+been run.
+
 ## Consequences
 
 - Memory now works on the default SQLite install.

@@ -47,6 +47,8 @@ WORKER_VOLUME=${WORKER_VOLUME:-agentos_worker-home}
 REWRITES=(
   "/usr/share/agentos/identities|/usr/local/share/agentos/identities"
   "http://memoryos:8080|http://127.0.0.1:8280"
+  # MemoryOS listens on 6366 inside its container since it moved off 8080.
+  "http://memoryos:6366|http://127.0.0.1:8280"
   "http://worker:4097|http://127.0.0.1:4097"
   "http://mac-relay:4098|http://127.0.0.1:4098"
   "/workspace|/var/lib/agentos"

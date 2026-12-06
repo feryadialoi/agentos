@@ -47,6 +47,12 @@ expect "backup directory added" 1 "$(count '"backup": { "directory": "/var/backu
 expect "secret untouched" 1 "$(count 'SECRET-BOT-TOKEN-VALUE' "$work/out.jsonc")"
 expect "original untouched" 1 "$(count 'http://memoryos:8080' "$work/agentos.jsonc")"
 
+# MemoryOS on its newer container port 6366 is rewritten too.
+sed -e 's#memoryos:8080#memoryos:6366#' "$work/agentos.jsonc" > "$work/port-6366.jsonc"
+rewrite_config "$work/port-6366.jsonc" "$work/port-6366.out"
+expect "memoryos 6366 url" 1 "$(count 'http://127.0.0.1:8280' "$work/port-6366.out")"
+expect "no memoryos name left" 0 "$(count 'memoryos:' "$work/port-6366.out")"
+
 # An existing backup block is left alone.
 sed -e 's#^{$#{ "backup": { "directory": "/elsewhere" },#' "$work/agentos.jsonc" > "$work/with-backup.jsonc"
 rewrite_config "$work/with-backup.jsonc" "$work/with-backup.out"

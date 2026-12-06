@@ -1,0 +1,29 @@
+# Installed as /etc/sudoers.d/agentos-deploy (checked with visudo first).
+#
+# The release job logs in as deploy and runs deploy/release-deploy-native.sh, which uses `sudo -n`
+# for the commands below and nothing else. Each line matches one call in that script with its exact
+# arguments. The two wildcards are the temporary download directory (mktemp -d) and nothing more.
+#
+# Note: installing /usr/local/bin/agentos is root in practice, because the agentos service user has
+# full sudo (agentos.sudoers). This list keeps the deploy user from running anything else by
+# mistake; it does not make the CI key less powerful than root.
+
+# No Cmnd_Alias: with one, sudo 1.9.15 on the VPS warned "Alias ... already defined" on every
+# call, though no other file defines it (cause not found).
+deploy ALL=(root) NOPASSWD: \
+  /usr/bin/cat /etc/agentos/agentos.env, \
+  /usr/bin/systemctl show -p NRestarts --value agentos, \
+  /usr/bin/systemctl is-active --quiet agentos, \
+  /usr/bin/systemctl is-active --quiet agentos-worker, \
+  /usr/bin/systemctl restart agentos agentos-worker, \
+  /usr/bin/journalctl -u agentos -n 40 --no-pager, \
+  /usr/bin/systemd-run --quiet --wait --pipe --collect -p User=agentos -p Group=agentos -p WorkingDirectory=/var/lib/agentos -p EnvironmentFile=/etc/agentos/agentos.env /usr/local/bin/agentos backup run, \
+  /usr/bin/systemd-run --quiet --wait --pipe --collect -p User=agentos -p Group=agentos -p WorkingDirectory=/var/lib/agentos -p EnvironmentFile=/etc/agentos/agentos.env /usr/local/bin/agentos smoke, \
+  /usr/bin/cp -p /usr/local/bin/agentos /usr/local/bin/agentos.previous, \
+  /usr/bin/cp -p /usr/local/bin/agentos.previous /usr/local/bin/agentos.rollback, \
+  /usr/bin/mv -f /usr/local/bin/agentos.rollback /usr/local/bin/agentos, \
+  /usr/bin/install -m 0755 /tmp/tmp.[A-Za-z0-9]*/agentos /usr/local/bin/agentos.new, \
+  /usr/bin/mv -f /usr/local/bin/agentos.new /usr/local/bin/agentos, \
+  /usr/bin/rm -rf /usr/local/share/agentos/identities, \
+  /usr/bin/mkdir -p /usr/local/share/agentos, \
+  /usr/bin/cp -a /home/deploy/agentos/identities /usr/local/share/agentos/identities

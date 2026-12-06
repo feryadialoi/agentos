@@ -355,7 +355,7 @@ copy):
    `/health/ready`. If the server does not become ready, it goes back to Docker by itself.
 
    Rewrites: `/workspace` to `/var/lib/agentos`, `/usr/share/agentos/identities` to
-   `/usr/local/share/agentos/identities`, `http://memoryos:8080` to `http://127.0.0.1:8280`,
+   `/usr/local/share/agentos/identities`, `http://memoryos:8080` and `http://memoryos:6366` to `http://127.0.0.1:8280`,
    `http://worker:4097` to `http://127.0.0.1:4097`, `http://mac-relay:4098` to
    `http://127.0.0.1:4098`, and `backup.directory` `/var/backups/agentos` when the config has no
    backup block. Docker-only keys (`AGENTOS_CONFIG_GID`, `AGENTOS_TUNNEL_UID`, image and memory

@@ -122,12 +122,17 @@ Needs MemoryOS first (its `docs/vps-deployment.md`), publishing `127.0.0.1:8280`
    sudo systemctl enable --now agentos agentos-worker
    ```
 
-4. The deploy user needs passwordless sudo, because the deploy script installs the binary and
-   restarts the units (it can already control Docker, which is root too):
+4. The deploy user needs passwordless sudo for the commands the deploy script runs (install the
+   binary, copy the identity packages, restart and check the units). `deploy/native/deploy.sudoers`
+   lists exactly those and nothing else:
 
    ```bash
-   echo 'deploy ALL=(ALL) NOPASSWD: ALL' | sudo tee /etc/sudoers.d/deploy && sudo chmod 440 /etc/sudoers.d/deploy
+   sudo visudo -cf deploy/native/deploy.sudoers &&
+     sudo install -m 0440 -o root -g root deploy/native/deploy.sudoers /etc/sudoers.d/agentos-deploy
    ```
+
+   A new `sudo` call in `release-deploy-native.sh` needs a matching line there, or the deploy
+   fails with `sudo: a password is required`.
 
 5. GitHub secrets on this repository: `VPS_HOST` = `ssh.feryadi.dev` (the DNS record Cloudflare
    does not proxy), `VPS_USER` = `deploy`, `VPS_SSH_KEY` = the whole `~/.ssh/gateos_deploy`.

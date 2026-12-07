@@ -63,8 +63,9 @@ Symptom walk-through:
 1. `executions_active` high but no output → look at the execution's events:
    `GET /api/v1/executions/{id}/events` (replay from `Last-Event-ID: <seq>`,
    see §4). A last frame of `permission.requested` without `permission.decided`
-   means a run is waiting on a human; the request is auto-**denied** after
-   `permissions.timeoutSeconds` (default 24 h).
+   means a run is waiting on a human. By default it waits until someone answers
+   (the run gives its slot back meanwhile); with `permissions.timeoutSeconds` set
+   it is auto-**denied** after that long.
 2. `tool.started` without `tool.completed` → hung tool. The executor races tool
    execution on its timeout (test: `tool_timeout_produces_error_result_and_completes_run`)
    and tool cancellation works mid-flight (`shell_respects_cancellation`,
@@ -156,9 +157,9 @@ it to `failed(interrupted_by_restart)`.
   - **Idempotent replay**: same recorded decision → same outcome; different
     decision on a decided request → `409 decision_conflict`; deciding an
     expired/timeout/canceled/already-resolved request → `409 permission_expired`.
-  - **Expiry**: unanswered requests auto-deny after `permissions.timeoutSeconds`
-    (`permission_timeout_denies_and_releases_the_run`; default deny, no
-    implicit auto-approval).
+  - **Expiry**: unanswered requests wait for an answer by default; with
+    `permissions.timeoutSeconds` set they auto-deny after it
+    (`permission_timeout_denies_and_releases_the_run`; no implicit auto-approval).
   - **allow_session** seeds an in-memory per-session cache keyed on
     (session, tool, canonical args) consulted before a new pending request is
     even created; session deletion clears it (`delete_session` clears the
@@ -255,7 +256,7 @@ Defaults live in `config.rs`; JSONC `[server]` overlay validated by
 | `server.events.retentionHours` | 24 | — | event rows only; `0` prunes up to the sweep |
 | `server.events.subscriberBufferSize` | 512 | ≥ 16 | live channel per execution |
 | `server.events.heartbeatSeconds` | 15 | ≥ 1 | SSE keep-alive + WS ping interval (dead peer at 2×) |
-| `server.permissions.timeoutSeconds` | 300 | ≥ 1 | unanswered approval ⇒ deny |
+| `server.permissions.timeoutSeconds` | unset (waits) | ≥ 1 | unanswered approval ⇒ deny |
 
 ## 12. Metrics reference
 

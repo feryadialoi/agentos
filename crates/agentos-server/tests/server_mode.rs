@@ -1203,7 +1203,7 @@ async fn headless_permission_allows_after_decision() {
 async fn permission_timeout_denies_and_releases_the_run() {
     let (_dir, root) = workspace();
     let mut settings = default_settings();
-    settings.permissions.timeout = Duration::from_millis(400);
+    settings.permissions.timeout = Some(Duration::from_millis(400));
     let mut builder = Agent::builder()
         .name("ask-timeout")
         .workspace(&root)
@@ -1255,7 +1255,7 @@ async fn permission_timeout_denies_and_releases_the_run() {
 async fn permission_decision_is_atomic_and_expired_requests_fail() {
     let (_dir, root) = workspace();
     let mut settings = default_settings();
-    settings.permissions.timeout = Duration::from_secs(2);
+    settings.permissions.timeout = Some(Duration::from_secs(2));
     let mut builder = Agent::builder()
         .name("ask-atomic")
         .workspace(&root)

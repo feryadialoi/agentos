@@ -437,7 +437,13 @@ impl GatewayApp {
             identity,
             confirmations,
             settings: config,
-            permission_card_ttl: state.settings.permissions.timeout,
+            // Card buttons live in memory, so a restart ends them anyway;
+            // with no request limit they stay usable for 30 days.
+            permission_card_ttl: state
+                .settings
+                .permissions
+                .timeout
+                .unwrap_or(std::time::Duration::from_secs(30 * 24 * 60 * 60)),
             recent_mentions: std::sync::Mutex::new(std::collections::HashMap::new()),
             socket_health: Arc::default(),
             command_sync: std::sync::Mutex::new(std::collections::BTreeMap::new()),

@@ -42,8 +42,13 @@ are not resumed (`docs/reliability/failure-modes.md`, section 7).
   2 s, factor 2, cap 5 min; `dead` after 6 attempts or a permanent 4xx; a due row
   already at the cap goes `dead` instead of being claimed again. A dead permission
   card denies its request at once (`chat.permission_undeliverable`).
-- **Timing.** Permission and `ask_user` waits time out at 15 minutes
-  (`server.permissions.timeoutSeconds`, `question_timeout_seconds`, both 900).
+- **Timing.** Permission cards wait for an answer (no limit unless
+  `server.permissions.timeoutSeconds` is set); `ask_user` waits time out at 15
+  minutes (`question_timeout_seconds`, 900).
+- **Stop note.** A run that ends without an answer (cancelled, failed, token cap)
+  appends `[Stopped before answering: ...]` to the session after the request, the
+  way a terminal agent marks an interrupted request, so the next turn answers the
+  newest message instead of taking the old request up again (`note_unanswered`).
   Shutdown drains 30 s and cancels 5 s; compose `stop_grace_period` is 45 s.
 - **API runs.** An execution in flight at restart becomes `failed` with class
   `interrupted_by_restart`. No resume, no repeat.

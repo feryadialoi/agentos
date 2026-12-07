@@ -54,9 +54,12 @@ impl Default for EventSettings {
 /// Permission broker behavior.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionSettings {
-    /// An unapproved permission request is **denied** after this long.
-    /// There is no implicit auto-approval when no client is connected.
-    pub timeout: std::time::Duration,
+    /// An unapproved permission request is **denied** after this long;
+    /// `None` (the default) waits until someone answers, the way a
+    /// terminal agent waits for its user. A waiting run gives its run slot
+    /// back, so an ignored card stalls only its own conversation. There is
+    /// no implicit auto-approval when no client is connected.
+    pub timeout: Option<std::time::Duration>,
     /// An unanswered `ask_user` question expires after this long and the
     /// tool tells the model nobody answered.
     pub question_timeout: std::time::Duration,
@@ -65,11 +68,10 @@ pub struct PermissionSettings {
 impl Default for PermissionSettings {
     fn default() -> Self {
         Self {
-            // An unanswered request holds one of the global run slots, so
-            // the default is short: four ignored cards must not stall every
-            // other conversation for a day.
-            timeout: std::time::Duration::from_secs(15 * 60),
-            // A pending question holds the run slot the same way.
+            // A card waits for its answer; the run waiting on it does not
+            // hold a run slot meanwhile (`supervisor::RunSlot`).
+            timeout: None,
+            // A pending question holds its run slot.
             question_timeout: std::time::Duration::from_secs(15 * 60),
         }
     }
@@ -258,7 +260,7 @@ impl ServerSettings {
         }
         if let Some(permissions) = &section.permissions {
             if let Some(timeout) = permissions.timeout_seconds {
-                settings.permissions.timeout = std::time::Duration::from_secs(timeout.max(1));
+                settings.permissions.timeout = Some(std::time::Duration::from_secs(timeout.max(1)));
             }
             if let Some(timeout) = permissions.question_timeout_seconds {
                 settings.permissions.question_timeout =

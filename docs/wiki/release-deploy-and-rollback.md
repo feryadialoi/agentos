@@ -1,6 +1,6 @@
 ---
 title: Release, deploy and rollback
-last_synthesized: 2026-11-16
+last_synthesized: 2026-12-07
 sources: [ADR 0048, ADR 0041, ADR 0045, ADR 0043, ADR 0050]
 ---
 
@@ -33,8 +33,13 @@ Docker path, `deploy/release-deploy.sh <tag> [previous-sha]`:
 5. Check twice with a 30 s pause: version equals the tag, the container did not
    restart, and (if expected) every bot is connected with no fatal close code. Polls up
    to 180 s; a restart fails at once.
-6. Smoke test: the main bot pings the first extra bot in the notify channel and waits
-   for a reply. Exit 0 answered, 1 none, 2 not configured.
+6. Smoke test: the main bot pings the first extra bot and waits for a reply. Exit 0
+   answered, 1 none, 2 not configured. It runs once on the old release and once on
+   the new, so the ping goes in a "Deploy checks" thread under the notify channel,
+   not the channel itself (since 2026-12-07). The thread id is kept in
+   `.agentos/smoke-thread` and reused; a new thread starts only when that one is gone
+   or locked, and without thread rights the ping falls back to the channel. The ping
+   names the release (`agentos_server::VERSION`), not the crate version 0.1.0.
 7. A failed step restarts the previous images from the previous checkout and fails the
    job. Images are pruned only after a good deploy.
 

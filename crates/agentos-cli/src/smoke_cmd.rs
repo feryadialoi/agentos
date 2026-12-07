@@ -188,6 +188,50 @@ async fn find_reply(
     None
 }
 
+/// Name of the thread the deploy checks post in.
+const DEPLOY_THREAD_NAME: &str = "Deploy checks";
+/// The message that starts the thread, the only one left in the notify
+/// channel itself.
+const DEPLOY_THREAD_STARTER: &str =
+    "Deploy checks: after each release the bots check in the thread below that they can answer.";
+
+/// The thread under the notify channel where the ping goes, so the channel
+/// itself does not get two pings per deploy. Reuses `stored` while it is a
+/// thread of `notify` that is not locked; otherwise starts a new one from
+/// a short starter message. `None` when no thread can be had, and the
+/// caller pings in the channel as before.
+pub async fn deploy_thread(
+    api: &dyn DiscordApi,
+    notify: &str,
+    stored: Option<&str>,
+) -> Option<String> {
+    if let Some(id) = stored.filter(|id| !id.is_empty())
+        && let Ok(info) = api.channel_info(id).await
+        && info.get("parent_id").and_then(Value::as_str) == Some(notify)
+        && info
+            .pointer("/thread_metadata/locked")
+            .and_then(Value::as_bool)
+            != Some(true)
+    {
+        return Some(id.to_owned());
+    }
+    let starter = api
+        .create_message(notify, &json!({ "content": DEPLOY_THREAD_STARTER }))
+        .await
+        .ok()?;
+    let starter_id = starter.get("id").and_then(Value::as_str)?;
+    let thread = api
+        .start_thread_from_message(notify, starter_id, DEPLOY_THREAD_NAME)
+        .await
+        .ok()?;
+    thread.get("id").and_then(Value::as_str).map(str::to_owned)
+}
+
+/// Where the id of the deploy-check thread is kept between deploys.
+fn deploy_thread_file(workspace: &std::path::Path) -> PathBuf {
+    workspace.join(".agentos").join("smoke-thread")
+}
+
 fn client(token: &str) -> Arc<dyn DiscordApi> {
     let api = HttpDiscordApi::new(Some(token.to_owned()));
     Arc::new(match std::env::var("AGENTOS_DISCORD_API_URL") {
@@ -196,8 +240,11 @@ fn client(token: &str) -> Arc<dyn DiscordApi> {
     })
 }
 
-/// Loads the gateway settings the way `agentos serve --config` does.
-fn load_settings(config_flag: Option<PathBuf>) -> Result<Option<DiscordGatewaySettings>> {
+/// Loads the gateway settings the way `agentos serve --config` does, with
+/// the workspace they belong to.
+fn load_settings(
+    config_flag: Option<PathBuf>,
+) -> Result<(PathBuf, Option<DiscordGatewaySettings>)> {
     let resolved = ResolvedConfig::resolve(
         crate::backup_cmd::config_root(config_flag.as_deref())?,
         None,
@@ -207,29 +254,54 @@ fn load_settings(config_flag: Option<PathBuf>) -> Result<Option<DiscordGatewaySe
     )
     .map_err(|error| anyhow::anyhow!(error))?;
     let config = agentos::Config::load(&resolved.workspace).ok();
-    Ok(config
+    let discord = config
         .as_ref()
         .and_then(|config| config.server.as_ref())
         .map(ServerSettings::from_config_section)
-        .and_then(|settings| settings.gateway.discord))
+        .and_then(|settings| settings.gateway.discord);
+    Ok((resolved.workspace, discord))
 }
 
 /// Runs the smoke test and returns the process exit code.
 pub async fn run(config_flag: Option<PathBuf>, timeout_secs: u64) -> i32 {
-    let settings = match load_settings(config_flag) {
-        Ok(settings) => settings,
+    let (workspace, settings) = match load_settings(config_flag) {
+        Ok(loaded) => loaded,
         Err(error) => {
             eprintln!("smoke: {error:#}");
             return EXIT_NOT_CONFIGURED;
         }
     };
-    let plan = match plan(settings.as_ref()) {
+    let mut plan = match plan(settings.as_ref()) {
         Ok(plan) => plan,
         Err(NotConfigured(why)) => {
             eprintln!("smoke: not configured: {why}");
             return EXIT_NOT_CONFIGURED;
         }
     };
+    // The ping goes in the "Deploy checks" thread, not the channel itself.
+    if let Plan::Ping { token, channel, .. } = &mut plan {
+        let file = deploy_thread_file(&workspace);
+        let stored = std::fs::read_to_string(&file).ok();
+        match deploy_thread(
+            client(token).as_ref(),
+            channel,
+            stored.as_deref().map(str::trim),
+        )
+        .await
+        {
+            Some(thread) => {
+                if stored.as_deref().map(str::trim) != Some(thread.as_str())
+                    && let Err(error) = std::fs::write(&file, &thread)
+                {
+                    eprintln!("smoke: could not remember thread {thread}: {error}");
+                }
+                *channel = thread;
+            }
+            None => eprintln!(
+                "smoke: could not open the deploy-check thread, pinging in the channel itself"
+            ),
+        }
+    }
     let (token, channel) = match &plan {
         Plan::Ping { token, channel, .. } | Plan::SingleBot { token, channel } => (token, channel),
     };
@@ -247,7 +319,8 @@ pub async fn run(config_flag: Option<PathBuf>, timeout_secs: u64) -> i32 {
     let outcome = execute(
         client(token),
         &plan,
-        env!("CARGO_PKG_VERSION"),
+        // The release CI stamps in, as `agentos --version` shows it.
+        agentos_server::VERSION,
         Duration::from_secs(timeout_secs),
         POLL_INTERVAL,
     )
@@ -303,6 +376,8 @@ mod tests {
         posts: Mutex<Vec<(String, Value, String)>>,
         /// channel id -> (visible after, message)
         scripted: Mutex<HashMap<String, Vec<(Instant, Value)>>>,
+        /// Threads started: (channel, starter message id).
+        threads: Mutex<Vec<(String, String)>>,
     }
 
     async fn serve(fake: Arc<Fake>) -> String {
@@ -353,6 +428,25 @@ mod tests {
                 ),
             )
             .route(
+                "/channels/{channel}/messages/{message}/threads",
+                post(
+                    async |State(fake): State<Arc<Fake>>,
+                           Path((channel, message)): Path<(String, String)>| {
+                        if channel == "nothreads" {
+                            return (
+                                axum::http::StatusCode::FORBIDDEN,
+                                axum::Json(json!({ "message": "Missing Permissions" })),
+                            );
+                        }
+                        fake.threads.lock().unwrap().push((channel, message));
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(json!({ "id": "thread-new" })),
+                        )
+                    },
+                ),
+            )
+            .route(
                 "/users/@me",
                 get(async || axum::Json(json!({ "id": "main" }))),
             )
@@ -363,6 +457,16 @@ mod tests {
                         (
                             axum::http::StatusCode::NOT_FOUND,
                             axum::Json(json!({ "message": "Unknown Channel" })),
+                        )
+                    } else if let Some(state) = channel.strip_prefix("thread-") {
+                        // `thread-open`, `thread-locked`: threads of `notify`.
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(json!({
+                                "id": channel,
+                                "parent_id": "notify",
+                                "thread_metadata": { "locked": state == "locked" },
+                            })),
                         )
                     } else {
                         (
@@ -521,6 +625,49 @@ mod tests {
         .await
         .unwrap_err();
         assert!(format!("{error}").contains("not reachable"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_deploy_thread_is_reused_while_it_lives_and_started_once_otherwise() {
+        let fake = Arc::new(Fake::default());
+        let base = serve(fake.clone()).await;
+        let api = api(&base);
+        // A live thread of the notify channel is reused: nothing is posted.
+        assert_eq!(
+            deploy_thread(api.as_ref(), "notify", Some("thread-open")).await,
+            Some("thread-open".into())
+        );
+        assert!(fake.posts.lock().unwrap().is_empty());
+        // None stored, gone, locked or under another channel: a new one,
+        // started from one short message in the channel.
+        for stored in [None, Some("gone"), Some("thread-locked")] {
+            assert_eq!(
+                deploy_thread(api.as_ref(), "notify", stored).await,
+                Some("thread-new".into()),
+                "{stored:?}"
+            );
+        }
+        assert_eq!(
+            deploy_thread(api.as_ref(), "other", Some("thread-open")).await,
+            Some("thread-new".into())
+        );
+        let posts = fake.posts.lock().unwrap();
+        assert_eq!(posts.len(), 4);
+        assert_eq!(posts[0].1["content"], DEPLOY_THREAD_STARTER);
+        assert_eq!(
+            fake.threads.lock().unwrap()[0],
+            ("notify".into(), "100".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn without_thread_rights_the_ping_stays_in_the_channel() {
+        let fake = Arc::new(Fake::default());
+        let base = serve(fake).await;
+        assert_eq!(
+            deploy_thread(api(&base).as_ref(), "nothreads", None).await,
+            None
+        );
     }
 
     fn discord(channel: Option<&str>, extras: Vec<ExtraBotSettings>) -> DiscordGatewaySettings {

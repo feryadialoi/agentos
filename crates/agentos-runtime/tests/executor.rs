@@ -2724,6 +2724,108 @@ async fn steered_messages_join_the_running_turn_after_tool_results() {
     assert!(!steer.push("too late"), "a closed queue refuses messages");
 }
 
+#[tokio::test]
+async fn a_new_message_ends_the_wait_on_an_unanswered_card() {
+    /// First request asks for a tool; every later one answers. Records each
+    /// request's last message as JSON, tool results included.
+    struct RecordingProvider(Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl Provider for RecordingProvider {
+        fn name(&self) -> &str {
+            "recording"
+        }
+
+        async fn complete_stream(
+            &self,
+            request: ModelRequest,
+        ) -> Result<ModelStream, ProviderError> {
+            let mut seen = self.0.lock().expect("capture lock");
+            seen.push(serde_json::to_string(&request.messages.last()).expect("json"));
+            let first = seen.len() == 1;
+            let response = ModelResponse {
+                content: if first {
+                    vec![ContentBlock::ToolUse {
+                        id: "call-1".into(),
+                        name: "read_file".into(),
+                        input: serde_json::json!({ "path": "README.md" }),
+                    }]
+                } else {
+                    vec![ContentBlock::Text {
+                        text: "done".into(),
+                    }]
+                },
+                stop_reason: if first {
+                    StopReason::ToolUse
+                } else {
+                    StopReason::EndTurn
+                },
+                usage: Usage::default(),
+            };
+            Ok(Box::pin(futures::stream::iter([Ok(
+                ProviderEvent::Completed(Box::new(response)),
+            )])))
+        }
+    }
+
+    /// A card nobody answers.
+    struct Unanswered;
+
+    #[async_trait::async_trait]
+    impl ApprovalHandler for Unanswered {
+        async fn request_approval(&self, _req: &PermissionRequest) -> bool {
+            std::future::pending().await
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("README.md"), "file-contents").expect("fixture");
+    let mut registry = ToolRegistry::new();
+    registry
+        .register(Arc::new(ReadFileTool::new(dir.path()).expect("read tool")))
+        .expect("register read");
+    let provider = Arc::new(RecordingProvider(Mutex::new(Vec::new())));
+    let executor = executor_with(
+        provider.clone(),
+        Arc::new(registry),
+        Arc::new(FixedPolicy(Decision::Ask)),
+        Arc::new(Unanswered),
+        dir.path(),
+    );
+    let steer = Arc::new(SteerQueue::default());
+    let later = steer.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(later.push("what are you checking?"));
+    });
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        executor.run_with_images_and_policy(
+            "where do you run?",
+            Vec::new(),
+            CancellationToken::new(),
+            None,
+            None,
+            RunToolPolicy::default().with_steer(steer.clone()),
+        ),
+    )
+    .await
+    .expect("the message ends the wait")
+    .expect("run");
+
+    assert_eq!(result.text(), "done");
+    let seen = provider.0.lock().expect("capture lock").clone();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[1].contains("sent a new message"), "{}", seen[1]);
+    assert!(seen[1].contains("what are you checking?"), "{}", seen[1]);
+    assert!(
+        !seen[1].contains("file-contents"),
+        "the call did not run: {}",
+        seen[1]
+    );
+}
+
 /// A session store whose appends of tool_result messages fail a set number
 /// of times before they succeed.
 struct FlakyResultsStore {

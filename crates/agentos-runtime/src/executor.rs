@@ -14,7 +14,9 @@ use agentos_core::events::{AgentEvent, ToolCallView};
 use agentos_core::ids::{RunId, SessionId, ToolCallId};
 use agentos_core::message::{ContentBlock, Message};
 use agentos_core::model::{ModelRequest, ModelResponse, ProviderEvent, StopReason, Usage};
-use agentos_core::permission::{ApprovalHandler, Decision, PermissionPolicy, PermissionRequest};
+use agentos_core::permission::{
+    ApprovalHandler, ApprovalOutcome, Decision, PermissionPolicy, PermissionRequest,
+};
 use agentos_core::provider::{Provider, ProviderError};
 use agentos_core::state::AgentState;
 use agentos_core::tool::{SideEffect, ToolContext, ToolError};
@@ -69,17 +71,40 @@ pub struct RunToolPolicy {
 #[derive(Debug, Default)]
 pub struct SteerQueue {
     inner: std::sync::Mutex<(bool, Vec<String>)>,
+    /// Wakes a run waiting on a permission card when a message arrives.
+    arrived: tokio::sync::Notify,
 }
 
 impl SteerQueue {
     /// Adds a message; `false` when the run already ended.
     pub fn push(&self, text: impl Into<String>) -> bool {
-        let mut inner = self.inner.lock().expect("steer queue");
-        if inner.0 {
-            return false;
+        {
+            let mut inner = self.inner.lock().expect("steer queue");
+            if inner.0 {
+                return false;
+            }
+            inner.1.push(text.into());
         }
-        inner.1.push(text.into());
+        self.arrived.notify_waiters();
         true
+    }
+
+    /// Resolves once a message is waiting (at once if one already is).
+    pub async fn message_waiting(&self) {
+        loop {
+            let arrived = self.arrived.notified();
+            tokio::pin!(arrived);
+            // Registered before the check, so a push between the check and
+            // the await still wakes this waiter.
+            arrived.as_mut().enable();
+            {
+                let inner = self.inner.lock().expect("steer queue");
+                if !inner.0 && !inner.1.is_empty() {
+                    return;
+                }
+            }
+            arrived.await;
+        }
     }
 
     /// Takes the waiting messages (none once closed).
@@ -1521,25 +1546,46 @@ impl Executor {
                     // cancel the handler future is dropped, so a resolution
                     // arriving afterwards is never observed and can never
                     // execute the tool (cancellation stays idempotent).
+                    // A message from the person ends the wait the same way:
+                    // they are talking again, so the run reads it instead
+                    // of sitting on a card they may not be looking at.
+                    let message_waiting = async {
+                        match &tool_policy.steer {
+                            Some(steer) => steer.message_waiting().await,
+                            None => std::future::pending().await,
+                        }
+                    };
                     let resolved = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => None,
-                        approved = approval.request_approval(&request) => Some(approved),
+                        _ = message_waiting => Some(None),
+                        outcome = approval.request_approval_outcome(&request) => Some(Some(outcome)),
                     };
                     emit(
                         events,
                         AgentEvent::ToolCallResolved {
                             call_id: id.clone(),
-                            approved: resolved.unwrap_or(false),
+                            approved: resolved == Some(Some(ApprovalOutcome::Approved)),
                         },
                     )
                     .await;
                     match resolved {
-                        Some(true) => Clearance::Run,
-                        Some(false) => {
+                        Some(Some(ApprovalOutcome::Approved)) => Clearance::Run,
+                        Some(Some(ApprovalOutcome::Denied)) => {
                             metrics.approval_denied();
                             Clearance::Denied("denied by user".into())
                         }
+                        Some(Some(ApprovalOutcome::NoAnswer)) => {
+                            metrics.approval_denied();
+                            Clearance::Denied(
+                                "not run: nobody answered the approval request in time".into(),
+                            )
+                        }
+                        Some(None) => Clearance::Denied(
+                            "not run: the person sent a new message while this call waited \
+                             for approval. Read it and answer them before running more tools."
+                                .into(),
+                        ),
                         None => Clearance::Denied(CANCELLED_REASON.into()),
                     }
                 }

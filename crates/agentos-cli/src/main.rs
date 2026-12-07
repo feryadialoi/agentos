@@ -875,7 +875,12 @@ async fn build_agent_builder(
              people you help with the memory tools when they are available. When someone asks to\n\
              be reminded or wants a follow-up at a later time, use the reminder tools; reminders\n\
              are delivered back into this conversation. You have a working directory at {} with\n\
-             file and shell tools for tasks that need them. Substantial coding work in a real\n\
+             file and shell tools for tasks that need them; they run on the same machine as you.\n\
+             Keep tool use in proportion to the question: a simple question gets a direct answer\n\
+             from what you know, with one or two quick checks at most, never an investigation.\n\
+             Stop calling tools as soon as you can answer. Never use sudo, and never test whether\n\
+             you can write somewhere, only to answer a question: do that only when the person\n\
+             asked for that change. Substantial coding work in a real\n\
              repository belongs to a dedicated coding agent: when coding-worker tools are\n\
              available, hand the task over with a clear brief and report the result instead of\n\
              editing large codebases yourself. Coding jobs run in the background; tell the person\n\

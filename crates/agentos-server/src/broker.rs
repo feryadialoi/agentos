@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use agentos_core::permission::{ApprovalHandler, PermissionRequest};
+use agentos_core::permission::{ApprovalHandler, ApprovalOutcome, PermissionRequest};
 use agentos_core::tool::SideEffect;
 
 use crate::api::{ApiError, RunStatus};
@@ -585,6 +585,10 @@ struct ScopedApproval {
 #[async_trait::async_trait]
 impl ApprovalHandler for ScopedApproval {
     async fn request_approval(&self, request: &PermissionRequest) -> bool {
+        self.request_approval_outcome(request).await == ApprovalOutcome::Approved
+    }
+
+    async fn request_approval_outcome(&self, request: &PermissionRequest) -> ApprovalOutcome {
         // Session-scoped approvals apply before a request becomes pending.
         let input_json = serde_json::to_string(&request.input).unwrap_or_else(|_| "{}".into());
         let key = grant_key(&self.session_id, &request.tool, &input_json);
@@ -605,7 +609,7 @@ impl ApprovalHandler for ScopedApproval {
                 )
                 .await
                 .ok();
-            return true;
+            return ApprovalOutcome::Approved;
         }
 
         // The ask runs on its own task: when a waiter is dropped (run
@@ -624,7 +628,11 @@ impl ApprovalHandler for ScopedApproval {
         })
         .await
         .unwrap_or(PermissionOutcome::Cancelled);
-        matches!(outcome, PermissionOutcome::Allowed)
+        match outcome {
+            PermissionOutcome::Allowed => ApprovalOutcome::Approved,
+            PermissionOutcome::Timeout => ApprovalOutcome::NoAnswer,
+            PermissionOutcome::Denied | PermissionOutcome::Cancelled => ApprovalOutcome::Denied,
+        }
     }
 }
 
@@ -726,6 +734,55 @@ mod tests {
 
         restarted.clear_session("session-1").await;
         assert!(!covered(&broker(&store), &shell("ls")).await);
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_card_reports_no_answer_not_a_refusal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(
+            ExecutionStore::open(&dir.path().join("db.sqlite3"))
+                .await
+                .expect("store"),
+        );
+        let first = broker(&store);
+        let handler = first.scoped(
+            "exec-1".into(),
+            "session-1".into(),
+            CancellationToken::new(),
+        );
+        let asked = tokio::spawn(async move {
+            let outcome = handler.request_approval_outcome(&shell("ls")).await;
+            (outcome, handler)
+        });
+        let permission_id = loop {
+            if let Some(id) = first.pending_permission_ids("exec-1").await.pop() {
+                break id;
+            }
+            tokio::task::yield_now().await;
+        };
+        let (outcome, handler) = asked.await.expect("ask");
+        assert_eq!(
+            outcome,
+            ApprovalOutcome::NoAnswer,
+            "nobody answered in 300 ms"
+        );
+
+        // A refusal is still reported as one.
+        let refused =
+            tokio::spawn(async move { handler.request_approval_outcome(&shell("pwd")).await });
+        let refused_id = loop {
+            if let Some(id) = first.pending_permission_ids("exec-1").await.pop() {
+                if id != permission_id {
+                    break id;
+                }
+            }
+            tokio::task::yield_now().await;
+        };
+        first
+            .decide("exec-1", &refused_id, Decision::Deny)
+            .await
+            .expect("decided");
+        assert_eq!(refused.await.expect("ask"), ApprovalOutcome::Denied);
     }
 
     #[tokio::test]

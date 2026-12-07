@@ -3876,9 +3876,20 @@ async fn close_steer(state: &ServerState, session_key: &str, answered: bool) {
         let unseen = active.sent.split_off(skip);
         (active.sent, unseen)
     };
+    // A turn that ended without an answer still left the messages it read
+    // in the session history. Running each of them again would answer that
+    // same backlog once per message, so only the newest runs again and sees
+    // the others in the history. Unread messages run as before; with any
+    // waiting, the read ones need no follow-up of their own.
+    let rerun = if answered || !unseen.is_empty() {
+        None
+    } else {
+        seen.len().checked_sub(1)
+    };
     let settle = seen
         .into_iter()
-        .map(|message| (message, answered))
+        .enumerate()
+        .map(|(index, message)| (message, Some(index) != rerun))
         .chain(unseen.into_iter().map(|message| (message, false)));
     for ((message_id, payload, text), done) in settle {
         let settled = state
@@ -7436,6 +7447,23 @@ mod tests {
         assert_eq!(queue.drain().len(), 1);
         close_steer(&state, "steer-failed", false).await;
         assert_eq!(queued_ids(&state.executions, "steer-failed").await, ["b1"]);
+
+        // Several read messages: only the newest runs again. It sees the
+        // others in the history, so the backlog is answered once, not once
+        // per message.
+        let queue = open_turn("steer-backlog");
+        assert!(steer("steer-backlog", "e1").await && steer("steer-backlog", "e2").await);
+        assert_eq!(queue.drain().len(), 2);
+        close_steer(&state, "steer-backlog", false).await;
+        assert_eq!(queued_ids(&state.executions, "steer-backlog").await, ["e2"]);
+
+        // With unread messages waiting, those run and the read ones do not.
+        let queue = open_turn("steer-mixed");
+        assert!(steer("steer-mixed", "f1").await);
+        assert_eq!(queue.drain().len(), 1);
+        assert!(steer("steer-mixed", "f2").await);
+        close_steer(&state, "steer-mixed", false).await;
+        assert_eq!(queued_ids(&state.executions, "steer-mixed").await, ["f2"]);
 
         // `/stop` stops the turn and drops what was handed to it.
         let _queue = open_turn("steer-stop");

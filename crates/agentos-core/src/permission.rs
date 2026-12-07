@@ -45,4 +45,26 @@ pub trait PermissionPolicy: Send + Sync {
 pub trait ApprovalHandler: Send + Sync {
     /// Returns `true` when the operation is approved.
     async fn request_approval(&self, request: &PermissionRequest) -> bool;
+
+    /// Like [`ApprovalHandler::request_approval`], but tells a refusal
+    /// apart from a request nobody answered in time, so the model is not
+    /// told a person said no when nobody did. The default reports every
+    /// `false` as a refusal.
+    async fn request_approval_outcome(&self, request: &PermissionRequest) -> ApprovalOutcome {
+        if self.request_approval(request).await {
+            ApprovalOutcome::Approved
+        } else {
+            ApprovalOutcome::Denied
+        }
+    }
+}
+
+/// How an approval request ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalOutcome {
+    Approved,
+    /// A person refused.
+    Denied,
+    /// Nobody answered before the request expired.
+    NoAnswer,
 }

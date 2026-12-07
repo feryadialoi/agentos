@@ -61,6 +61,12 @@ minutes (`server.permissions.timeoutSeconds` default 900, was 24 hours).
 stored in `permission_grants` and survive restarts; session delete and `/reset`
 remove them.
 
+Update 2026-12-07: a permission request no longer expires by default
+(`timeoutSeconds` unset), the way a terminal agent waits for its user. A run
+waiting on a card gives its run slot back and takes one again before it goes
+on, so an ignored card stalls only its own conversation; a new message from the
+turn's author skips the card. `ask_user` questions keep their 900 s limit.
+
 **Shutdown timing.** The server drains for 30 s and cancels for 5 s. Compose
 `stop_grace_period` is 45 s, because 30 s killed the server before the cancel
 phase.

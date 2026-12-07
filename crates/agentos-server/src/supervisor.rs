@@ -668,8 +668,10 @@ async fn run_pump(
     images: Vec<agentos_core::message::ContentBlock>,
     tool_policy: RunToolPolicy,
     required_files: Vec<std::path::PathBuf>,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) {
+    // Held for the whole run, except while a card waits for a person.
+    let slot = RunSlot::new(supervisor.permits.clone(), permit);
     // Transition to running (a raced cancellation skips it).
     if entry.transition_to(RunStatus::Running).await.is_ok() {
         let _ = supervisor
@@ -701,10 +703,11 @@ async fn run_pump(
     });
 
     // Per-run approval handler (permission broker correlation).
-    let scoped_approval = supervisor.broker.scoped(
+    let scoped_approval = supervisor.broker.scoped_with_slot(
         entry.spec.id.clone(),
         entry.spec.session_id.clone(),
         entry.cancel.clone(),
+        Some(slot.clone()),
     );
 
     // `budgets.max_tokens_per_turn` rides on the run's policy: the executor
@@ -786,6 +789,7 @@ async fn run_pump(
             }
         }
         Err(agent_error) if agent_error.is_cancellation() => {
+            note_unanswered(&supervisor, &entry, "it was cancelled").await;
             finish_cancelled(&supervisor, &entry, finished_ms, "cancelled".into(), usage).await
         }
         // Stopped by the executor at the per-turn token cap, before the
@@ -799,10 +803,12 @@ async fn run_pump(
                 cap = limit,
                 "execution stopped at the per-turn token cap"
             );
+            note_unanswered(&supervisor, &entry, "it reached the per-turn token limit").await;
             let reason = crate::budgets::TOKEN_CAP_REASON.to_owned();
             finish_cancelled(&supervisor, &entry, finished_ms, reason, usage).await
         }
         Err(agent_error) => {
+            note_unanswered(&supervisor, &entry, "it failed with an error").await;
             finish_failed(&supervisor, &entry, finished_ms, agent_error, usage).await
         }
     }
@@ -953,6 +959,122 @@ async fn terminal_stamp(
 }
 
 /// Session ids are always stored as UUID text; parse centrally.
+/// The run slot a run holds while it works. A run waiting on a person (a
+/// permission card) gives it back through [`RunSlot::lease`], so a card
+/// nobody answers stalls only its own conversation, never every bot.
+pub struct RunSlot {
+    permits: Arc<Semaphore>,
+    held: std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+}
+
+impl RunSlot {
+    fn new(permits: Arc<Semaphore>, permit: tokio::sync::OwnedSemaphorePermit) -> Arc<Self> {
+        Arc::new(Self {
+            permits,
+            held: std::sync::Mutex::new(Some(permit)),
+        })
+    }
+
+    /// Gives the slot back until the lease is restored or dropped.
+    pub fn lease(self: &Arc<Self>) -> SlotLease {
+        drop(self.held.lock().expect("run slot").take());
+        SlotLease {
+            slot: Some(self.clone()),
+        }
+    }
+
+    fn hold(&self, permit: tokio::sync::OwnedSemaphorePermit) {
+        *self.held.lock().expect("run slot") = Some(permit);
+    }
+
+    #[cfg(test)]
+    fn is_held(&self) -> bool {
+        self.held.lock().expect("run slot").is_some()
+    }
+}
+
+/// A run slot given back while the run waits on a person.
+pub struct SlotLease {
+    slot: Option<Arc<RunSlot>>,
+}
+
+impl SlotLease {
+    /// Takes a slot again before the run goes on, waiting for one to free
+    /// like a queued run does. A cancelled run ends without one.
+    pub async fn restore(mut self, cancel: &CancellationToken) {
+        let Some(slot) = self.slot.take() else {
+            return;
+        };
+        let permit = tokio::select! {
+            _ = cancel.cancelled() => None,
+            permit = slot.permits.clone().acquire_owned() => permit.ok(),
+        };
+        if let Some(permit) = permit {
+            slot.hold(permit);
+        }
+    }
+}
+
+impl Drop for SlotLease {
+    /// The wait was dropped before it finished (the person sent a new
+    /// message, so the run goes on): take a free slot now, or the next one
+    /// that frees. The run may work without one until then.
+    fn drop(&mut self) {
+        let Some(slot) = self.slot.take() else {
+            return;
+        };
+        match slot.permits.clone().try_acquire_owned() {
+            Ok(permit) => slot.hold(permit),
+            Err(tokio::sync::TryAcquireError::Closed) => {}
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                tokio::spawn(async move {
+                    if let Ok(permit) = slot.permits.clone().acquire_owned().await {
+                        slot.hold(permit);
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Leaves a note in the session history when a run ends without an
+/// answer, the way a terminal agent marks an interrupted request: the next
+/// turn then knows the request above was cut off and answers the newest
+/// message instead of picking the old one up as if it were new. Written
+/// only after a user-side message (the prompt or tool results), so turns
+/// still alternate.
+async fn note_unanswered(supervisor: &Supervisor, entry: &ExecutionEntry, reason: &str) {
+    let session = parse_session_id(&entry.spec.session_id);
+    let history = match supervisor.session_store.load_messages(session).await {
+        Ok(history) => history,
+        Err(error) => {
+            tracing::warn!(execution = %entry.spec.id, %error, "reading history for the stop note");
+            return;
+        }
+    };
+    if !history
+        .last()
+        .is_some_and(|message| message.role == agentos_core::message::Role::User)
+    {
+        return;
+    }
+    let note = agentos_core::message::Message::assistant(vec![
+        agentos_core::message::ContentBlock::Text {
+            text: format!(
+                "[Stopped before answering: {reason}. The request above was not answered. \
+                 Answer the person's newest message.]"
+            ),
+        },
+    ]);
+    if let Err(error) = supervisor
+        .session_store
+        .append_message(session, &note)
+        .await
+    {
+        tracing::warn!(execution = %entry.spec.id, %error, "writing the stop note");
+    }
+}
+
 fn parse_session_id(text: &str) -> SessionId {
     match uuid::Uuid::parse_str(text) {
         Ok(uuid) => SessionId::from_uuid(uuid),
@@ -1681,6 +1803,65 @@ mod tests {
                 "three tool turns and the answer"
             );
         }
+    }
+
+    /// A run waiting on a person gives its slot back, so other runs start;
+    /// it takes one again (waiting for it like a queued run) before it goes
+    /// on, and a wait that is dropped early takes a free one at once.
+    #[tokio::test]
+    async fn a_run_waiting_on_a_person_gives_its_slot_back() {
+        let permits = Arc::new(Semaphore::new(1));
+        let first = permits.clone().acquire_owned().await.expect("slot");
+        let slot = RunSlot::new(permits.clone(), first);
+        assert_eq!(permits.available_permits(), 0);
+
+        let lease = slot.lease();
+        assert_eq!(permits.available_permits(), 1, "another run can start");
+        let other = permits.clone().try_acquire_owned().expect("free slot");
+        let restoring = tokio::spawn(async move {
+            lease.restore(&CancellationToken::new()).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!restoring.is_finished(), "it waits for a slot to free");
+        drop(other);
+        restoring.await.expect("restored");
+        assert!(slot.is_held());
+        assert_eq!(permits.available_permits(), 0);
+
+        drop(slot.lease());
+        assert!(slot.is_held(), "a dropped wait takes the free slot at once");
+        drop(slot);
+        assert_eq!(permits.available_permits(), 1, "the run's end frees it");
+    }
+
+    /// A run that ends without an answer leaves a note after the request,
+    /// so the next turn does not take the request up again as new; an
+    /// answered run leaves none.
+    #[tokio::test]
+    async fn a_run_that_ends_without_an_answer_leaves_a_note_in_the_history() {
+        // One tool turn, then the provider has nothing left and fails.
+        let (supervisor, _provider, _dir) = scripted_supervisor(vec![tool_turn(1)], None).await;
+        let row = run_to_end(&supervisor, None).await;
+        assert_eq!(row.status, RunStatus::Failed, "{row:?}");
+        let history = supervisor
+            .session_store
+            .load_messages(parse_session_id(&row.session_id))
+            .await
+            .expect("history");
+        let last = history.last().expect("a message");
+        assert_eq!(last.role, agentos_core::message::Role::Assistant);
+        assert!(last.text().contains("Stopped before answering"), "{last:?}");
+
+        let (supervisor, _provider, _dir) =
+            scripted_supervisor(vec![MockTurn::Text("done".into())], None).await;
+        let row = run_to_end(&supervisor, None).await;
+        assert_eq!(row.status, RunStatus::Completed);
+        let history = supervisor
+            .session_store
+            .load_messages(parse_session_id(&row.session_id))
+            .await
+            .expect("history");
+        assert_eq!(history.last().expect("a message").text(), "done");
     }
 
     /// A reservation is released by every way a submission can end: the

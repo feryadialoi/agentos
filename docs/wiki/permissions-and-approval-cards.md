@@ -30,15 +30,18 @@ crashes and repeated clicks, so they are checked with a TLA+ model (ADR 0050).
   on tool plus exact input, MCP tools on the tool id for any arguments. Grants
   are stored in `permission_grants`, survive restarts, and are removed on session
   delete or `/reset`. A grant is visible only once its decision landed.
-- **Timeout.** Unanswered requests are denied after 15 minutes
-  (`server.permissions.timeoutSeconds` default 900). A pending request holds a
-  run slot. The model is told "nobody answered the approval request in time",
-  not "denied by user" (`ApprovalHandler::request_approval_outcome`).
+- **No timeout by default.** A card waits until someone answers, like a terminal
+  agent waits for its user (since 2026-12-07; it was 15 minutes, and the turn was
+  cancelled). The waiting run gives its run slot back (`supervisor::RunSlot`) and
+  takes one again before it goes on, so an ignored card stalls only its own
+  conversation, not the other bots. `server.permissions.timeoutSeconds` still sets
+  a limit; past it the model is told "nobody answered the approval request in
+  time", not "denied by user" (`ApprovalHandler::request_approval_outcome`).
 - **A new message ends the wait.** When the turn's author sends a message while
   a card waits, the call is not run and the model reads the message with a note
   that the person spoke again (`SteerQueue::message_waiting`). Before this, a turn
-  sat on a card for the whole 15 minutes while the person kept asking what it was
-  doing (2026-12-07).
+  sat on a card for 15 minutes while the person kept asking what it was doing
+  (2026-12-07).
 - **Cards forced for some tools.** `memory_remember`, `memory_forget`,
   `reminder_set`, `reminder_cancel` are `ReadOnly` but `RunToolPolicy::card_tools`
   turns an Allow into Ask for every principal except `operator`. A policy Deny

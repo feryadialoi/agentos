@@ -516,15 +516,15 @@ const EN: &[(&str, &str)] = &[
     ("permission.card.title", "Permission needed: {tool}"),
     (
         "permission.card.body.tool",
-        "Allow once runs this call only. Always allow covers `{tool}` with any arguments for the rest of this session; other tools still ask. An expired ask stops this turn.",
+        "Allow once runs this call only. Always allow covers `{tool}` with any arguments for the rest of this session; other tools still ask. It waits for your answer; a new message from you skips it.",
     ),
     (
         "permission.card.body.request",
-        "Allow once runs this call only. Always allow covers this exact request for the rest of this session. An expired ask stops this turn.",
+        "Allow once runs this call only. Always allow covers this exact request for the rest of this session. It waits for your answer; a new message from you skips it.",
     ),
     (
         "permission.card.body.risky",
-        "Allow once runs this command only. There is no Always allow for it: it asks every time. An expired ask stops this turn.",
+        "Allow once runs this command only. There is no Always allow for it: it asks every time. It waits for your answer; a new message from you skips it.",
     ),
     (
         "permission.warning.root",

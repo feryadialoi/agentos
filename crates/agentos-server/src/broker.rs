@@ -137,11 +137,24 @@ impl PermissionBroker {
         session_id: String,
         cancel: CancellationToken,
     ) -> Arc<dyn ApprovalHandler> {
+        self.scoped_with_slot(execution_id, session_id, cancel, None)
+    }
+
+    /// Like [`PermissionBroker::scoped`], for a run holding `slot`: the run
+    /// gives the slot back while a card waits for a person.
+    pub fn scoped_with_slot(
+        self: &Arc<Self>,
+        execution_id: String,
+        session_id: String,
+        cancel: CancellationToken,
+        slot: Option<Arc<crate::supervisor::RunSlot>>,
+    ) -> Arc<dyn ApprovalHandler> {
         Arc::new(ScopedApproval {
             broker: self.clone(),
             execution_id,
             session_id,
             cancel,
+            slot,
         })
     }
 
@@ -437,7 +450,8 @@ impl PermissionBroker {
                     tool: request.tool.clone(),
                     input: request.input.clone(),
                     side_effect: side_effect_text(request.side_effect).to_owned(),
-                    timeout_seconds: self.settings.timeout.as_secs(),
+                    // 0: no limit, it waits for an answer.
+                    timeout_seconds: self.settings.timeout.map_or(0, |limit| limit.as_secs()),
                 })
                 .await;
             self.emit(entry, envelope).await;
@@ -464,9 +478,15 @@ impl PermissionBroker {
         // full pending wait, whatever path resolved them.
         let wait_started = std::time::Instant::now();
         let timeout = self.settings.timeout;
+        let expired = async {
+            match timeout {
+                Some(limit) => tokio::time::sleep(limit).await,
+                None => std::future::pending().await,
+            }
+        };
         let outcome = tokio::select! {
             resolved = rx => resolved.unwrap_or(PermissionOutcome::Cancelled),
-            _ = tokio::time::sleep(timeout) => PermissionOutcome::Timeout,
+            _ = expired => PermissionOutcome::Timeout,
             _ = cancel.cancelled() => PermissionOutcome::Cancelled,
         };
         agentos_core::metrics::global().permission_decision_millis(
@@ -580,6 +600,7 @@ struct ScopedApproval {
     execution_id: String,
     session_id: String,
     cancel: CancellationToken,
+    slot: Option<Arc<crate::supervisor::RunSlot>>,
 }
 
 #[async_trait::async_trait]
@@ -621,6 +642,9 @@ impl ApprovalHandler for ScopedApproval {
         let execution_id = self.execution_id.clone();
         let session_id = self.session_id.clone();
         let request = request.clone();
+        // Waiting on a person is not work: the slot goes back meanwhile so
+        // other conversations keep answering.
+        let lease = self.slot.as_ref().map(|slot| slot.lease());
         let outcome = tokio::spawn(async move {
             broker
                 .request(&execution_id, &session_id, &request, ask_token)
@@ -628,6 +652,9 @@ impl ApprovalHandler for ScopedApproval {
         })
         .await
         .unwrap_or(PermissionOutcome::Cancelled);
+        if let Some(lease) = lease {
+            lease.restore(&self.cancel).await;
+        }
         match outcome {
             PermissionOutcome::Allowed => ApprovalOutcome::Approved,
             PermissionOutcome::Timeout => ApprovalOutcome::NoAnswer,
@@ -672,7 +699,7 @@ mod tests {
             store.clone(),
             Arc::new(ExecutionRegistry::default()),
             PermissionSettings {
-                timeout: std::time::Duration::from_millis(300),
+                timeout: Some(std::time::Duration::from_millis(300)),
                 ..Default::default()
             },
         ))
@@ -857,7 +884,7 @@ mod tests {
             store.clone(),
             Arc::new(ExecutionRegistry::default()),
             PermissionSettings {
-                timeout: std::time::Duration::from_secs(3600),
+                timeout: Some(std::time::Duration::from_secs(3600)),
                 ..Default::default()
             },
         ));

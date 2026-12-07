@@ -66,7 +66,7 @@ Phase coverage note: ✅ = landed and tested; ☐ = still an open tracker item
 
 | Scenario | Behavior | Proof | Residual risk |
 |---|---|---|---|
-| Approval never answered | Auto-**deny** after `permissions.timeoutSeconds` (24 h default); run released | `permission_timeout_denies_and_releases_the_run`, `headless_permission_allows_after_decision`, `approval_denied_produces_error_tool_result` | None |
+| Approval never answered | Waits for an answer and gives its run slot back meanwhile; a new message from the author skips it; auto-**deny** only when `permissions.timeoutSeconds` is set | `permission_timeout_denies_and_releases_the_run`, `headless_permission_allows_after_decision`, `approval_denied_produces_error_tool_result` | None |
 | Decision after expiry / cancel / already-resolved | `409 permission_expired` | `permission_decision_is_atomic_and_expired_requests_fail` | Crash between event emission and row determination labels never-decided rows "expired" on replay (known mislabel, audit) |
 | Duplicate/conflicting decision | Atomic replay: same decision → same outcome; different → `409 decision_conflict` | `permission_decision_is_atomic_and_expired_requests_fail` | — |
 | Decision against unknown permission | `404 permission_not_found` | broker.rs/api.rs contract | — |

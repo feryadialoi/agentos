@@ -523,6 +523,10 @@ const EN: &[(&str, &str)] = &[
         "Allow once runs this call only. Always allow covers this exact request for the rest of this session. It waits for your answer; a new message from you skips it.",
     ),
     (
+        "permission.card.body.commands",
+        "Allow once runs this command only. Always allow lets {commands} run with any arguments for the rest of this session; other commands still ask. It waits for your answer; a new message from you skips it.",
+    ),
+    (
         "permission.card.body.risky",
         "Allow once runs this command only. There is no Always allow for it: it asks every time. It waits for your answer; a new message from you skips it.",
     ),
@@ -578,6 +582,10 @@ const EN: &[(&str, &str)] = &[
     (
         "permission.session.request",
         "This exact request runs without asking until the session ends.",
+    ),
+    (
+        "permission.session.commands",
+        "What the card named runs without asking until the session ends; other commands still ask.",
     ),
     ("permission.allowed.title", "Granted, continuing"),
     ("permission.denied.title", "Denied"),

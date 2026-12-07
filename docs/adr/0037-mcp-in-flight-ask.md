@@ -59,7 +59,13 @@ policies and are unchanged.
 | Built-in (`shell`, ...) | that exact request | session + tool + arguments |
 
 A built-in like `shell` spans every possible command, so a tool-wide grant would
-be a much larger promise than the card shows. The grant is only consulted when
+be a much larger promise than the card shows.
+
+Update 2026-12-07: a `shell` grant is now one grant per command name the card
+lists (`du`, `sort`, `head`), with any arguments, like a terminal agent's `du:*`
+rule; the card names those commands. A command with `$` or a backtick keeps the
+exact-request key, and a root or dangerous command never uses a grant. A read-only
+command (`command_risk::is_read_only`) runs without a card for an operator. The grant is only consulted when
 the resolver returns `Ask`, so explicit `deny` and `allow` rules beat it. It is
 stored before the run wakes, so the script's next call to that id finds it.
 

@@ -1060,10 +1060,14 @@ async fn an_extra_bots_permission_card_is_posted_by_that_bot() {
         .workspace(root.path())
         .model("mock/text")
         // Built-in tools on, so `shell` exists and, as an external process,
-        // asks for approval under the default policy.
+        // asks for approval under the default policy (a command that writes:
+        // one that only reads runs without a card).
         .with_default_tools()
         .with_mock_provider(vec![
-            MockTurn::ToolUses(vec![("shell".into(), json!({ "command": "pwd" }))]),
+            MockTurn::ToolUses(vec![(
+                "shell".into(),
+                json!({ "command": "touch card-check.txt" }),
+            )]),
             MockTurn::Text("done".into()),
         ])
         .with_session_store(store.clone())

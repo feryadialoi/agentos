@@ -13,13 +13,25 @@ pub use agentos_core::permission::Decision;
 use agentos_core::permission::{ApprovalHandler, PermissionPolicy, PermissionRequest};
 
 /// Default policy: allow read-only tools, ask for everything else
-/// (workspace mutation, external processes, network).
+/// (workspace mutation, external processes, network). A `shell` command that
+/// only reads (`df`, `du | sort`, `systemctl status`) is allowed like a
+/// read-only tool, the way a terminal agent runs those without asking; the
+/// gateway still puts a card on it for anyone but an operator.
 pub struct SideEffectPolicy;
 
 #[async_trait]
 impl PermissionPolicy for SideEffectPolicy {
     async fn evaluate(&self, request: &PermissionRequest) -> Decision {
-        if request.side_effect.requires_approval_default() {
+        let read_only_shell = request.tool == "shell"
+            && request
+                .input
+                .get("command")
+                .or_else(|| request.input.get("cmd"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(agentos_tools::command_risk::is_read_only);
+        if read_only_shell {
+            Decision::Allow
+        } else if request.side_effect.requires_approval_default() {
             Decision::Ask
         } else {
             Decision::Allow

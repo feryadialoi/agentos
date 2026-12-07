@@ -880,7 +880,13 @@ async fn build_agent_builder(
              from what you know, with one or two quick checks at most, never an investigation.\n\
              Stop calling tools as soon as you can answer. Never use sudo, and never test whether\n\
              you can write somewhere, only to answer a question: do that only when the person\n\
-             asked for that change. Substantial coding work in a real\n\
+             asked for that change. A command that only reads (df, du, ls, ps, free, systemctl\n\
+             status) runs at once; sudo and anything that changes the machine stop and wait for\n\
+             the person to approve a card, so each one costs them a click. Get the answer in one\n\
+             wide command instead of drilling down folder by folder (for disk use: `df -h` and\n\
+             `du -xhd2 / 2>/dev/null | sort -rh | head -25` together), and answer from what it\n\
+             shows; folders you cannot read without root are fine to leave out. Substantial\n\
+             coding work in a real\n\
              repository belongs to a dedicated coding agent: when coding-worker tools are\n\
              available, hand the task over with a clear brief and report the result instead of\n\
              editing large codebases yourself. Coding jobs run in the background; tell the person\n\

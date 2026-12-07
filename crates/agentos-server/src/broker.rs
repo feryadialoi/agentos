@@ -90,7 +90,7 @@ pub struct PermissionBroker {
     /// Pending requests keyed by permission id; a resolved channel is
     /// removed by the resolving task, so clients can never decide twice.
     pending: tokio::sync::Mutex<HashMap<String, Arc<PendingGrip>>>,
-    /// Session-scoped approvals serving `allow_session` (see [`grant_key`]);
+    /// Session-scoped approvals serving `allow_session` (see [`grant_keys`]);
     /// consulted before a request becomes pending. A cache over the
     /// `permission_grants` table: a grant survives a restart and is read
     /// back the first time its session asks again.
@@ -101,7 +101,7 @@ struct PendingGrip {
     execution_id: String,
     session_id: String,
     tool: String,
-    grant_key: String,
+    grant_keys: Vec<String>,
     /// A root or dangerous shell command: "always allow" on it is taken as
     /// "allow once", and no grant is ever written for it.
     no_grant: bool,
@@ -297,10 +297,18 @@ impl PermissionBroker {
             // instead of raising a second card: it is in the cache before
             // the send wakes the run.
             let mut cache = self.session_cache.lock().await;
-            cache.insert(grip.grant_key.clone(), ());
+            // Only the keys this decision adds come back out: a command name
+            // granted earlier stays granted.
+            let added: Vec<&String> = grip
+                .grant_keys
+                .iter()
+                .filter(|key| cache.insert((*key).clone(), ()).is_none())
+                .collect();
             let landed = sender.send(outcome).is_ok();
             if !landed {
-                cache.remove(&grip.grant_key);
+                for key in added {
+                    cache.remove(key);
+                }
             }
             landed
         } else {
@@ -315,7 +323,9 @@ impl PermissionBroker {
         if decision == Decision::AllowSession {
             // Durable only once the decision landed, so a restart cannot
             // bring back a grant that was never given.
-            self.persist_grant(&grip.session_id, &grip.grant_key).await;
+            for key in &grip.grant_keys {
+                self.persist_grant(&grip.session_id, key).await;
+            }
         }
         let _ = self
             .store
@@ -407,7 +417,7 @@ impl PermissionBroker {
             execution_id: execution_id.to_owned(),
             session_id: session_id.to_owned(),
             tool: request.tool.clone(),
-            grant_key: grant_key(session_id, &request.tool, &input_json),
+            grant_keys: grant_keys(session_id, &request.tool, &input_json),
             no_grant: agentos_tools::command_risk::needs_fresh_approval(
                 &request.tool,
                 &request.input,
@@ -612,12 +622,15 @@ impl ApprovalHandler for ScopedApproval {
     async fn request_approval_outcome(&self, request: &PermissionRequest) -> ApprovalOutcome {
         // Session-scoped approvals apply before a request becomes pending.
         let input_json = serde_json::to_string(&request.input).unwrap_or_else(|_| "{}".into());
-        let key = grant_key(&self.session_id, &request.tool, &input_json);
+        let keys = grant_keys(&self.session_id, &request.tool, &input_json);
         // A root or dangerous command never matches a grant, even one given
         // for the very same text before the rules got stricter.
-        if !agentos_tools::command_risk::needs_fresh_approval(&request.tool, &request.input)
-            && self.broker.has_grant(&self.session_id, &key).await
-        {
+        let mut granted =
+            !agentos_tools::command_risk::needs_fresh_approval(&request.tool, &request.input);
+        for key in &keys {
+            granted = granted && self.broker.has_grant(&self.session_id, key).await;
+        }
+        if granted {
             self.broker
                 .store
                 .audit(
@@ -675,18 +688,47 @@ pub fn side_effect_text(side_effect: SideEffect) -> &'static str {
 
 /// Whether "Always allow" covers the whole tool. MCP ids (`server.tool`, the
 /// only names with a dot) grant the id with any arguments, since their rules
-/// are per id too. A built-in like `shell` spans every command, so its grant
-/// stays on the exact request the card showed.
+/// are per id too. A `shell` grant covers the commands the card showed by
+/// name ([`shell_grant_names`]); any other built-in stays on the exact
+/// request.
 pub fn grant_covers_whole_tool(tool: &str) -> bool {
     tool.contains('.')
 }
 
-/// Session grant key, per [`grant_covers_whole_tool`].
-fn grant_key(session_id: &str, tool: &str, input_json: &str) -> String {
+/// The command names a `shell` "always allow" covers, like a terminal
+/// agent's `du:*` rule: `du -xhd1 / | sort -rh | head` gives `du`, `head`,
+/// `sort`, so a later `du`, alone or piped into those, runs without a card. Empty for
+/// other tools, and for a command that cannot be read plainly (that one is
+/// granted only as its exact text).
+pub fn shell_grant_names(tool: &str, input: &serde_json::Value) -> Vec<String> {
+    if tool != "shell" {
+        return Vec::new();
+    }
+    input
+        .get("command")
+        .or_else(|| input.get("cmd"))
+        .and_then(serde_json::Value::as_str)
+        .map(agentos_tools::command_risk::command_names)
+        .unwrap_or_default()
+}
+
+/// Session grant keys, per [`grant_covers_whole_tool`] and
+/// [`shell_grant_names`]: one per shell command name, so a grant given on
+/// `du | sort | head` also covers a later `du` alone. A request is covered
+/// when the session holds every one of its keys.
+fn grant_keys(session_id: &str, tool: &str, input_json: &str) -> Vec<String> {
     if grant_covers_whole_tool(tool) {
-        format!("{session_id}|{tool}")
+        return vec![format!("{session_id}|{tool}")];
+    }
+    let input = serde_json::from_str(input_json).unwrap_or(serde_json::Value::Null);
+    let names = shell_grant_names(tool, &input);
+    if names.is_empty() {
+        vec![format!("{session_id}|{tool}|{input_json}")]
     } else {
-        format!("{session_id}|{tool}|{input_json}")
+        names
+            .iter()
+            .map(|name| format!("{session_id}|{tool}:{name}"))
+            .collect()
     }
 }
 
@@ -852,24 +894,55 @@ mod tests {
 
         // A grant stored for the same text (from before the rule) does not match either.
         let input_json = serde_json::to_string(&request.input).expect("json");
-        let key = grant_key("session-1", "shell", &input_json);
-        store
-            .insert_permission_grant("session-1", &key)
-            .await
-            .expect("grant");
+        for key in grant_keys("session-1", "shell", &input_json) {
+            store
+                .insert_permission_grant("session-1", &key)
+                .await
+                .expect("grant");
+        }
         assert!(!covered(&broker(&store), &request).await);
         // An ordinary command with the same kind of grant is still covered.
         let plain = shell("ls");
-        let plain_key = grant_key(
+        for key in grant_keys(
             "session-1",
             "shell",
             &serde_json::to_string(&plain.input).expect("json"),
-        );
-        store
-            .insert_permission_grant("session-1", &plain_key)
-            .await
-            .expect("grant");
+        ) {
+            store
+                .insert_permission_grant("session-1", &key)
+                .await
+                .expect("grant");
+        }
         assert!(covered(&broker(&store), &plain).await);
+    }
+
+    #[tokio::test]
+    async fn a_shell_grant_covers_the_same_commands_with_any_arguments() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(
+            ExecutionStore::open(&dir.path().join("db.sqlite3"))
+                .await
+                .expect("store"),
+        );
+        let granted = shell("du -xhd1 /srv 2>/dev/null | sort -rh | head -12");
+        for key in grant_keys(
+            "session-1",
+            "shell",
+            &serde_json::to_string(&granted.input).expect("json"),
+        ) {
+            store
+                .insert_permission_grant("session-1", &key)
+                .await
+                .expect("grant");
+        }
+        let broker = broker(&store);
+        assert!(covered(&broker, &shell("du -sh /home | sort -h | head -3")).await);
+        // Each name stands on its own, like a `du:*` rule.
+        assert!(covered(&broker, &shell("du -sh /home")).await);
+        // A command not granted, or with sudo, still asks.
+        assert!(!covered(&broker, &shell("du -sh /home | wc -l")).await);
+        assert!(!covered(&broker, &shell("rm -r /srv/cache")).await);
+        assert!(!covered(&broker, &shell("sudo du -sh / | sort -h | head")).await);
     }
 
     #[tokio::test]

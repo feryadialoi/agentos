@@ -349,6 +349,245 @@ fn disables_ssh(cmd: &str, args: &[String]) -> bool {
         })
 }
 
+/// Commands that only read: they look at files, processes, disks or the
+/// network state and change nothing. Some need their arguments checked too
+/// ([`reads_only`]).
+const READ_ONLY_COMMANDS: [&str; 52] = [
+    "ls",
+    "df",
+    "du",
+    "free",
+    "uptime",
+    "whoami",
+    "id",
+    "hostname",
+    "uname",
+    "pwd",
+    "date",
+    "echo",
+    "printf",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "sort",
+    "uniq",
+    "cut",
+    "tr",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "stat",
+    "file",
+    "which",
+    "type",
+    "ps",
+    "pgrep",
+    "lsblk",
+    "findmnt",
+    "nproc",
+    "lscpu",
+    "ss",
+    "netstat",
+    "test",
+    "true",
+    "column",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    "tree",
+    "find",
+    "systemctl",
+    "journalctl",
+    "docker",
+    "git",
+    "vmstat",
+    "iostat",
+];
+
+/// Shell text that stays read-only: discarding output or merging stderr.
+const HARMLESS_REDIRECTS: [&str; 5] = ["2>&1", "&>/dev/null", "2>/dev/null", ">/dev/null", "1>&2"];
+
+/// Text naming key material, credentials or other processes' state. A
+/// command holding any of it is never read-only, so it keeps its card.
+const CREDENTIAL_MARKERS: [&str; 14] = [
+    ".ssh",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "shadow",
+    "gshadow",
+    ".gnupg",
+    ".aws",
+    "credentials",
+    ".netrc",
+    ".docker/config",
+    "token",
+    "secret",
+    "/proc/",
+];
+
+/// Whether `command` only reads, the kind of command a terminal agent runs
+/// without asking: every simple command in it is a known reader used in a
+/// reading way, with no root, no write redirect, no substitution and no
+/// variable. Lexical like the rest of this module, so it says no to anything
+/// it cannot read plainly.
+pub fn is_read_only(command: &str) -> bool {
+    let mut text = command.to_owned();
+    for redirect in HARMLESS_REDIRECTS {
+        text = text.replace(redirect, " ");
+    }
+    if text.contains(['>', '<', '`', '$']) || assess(command).is_risky() {
+        return false;
+    }
+    // Reading credentials is not a harmless look: it still asks.
+    let lower = text.to_lowercase();
+    if CREDENTIAL_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        return false;
+    }
+    let mut any = false;
+    for segment in segments(&text) {
+        let words = words_of(segment);
+        if words.is_empty() {
+            continue;
+        }
+        let (Some(cmd), args) = command_and_args(&words) else {
+            // Only wrappers or assignments (`env` alone prints secrets).
+            return false;
+        };
+        if !reads_only(&cmd, &args) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+fn reads_only(cmd: &str, args: &[String]) -> bool {
+    if !READ_ONLY_COMMANDS.contains(&cmd) {
+        return false;
+    }
+    let first = args
+        .iter()
+        .find(|arg| !arg.starts_with('-'))
+        .map(String::as_str);
+    match cmd {
+        // `-o file` writes the result.
+        "sort" => !args
+            .iter()
+            .any(|arg| arg == "-o" || arg.starts_with("--output")),
+        // A second file operand is the output file.
+        "uniq" => args.iter().filter(|arg| !arg.starts_with('-')).count() <= 1,
+        "find" => !args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "-exec"
+                    | "-execdir"
+                    | "-ok"
+                    | "-okdir"
+                    | "-delete"
+                    | "-fprint"
+                    | "-fprint0"
+                    | "-fprintf"
+                    | "-fls"
+            )
+        }),
+        "systemctl" => matches!(
+            first,
+            Some(
+                "status"
+                    | "is-active"
+                    | "is-enabled"
+                    | "is-failed"
+                    | "list-units"
+                    | "list-unit-files"
+                    | "list-timers"
+                    | "show"
+                    | "cat"
+            )
+        ),
+        // Reading logs; `--vacuum-*`, `--rotate` and `--flush` change them.
+        "journalctl" => !args
+            .iter()
+            .any(|arg| arg.starts_with("--vacuum") || arg == "--rotate" || arg == "--flush"),
+        "docker" => match first {
+            Some("ps" | "images" | "inspect" | "logs" | "version" | "info" | "df" | "top") => true,
+            Some("stats") => args.iter().any(|arg| arg == "--no-stream"),
+            Some("system") => args.iter().any(|arg| arg == "df" || arg == "info"),
+            Some("compose") => args.iter().any(|arg| arg == "ps" || arg == "logs"),
+            _ => false,
+        },
+        "git" => {
+            matches!(
+                first,
+                Some("status" | "log" | "diff" | "show" | "rev-parse")
+            ) && !args.iter().any(|arg| arg.starts_with("--output"))
+        }
+        // `-K` closes sockets.
+        "ss" => !(args.iter().any(|arg| arg == "--kill") || short_flags_contain(args, &['K'])),
+        _ => true,
+    }
+}
+
+/// Tools whose first word after the name is what they do.
+const SUBCOMMAND_TOOLS: [&str; 14] = [
+    "systemctl",
+    "docker",
+    "git",
+    "npm",
+    "pnpm",
+    "yarn",
+    "cargo",
+    "apt",
+    "apt-get",
+    "kubectl",
+    "pip",
+    "brew",
+    "service",
+    "journalctl",
+];
+
+/// The names of the commands in a shell command, sorted and without
+/// repeats, for an "always allow" that covers those commands with any
+/// arguments. Empty when a part cannot be read plainly (a substitution, a
+/// variable, a segment with no command), so the caller falls back to the
+/// exact text.
+pub fn command_names(command: &str) -> Vec<String> {
+    let mut text = command.to_owned();
+    for redirect in HARMLESS_REDIRECTS {
+        text = text.replace(redirect, " ");
+    }
+    if text.contains(['`', '$']) {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    for segment in segments(&text) {
+        let words = words_of(segment);
+        if words.is_empty() {
+            continue;
+        }
+        match command_and_args(&words) {
+            // `systemctl restart` is one permission, `systemctl stop` another.
+            (Some(cmd), args) if SUBCOMMAND_TOOLS.contains(&cmd.as_str()) => {
+                match args.iter().find(|arg| !arg.starts_with('-')) {
+                    Some(sub) => names.push(format!("{cmd} {sub}")),
+                    None => names.push(cmd),
+                }
+            }
+            (Some(cmd), _) => names.push(cmd),
+            (None, _) => return Vec::new(),
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// `curl` or `wget` output fed to a shell or an interpreter: through a pipe,
 /// or as `sh -c "$(curl ...)"` or `bash <(curl ...)`.
 fn pipes_download_into_shell(command: &str) -> bool {
@@ -512,5 +751,83 @@ mod tests {
             &serde_json::json!({ "command": "ls" })
         ));
         assert!(!needs_fresh_approval("shell", &serde_json::json!({})));
+    }
+
+    #[test]
+    fn plain_reading_commands_are_read_only() {
+        for command in [
+            "df -h -x tmpfs -x devtmpfs 2>/dev/null; echo \"--- inodes:\"; df -i",
+            "du -xhd1 /var 2>/dev/null | sort -rh | head -20",
+            "ls -la /var/www && cat /etc/os-release | head -3",
+            "free -m; uptime; ps aux --sort=-%mem | head",
+            "systemctl status nginx --no-pager",
+            "journalctl -u agentos -n 40 --no-pager",
+            "docker ps --format '{{.Names}}'",
+            "docker stats --no-stream",
+            "git log --oneline -5",
+            "find /var/log -name '*.gz' -size +10M",
+            "timeout 5 du -sh /srv",
+        ] {
+            assert!(is_read_only(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn anything_that_writes_or_escalates_is_not_read_only() {
+        for command in [
+            "sudo -n du -xhd1 /",
+            "df -h > /tmp/disk.txt",
+            "echo x >> ~/.bashrc",
+            "cat $(ls)",
+            "cat `ls`",
+            "echo $SECRET",
+            "env",
+            "sort -o out.txt in.txt",
+            "uniq in.txt out.txt",
+            "find / -name x -delete",
+            "find . -exec rm {} ;",
+            "systemctl restart nginx",
+            "journalctl --vacuum-time=1d",
+            "docker rm -f web",
+            "docker stats",
+            "git commit -m x",
+            "git diff --output=patch",
+            "ss -K dst 1.2.3.4",
+            "du -sh / | xargs rm",
+            "rm -rf build",
+            "npm install",
+            "df -h; rm x",
+            "cat ~/.ssh/id_ed25519",
+            "ls -la /home/agentos/.ssh",
+            "head /etc/shadow",
+            "cat ~/.aws/credentials",
+            "grep -r token /srv/app",
+            "cat /proc/1/cmdline",
+            "",
+        ] {
+            assert!(!is_read_only(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn command_names_cover_a_command_with_any_arguments() {
+        assert_eq!(
+            command_names("du -xhd1 / 2>/dev/null | sort -rh | head -12"),
+            ["du", "head", "sort"]
+        );
+        assert_eq!(
+            command_names("du -xhd1 /var /home | sort -rh | head -20"),
+            command_names("du -xhd1 / 2>/dev/null | sort -rh | head -12")
+        );
+        assert_eq!(
+            command_names("systemctl --no-pager restart nginx"),
+            ["systemctl restart"]
+        );
+        assert_ne!(
+            command_names("systemctl stop sshd"),
+            command_names("systemctl restart nginx")
+        );
+        assert!(command_names("cat $(ls)").is_empty());
+        assert!(command_names("FOO=1").is_empty());
     }
 }

@@ -1735,12 +1735,15 @@ fn log_principal_tool_defaults(config: &crate::config::DiscordGatewaySettings) {
 /// Memory and reminder tools are `ReadOnly` (they only change the caller's
 /// own scope), so they run without a card. Text a non-operator did not
 /// intend can steer them (plant or forget a fact, schedule a reminder), so
-/// for any principal other than `operator` they ask for a card.
-const CARD_FOR_NON_OPERATOR: [&str; 4] = [
+/// for any principal other than `operator` they ask for a card. The same
+/// goes for a `shell` command the policy allows as read-only.
+const CARD_FOR_NON_OPERATOR: [&str; 5] = [
     "memory_remember",
     "memory_forget",
     "reminder_set",
     "reminder_cancel",
+    // A reading command runs without a card for an operator only.
+    "shell",
 ];
 
 fn require_cards_for_principal(
@@ -1810,6 +1813,9 @@ struct PermissionNotice {
     /// not show it unchanged (risky, long, or holding characters the
     /// summary rewrites). Shown verbatim on the card, never truncated.
     command: Option<String>,
+    /// The command names a `shell` "always allow" covers; empty when it
+    /// covers only the exact request.
+    commands: Vec<String>,
 }
 
 /// Longest command shown inside the card itself; a longer one goes in
@@ -1952,7 +1958,7 @@ async fn send_permission_notices(
                         app.catalog.text("permission.card.body.risky")
                     )
                 }
-                None => permission_card_body(&app.catalog, &notice.tool),
+                None => permission_card_body(&app.catalog, &notice.tool, &notice.commands),
             },
             fields: {
                 let mut fields = vec![
@@ -2061,11 +2067,20 @@ fn take_undeliverable(permission_id: &str) -> bool {
 /// Discord rejects a message whose embed title is longer than this.
 const DISCORD_EMBED_TITLE_LIMIT: usize = 256;
 
-/// Card copy stating exactly what each button covers.
-fn permission_card_body(catalog: &gw::Catalog, tool: &str) -> String {
+/// Card copy stating exactly what each button covers. `commands` are the
+/// names a `shell` "always allow" covers (`broker::shell_grant_names`).
+fn permission_card_body(catalog: &gw::Catalog, tool: &str, commands: &[String]) -> String {
     if crate::broker::grant_covers_whole_tool(tool) {
         let tool = truncate_permission_detail(&sanitize_permission_detail(tool), 200);
         catalog.render("permission.card.body.tool", &[("tool", &tool)])
+    } else if !commands.is_empty() {
+        let names = commands
+            .iter()
+            .map(|name| format!("`{}`", sanitize_permission_detail(name)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let names = truncate_permission_detail(&names, 300);
+        catalog.render("permission.card.body.commands", &[("commands", &names)])
     } else {
         catalog.text("permission.card.body.request")
     }
@@ -2111,6 +2126,8 @@ fn permission_update(app: &GatewayApp, kind: &str, tool: &str, request: &str) ->
         let scope = if crate::broker::grant_covers_whole_tool(tool) {
             let tool = truncate_permission_detail(&sanitize_permission_detail(tool), 200);
             catalog.render("permission.session.tool", &[("tool", &tool)])
+        } else if tool == "shell" {
+            catalog.text("permission.session.commands")
         } else {
             catalog.text("permission.session.request")
         };
@@ -5450,6 +5467,7 @@ async fn pending_permission_notices(
                     tools: Vec::new(),
                     risk: Default::default(),
                     command: None,
+                    commands: Vec::new(),
                 })
                 .collect()
         }
@@ -5495,6 +5513,7 @@ fn permission_notice(
         tools,
         risk,
         command,
+        commands: crate::broker::shell_grant_names(tool, input),
     }
 }
 
@@ -6706,6 +6725,7 @@ mod tests {
             tools: Vec::new(),
             risk: Default::default(),
             command: None,
+            commands: Vec::new(),
         };
 
         assert_eq!(
@@ -6868,17 +6888,27 @@ mod tests {
 
     #[test]
     fn card_copy_states_what_always_allow_covers() {
-        let mcp = permission_card_body(&en(), "gateos.crm_update");
+        let mcp = permission_card_body(&en(), "gateos.crm_update", &[]);
         assert!(
             mcp.contains("`gateos.crm_update` with any arguments"),
             "{mcp}"
         );
         assert!(mcp.contains("other tools still ask"), "{mcp}");
-        let shell = permission_card_body(&en(), "shell");
-        assert!(shell.contains("this exact request"), "{shell}");
+        let unreadable = permission_card_body(&en(), "shell", &[]);
+        assert!(unreadable.contains("this exact request"), "{unreadable}");
+        let names = crate::broker::shell_grant_names(
+            "shell",
+            &json!({ "command": "du -xhd1 / | sort -rh | head -12" }),
+        );
+        let shell = permission_card_body(&en(), "shell", &names);
+        assert!(
+            shell.contains("`du`, `head`, `sort` run with any arguments"),
+            "{shell}"
+        );
+        assert!(shell.contains("other commands still ask"), "{shell}");
         // A tool id is server data: both the title and the body stay bounded.
         assert!(
-            permission_card_body(&en(), &format!("a.{}", "b".repeat(9_000)))
+            permission_card_body(&en(), &format!("a.{}", "b".repeat(9_000)), &[])
                 .chars()
                 .count()
                 < 4_096
@@ -6907,6 +6937,7 @@ mod tests {
             tools: Vec::new(),
             risk: Default::default(),
             command: None,
+            commands: Vec::new(),
         };
 
         assert_eq!(

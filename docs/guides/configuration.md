@@ -702,6 +702,7 @@ it is out of date.
 | `permission.card.title` | `{tool}` | none |
 | `permission.card.body.tool` | `{tool}` | none |
 | `permission.card.body.request` | none | none |
+| `permission.card.body.commands` | `{commands}` | none |
 | `permission.card.body.risky` | none | none |
 | `permission.warning.root` | `{matched}` | none |
 | `permission.warning.danger` | `{matched}` | none |
@@ -723,6 +724,7 @@ it is out of date.
 | `permission.session.title` | none | none |
 | `permission.session.tool` | `{tool}` | none |
 | `permission.session.request` | none | none |
+| `permission.session.commands` | none | none |
 | `permission.allowed.title` | none | none |
 | `permission.denied.title` | none | none |
 | `permission.denied.body` | none | none |
@@ -936,9 +938,12 @@ applies, so `"mcp_execute": "deny"` turns Code Mode off.
 
 On a Discord card, **Allow once** runs that call only. **Always allow** covers
 the named tool id with any arguments for the rest of the session; other tools
-still ask, and `deny` rules still win. For a built-in tool such as `shell` it
-covers only that exact request. Grants are held in memory, so after a restart
-the next call asks again.
+still ask, and `deny` rules still win. For `shell` it covers the commands the
+card names (`du`, `sort`, `head`) with any arguments, and a root or dangerous
+command always asks; for any other built-in it covers only that exact request.
+For an operator, a `shell` command that only reads (`df`, `du`, `ls`,
+`systemctl status`) runs without a card. Grants are held in memory, so after a
+restart the next call asks again.
 
 ```jsonc
 {

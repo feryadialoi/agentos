@@ -15,7 +15,12 @@ crashes and repeated clicks, so they are checked with a TLA+ model (ADR 0050).
 ## How it works
 
 - **Default gate.** `ReadOnly` tools run; `MutatesWorkspace` and `ExternalProcess`
-  tools ask (`crates/agentos/src/policies.rs`).
+  tools ask (`crates/agentos/src/policies.rs`). A `shell` command that only reads
+  runs without a card for an operator, like a terminal agent runs `ls` or `df`
+  (`command_risk::is_read_only`, since 2026-12-07): every part is a known reader
+  (`df`, `du`, `ls`, `cat`, `ps`, `systemctl status`, `docker ps`, `git log`...)
+  with no sudo, no write redirect, no `$` and no backtick. Any other principal
+  still gets a card (`CARD_FOR_NON_OPERATOR`).
 - **Request.** The executor asks the broker. A durable row in
   `permission_requests` is `pending`, and a single-use sender sits in an
   in-memory map. The gateway posts the card through the outbox.
@@ -26,8 +31,14 @@ crashes and repeated clicks, so they are checked with a TLA+ model (ADR 0050).
 - **First decision wins.** A decision is atomic; a repeat replays the stored
   outcome, a different one gets `409 decision_conflict`; after expiry
   `409 permission_expired`.
-- **Allow once or always.** "Always allow" is a session grant: built-in tools key
-  on tool plus exact input, MCP tools on the tool id for any arguments. Grants
+- **Allow once or always.** "Always allow" is a session grant: MCP tools key on
+  the tool id for any arguments; `shell` stores one grant per command name the
+  card lists, with any arguments, and a later command runs when every name in it
+  is granted (`du -xhd1 / | sort | head` grants `du`, `head`, `sort`;
+  `systemctl restart` and `systemctl stop` are different names), like a terminal
+  agent's `du:*` rule (`command_risk::command_names`); a command with `$` or a
+  backtick, and every other built-in, keys on the exact input. A root or
+  dangerous command never uses a grant and always asks. Grants
   are stored in `permission_grants`, survive restarts, and are removed on session
   delete or `/reset`. A grant is visible only once its decision landed.
 - **No timeout by default.** A card waits until someone answers, like a terminal

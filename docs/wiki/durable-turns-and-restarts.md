@@ -1,6 +1,6 @@
 ---
 title: Durable turns and restarts
-last_synthesized: 2026-11-16
+last_synthesized: 2026-12-07
 sources: [ADR 0042, ADR 0038, ADR 0013]
 ---
 
@@ -31,7 +31,12 @@ are not resumed (`docs/reliability/failure-modes.md`, section 7).
 - **Requeue rule.** A claimed message goes back to `queued` only when no turn
   began for it.
 - **Steered messages.** Recorded `steered` before reaching the turn. `done` when
-  the turn completes; back to `queued` on fail, cancel, turn limit or restart.
+  the turn completes. When the turn ends without an answer (fail, cancel, turn
+  limit, restart), messages the model never read go back to `queued`. Of the ones
+  it already read, which sit in the session history, only the newest goes back to
+  `queued`, and only when no unread message is waiting; the others are `done`.
+  One follow-up turn then answers the backlog once, instead of one turn per
+  message answering the same old question again (seen 2026-12-07).
   `/stop` cancels steered rows with the queue.
 - **Outbox.** At least once. `sending` rows return to `pending` at open. Backoff
   2 s, factor 2, cap 5 min; `dead` after 6 attempts or a permanent 4xx; a due row

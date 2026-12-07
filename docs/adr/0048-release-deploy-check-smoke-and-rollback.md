@@ -31,7 +31,9 @@ answer) stayed up until someone noticed.
    no fatal close code. The check polls up to 180 s. A restart is not waited out.
 6. Smoke test last, because it needs a model: `agentos smoke` makes the main bot
    ping the first extra bot in the notify channel and waits for its reply (ADR
-   0043). Exit codes: 0 answered, 1 no answer, 2 not configured.
+   0043). Exit codes: 0 answered, 1 no answer, 2 not configured. Update
+   2026-12-07: the ping goes in a reused "Deploy checks" thread under the notify
+   channel, so two pings per deploy do not fill the channel.
 7. Any failed step starts the previous images again, from the previous checkout
    for its compose file, and fails the job. Images are pruned only after a good
    deploy, so the previous one is still there.

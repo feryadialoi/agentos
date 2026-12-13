@@ -887,7 +887,11 @@ impl App {
                             .unwrap_or((0, 0));
                         let r = ImageRef {
                             key,
-                            label: media_type.trim_start_matches("image/").to_owned(),
+                            // Sessions keep no file name, so say what it is.
+                            label: format!(
+                                "{} image",
+                                media_type.trim_start_matches("image/").to_uppercase()
+                            ),
                             dims,
                             bytes: data.len(),
                             thumb: None,

@@ -179,7 +179,6 @@ pub const COMMANDS: &[Command] = &[
 #[derive(Default, Clone)]
 pub struct Regions {
     pub transcript: Rect,
-    pub sidebar: Rect,
     pub composer: Rect,
     /// The input's text area and its first visible row.
     pub composer_text: Rect,
@@ -189,8 +188,6 @@ pub struct Regions {
     pub buttons: Vec<(Rect, Answer)>,
     pub picker_list: Rect,
     pub picker_first: usize,
-    /// Session ids in sidebar row order, from `sidebar.y + 2`.
-    pub sidebar_new: Option<Rect>,
 }
 
 pub struct App {
@@ -226,7 +223,6 @@ pub struct App {
     last_click: Option<(Instant, (usize, usize), u8)>,
     pub selection: Option<Selection>,
     pub toast: Option<(String, Instant)>,
-    pub sidebar: bool,
     pub auto_approve: bool,
     pub context_tokens: u64,
     pub session_tokens: u64,
@@ -269,7 +265,6 @@ impl App {
             last_click: None,
             selection: None,
             toast: None,
-            sidebar: true,
             auto_approve: false,
             context_tokens: 0,
             session_tokens: 0,
@@ -1115,7 +1110,6 @@ impl App {
             KeyCode::Char('o') if ctrl => return self.command("/tools"),
             KeyCode::Char('n') if ctrl => return self.new_session(),
             KeyCode::Char('p') if ctrl => return self.open_picker(PickerKind::Sessions),
-            KeyCode::Char('b') if ctrl => self.sidebar = !self.sidebar,
             KeyCode::Char('a') if ctrl => self.composer.home(false),
             KeyCode::Char('e') if ctrl => self.composer.end(false),
             KeyCode::Char('Z') if ctrl => {
@@ -1292,27 +1286,6 @@ impl App {
                         self.scroll = 0;
                         return (Vec::new(), false);
                     }
-                }
-                if let Some(n) = self.regions.sidebar_new {
-                    if hit(n) {
-                        return (self.new_session(), false);
-                    }
-                }
-                let s = self.regions.sidebar;
-                if hit(s) && m.row > s.y {
-                    // One row each, under the new-session row.
-                    let idx = (m.row - s.y - 1) as usize;
-                    if let Some(id) = self.sessions.get(idx).map(|x| x.id) {
-                        if self.session.as_ref().is_some_and(|c| c.id == id) {
-                            return (Vec::new(), false);
-                        }
-                        if self.running() {
-                            self.toast("stop the running answer first (Esc)");
-                            return (Vec::new(), false);
-                        }
-                        return (vec![Effect::OpenSession(id)], false);
-                    }
-                    return (Vec::new(), false);
                 }
                 let c = self.regions.composer_text;
                 if hit(c) && self.approvals.is_empty() {

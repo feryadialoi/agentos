@@ -1,6 +1,6 @@
-//! Drawing. Layout, top to bottom: header, sessions sidebar beside the
-//! conversation, queued messages, the approval card, the input box and a
-//! key hint line. Overlays (pickers, help) draw on top.
+//! Drawing. Layout, top to bottom: the conversation card, queued
+//! messages, the approval card, the input card and a status line.
+//! Overlays (pickers, help) draw on top.
 
 use std::time::Instant;
 
@@ -11,7 +11,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use serde_json::Value;
 
-use super::app::{Answer, App, COMMANDS, Overlay, Phase, PickerKind, ago, now_ms, tokens};
+use super::app::{Answer, App, COMMANDS, Overlay, Phase, PickerKind, tokens};
 use super::theme;
 use super::transcript::Rendered;
 use super::wrap::{truncate, width, wrap};
@@ -23,8 +23,6 @@ pub struct FrameInfo {
 }
 
 const MAX_TEXT: usize = 120;
-const SIDEBAR_MIN_WIDTH: u16 = 100;
-const SIDEBAR: u16 = 34;
 const SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
 
 fn spin(since: Instant) -> &'static str {
@@ -35,30 +33,22 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
     let area = f.area();
     app.regions.buttons.clear();
     app.regions.jump = None;
-    app.regions.sidebar_new = None;
 
     // Panels are rounded cards with their title in the top border, as in
-    // CodeOS: a sessions card on the left, the conversation card and the
-    // input card on the right, and one status line at the bottom.
-    let [body, status] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
-    let show_sidebar = app.sidebar && area.width >= SIDEBAR_MIN_WIDTH;
-    let main = if show_sidebar {
-        let side = Rect {
-            width: SIDEBAR,
-            ..body
-        };
-        draw_sidebar(f, app, side);
-        Rect {
-            x: body.x + SIDEBAR,
-            width: body.width - SIDEBAR,
-            ..body
-        }
-    } else {
-        app.regions.sidebar = Rect::default();
-        body
+    // CodeOS: the conversation card, the input card under it, and one
+    // status line at the bottom. Sessions open from Ctrl+P.
+    // One column of margin at each side of the screen.
+    let framed = Rect {
+        x: area.x + 1,
+        width: area.width.saturating_sub(2),
+        ..area
     };
+    let [body, status] =
+        Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(framed);
+    let main = body;
     // Inside a card: a border and one column of padding on each side.
-    let text_w = (main.width.saturating_sub(4) as usize).min(MAX_TEXT);
+    // Text sits inside a card's border with 2 columns of padding each side.
+    let text_w = (main.width.saturating_sub(6) as usize).min(MAX_TEXT);
     let comp_cols = text_w.max(10);
     app.composer_cols = comp_cols;
     // Input box height follows its text, up to 8 rows.
@@ -92,16 +82,16 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
                     0 => String::new(),
                     n => format!(" +{n} image{}", if n == 1 { "" } else { "s" }),
                 };
-                let room = text_w.saturating_sub(9 + images.len());
+                let room = text_w.saturating_sub(10 + images.len());
                 Line::from(vec![
-                    Span::styled("  queued ", Style::default().fg(theme::WARN)),
+                    Span::styled("   queued ", Style::default().fg(theme::WARN)),
                     Span::styled(truncate(&q.text.replace('\n', " ⏎ "), room), theme::dim()),
                     Span::styled(images, theme::faint()),
                 ])
             })
             .collect();
         if !app.attachments.is_empty() {
-            let mut spans = vec![Span::raw("  ")];
+            let mut spans = vec![Span::raw("   ")];
             for a in &app.attachments {
                 spans.push(Span::styled(
                     format!(" ▣ {} {}×{} ", truncate(&a.label, 24), a.dims.0, a.dims.1),
@@ -201,71 +191,21 @@ fn card(title: &str, focused: bool) -> Block<'static> {
     } else {
         theme::dim()
     };
-    Block::default()
+    let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(border)
-        .title(Span::styled(
-            format!(" {title} "),
-            if focused {
-                theme::bold().fg(theme::FOCUS)
-            } else {
-                theme::dim().add_modifier(Modifier::BOLD)
-            },
-        ))
-}
-
-fn draw_sidebar(f: &mut Frame, app: &mut App, r: Rect) {
-    let block = card("SESSIONS", false);
-    let inner = block.inner(r);
-    f.render_widget(block, r);
-    let inner = Rect {
-        x: inner.x + 1,
-        width: inner.width.saturating_sub(2),
-        ..inner
-    };
-    app.regions.sidebar = inner;
-    let w = inner.width as usize;
-    // One row each: the new-session row, then sessions with their age on
-    // the right.
-    let mut lines = vec![Line::from(Span::styled("+ New session", theme::accent()))];
-    app.regions.sidebar_new = Some(Rect { height: 1, ..inner });
-    if app.sessions_off.is_some() {
-        lines.push(Line::styled("sessions unavailable", theme::dim()));
-    } else if app.sessions.is_empty() {
-        lines.push(Line::styled("no sessions yet", theme::dim()));
+        .border_style(border);
+    if title.is_empty() {
+        return block;
     }
-    let now = now_ms();
-    let current = app.session.as_ref().map(|s| s.id);
-    for s in &app.sessions {
-        if lines.len() >= inner.height as usize {
-            break;
-        }
-        let is_current = Some(s.id) == current;
-        let title = match s.title.lines().next().map(str::trim) {
-            Some(t) if !t.is_empty() => t.to_owned(),
-            _ => "(untitled)".to_owned(),
-        };
-        // Short ages ("4m", "2h") leave the room to the title.
-        let age = match ago(now, s.updated_at_ms).as_str() {
-            "just now" => "now".to_owned(),
-            a => a.trim_end_matches(" ago").to_owned(),
-        };
-        let room = w.saturating_sub(width(&age) + 1);
-        let title = truncate(&title, room);
-        let pad = w.saturating_sub(width(&title) + width(&age));
-        let style = if is_current {
+    block.title(Span::styled(
+        format!(" {title} "),
+        if focused {
             theme::bold().fg(theme::FOCUS)
         } else {
-            Style::default()
-        };
-        lines.push(Line::from(vec![
-            Span::styled(title, style),
-            Span::raw(" ".repeat(pad)),
-            Span::styled(age, theme::dim()),
-        ]));
-    }
-    f.render_widget(Paragraph::new(lines), inner);
+            theme::dim().add_modifier(Modifier::BOLD)
+        },
+    ))
 }
 
 fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect, text_w: usize) -> FrameInfo {
@@ -284,10 +224,12 @@ fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect, text_w: usize) -> Fram
     );
     let inner = block.inner(r);
     f.render_widget(block, r);
+    // A blank row under the top border and 2 columns at each side.
     let area = Rect {
-        x: inner.x + 1,
-        width: (text_w as u16).min(inner.width.saturating_sub(2)),
-        ..inner
+        x: inner.x + 2,
+        y: inner.y + 1,
+        width: (text_w as u16).min(inner.width.saturating_sub(4)),
+        height: inner.height.saturating_sub(1),
     };
     app.regions.transcript = area;
     let rendered = app.transcript.render(area.width as usize);
@@ -557,12 +499,13 @@ fn draw_composer(
     app.regions.composer = r;
     let blocked = !app.approvals.is_empty() || app.overlay.is_some();
     // The input is where typing goes, so it is the focused card.
-    let block = card("MESSAGE", !blocked);
+    let block = card("", !blocked);
     let inner = block.inner(r);
     f.render_widget(block, r);
+    // The same 2 columns as the conversation, so their text lines up.
     let text_area = Rect {
-        x: inner.x + 1,
-        width: inner.width.saturating_sub(1),
+        x: inner.x + 2,
+        width: inner.width.saturating_sub(4),
         ..inner
     };
     // Scroll the input so the cursor row stays visible.
@@ -576,7 +519,7 @@ fn draw_composer(
             Phase::Starting => "starting… you can type already",
             Phase::Unavailable(_) => "no agent: pick a model with /model",
             Phase::Running { .. } => "working… Esc stops it, or type to queue a message",
-            _ => "Ask anything   (/ for commands, F1 for keys)",
+            _ => "Ask anything   (/ for commands)",
         };
         f.render_widget(
             Paragraph::new(Span::styled(
@@ -627,14 +570,14 @@ fn draw_composer(
 /// message), and on the right the help key and token use.
 fn draw_status(f: &mut Frame, app: &App, r: Rect) {
     let (badge, color) = match &app.phase {
-        Phase::Starting => ("STARTING".to_owned(), theme::DIM),
-        _ if !app.approvals.is_empty() => ("NEEDS YOU".to_owned(), theme::WARN),
-        Phase::Ready => ("READY".to_owned(), theme::OK),
+        Phase::Starting => ("starting".to_owned(), theme::DIM),
+        _ if !app.approvals.is_empty() => ("needs you".to_owned(), theme::WARN),
+        Phase::Ready => ("ready".to_owned(), theme::OK),
         Phase::Running { since } => (
-            format!("{} WORKING {}s", spin(*since), since.elapsed().as_secs()),
+            format!("{} working {}s", spin(*since), since.elapsed().as_secs()),
             theme::WARN,
         ),
-        Phase::Unavailable(_) => ("NO AGENT".to_owned(), theme::ERR),
+        Phase::Unavailable(_) => ("no agent".to_owned(), theme::ERR),
     };
     let mut left: Vec<Span> = vec![
         Span::raw(" "),
@@ -665,11 +608,11 @@ fn draw_status(f: &mut Frame, app: &App, r: Rect) {
         }
         left.push(Span::styled(place, theme::dim()));
     }
-    let mut right = vec![Span::styled("F1 keys", theme::dim())];
+    let mut right = Vec::new();
     if app.context_tokens > 0 {
         right.push(Span::styled(
             format!(
-                "   context {} · session {} tokens",
+                "context {} · session {} tokens",
                 tokens(app.context_tokens),
                 tokens(app.session_tokens)
             ),
@@ -679,9 +622,9 @@ fn draw_status(f: &mut Frame, app: &App, r: Rect) {
     right.push(Span::raw(" "));
     let total = r.width as usize;
     let lw = |v: &Vec<Span>| v.iter().map(|s| width(&s.content)).sum::<usize>();
-    // Narrow: drop the tokens, then the help key.
-    while right.len() > 1 && lw(&left) + lw(&right) > total {
-        right.remove(right.len() - 2);
+    // Narrow: drop the tokens.
+    if lw(&left) + lw(&right) > total {
+        right.clear();
     }
     let pad = total.saturating_sub(lw(&left) + lw(&right));
     left.push(Span::raw(" ".repeat(pad)));
@@ -725,7 +668,6 @@ fn draw_help(f: &mut Frame, area: Rect) {
             "attach an image to the message",
         ),
         ("Ctrl+N / Ctrl+P", "new session / open a session"),
-        ("Ctrl+B", "show or hide the sessions sidebar"),
         (
             "Ctrl+A E U K W",
             "line start, end, delete to start, end, word",
@@ -836,6 +778,7 @@ fn draw_picker(f: &mut Frame, app: &mut App, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::app::now_ms;
     use crate::tui::transcript::{Entry, Tool, ToolStatus};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -905,36 +848,31 @@ mod tests {
     }
 
     #[test]
-    fn wide_screen_shows_sidebar_and_conversation() {
+    fn wide_screen_shows_conversation_card() {
         let mut app = sample();
         let s = screen(&mut app, 130, 24);
         if std::env::var("SHOW").is_ok() {
             println!("{}", s.join("\n"));
         }
-        assert!(s[0].starts_with("╭ SESSIONS "));
-        assert!(s[0].contains("╭ Fix the parser newline bug "));
+        assert!(s[0].starts_with(" ╭ Fix the parser newline bug "), "{}", s[0]);
         assert!(s[0].contains("opencode/glm-5.3"));
         assert!(s.iter().any(|l| l.contains("fix the failing test")));
         assert!(
             s.iter()
-                .any(|l| l.contains("✓ read_file  src/parser.rs") && l.contains("12ms │"))
+                .any(|l| l.contains("✓ read_file  src/parser.rs") && l.contains("12ms"))
         );
         let last = s.last().expect("status line");
-        assert!(
-            last.contains(" READY ") && last.contains("F1 keys"),
-            "{last}"
-        );
+        assert!(last.contains(" ready ") && !last.contains("F1"), "{last}");
     }
 
     #[test]
-    fn narrow_screen_hides_sidebar_and_fits() {
+    fn narrow_screen_fits() {
         let mut app = sample();
         let s = screen(&mut app, 60, 20);
         if std::env::var("SHOW").is_ok() {
             println!("{}", s.join("\n"));
         }
-        assert!(!s.iter().any(|l| l.contains("SESSIONS")));
-        assert!(s.last().expect("status").contains(" READY "));
+        assert!(s.last().expect("status").contains(" ready "));
         assert!(s.iter().all(|l| width(l) <= 60));
     }
 

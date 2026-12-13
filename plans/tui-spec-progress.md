@@ -1,4 +1,4 @@
-> **Status: the interactive TUI was removed on 2026-10-23** (crates/agentos-tui deleted; CLI is non-interactive, no REPL). Entries below are the historical record of that work.
+> **Status: the interactive TUI was removed on 2026-10-23** (crates/agentos-tui deleted). Entries below are the historical record of that work. A new full-screen chat was written from scratch on 2026-12-13 in `crates/agentos-cli/src/tui/` (bare `agentos` or `agentos chat`); it shares no code with this one.
 
 # TUI Spec Progress
 

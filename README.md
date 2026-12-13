@@ -65,6 +65,7 @@ Pick a model with `model` in `agentos.jsonc` or `--model provider/model`.
 The Anthropic example needs `ANTHROPIC_API_KEY`.
 
 ```bash
+agentos                          # full-screen chat in this repository (also `agentos chat`)
 agentos run --model anthropic/claude-sonnet-4-5 "Explain this repository"
 agentos run --auto-approve "Fix the failing test"
 agentos run --session <id> "Now also update the docs"   # continue a session

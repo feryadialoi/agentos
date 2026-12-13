@@ -11,6 +11,7 @@ mod protect;
 mod skills_cmd;
 mod smoke_cmd;
 mod team_cmd;
+mod tui;
 mod worker;
 
 use std::io::Write;
@@ -44,6 +45,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Open the full-screen chat (also what bare `agentos` does in a terminal).
+    Chat {
+        /// Model as `provider/model` or a bare model id.
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
     /// Run a single prompt through the agent.
     Run {
         prompt: String,
@@ -462,13 +471,24 @@ async fn main() -> Result<()> {
         }
         Some(Command::Doctor) => doctor().await,
         Some(Command::Eval { command }) => crate::eval::dispatch(command).await,
+        Some(Command::Chat { model, workspace }) => open_chat(workspace, model).await,
         None => {
-            // No subcommand: print the CLI usage instead of an
-            // interactive surface.
-            Cli::command().print_help().ok();
-            Ok(())
+            // No subcommand: the chat in a terminal, the usage otherwise.
+            use std::io::IsTerminal;
+            if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                open_chat(None, None).await
+            } else {
+                Cli::command().print_help().ok();
+                Ok(())
+            }
         }
     }
+}
+
+async fn open_chat(workspace: Option<PathBuf>, model: Option<String>) -> Result<()> {
+    let resolved = ResolvedConfig::resolve(workspace, model, None, false, false)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    tui::run(resolved).await
 }
 
 fn parse_session_id(text: &str) -> Result<SessionId> {

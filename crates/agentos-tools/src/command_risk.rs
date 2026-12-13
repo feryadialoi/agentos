@@ -137,6 +137,38 @@ fn segments(command: &str) -> impl Iterator<Item = &str> {
     command.split([';', '|', '&', '\n', '(', ')', '`'])
 }
 
+/// Like [`segments`], but a separator inside single or double quotes stays
+/// in its segment. `None` when a quote is left open, so the caller can
+/// refuse text it cannot read plainly.
+fn unquoted_segments(command: &str) -> Option<Vec<String>> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for c in command.chars() {
+        match quote {
+            Some(open) => {
+                if c == open {
+                    quote = None;
+                }
+                current.push(c);
+            }
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                current.push(c);
+            }
+            None if matches!(c, ';' | '|' | '&' | '\n' | '(' | ')' | '`') => {
+                parts.push(std::mem::take(&mut current));
+            }
+            None => current.push(c),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    parts.push(current);
+    Some(parts)
+}
+
 /// The words of one segment with quote characters removed.
 fn words_of(segment: &str) -> Vec<String> {
     segment
@@ -352,7 +384,7 @@ fn disables_ssh(cmd: &str, args: &[String]) -> bool {
 /// Commands that only read: they look at files, processes, disks or the
 /// network state and change nothing. Some need their arguments checked too
 /// ([`reads_only`]).
-const READ_ONLY_COMMANDS: [&str; 52] = [
+const READ_ONLY_COMMANDS: [&str; 53] = [
     "ls",
     "df",
     "du",
@@ -386,6 +418,7 @@ const READ_ONLY_COMMANDS: [&str; 52] = [
     "pgrep",
     "lsblk",
     "findmnt",
+    "mount",
     "nproc",
     "lscpu",
     "ss",
@@ -450,8 +483,13 @@ pub fn is_read_only(command: &str) -> bool {
     {
         return false;
     }
+    // A `|` or `;` inside quotes is part of an argument, such as the
+    // pattern of `grep -Ev 'tmpfs|proc'`, not a new command.
+    let Some(parts) = unquoted_segments(&text) else {
+        return false;
+    };
     let mut any = false;
-    for segment in segments(&text) {
+    for segment in &parts {
         let words = words_of(segment);
         if words.is_empty() {
             continue;
@@ -527,6 +565,23 @@ fn reads_only(cmd: &str, args: &[String]) -> bool {
                 first,
                 Some("status" | "log" | "diff" | "show" | "rev-parse")
             ) && !args.iter().any(|arg| arg.starts_with("--output"))
+        }
+        // Listing only: `-l` and `-t TYPE`. A device, a mount point or any
+        // other option mounts or changes something.
+        "mount" => {
+            let mut rest = args.iter();
+            while let Some(arg) = rest.next() {
+                match arg.as_str() {
+                    "-l" | "--show-labels" => {}
+                    "-t" | "--types" => {
+                        if rest.next().is_none() {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            true
         }
         // `-K` closes sockets.
         "ss" => !(args.iter().any(|arg| arg == "--kill") || short_flags_contain(args, &['K'])),
@@ -767,6 +822,10 @@ mod tests {
             "git log --oneline -5",
             "find /var/log -name '*.gz' -size +10M",
             "timeout 5 du -sh /srv",
+            // The 2026-12-13 Discord check: a quoted `|` is a grep pattern.
+            "df -hT | grep -v tmpfs; echo \"---MOUNTS---\"; mount | grep -Ev 'tmpfs|proc|sysfs|cgroup|devpts|mqueue' | head -20; echo \"---BIG LOGS---\"; du -xhd1 /var/log 2>/dev/null | sort -rh | head",
+            "mount -l -t ext4",
+            "echo \"a; b\"",
         ] {
             assert!(is_read_only(command), "{command}");
         }
@@ -803,6 +862,12 @@ mod tests {
             "cat ~/.aws/credentials",
             "grep -r token /srv/app",
             "cat /proc/1/cmdline",
+            "mount /dev/sdb1 /mnt",
+            "mount -o remount,rw /",
+            "mount -a",
+            "mount -t",
+            "echo 'unclosed; rm -rf x",
+            "grep -E 'a|b' f; rm x",
             "",
         ] {
             assert!(!is_read_only(command), "{command:?}");

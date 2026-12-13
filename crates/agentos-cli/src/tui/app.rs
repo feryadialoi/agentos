@@ -12,13 +12,21 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use ratatui::layout::Rect;
 use serde_json::Value;
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use super::composer::Composer;
-use super::transcript::{Entry, Level, Tool, ToolStatus, Transcript};
+use super::images::{Attachment, Thumb};
+use super::transcript::{Entry, ImageRef, Level, Rendered, Tool, ToolStatus, Transcript};
 
 /// Something the event loop must do.
 #[derive(Debug, PartialEq)]
 pub enum Effect {
-    Send(String),
+    Send(String, Vec<Attachment>),
+    /// Make and upload a thumbnail for the image with this key.
+    Thumbnail(u64, Arc<Vec<u8>>),
+    /// Attach the image on the clipboard.
+    PasteImage,
     Cancel,
     Answer(u64, Answer),
     NewSession,
@@ -36,6 +44,13 @@ pub enum Answer {
     Allow,
     Always,
     Deny,
+}
+
+/// A message typed while an answer runs, sent when it ends.
+#[derive(Debug, PartialEq)]
+pub struct Queued {
+    pub text: String,
+    pub attachments: Vec<Attachment>,
 }
 
 pub struct PendingApproval {
@@ -166,6 +181,9 @@ pub struct Regions {
     pub transcript: Rect,
     pub sidebar: Rect,
     pub composer: Rect,
+    /// The input's text area and its first visible row.
+    pub composer_text: Rect,
+    pub composer_first: usize,
     pub jump: Option<Rect>,
     /// (rect, answer) for the approval card's buttons.
     pub buttons: Vec<(Rect, Answer)>,
@@ -187,7 +205,12 @@ pub struct App {
     /// Why sessions are unavailable, when they are.
     pub sessions_off: Option<String>,
     pub approvals: VecDeque<PendingApproval>,
-    pub queue: Vec<String>,
+    pub queue: Vec<Queued>,
+    /// Images to send with the next message.
+    pub attachments: Vec<Attachment>,
+    /// Thumbnails uploaded so far, by image key.
+    thumbs: HashMap<u64, Thumb>,
+    next_key: u64,
     pub overlay: Option<Overlay>,
     /// Rows scrolled up from the bottom; 0 follows new output.
     pub scroll: usize,
@@ -197,6 +220,10 @@ pub struct App {
     /// Keep this first visible row at the next frame (after a click
     /// expands or collapses a tool, so the clicked row does not move).
     pub hold_top: Option<usize>,
+    /// A drag that started in the input box.
+    composer_drag: bool,
+    /// The last click in the conversation: when, where, how many in a row.
+    last_click: Option<(Instant, (usize, usize), u8)>,
     pub selection: Option<Selection>,
     pub toast: Option<(String, Instant)>,
     pub sidebar: bool,
@@ -231,10 +258,15 @@ impl App {
             sessions_off,
             approvals: VecDeque::new(),
             queue: Vec::new(),
+            attachments: Vec::new(),
+            thumbs: HashMap::new(),
+            next_key: 0,
             overlay: None,
             scroll: 0,
             last_total: 0,
             hold_top: None,
+            composer_drag: false,
+            last_click: None,
             selection: None,
             toast: None,
             sidebar: true,
@@ -311,6 +343,9 @@ impl App {
     fn submit(&mut self) -> Vec<Effect> {
         let text = self.composer.text().trim().to_owned();
         if text.is_empty() {
+            if !self.attachments.is_empty() {
+                self.toast("write a message to send with the image");
+            }
             return Vec::new();
         }
         if text.starts_with('/') && !text.contains(char::is_whitespace) {
@@ -330,7 +365,8 @@ impl App {
             Phase::Starting => {
                 self.toast("still starting; your message is queued");
                 self.composer.submit();
-                self.queue.push(text);
+                let attachments = std::mem::take(&mut self.attachments);
+                self.queue.push(Queued { text, attachments });
                 Vec::new()
             }
             Phase::Unavailable(why) => {
@@ -340,18 +376,34 @@ impl App {
             }
             Phase::Running { .. } => {
                 self.composer.submit();
-                self.queue.push(text);
+                let attachments = std::mem::take(&mut self.attachments);
+                self.queue.push(Queued { text, attachments });
                 Vec::new()
             }
             Phase::Ready => {
                 self.composer.submit();
-                self.start_run(text)
+                let attachments = std::mem::take(&mut self.attachments);
+                self.start_run(Queued { text, attachments })
             }
         }
     }
 
-    fn start_run(&mut self, text: String) -> Vec<Effect> {
+    fn start_run(&mut self, q: Queued) -> Vec<Effect> {
+        let Queued { text, attachments } = q;
         self.transcript.push(Entry::User(text.clone()));
+        if !attachments.is_empty() {
+            let refs = attachments
+                .iter()
+                .map(|a| ImageRef {
+                    key: a.key,
+                    label: a.label.clone(),
+                    dims: a.dims,
+                    bytes: a.data.len(),
+                    thumb: self.thumbs.get(&a.key).copied(),
+                })
+                .collect();
+            self.transcript.push(Entry::Images(refs));
+        }
         // The answer opens with the model label, before any tool call.
         self.transcript.push(Entry::Assistant {
             text: String::new(),
@@ -364,7 +416,37 @@ impl App {
         self.run_ended = false;
         self.scroll = 0;
         self.selection = None;
-        vec![Effect::Send(text)]
+        vec![Effect::Send(text, attachments)]
+    }
+
+    fn new_key(&mut self) -> u64 {
+        self.next_key += 1;
+        self.next_key
+    }
+
+    /// Adds an image to the next message.
+    pub fn attach(
+        &mut self,
+        label: String,
+        media_type: String,
+        data: Vec<u8>,
+        dims: (u32, u32),
+    ) -> Vec<Effect> {
+        let key = self.new_key();
+        let data = Arc::new(data);
+        self.attachments.push(Attachment {
+            key,
+            label,
+            media_type,
+            data: data.clone(),
+            dims,
+        });
+        vec![Effect::Thumbnail(key, data)]
+    }
+
+    pub fn set_thumb(&mut self, key: u64, thumb: Thumb) {
+        self.thumbs.insert(key, thumb);
+        self.transcript.set_thumb(key, thumb);
     }
 
     /// Runs a slash command by name.
@@ -781,8 +863,9 @@ impl App {
         }
     }
 
-    /// Shows a stored session.
-    pub fn load_session(&mut self, summary: SessionSummary, messages: Vec<Message>) {
+    /// Shows a stored session. Returns thumbnail work for its images.
+    pub fn load_session(&mut self, summary: SessionSummary, messages: Vec<Message>) -> Vec<Effect> {
+        let mut effects = Vec::new();
         self.transcript.clear();
         self.session = Some(summary);
         self.scroll = 0;
@@ -796,6 +879,30 @@ impl App {
                     (Role::User, ContentBlock::Text { text }) => {
                         self.transcript.push(Entry::User(text.clone()));
                         last_user = true;
+                    }
+                    (Role::User, ContentBlock::Image { media_type, data }) => {
+                        let key = self.new_key();
+                        let dims = image::load_from_memory(data)
+                            .map(|i| (i.width(), i.height()))
+                            .unwrap_or((0, 0));
+                        let r = ImageRef {
+                            key,
+                            label: media_type.trim_start_matches("image/").to_owned(),
+                            dims,
+                            bytes: data.len(),
+                            thumb: None,
+                        };
+                        let appended = self.transcript.update_last(|e| match e {
+                            Entry::Images(v) => {
+                                v.push(r.clone());
+                                true
+                            }
+                            _ => false,
+                        });
+                        if appended != Some(true) {
+                            self.transcript.push(Entry::Images(vec![r]));
+                        }
+                        effects.push(Effect::Thumbnail(key, Arc::new(data.clone())));
                     }
                     (Role::Assistant, ContentBlock::Text { text }) if !text.trim().is_empty() => {
                         let label = last_user.then(String::new);
@@ -833,6 +940,7 @@ impl App {
         if self.transcript.is_empty() {
             self.notice(Level::Info, "this session has no messages yet");
         }
+        effects
     }
 
     pub fn approval_requested(&mut self, approval: PendingApproval) -> Vec<Effect> {
@@ -882,7 +990,8 @@ impl App {
             self.quit_armed = None;
         }
 
-        // Ctrl+C: clear input, else stop the run, else quit on the second press.
+        // Ctrl+C: copy the selected input, else clear the input, else stop
+        // the run, else quit on the second press.
         if ctrl && key.code == KeyCode::Char('c') {
             if let Some(Overlay::Picker(_) | Overlay::Help) = self.overlay {
                 self.overlay = None;
@@ -890,6 +999,9 @@ impl App {
             }
             if !self.approvals.is_empty() {
                 return self.answer(Answer::Deny);
+            }
+            if let Some(text) = self.composer.selected_text() {
+                return vec![Effect::Copy(text)];
             }
             if !self.composer.is_empty() {
                 self.composer.clear();
@@ -1000,31 +1112,55 @@ impl App {
             KeyCode::Char('n') if ctrl => return self.new_session(),
             KeyCode::Char('p') if ctrl => return self.open_picker(PickerKind::Sessions),
             KeyCode::Char('b') if ctrl => self.sidebar = !self.sidebar,
-            KeyCode::Char('a') if ctrl => self.composer.home(),
-            KeyCode::Char('e') if ctrl => self.composer.end(),
+            KeyCode::Char('a') if ctrl => self.composer.home(false),
+            KeyCode::Char('e') if ctrl => self.composer.end(false),
+            KeyCode::Char('Z') if ctrl => {
+                self.composer.redo();
+            }
+            KeyCode::Char('z') if ctrl && shift => {
+                self.composer.redo();
+            }
+            KeyCode::Char('z') if ctrl => {
+                if !self.composer.undo() {
+                    self.toast("nothing to undo");
+                }
+            }
+            KeyCode::Char('y') if ctrl => {
+                self.composer.redo();
+            }
+            KeyCode::Char('x') if ctrl => {
+                if let Some(text) = self.composer.cut() {
+                    return vec![Effect::Copy(text)];
+                }
+            }
             KeyCode::Char('u') if ctrl => self.composer.kill_to_start(),
             KeyCode::Char('k') if ctrl => self.composer.kill_to_end(),
             KeyCode::Char('w') if ctrl => self.composer.delete_word_back(),
             KeyCode::Backspace if alt || ctrl => self.composer.delete_word_back(),
+            KeyCode::Backspace if self.composer.is_empty() && !self.attachments.is_empty() => {
+                let a = self.attachments.pop().expect("checked");
+                self.toast(format!("removed {}", a.label));
+            }
             KeyCode::Backspace => self.composer.backspace(),
+            KeyCode::Char('v') if ctrl => return vec![Effect::PasteImage],
             KeyCode::Delete => self.composer.delete(),
-            KeyCode::Left if alt || ctrl => self.composer.word_left(),
-            KeyCode::Right if alt || ctrl => self.composer.word_right(),
-            KeyCode::Char('b') if alt => self.composer.word_left(),
-            KeyCode::Char('f') if alt => self.composer.word_right(),
-            KeyCode::Left => self.composer.left(),
-            KeyCode::Right => self.composer.right(),
+            KeyCode::Left if alt || ctrl => self.composer.word_left(shift),
+            KeyCode::Right if alt || ctrl => self.composer.word_right(shift),
+            KeyCode::Char('b') if alt => self.composer.word_left(false),
+            KeyCode::Char('f') if alt => self.composer.word_right(false),
+            KeyCode::Left => self.composer.left(shift),
+            KeyCode::Right => self.composer.right(shift),
             KeyCode::Home if ctrl => self.scroll = usize::MAX / 2,
             KeyCode::End if ctrl => self.scroll = 0,
-            KeyCode::Home => self.composer.home(),
-            KeyCode::End => self.composer.end(),
+            KeyCode::Home => self.composer.home(shift),
+            KeyCode::End => self.composer.end(shift),
             KeyCode::Up => {
-                if !self.composer.vertical(cols, false) {
+                if !self.composer.vertical(cols, false, shift) && !shift {
                     self.composer.history(true);
                 }
             }
             KeyCode::Down => {
-                if !self.composer.vertical(cols, true) {
+                if !self.composer.vertical(cols, true, shift) && !shift {
                     self.composer.history(false);
                 }
             }
@@ -1043,7 +1179,15 @@ impl App {
     fn cancel(&mut self) -> Vec<Effect> {
         // Queued messages go back into the input instead of being sent.
         if !self.queue.is_empty() {
-            let mut text = self.queue.join("\n\n");
+            let mut text = self
+                .queue
+                .iter()
+                .map(|q| q.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            for q in self.queue.iter_mut() {
+                self.attachments.append(&mut q.attachments);
+            }
             if !self.composer.is_empty() {
                 text = format!("{}\n\n{text}", self.composer.text());
             }
@@ -1090,7 +1234,12 @@ impl App {
     /// at the last frame, `owner` maps transcript rows to entries.
     /// Returns effects and whether the selection finished (text to copy is
     /// built by the caller, which has the rendered rows).
-    pub fn on_mouse(&mut self, m: MouseEvent, top: usize, owner: &[usize]) -> (Vec<Effect>, bool) {
+    pub fn on_mouse(
+        &mut self,
+        m: MouseEvent,
+        top: usize,
+        rendered: &Rendered,
+    ) -> (Vec<Effect>, bool) {
         let hit = |r: Rect| {
             m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height
         };
@@ -1160,13 +1309,62 @@ impl App {
                     }
                     return (Vec::new(), false);
                 }
+                let c = self.regions.composer_text;
+                if hit(c) && self.approvals.is_empty() {
+                    let row = self.regions.composer_first + (m.row - c.y) as usize;
+                    let shift = m.modifiers.contains(KeyModifiers::SHIFT);
+                    self.composer
+                        .click(self.composer_cols, row, (m.column - c.x) as usize, shift);
+                    self.composer_drag = true;
+                    return (Vec::new(), false);
+                }
                 if let Some(pos) = self.transcript_pos(m.column, m.row, top, false) {
+                    // Count quick clicks on the same spot: 2 selects a
+                    // word, 3 a row; either is copied at once.
+                    let now = Instant::now();
+                    let count = match self.last_click {
+                        Some((at, p, n))
+                            if p == pos && now.duration_since(at) < Duration::from_millis(400) =>
+                        {
+                            n % 3 + 1
+                        }
+                        _ => 1,
+                    };
+                    self.last_click = Some((now, pos, count));
+                    let text = rendered
+                        .lines
+                        .get(pos.0)
+                        .map(super::wrap::line_text)
+                        .unwrap_or_default();
+                    let span = match count {
+                        2 => word_cols(&text, pos.1),
+                        3 => Some(row_cols(&text)),
+                        _ => None,
+                    };
+                    if let Some((a, b)) = span {
+                        self.selection = Some(Selection {
+                            anchor: (pos.0, a),
+                            head: (pos.0, b),
+                            dragging: false,
+                        });
+                        return (Vec::new(), true);
+                    }
                     self.selection = Some(Selection {
                         anchor: pos,
                         head: pos,
                         dragging: true,
                     });
                 }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.composer_drag => {
+                let c = self.regions.composer_text;
+                let row = (self.regions.composer_first + m.row.saturating_sub(c.y) as usize)
+                    .min(self.regions.composer_first + c.height.saturating_sub(1) as usize);
+                let col = m.column.saturating_sub(c.x) as usize;
+                self.composer.click(self.composer_cols, row, col, true);
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.composer_drag => {
+                self.composer_drag = false;
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 let r = self.regions.transcript;
@@ -1189,7 +1387,7 @@ impl App {
                         if sel.anchor == sel.head {
                             // A click: toggle the tool under it.
                             self.selection = None;
-                            if let Some(&i) = owner.get(sel.anchor.0) {
+                            if let Some(&i) = rendered.owner.get(sel.anchor.0) {
                                 let toggled = self.transcript.update(i, |e| match e {
                                     Entry::Tool(t) => {
                                         t.expanded = !t.expanded;
@@ -1215,6 +1413,48 @@ impl App {
         }
         (Vec::new(), false)
     }
+}
+
+/// The display columns of the word (letters, digits, `_`, `-`, `.`, `/`,
+/// so paths and identifiers select whole) at column `col`.
+fn word_cols(text: &str, col: usize) -> Option<(usize, usize)> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let is_word = |g: &str| {
+        g.chars()
+            .all(|c| c.is_alphanumeric() || "_-./:~".contains(c))
+    };
+    let cells: Vec<(usize, usize, bool)> = {
+        let mut at = 0;
+        text.graphemes(true)
+            .map(|g| {
+                let w = super::wrap::width(g);
+                let cell = (at, w, is_word(g) && !g.trim().is_empty());
+                at += w;
+                cell
+            })
+            .collect()
+    };
+    let i = cells
+        .iter()
+        .position(|(at, w, _)| col >= *at && col < at + (*w).max(1))?;
+    if !cells[i].2 {
+        return None;
+    }
+    let mut a = i;
+    while a > 0 && cells[a - 1].2 {
+        a -= 1;
+    }
+    let mut b = i;
+    while b + 1 < cells.len() && cells[b + 1].2 {
+        b += 1;
+    }
+    Some((cells[a].0, cells[b].0 + cells[b].1))
+}
+
+/// The columns of a row's text, without its leading indent.
+fn row_cols(text: &str) -> (usize, usize) {
+    let indent = text.len() - text.trim_start().len();
+    (indent, super::wrap::width(text.trim_end()))
 }
 
 pub fn now_ms() -> u64 {
@@ -1307,7 +1547,7 @@ mod tests {
         typed(&mut app, "hello");
         assert_eq!(
             app.on_key(key(KeyCode::Enter)),
-            vec![Effect::Send("hello".into())]
+            vec![Effect::Send("hello".into(), vec![])]
         );
         assert!(app.running());
         assert!(matches!(app.transcript.entry(0), Some(Entry::User(t)) if t == "hello"));
@@ -1325,7 +1565,13 @@ mod tests {
         app.on_key(key(KeyCode::Enter));
         typed(&mut app, "two");
         assert!(app.on_key(key(KeyCode::Enter)).is_empty());
-        assert_eq!(app.queue, vec!["two"]);
+        assert_eq!(
+            app.queue,
+            vec![Queued {
+                text: "two".into(),
+                attachments: vec![]
+            }]
+        );
         assert_eq!(app.on_key(key(KeyCode::Esc)), vec![Effect::Cancel]);
         assert_eq!(app.composer.text(), "two");
         assert!(app.queue.is_empty());
@@ -1338,7 +1584,10 @@ mod tests {
         app.on_key(key(KeyCode::Enter));
         typed(&mut app, "two");
         app.on_key(key(KeyCode::Enter));
-        assert_eq!(app.run_ended(None), vec![Effect::Send("two".into())]);
+        assert_eq!(
+            app.run_ended(None),
+            vec![Effect::Send("two".into(), vec![])]
+        );
     }
 
     #[test]
@@ -1401,6 +1650,36 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn attachments_go_with_the_message_and_backspace_removes_them() {
+        let mut app = ready();
+        let fx = app.attach("a.png".into(), "image/png".into(), vec![1, 2], (4, 2));
+        assert!(matches!(fx.as_slice(), [Effect::Thumbnail(1, _)]));
+        app.attach("b.png".into(), "image/png".into(), vec![3], (4, 2));
+        app.on_key(key(KeyCode::Backspace));
+        assert_eq!(app.attachments.len(), 1);
+        assert!(
+            app.on_key(key(KeyCode::Enter)).is_empty(),
+            "image alone is not sent"
+        );
+        typed(&mut app, "what is this");
+        let fx = app.on_key(key(KeyCode::Enter));
+        assert!(
+            matches!(fx.as_slice(), [Effect::Send(t, a)] if t == "what is this" && a.len() == 1)
+        );
+        assert!(app.attachments.is_empty());
+        assert!(matches!(app.transcript.entry(1), Some(Entry::Images(v)) if v[0].label == "a.png"));
+        app.set_thumb(
+            1,
+            Thumb {
+                id: 7,
+                cols: 2,
+                rows: 1,
+            },
+        );
+        assert!(matches!(app.transcript.entry(1), Some(Entry::Images(v)) if v[0].thumb.is_some()));
     }
 
     #[test]
@@ -1536,14 +1815,56 @@ mod tests {
             row,
             modifiers: KeyModifiers::NONE,
         };
-        app.on_mouse(ev(MouseEventKind::Down(MouseButton::Left), 3, 1), 0, &[0]);
-        app.on_mouse(ev(MouseEventKind::Up(MouseButton::Left), 3, 1), 0, &[0]);
+        let r = app.transcript.render(40);
+        app.on_mouse(ev(MouseEventKind::Down(MouseButton::Left), 3, 1), 0, &r);
+        app.on_mouse(ev(MouseEventKind::Up(MouseButton::Left), 3, 1), 0, &r);
         assert!(matches!(app.transcript.entry(0), Some(Entry::Tool(t)) if t.expanded));
-        app.on_mouse(ev(MouseEventKind::Down(MouseButton::Left), 2, 1), 0, &[0]);
-        app.on_mouse(ev(MouseEventKind::Drag(MouseButton::Left), 9, 1), 0, &[0]);
-        let (_, done) = app.on_mouse(ev(MouseEventKind::Up(MouseButton::Left), 9, 1), 0, &[0]);
+        app.on_mouse(ev(MouseEventKind::Down(MouseButton::Left), 2, 1), 0, &r);
+        app.on_mouse(ev(MouseEventKind::Drag(MouseButton::Left), 9, 1), 0, &r);
+        let (_, done) = app.on_mouse(ev(MouseEventKind::Up(MouseButton::Left), 9, 1), 0, &r);
         assert!(done);
         assert_eq!(app.selection.unwrap().ordered(), ((0, 2), (0, 9)));
         let _ = KeyEventKind::Press;
+    }
+
+    #[test]
+    fn double_click_selects_word_and_triple_selects_row() {
+        let mut app = ready();
+        app.transcript.push(Entry::Notice {
+            level: Level::Info,
+            text: "see src/main.rs now".into(),
+        });
+        app.regions.transcript = Rect::new(0, 0, 40, 10);
+        let r = app.transcript.render(40);
+        let down = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 8,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.on_mouse(down, 0, &r);
+        let (_, copy) = app.on_mouse(down, 0, &r);
+        assert!(copy);
+        // "  · see src/main.rs now": the path starts at column 8.
+        assert_eq!(app.selection.unwrap().ordered(), ((0, 8), (0, 19)));
+        let (_, copy) = app.on_mouse(down, 0, &r);
+        assert!(copy);
+        assert_eq!(app.selection.unwrap().ordered(), ((0, 2), (0, 23)));
+    }
+
+    #[test]
+    fn composer_undo_copy_and_shift_select() {
+        let mut app = ready();
+        typed(&mut app, "hello world");
+        app.on_key(KeyEvent::new(
+            KeyCode::Left,
+            KeyModifiers::SHIFT | KeyModifiers::ALT,
+        ));
+        assert_eq!(app.on_key(ctrl('c')), vec![Effect::Copy("world".into())]);
+        assert_eq!(app.composer.text(), "hello world", "copy keeps the text");
+        assert_eq!(app.on_key(ctrl('x')), vec![Effect::Copy("world".into())]);
+        assert_eq!(app.composer.text(), "hello ");
+        app.on_key(ctrl('z'));
+        assert_eq!(app.composer.text(), "hello world");
     }
 }

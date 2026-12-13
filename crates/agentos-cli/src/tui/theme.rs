@@ -1,26 +1,29 @@
-//! Colors and styles. The background is never painted: the TUI uses the
-//! terminal's own background so it fits light and dark themes alike.
+//! Colors and styles. Everything is drawn with the terminal's own named
+//! ANSI colors and its default background, the way CodeOS draws, so the
+//! TUI follows the terminal theme, light or dark, without settings.
+//! Selections use reverse video for the same reason.
 
 use ratatui::style::{Color, Modifier, Style};
 
-pub const ACCENT: Color = Color::Rgb(122, 162, 247);
-pub const AGENT: Color = Color::Rgb(158, 206, 106);
-pub const OK: Color = Color::Rgb(115, 201, 145);
-pub const WARN: Color = Color::Rgb(224, 175, 104);
-pub const ERR: Color = Color::Rgb(247, 118, 142);
-pub const DIM: Color = Color::Rgb(130, 136, 150);
-pub const FAINT: Color = Color::Rgb(84, 90, 104);
-pub const CODE: Color = Color::Rgb(230, 180, 120);
-pub const SELECT_BG: Color = Color::Rgb(58, 76, 120);
-pub const ADD: Color = Color::Rgb(115, 201, 145);
-pub const DEL: Color = Color::Rgb(247, 118, 142);
+pub const ACCENT: Color = Color::Blue;
+pub const AGENT: Color = Color::Green;
+pub const OK: Color = Color::Green;
+pub const WARN: Color = Color::Yellow;
+pub const ERR: Color = Color::Red;
+/// Bright black: readable as secondary text on dark and light themes,
+/// where ANSI white (`Color::Gray`) disappears on a light background.
+pub const DIM: Color = Color::DarkGray;
+pub const CODE: Color = Color::Cyan;
+pub const ADD: Color = Color::Green;
+pub const DEL: Color = Color::Red;
 
 pub fn dim() -> Style {
     Style::default().fg(DIM)
 }
 
+/// Less than dim: rules, gutters and hints.
 pub fn faint() -> Style {
-    Style::default().fg(FAINT)
+    Style::default().fg(DIM).add_modifier(Modifier::DIM)
 }
 
 pub fn bold() -> Style {

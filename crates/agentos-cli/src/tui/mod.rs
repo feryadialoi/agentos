@@ -14,6 +14,9 @@
 
 mod app;
 mod composer;
+mod diacritics;
+mod graphics;
+mod images;
 mod markdown;
 mod theme;
 mod transcript;
@@ -62,6 +65,10 @@ enum Msg {
     Models(Vec<String>),
     Approval(PendingApproval, oneshot::Sender<bool>),
     Error(String),
+    /// An image is ready to attach (or why it is not).
+    Attach(Result<(String, images::Prepared), String>),
+    /// A thumbnail is ready to upload: key, RGBA, pixel and cell size.
+    Thumb(u64, Vec<u8>, (u32, u32), (u16, u16)),
 }
 
 /// Asks the TUI about tool calls the policy marks `ask`.
@@ -127,6 +134,8 @@ impl ApprovalHandler for TuiApproval {
 /// Restores the terminal however the TUI ends.
 struct TerminalGuard {
     saved_stderr: Option<i32>,
+    /// Kitty graphics support and cell size in pixels.
+    caps: graphics::Caps,
 }
 
 impl TerminalGuard {
@@ -147,7 +156,17 @@ impl TerminalGuard {
                 PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
             );
         }
-        Ok(TerminalGuard { saved_stderr })
+        // Ask the terminal about kitty graphics before anything reads input.
+        // AGENTOS_TUI_IMAGES=off skips the question (and the images).
+        let caps = match std::env::var("AGENTOS_TUI_IMAGES").as_deref() {
+            Ok("off") | Ok("0") => graphics::Caps {
+                kitty: false,
+                cell_w: 8,
+                cell_h: 16,
+            },
+            _ => graphics::probe(),
+        };
+        Ok(TerminalGuard { saved_stderr, caps })
     }
 }
 
@@ -338,10 +357,28 @@ struct Run {
     cancel: CancellationToken,
 }
 
+/// What the event loop holds between events.
+#[derive(Default)]
+struct LoopState {
+    agent: Option<Arc<Agent>>,
+    run: Option<Run>,
+    /// Waiting approvals: the reply channel and the "always" key of each.
+    replies: HashMap<u64, (oneshot::Sender<bool>, String)>,
+    /// Kitty image ids uploaded, freed when the TUI ends.
+    uploaded: Vec<u32>,
+}
+
 pub async fn run(resolved: ResolvedConfig) -> Result<()> {
     // From here on logs go to the log file, so the store's own error lands
     // there too.
-    let _guard = TerminalGuard::enter()?;
+    let guard = TerminalGuard::enter()?;
+    let caps = guard.caps;
+    tracing::info!(
+        kitty = caps.kitty,
+        cell_w = caps.cell_w,
+        cell_h = caps.cell_h,
+        "terminal graphics"
+    );
     let store = crate::open_session_store(&resolved).await;
     let sessions_off = match (
         &store,
@@ -393,13 +430,63 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
         restore_terminal();
         default_hook(info);
     }));
+    /// One terminal input event: keys, pastes (an image file attaches) and
+    /// the mouse (a finished selection is copied).
+    fn on_input(
+        app: &mut App,
+        ev: Event,
+        info: Option<&view::FrameInfo>,
+        tx: &mpsc::UnboundedSender<Msg>,
+    ) -> Vec<Effect> {
+        match ev {
+            Event::Key(k) if k.kind != KeyEventKind::Release => app.on_key(k),
+            Event::Paste(text) => match images::pasted_paths(&text) {
+                // A dropped or pasted image file attaches instead of
+                // pasting its path.
+                Some(paths) if app.overlay.is_none() => {
+                    for path in paths {
+                        let tx = tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let label = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let r = images::load_file(&path).map(|p| (label, p));
+                            let _ = tx.send(Msg::Attach(r));
+                        });
+                    }
+                    Vec::new()
+                }
+                _ => {
+                    app.on_paste(&text);
+                    Vec::new()
+                }
+            },
+            Event::Mouse(m) => {
+                let empty = transcript::Rendered {
+                    lines: Vec::new(),
+                    owner: Vec::new(),
+                };
+                let (top, rendered) = info.map(|i| (i.top, &i.rendered)).unwrap_or((0, &empty));
+                let (mut effects, copy) = app.on_mouse(m, top, rendered);
+                if copy {
+                    if let Some(sel) = app.selection {
+                        let text = selected_text(&rendered.lines, sel);
+                        if !text.is_empty() {
+                            effects.push(Effect::Copy(text));
+                        }
+                    }
+                }
+                effects
+            }
+            _ => Vec::new(),
+        }
+    }
+
     let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
     terminal.clear()?;
 
-    let mut agent: Option<Arc<Agent>> = None;
-    let mut current_run: Option<Run> = None;
-    // Waiting approvals: the reply channel and the "always" key of each.
-    let mut replies: HashMap<u64, (oneshot::Sender<bool>, String)> = HashMap::new();
+    let mut st = LoopState::default();
     let mut input = EventStream::new();
     let mut info = None::<view::FrameInfo>;
     terminal.draw(|f| info = Some(view::draw(f, &mut app)))?;
@@ -410,31 +497,31 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
             .then(|| tokio::time::sleep(Duration::from_millis(120)));
         let mut effects: Vec<Effect> = Vec::new();
         tokio::select! {
-            ev = input.next() => match ev {
-                Some(Ok(Event::Key(k))) if k.kind != KeyEventKind::Release => effects = app.on_key(k),
-                Some(Ok(Event::Paste(text))) => app.on_paste(&text),
-                Some(Ok(Event::Mouse(m))) => {
-                    let (top, owner) = info.as_ref().map(|i| (i.top, i.rendered.owner.as_slice())).unwrap_or((0, &[]));
-                    let (fx, copy) = app.on_mouse(m, top, owner);
-                    effects = fx;
-                    if copy {
-                        if let (Some(sel), Some(i)) = (app.selection, info.as_ref()) {
-                            let text = selected_text(&i.rendered.lines, sel);
-                            if !text.is_empty() {
-                                effects.push(Effect::Copy(text));
-                            }
-                        }
+            ev = input.next() => {
+                let Some(Ok(ev)) = ev else { break };
+                effects = on_input(&mut app, ev, info.as_ref(), &tx);
+                // Take the input already waiting before drawing, so a burst
+                // of trackpad scroll events does not keep scrolling after
+                // the wheel stops (as CodeOS does).
+                let until = Instant::now() + Duration::from_millis(30);
+                // Synchronous poll(0) and read: polling the EventStream here
+                // with a no-op waker would leave crossterm holding that
+                // waker, and the loop would never wake for input again.
+                while Instant::now() < until
+                    && crossterm::event::poll(Duration::ZERO).unwrap_or(false)
+                {
+                    match crossterm::event::read() {
+                        Ok(ev) => effects.extend(on_input(&mut app, ev, info.as_ref(), &tx)),
+                        Err(_) => break,
                     }
                 }
-                Some(Ok(_)) => {}
-                Some(Err(_)) | None => break,
-            },
+            }
             msg = rx.recv() => {
                 if let Some(msg) = msg {
-                    effects = handle_msg(&mut app, msg, &mut agent, &mut current_run, &mut replies, &store, &tx);
+                    effects = handle_msg(&mut app, msg, &mut st, &store, &tx);
                     // Take everything else already waiting, then draw once.
                     while let Ok(msg) = rx.try_recv() {
-                        effects.extend(handle_msg(&mut app, msg, &mut agent, &mut current_run, &mut replies, &store, &tx));
+                        effects.extend(handle_msg(&mut app, msg, &mut st, &store, &tx));
                     }
                 }
             }
@@ -449,11 +536,12 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
             for effect in effects {
                 match effect {
                     Effect::Quit => quit = true,
-                    Effect::Send(prompt) => match agent.clone() {
+                    Effect::Send(prompt, attachments) => match st.agent.clone() {
                         Some(a) => {
-                            current_run = Some(start_run(
+                            st.run = Some(start_run(
                                 a,
                                 prompt,
+                                attachments,
                                 app.session.as_ref().map(|s| s.id),
                                 store.clone(),
                                 tx.clone(),
@@ -461,14 +549,41 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
                         }
                         None => next.extend(app.run_ended(Some("the agent is not ready".into()))),
                     },
+                    Effect::Thumbnail(key, data) => {
+                        if caps.kitty {
+                            let tx = tx.clone();
+                            let cell = (caps.cell_w, caps.cell_h);
+                            let max_cols =
+                                (app.composer_cols.saturating_sub(4)).clamp(8, 48) as u16;
+                            tokio::task::spawn_blocking(move || {
+                                if let Some((rgba, w, h, cols, rows)) =
+                                    images::thumbnail(&data, cell, max_cols, 12)
+                                {
+                                    let _ = tx.send(Msg::Thumb(key, rgba, (w, h), (cols, rows)));
+                                }
+                            });
+                        }
+                    }
+                    Effect::PasteImage => {
+                        let tx = tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let r = match images::clipboard_png() {
+                                Some(png) => {
+                                    images::prepare(png).map(|p| ("clipboard.png".to_owned(), p))
+                                }
+                                None => Err("no image on the clipboard".to_owned()),
+                            };
+                            let _ = tx.send(Msg::Attach(r));
+                        });
+                    }
                     Effect::Cancel => {
-                        if let Some(r) = &current_run {
+                        if let Some(r) = &st.run {
                             r.cancel.cancel();
                         }
-                        replies.clear();
+                        st.replies.clear();
                     }
                     Effect::Answer(id, answer) => {
-                        if let Some((reply, key)) = replies.remove(&id) {
+                        if let Some((reply, key)) = st.replies.remove(&id) {
                             if answer == Answer::Always {
                                 approval.always.lock().expect("always set").insert(key);
                             }
@@ -504,7 +619,7 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
                     Effect::LoadModels => load_models(&resolved, app.model.clone(), &tx),
                     Effect::SetModel(model) => {
                         resolved.model = Some(model);
-                        agent = None;
+                        st.agent = None;
                         spawn_build(
                             resolved.clone(),
                             store.clone(),
@@ -530,9 +645,14 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
         terminal.draw(|f| info = Some(view::draw(f, &mut app)))?;
     }
 
-    if let Some(r) = current_run {
+    if let Some(r) = st.run {
         r.cancel.cancel();
     }
+    let mut out = std::io::stdout();
+    for id in st.uploaded {
+        let _ = out.write_all(&graphics::kitty_delete(id));
+    }
+    let _ = out.flush();
     drop(terminal);
     Ok(())
 }
@@ -546,7 +666,13 @@ fn selected_text(lines: &[ratatui::text::Line<'static>], sel: app::Selection) ->
         let text = wrap::line_text(line);
         let from = if row == a.0 { a.1 } else { 0 };
         let to = if row == b.0 { b.1 } else { usize::MAX };
-        out.push(wrap::slice_cols(&text, from, to).trim_end().to_owned());
+        let piece = wrap::slice_cols(&text, from, to);
+        // Image cells are kitty placeholders, not text.
+        let piece: String = piece
+            .chars()
+            .filter(|c| *c != '\u{10EEEE}' && !diacritics::DIACRITICS.contains(c))
+            .collect();
+        out.push(piece.trim_end().to_owned());
     }
     out.join("\n").trim_matches('\n').to_owned()
 }
@@ -554,15 +680,13 @@ fn selected_text(lines: &[ratatui::text::Line<'static>], sel: app::Selection) ->
 fn handle_msg(
     app: &mut App,
     msg: Msg,
-    agent: &mut Option<Arc<Agent>>,
-    current_run: &mut Option<Run>,
-    replies: &mut HashMap<u64, (oneshot::Sender<bool>, String)>,
+    st: &mut LoopState,
     store: &Option<Arc<dyn SessionStore>>,
     tx: &mpsc::UnboundedSender<Msg>,
 ) -> Vec<Effect> {
     match msg {
         Msg::AgentReady(Ok((a, model))) => {
-            *agent = Some(a);
+            st.agent = Some(a);
             app.agent_ready(Ok(model))
         }
         Msg::AgentReady(Err(why)) => app.agent_ready(Err(why)),
@@ -571,8 +695,8 @@ fn handle_msg(
             Vec::new()
         }
         Msg::RunEnded { session, error } => {
-            *current_run = None;
-            replies.clear();
+            st.run = None;
+            st.replies.clear();
             if let (Some(id), Some(store)) = (session, store.clone()) {
                 let tx = tx.clone();
                 tokio::spawn(async move {
@@ -592,8 +716,26 @@ fn handle_msg(
             app.set_sessions(list);
             Vec::new()
         }
-        Msg::SessionLoaded(s, m) => {
-            app.load_session(s, m);
+        Msg::SessionLoaded(s, m) => app.load_session(s, m),
+        Msg::Attach(Ok((label, p))) => {
+            app.toast(format!("attached {label}"));
+            app.attach(label, p.media_type, p.data, p.dims)
+        }
+        Msg::Attach(Err(e)) => {
+            app.toast(e);
+            Vec::new()
+        }
+        Msg::Thumb(key, rgba, (w, h), (cols, rows)) => {
+            let id = graphics::alloc_id();
+            let mut out = std::io::stdout();
+            if out
+                .write_all(&graphics::kitty_upload(id, &rgba, w, h, cols, rows))
+                .and_then(|_| out.flush())
+                .is_ok()
+            {
+                st.uploaded.push(id);
+                app.set_thumb(key, images::Thumb { id, cols, rows });
+            }
             Vec::new()
         }
         Msg::ToolOutputs(id, m) => {
@@ -607,7 +749,8 @@ fn handle_msg(
             Vec::new()
         }
         Msg::Approval(pending, reply) => {
-            replies.insert(pending.id, (reply, pending.always_label.clone()));
+            st.replies
+                .insert(pending.id, (reply, pending.always_label.clone()));
             app.approval_requested(pending)
         }
         Msg::Error(e) => {
@@ -620,12 +763,23 @@ fn handle_msg(
 fn start_run(
     agent: Arc<Agent>,
     prompt: String,
+    attachments: Vec<images::Attachment>,
     session: Option<SessionId>,
     store: Option<Arc<dyn SessionStore>>,
     tx: mpsc::UnboundedSender<Msg>,
 ) -> Run {
     let cancel = CancellationToken::new();
     let token = cancel.clone();
+    let options = RunOptions {
+        images: attachments
+            .into_iter()
+            .map(|a| agentos_core::message::ContentBlock::Image {
+                media_type: a.media_type,
+                data: (*a.data).clone(),
+            })
+            .collect(),
+        ..RunOptions::default()
+    };
     tokio::spawn(async move {
         // The first message of a new conversation creates its session, so
         // the next message continues it.
@@ -657,17 +811,16 @@ fn start_run(
             }
             (None, None) => None,
         };
-        let mut stream =
-            match agent.stream_with_options(session, &prompt, token, RunOptions::default()) {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = tx.send(Msg::RunEnded {
-                        session,
-                        error: Some(e.to_string()),
-                    });
-                    return;
-                }
-            };
+        let mut stream = match agent.stream_with_options(session, &prompt, token, options) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = tx.send(Msg::RunEnded {
+                    session,
+                    error: Some(e.to_string()),
+                });
+                return;
+            }
+        };
         while let Some(event) = stream.next().await {
             if tx.send(Msg::Event(event)).is_err() {
                 return;

@@ -53,7 +53,8 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
 
     let card = app.approvals.front().map(|a| approval_lines(a, text_w));
     let card_h = card.as_ref().map(|l| l.len() as u16 + 2).unwrap_or(0);
-    let queue_h = app.queue.len().min(3) as u16;
+    let chips_h = u16::from(!app.attachments.is_empty());
+    let queue_h = app.queue.len().min(3) as u16 + chips_h;
 
     let rows = Layout::vertical([
         Constraint::Length(1),
@@ -103,20 +104,37 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
     let lower_x = main_x + 1;
     let lower_w = (text_w as u16 + 2).min(main_w.saturating_sub(1));
     if queue_h > 0 {
-        let lines: Vec<Line> = app
+        let mut lines: Vec<Line> = app
             .queue
             .iter()
             .take(3)
             .map(|q| {
+                let images = match q.attachments.len() {
+                    0 => String::new(),
+                    n => format!(" +{n} image{}", if n == 1 { "" } else { "s" }),
+                };
+                let room = text_w.saturating_sub(9 + images.len());
                 Line::from(vec![
                     Span::styled("  queued ", Style::default().fg(theme::WARN)),
-                    Span::styled(
-                        truncate(&q.replace('\n', " ⏎ "), text_w.saturating_sub(9)),
-                        theme::dim(),
-                    ),
+                    Span::styled(truncate(&q.text.replace('\n', " ⏎ "), room), theme::dim()),
+                    Span::styled(images, theme::faint()),
                 ])
             })
             .collect();
+        if !app.attachments.is_empty() {
+            let mut spans = vec![Span::raw("  ")];
+            for a in &app.attachments {
+                spans.push(Span::styled(
+                    format!(" ▣ {} {}×{} ", truncate(&a.label, 24), a.dims.0, a.dims.1),
+                    Style::default()
+                        .fg(theme::ACCENT)
+                        .add_modifier(Modifier::REVERSED),
+                ));
+                spans.push(Span::raw(" "));
+            }
+            spans.push(Span::styled("Backspace removes", theme::faint()));
+            lines.push(Line::from(spans));
+        }
         f.render_widget(
             Paragraph::new(lines),
             Rect {
@@ -344,7 +362,10 @@ fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect, text_w: usize) -> Fram
             let to = if row == b.0 { b.1 } else { area.width as usize };
             for x in from..to.min(area.width as usize) {
                 if let Some(cell) = buf.cell_mut((area.x + x as u16, y)) {
-                    cell.set_bg(theme::SELECT_BG);
+                    // Image cells carry the image id in their color.
+                    if !cell.symbol().starts_with('\u{10EEEE}') {
+                        cell.modifier.insert(Modifier::REVERSED);
+                    }
                 }
             }
         }
@@ -606,6 +627,10 @@ fn draw_composer(
         width: inner.width.saturating_sub(1),
         ..inner
     };
+    // Scroll the input so the cursor row stays visible.
+    let first = layout.cursor_row.saturating_sub(rows as usize - 1);
+    app.regions.composer_text = text_area;
+    app.regions.composer_first = first;
     if app.composer.is_empty() {
         let hint = match &app.phase {
             _ if blocked => "",
@@ -625,11 +650,29 @@ fn draw_composer(
         }
         return;
     }
-    // Scroll the input so the cursor row stays visible.
-    let first = layout.cursor_row.saturating_sub(rows as usize - 1);
-    let lines: Vec<Line> = layout.rows[first..(first + rows as usize).min(layout.rows.len())]
-        .iter()
-        .map(|s| Line::raw(s.clone()))
+    let selection = app.composer.selection();
+    let end = (first + rows as usize).min(layout.rows.len());
+    let lines: Vec<Line> = (first..end)
+        .map(|i| {
+            let row = &layout.rows[i];
+            let start = layout.starts[i];
+            match selection {
+                Some((a, b)) if a < start + row.len() && b > start => {
+                    // Split the row into before, selected and after.
+                    let from = a.saturating_sub(start).min(row.len());
+                    let to = (b - start).min(row.len());
+                    Line::from(vec![
+                        Span::raw(row[..from].to_owned()),
+                        Span::styled(
+                            row[from..to].to_owned(),
+                            Style::default().add_modifier(Modifier::REVERSED),
+                        ),
+                        Span::raw(row[to..].to_owned()),
+                    ])
+                }
+                _ => Line::raw(row.clone()),
+            }
+        })
         .collect();
     f.render_widget(Paragraph::new(lines), text_area);
     if !blocked {
@@ -724,15 +767,25 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("Enter", "send (queues while an answer runs)"),
         ("Shift+Enter, Ctrl+J, \\ Enter", "new line"),
         ("Esc", "stop the running answer"),
-        ("Ctrl+C", "clear input, stop, or quit (twice)"),
+        ("Ctrl+C", "copy selection, clear, stop, or quit (twice)"),
+        ("Shift+arrows, drag in input", "select in the input"),
+        ("Ctrl+X / Ctrl+Z / Ctrl+Shift+Z", "cut / undo / redo"),
         ("Ctrl+D", "quit when the input is empty"),
         ("↑ ↓", "move in the input, then history"),
         ("PgUp PgDn, wheel", "scroll the conversation"),
         ("Ctrl+Home / Ctrl+End", "top / latest"),
         ("drag", "select text; it is copied on release"),
+        (
+            "double / triple click",
+            "copy a word or path / a whole line",
+        ),
         ("click a tool row", "show or hide its input and output"),
         ("Ctrl+O", "show or hide all tool details"),
         ("Shift+Tab", "auto-approve tool calls on or off"),
+        (
+            "Ctrl+V, paste or drop a file",
+            "attach an image to the message",
+        ),
         ("Ctrl+N / Ctrl+P", "new session / open a session"),
         ("Ctrl+B", "show or hide the sessions sidebar"),
         (
@@ -743,20 +796,20 @@ fn draw_help(f: &mut Frame, area: Rect) {
     let mut lines = vec![Line::default()];
     for (k, v) in rows {
         lines.push(Line::from(vec![
-            Span::styled(format!("  {k:<28}"), theme::key()),
+            Span::styled(format!("  {k:<32}"), theme::key()),
             Span::styled(*v, Style::default()),
         ]));
     }
     lines.push(Line::default());
     for c in COMMANDS {
         lines.push(Line::from(vec![
-            Span::styled(format!("  {:<28}", c.name), theme::accent()),
+            Span::styled(format!("  {:<32}", c.name), theme::accent()),
             Span::styled(c.help, theme::dim()),
         ]));
     }
     lines.push(Line::default());
     lines.push(Line::styled("  any key closes", theme::faint()));
-    let r = centered(area, 80, lines.len() as u16 + 2);
+    let r = centered(area, 86, lines.len() as u16 + 2);
     f.render_widget(Clear, r);
     f.render_widget(
         Paragraph::new(lines).block(

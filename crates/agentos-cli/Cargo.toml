@@ -48,6 +48,8 @@ crossterm.workspace = true
 pulldown-cmark.workspace = true
 unicode-width.workspace = true
 unicode-segmentation.workspace = true
+flate2.workspace = true
+image.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

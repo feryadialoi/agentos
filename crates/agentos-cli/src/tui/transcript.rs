@@ -10,6 +10,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 
+use super::graphics::{id_color, placeholder};
+use super::images::{Thumb, human_size};
 use super::markdown;
 use super::theme;
 use super::wrap::{truncate, width, wrap};
@@ -62,6 +64,20 @@ pub enum Entry {
         text: String,
         ok: bool,
     },
+    /// Images sent with the message above.
+    Images(Vec<ImageRef>),
+}
+
+/// An image in the conversation. `thumb` is set once its thumbnail is
+/// uploaded to the terminal; until then (or without kitty graphics) only
+/// the caption shows.
+#[derive(Clone, Debug)]
+pub struct ImageRef {
+    pub key: u64,
+    pub label: String,
+    pub dims: (u32, u32),
+    pub bytes: usize,
+    pub thumb: Option<Thumb>,
 }
 
 struct Item {
@@ -159,6 +175,23 @@ impl Transcript {
         }
     }
 
+    /// Sets the thumbnail of every image with `key`.
+    pub fn set_thumb(&mut self, key: u64, thumb: Thumb) {
+        for i in 0..self.items.len() {
+            let has =
+                matches!(&self.items[i].entry, Entry::Images(v) if v.iter().any(|r| r.key == key));
+            if has {
+                self.update(i, |e| {
+                    if let Entry::Images(v) = e {
+                        for r in v.iter_mut().filter(|r| r.key == key) {
+                            r.thumb = Some(thumb);
+                        }
+                    }
+                });
+            }
+        }
+    }
+
     pub fn any_expanded(&self) -> bool {
         self.entries()
             .any(|e| matches!(e, Entry::Tool(t) if t.expanded))
@@ -194,6 +227,7 @@ impl Transcript {
                     || matches!(
                         (p, &item.entry),
                         (Entry::Tool(_), Entry::Tool(_))
+                            | (Entry::User(_), Entry::Images(_))
                             | (Entry::Tool(_), Entry::Footer { .. })
                             | (Entry::Notice { .. }, Entry::Footer { .. })
                     );
@@ -260,6 +294,7 @@ fn render_entry(entry: &Entry, cols: usize) -> Vec<Line<'static>> {
             out
         }
         Entry::Tool(tool) => render_tool(tool, cols),
+        Entry::Images(images) => render_images(images, cols),
         Entry::Notice { level, text } => {
             let (mark, style) = match level {
                 Level::Info => ("· ", theme::dim()),
@@ -285,6 +320,35 @@ fn render_entry(entry: &Entry, cols: usize) -> Vec<Line<'static>> {
             ])]
         }
     }
+}
+
+fn render_images(images: &[ImageRef], cols: usize) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    for img in images {
+        if let Some(t) = img.thumb.filter(|t| INDENT + t.cols as usize <= cols) {
+            let style = Style::default().fg(id_color(t.id));
+            for row in 0..t.rows {
+                let mut spans = vec![Span::raw(" ".repeat(INDENT))];
+                spans.extend((0..t.cols).map(|c| Span::styled(placeholder(row, c), style)));
+                out.push(Line::from(spans));
+            }
+        }
+        let caption = format!(
+            "▣ {} · {}×{} · {}",
+            img.label,
+            img.dims.0,
+            img.dims.1,
+            human_size(img.bytes)
+        );
+        out.push(Line::from(vec![
+            Span::raw(" ".repeat(INDENT)),
+            Span::styled(
+                truncate(&caption, cols.saturating_sub(INDENT)),
+                theme::dim(),
+            ),
+        ]));
+    }
+    out
 }
 
 /// The argument worth showing on a tool row.
@@ -556,6 +620,34 @@ mod tests {
         assert_eq!(text.len(), 4);
         assert_eq!(text[1], "");
         assert_eq!(r.owner, vec![0, 1, 1, 2]);
+    }
+
+    #[test]
+    fn image_thumbnail_rows_are_placeholder_cells() {
+        let mut tr = Transcript::default();
+        tr.push(Entry::User("look".into()));
+        tr.push(Entry::Images(vec![ImageRef {
+            key: 9,
+            label: "a.png".into(),
+            dims: (40, 20),
+            bytes: 2048,
+            thumb: None,
+        }]));
+        let text: Vec<String> = tr.render(40).lines.iter().map(line_text).collect();
+        assert_eq!(text, vec!["❯ look", "  ▣ a.png · 40×20 · 2 KB"]);
+        tr.set_thumb(
+            9,
+            Thumb {
+                id: 5,
+                cols: 3,
+                rows: 2,
+            },
+        );
+        let r = tr.render(40);
+        assert_eq!(r.lines.len(), 4);
+        assert_eq!(width(&line_text(&r.lines[1])), 5);
+        assert_eq!(r.lines[1].spans[1].content, placeholder(0, 0));
+        assert_eq!(r.lines[1].spans[1].style.fg, Some(id_color(5)));
     }
 
     #[test]

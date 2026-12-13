@@ -24,7 +24,7 @@ pub struct FrameInfo {
 
 const MAX_TEXT: usize = 120;
 const SIDEBAR_MIN_WIDTH: u16 = 100;
-const SIDEBAR: u16 = 30;
+const SIDEBAR: u16 = 34;
 const SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
 
 fn spin(since: Instant) -> &'static str {
@@ -37,17 +37,31 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
     app.regions.jump = None;
     app.regions.sidebar_new = None;
 
-    // Input box height follows its text, up to 8 rows.
+    // Panels are rounded cards with their title in the top border, as in
+    // CodeOS: a sessions card on the left, the conversation card and the
+    // input card on the right, and one status line at the bottom.
+    let [body, status] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
     let show_sidebar = app.sidebar && area.width >= SIDEBAR_MIN_WIDTH;
-    let main_x = if show_sidebar {
-        area.x + SIDEBAR + 1
+    let main = if show_sidebar {
+        let side = Rect {
+            width: SIDEBAR,
+            ..body
+        };
+        draw_sidebar(f, app, side);
+        Rect {
+            x: body.x + SIDEBAR,
+            width: body.width - SIDEBAR,
+            ..body
+        }
     } else {
-        area.x
+        app.regions.sidebar = Rect::default();
+        body
     };
-    let main_w = area.width.saturating_sub(main_x - area.x);
-    let text_w = (main_w.saturating_sub(4) as usize).min(MAX_TEXT);
+    // Inside a card: a border and one column of padding on each side.
+    let text_w = (main.width.saturating_sub(4) as usize).min(MAX_TEXT);
     let comp_cols = text_w.max(10);
     app.composer_cols = comp_cols;
+    // Input box height follows its text, up to 8 rows.
     let comp_layout = app.composer.layout(comp_cols);
     let comp_rows = comp_layout.rows.len().clamp(1, 8) as u16;
 
@@ -57,54 +71,17 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
     let queue_h = app.queue.len().min(3) as u16 + chips_h;
 
     let rows = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
         Constraint::Min(3),
         Constraint::Length(queue_h),
         Constraint::Length(card_h),
         Constraint::Length(comp_rows + 2),
-        Constraint::Length(1),
     ])
-    .split(area);
+    .split(main);
 
-    draw_header(f, app, rows[0], show_sidebar);
-    draw_rule(f, rows[1], show_sidebar.then_some(SIDEBAR));
+    let info = draw_transcript(f, app, rows[0], text_w);
 
-    let body = rows[2];
-    let convo = Rect {
-        x: main_x,
-        width: main_w,
-        ..body
-    };
-    if show_sidebar {
-        // The sidebar runs from under the header to above the key hints.
-        let full = Rect {
-            y: body.y,
-            height: rows[6].y - body.y,
-            ..body
-        };
-        let side = Rect {
-            width: SIDEBAR,
-            ..full
-        };
-        draw_sidebar(f, app, side);
-        let sep = Rect {
-            x: area.x + SIDEBAR,
-            width: 1,
-            ..full
-        };
-        let bar: Vec<Line> = (0..sep.height)
-            .map(|_| Line::styled("│", theme::faint()))
-            .collect();
-        f.render_widget(Paragraph::new(bar), sep);
-    } else {
-        app.regions.sidebar = Rect::default();
-    }
-
-    let info = draw_transcript(f, app, convo, text_w);
-
-    let lower_x = main_x + 1;
-    let lower_w = (text_w as u16 + 2).min(main_w.saturating_sub(1));
+    let lower_x = main.x;
+    let lower_w = main.width;
     if queue_h > 0 {
         let mut lines: Vec<Line> = app
             .queue
@@ -142,7 +119,7 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
             Rect {
                 x: lower_x,
                 width: lower_w,
-                ..rows[3]
+                ..rows[1]
             },
         );
     }
@@ -153,7 +130,7 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
             Rect {
                 x: lower_x,
                 width: lower_w,
-                ..rows[4]
+                ..rows[2]
             },
             lines,
         );
@@ -164,18 +141,18 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
         Rect {
             x: lower_x,
             width: lower_w,
-            ..rows[5]
+            ..rows[3]
         },
         comp_layout,
         comp_rows,
     );
-    draw_footer(f, app, rows[6]);
+    draw_status(f, app, status);
 
     // Slash command popup above the input box.
     let matches = app.slash_matches();
     if !matches.is_empty() && app.overlay.is_none() {
         let h = matches.len() as u16 + 2;
-        let y = rows[5].y.saturating_sub(h);
+        let y = rows[3].y.saturating_sub(h);
         let r = Rect {
             x: lower_x,
             y,
@@ -217,144 +194,100 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
     info
 }
 
-/// The line under the header, joined to the sidebar's edge.
-fn draw_rule(f: &mut Frame, r: Rect, join: Option<u16>) {
-    let mut s = "─".repeat(r.width as usize);
-    if let Some(x) = join.filter(|x| *x < r.width) {
-        let i = s
-            .char_indices()
-            .nth(x as usize)
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-        s.replace_range(i..i + "─".len(), "┬");
-    }
-    f.render_widget(Paragraph::new(Line::styled(s, theme::faint())), r);
-}
-
-fn draw_header(f: &mut Frame, app: &App, r: Rect, sidebar: bool) {
-    // Left: where. Right: the agent's state and model. The session title
-    // shows here only when the sidebar, which highlights it, is hidden.
-    let mut place = app.workspace.clone();
-    if let Some(b) = &app.branch {
-        place.push_str(&format!(" · {b}"));
-    }
-    let mut left = vec![Span::styled(" agentos", theme::key())];
-    if !sidebar {
-        if let Some(t) = app
-            .session
-            .as_ref()
-            .map(|s| s.title.lines().next().unwrap_or("").trim().to_owned())
-            .filter(|t| !t.is_empty())
-        {
-            left.push(Span::styled(
-                format!("   {}", truncate(&t, 50)),
-                theme::bold(),
-            ));
-        }
-    }
-    // Last, so a narrow screen drops it first.
-    left.push(Span::styled(format!("   {place}"), theme::dim()));
-    let (state, style) = match &app.phase {
-        Phase::Starting => ("starting…".to_owned(), theme::dim()),
-        _ if !app.approvals.is_empty() => (
-            "◆ needs you".into(),
-            Style::default()
-                .fg(theme::WARN)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Phase::Ready => ("● ready".into(), Style::default().fg(theme::OK)),
-        Phase::Running { since } => (
-            format!("{} working {}s", spin(*since), since.elapsed().as_secs()),
-            Style::default().fg(theme::WARN),
-        ),
-        Phase::Unavailable(_) => ("✕ no agent".into(), Style::default().fg(theme::ERR)),
+/// A rounded card with its title set into the top border, as in CodeOS.
+fn card(title: &str, focused: bool) -> Block<'static> {
+    let border = if focused {
+        Style::default().fg(theme::FOCUS)
+    } else {
+        theme::dim()
     };
-    let right = vec![
-        Span::styled(state.clone(), style),
-        Span::styled(format!("  {} ", app.model), theme::dim()),
-    ];
-    let right_w: usize = right.iter().map(|s| width(&s.content)).sum();
-    let total = r.width as usize;
-    // Narrow: drop the place, then the title, keeping a gap of 2.
-    while left.len() > 1
-        && left.iter().map(|s| width(&s.content)).sum::<usize>() + right_w + 2 > total
-    {
-        left.pop();
-    }
-    let left_w: usize = left.iter().map(|s| width(&s.content)).sum();
-    let pad = total.saturating_sub(left_w + right_w).max(1);
-    let mut spans = left;
-    spans.push(Span::raw(" ".repeat(pad)));
-    spans.extend(right);
-    f.render_widget(Paragraph::new(Line::from(spans)), r);
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border)
+        .title(Span::styled(
+            format!(" {title} "),
+            if focused {
+                theme::bold().fg(theme::FOCUS)
+            } else {
+                theme::dim().add_modifier(Modifier::BOLD)
+            },
+        ))
 }
 
 fn draw_sidebar(f: &mut Frame, app: &mut App, r: Rect) {
-    app.regions.sidebar = r;
-    let w = r.width as usize;
-    let mut lines = vec![
-        Line::from(Span::styled(
-            " SESSIONS",
-            theme::dim().add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(" + New session", theme::accent())),
-        Line::default(),
-    ];
-    app.regions.sidebar_new = Some(Rect {
-        x: r.x,
-        y: r.y + 1,
-        width: r.width,
-        height: 1,
-    });
+    let block = card("SESSIONS", false);
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let inner = Rect {
+        x: inner.x + 1,
+        width: inner.width.saturating_sub(2),
+        ..inner
+    };
+    app.regions.sidebar = inner;
+    let w = inner.width as usize;
+    // One row each: the new-session row, then sessions with their age on
+    // the right.
+    let mut lines = vec![Line::from(Span::styled("+ New session", theme::accent()))];
+    app.regions.sidebar_new = Some(Rect { height: 1, ..inner });
     if app.sessions_off.is_some() {
-        lines.push(Line::styled(" sessions unavailable", theme::dim()));
+        lines.push(Line::styled("sessions unavailable", theme::dim()));
     } else if app.sessions.is_empty() {
-        lines.push(Line::styled(" no sessions yet", theme::dim()));
+        lines.push(Line::styled("no sessions yet", theme::dim()));
     }
     let now = now_ms();
     let current = app.session.as_ref().map(|s| s.id);
     for s in &app.sessions {
-        if lines.len() + 3 > r.height as usize {
+        if lines.len() >= inner.height as usize {
             break;
         }
         let is_current = Some(s.id) == current;
-        let title = if s.title.trim().is_empty() {
-            "(untitled)"
-        } else {
-            s.title.trim()
+        let title = match s.title.lines().next().map(str::trim) {
+            Some(t) if !t.is_empty() => t.to_owned(),
+            _ => "(untitled)".to_owned(),
         };
-        let mark = if is_current { "● " } else { "  " };
+        // Short ages ("4m", "2h") leave the room to the title.
+        let age = match ago(now, s.updated_at_ms).as_str() {
+            "just now" => "now".to_owned(),
+            a => a.trim_end_matches(" ago").to_owned(),
+        };
+        let room = w.saturating_sub(width(&age) + 1);
+        let title = truncate(&title, room);
+        let pad = w.saturating_sub(width(&title) + width(&age));
         let style = if is_current {
-            theme::bold().fg(theme::ACCENT)
+            theme::bold().fg(theme::FOCUS)
         } else {
             Style::default()
         };
         lines.push(Line::from(vec![
-            Span::styled(format!(" {mark}"), theme::accent()),
-            Span::styled(
-                truncate(&title.replace('\n', " "), w.saturating_sub(4)),
-                style,
-            ),
+            Span::styled(title, style),
+            Span::raw(" ".repeat(pad)),
+            Span::styled(age, theme::dim()),
         ]));
-        lines.push(Line::styled(
-            format!(
-                "   {} · {} msgs",
-                ago(now, s.updated_at_ms),
-                s.message_count
-            ),
-            theme::dim(),
-        ));
-        // A gap so each session reads as one item.
-        lines.push(Line::default());
     }
-    f.render_widget(Paragraph::new(lines), r);
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect, text_w: usize) -> FrameInfo {
+    let title = app
+        .session
+        .as_ref()
+        .map(|s| s.title.lines().next().unwrap_or("").trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "new chat".to_owned());
+    let title = truncate(
+        &title,
+        (r.width as usize).saturating_sub(width(&app.model) + 12),
+    );
+    let block = card(&title, false).title_top(
+        Line::from(Span::styled(format!(" {} ", app.model), theme::dim())).right_aligned(),
+    );
+    let inner = block.inner(r);
+    f.render_widget(block, r);
     let area = Rect {
-        x: r.x + 1,
-        width: (text_w as u16 + 2).min(r.width.saturating_sub(1)),
-        ..r
+        x: inner.x + 1,
+        width: (text_w as u16).min(inner.width.saturating_sub(2)),
+        ..inner
     };
     app.regions.transcript = area;
     let rendered = app.transcript.render(area.width as usize);
@@ -623,17 +556,8 @@ fn draw_composer(
 ) {
     app.regions.composer = r;
     let blocked = !app.approvals.is_empty() || app.overlay.is_some();
-    let border = if blocked {
-        theme::faint()
-    } else if app.running() {
-        Style::default().fg(theme::WARN)
-    } else {
-        theme::dim()
-    };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(border);
+    // The input is where typing goes, so it is the focused card.
+    let block = card("MESSAGE", !blocked);
     let inner = block.inner(r);
     f.render_widget(block, r);
     let text_area = Rect {
@@ -699,10 +623,29 @@ fn draw_composer(
     }
 }
 
-fn draw_footer(f: &mut Frame, app: &App, r: Rect) {
-    // The status line carries messages, not a list of keys: those are in
-    // F1, and each place that needs one names it where it is used.
-    let mut left: Vec<Span> = vec![Span::raw(" ")];
+/// The bottom line, as in CodeOS: a state badge, where you are (or a
+/// message), and on the right the help key and token use.
+fn draw_status(f: &mut Frame, app: &App, r: Rect) {
+    let (badge, color) = match &app.phase {
+        Phase::Starting => ("STARTING".to_owned(), theme::DIM),
+        _ if !app.approvals.is_empty() => ("NEEDS YOU".to_owned(), theme::WARN),
+        Phase::Ready => ("READY".to_owned(), theme::OK),
+        Phase::Running { since } => (
+            format!("{} WORKING {}s", spin(*since), since.elapsed().as_secs()),
+            theme::WARN,
+        ),
+        Phase::Unavailable(_) => ("NO AGENT".to_owned(), theme::ERR),
+    };
+    let mut left: Vec<Span> = vec![
+        Span::raw(" "),
+        Span::styled(
+            format!(" {badge} "),
+            Style::default()
+                .fg(color)
+                .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+        ),
+        Span::raw("  "),
+    ];
     if let Some((t, _)) = &app.toast {
         left.push(Span::styled(t.clone(), Style::default().fg(theme::OK)));
     } else if app.quit_armed.is_some() {
@@ -715,23 +658,34 @@ fn draw_footer(f: &mut Frame, app: &App, r: Rect) {
             "auto-approve is on: tool calls run without asking",
             Style::default().fg(theme::WARN),
         ));
+    } else {
+        let mut place = app.workspace.clone();
+        if let Some(b) = &app.branch {
+            place.push_str(&format!(" · {b}"));
+        }
+        left.push(Span::styled(place, theme::dim()));
     }
-    let mut right = String::new();
+    let mut right = vec![Span::styled("F1 keys", theme::dim())];
     if app.context_tokens > 0 {
-        right = format!(
-            "context {} · session {} tokens ",
-            tokens(app.context_tokens),
-            tokens(app.session_tokens)
-        );
+        right.push(Span::styled(
+            format!(
+                "   context {} · session {} tokens",
+                tokens(app.context_tokens),
+                tokens(app.session_tokens)
+            ),
+            theme::dim(),
+        ));
     }
-    let lw: usize = left.iter().map(|s| width(&s.content)).sum();
+    right.push(Span::raw(" "));
     let total = r.width as usize;
-    if lw + width(&right) > total {
-        right.clear();
+    let lw = |v: &Vec<Span>| v.iter().map(|s| width(&s.content)).sum::<usize>();
+    // Narrow: drop the tokens, then the help key.
+    while right.len() > 1 && lw(&left) + lw(&right) > total {
+        right.remove(right.len() - 2);
     }
-    let pad = total.saturating_sub(lw + width(&right));
+    let pad = total.saturating_sub(lw(&left) + lw(&right));
     left.push(Span::raw(" ".repeat(pad)));
-    left.push(Span::styled(right, theme::faint()));
+    left.extend(right);
     f.render_widget(Paragraph::new(Line::from(left)), r);
 }
 
@@ -957,26 +911,30 @@ mod tests {
         if std::env::var("SHOW").is_ok() {
             println!("{}", s.join("\n"));
         }
-        assert!(s[1].contains("┬"));
-        assert!(s[2].starts_with(" SESSIONS"));
-        assert!(s.iter().any(|l| l.contains("● Fix the parser newline bug")));
+        assert!(s[0].starts_with("╭ SESSIONS "));
+        assert!(s[0].contains("╭ Fix the parser newline bug "));
+        assert!(s[0].contains("opencode/glm-5.3"));
         assert!(s.iter().any(|l| l.contains("fix the failing test")));
         assert!(
             s.iter()
-                .any(|l| l.contains("✓ read_file  src/parser.rs") && l.ends_with("12ms"))
+                .any(|l| l.contains("✓ read_file  src/parser.rs") && l.contains("12ms │"))
         );
-        assert!(s[0].contains("● ready") && s[0].contains("opencode/glm-5.3"));
+        let last = s.last().expect("status line");
+        assert!(
+            last.contains(" READY ") && last.contains("F1 keys"),
+            "{last}"
+        );
     }
 
     #[test]
-    fn narrow_screen_hides_sidebar_and_keeps_header_gap() {
+    fn narrow_screen_hides_sidebar_and_fits() {
         let mut app = sample();
         let s = screen(&mut app, 60, 20);
         if std::env::var("SHOW").is_ok() {
             println!("{}", s.join("\n"));
         }
-        assert!(!s.iter().any(|l| l.contains("Sessions")));
-        assert!(s[0].contains("  ● ready"), "{}", s[0]);
+        assert!(!s.iter().any(|l| l.contains("SESSIONS")));
+        assert!(s.last().expect("status").contains(" READY "));
         assert!(s.iter().all(|l| width(l) <= 60));
     }
 

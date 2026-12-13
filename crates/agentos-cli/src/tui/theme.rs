@@ -6,6 +6,8 @@
 use ratatui::style::{Color, Modifier, Style};
 
 pub const ACCENT: Color = Color::Blue;
+/// The focused card's border, like CodeOS's focused panel.
+pub const FOCUS: Color = Color::Cyan;
 pub const AGENT: Color = Color::Green;
 pub const OK: Color = Color::Green;
 pub const WARN: Color = Color::Yellow;

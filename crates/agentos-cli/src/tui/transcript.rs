@@ -258,7 +258,8 @@ impl Transcript {
     }
 }
 
-const INDENT: usize = 2;
+/// Message bodies start in the same column as their label.
+const INDENT: usize = 0;
 
 fn render_entry(entry: &Entry, cols: usize) -> Vec<Line<'static>> {
     match entry {
@@ -269,12 +270,7 @@ fn render_entry(entry: &Entry, cols: usize) -> Vec<Line<'static>> {
                 Span::styled("you", theme::key()),
             ])];
             for para in text.split('\n') {
-                out.extend(wrap(
-                    &[Span::raw(para.to_owned())],
-                    cols,
-                    &[Span::raw("  ")],
-                    &[Span::raw("  ")],
-                ));
+                out.extend(wrap(&[Span::raw(para.to_owned())], cols, &[], &[]));
             }
             out
         }
@@ -311,8 +307,8 @@ fn render_entry(entry: &Entry, cols: usize) -> Vec<Line<'static>> {
             wrap(
                 &[Span::styled(text.clone(), style)],
                 cols,
-                &[Span::raw("  "), Span::styled(mark, style)],
-                &[Span::raw("    ")],
+                &[Span::styled(mark, style)],
+                &[Span::raw("  ")],
             )
         }
         Entry::Footer { text, ok } => {
@@ -321,10 +317,7 @@ fn render_entry(entry: &Entry, cols: usize) -> Vec<Line<'static>> {
             } else {
                 Style::default().fg(theme::WARN)
             };
-            vec![Line::from(vec![
-                Span::raw("  "),
-                Span::styled(text.clone(), style),
-            ])]
+            vec![Line::from(Span::styled(text.clone(), style))]
         }
     }
 }
@@ -433,15 +426,14 @@ fn render_tool(tool: &Tool, cols: usize) -> Vec<Line<'static>> {
         ToolStatus::Denied => "denied".to_owned(),
         _ => tool.duration_ms.map(format_ms).unwrap_or_default(),
     };
-    let caret = if tool.expanded { "▾ " } else { "▸ " };
-    let head_w = INDENT + width(caret) + 2 + width(&tool.name) + 2;
+    // One mark per row: the status icon. Clicking the row opens it.
+    let head_w = INDENT + 2 + width(&tool.name) + 2;
     let right_w = width(&right);
     let room = cols.saturating_sub(head_w + right_w + 2);
     let summary = truncate(&tool_summary(&tool.name, &tool.input), room);
     let pad = cols.saturating_sub(head_w + width(&summary) + right_w);
     let mut out = vec![Line::from(vec![
         Span::raw(" ".repeat(INDENT)),
-        Span::styled(caret, theme::faint()),
         Span::styled(format!("{icon} "), icon_style),
         Span::styled(tool.name.clone(), theme::bold()),
         Span::raw("  "),
@@ -641,7 +633,7 @@ mod tests {
             thumb: None,
         }]));
         let text: Vec<String> = tr.render(40).lines.iter().map(line_text).collect();
-        assert_eq!(text, vec!["● you", "  look", "  ▣ a.png · 40×20 · 2 KB"]);
+        assert_eq!(text, vec!["● you", "look", "▣ a.png · 40×20 · 2 KB"]);
         tr.set_thumb(
             9,
             Thumb {
@@ -652,7 +644,7 @@ mod tests {
         );
         let r = tr.render(40);
         assert_eq!(r.lines.len(), 5);
-        assert_eq!(width(&line_text(&r.lines[2])), 5);
+        assert_eq!(width(&line_text(&r.lines[2])), 3);
         assert_eq!(r.lines[2].spans[1].content, placeholder(0, 0));
         assert_eq!(r.lines[2].spans[1].style.fg, Some(id_color(5)));
     }

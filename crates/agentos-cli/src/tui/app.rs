@@ -1100,7 +1100,6 @@ impl App {
                 }
             }
             KeyCode::BackTab => return self.toggle_auto(),
-            KeyCode::F(1) => self.overlay = Some(Overlay::Help),
             KeyCode::Char('d') if ctrl => {
                 if self.composer.is_empty() {
                     return vec![Effect::Quit];
@@ -1823,11 +1822,11 @@ mod tests {
         app.on_mouse(down, 0, &r);
         let (_, copy) = app.on_mouse(down, 0, &r);
         assert!(copy);
-        // "  · see src/main.rs now": the path starts at column 8.
-        assert_eq!(app.selection.unwrap().ordered(), ((0, 8), (0, 19)));
+        // "· see src/main.rs now": the path starts at column 6.
+        assert_eq!(app.selection.unwrap().ordered(), ((0, 6), (0, 17)));
         let (_, copy) = app.on_mouse(down, 0, &r);
         assert!(copy);
-        assert_eq!(app.selection.unwrap().ordered(), ((0, 2), (0, 23)));
+        assert_eq!(app.selection.unwrap().ordered(), ((0, 0), (0, 21)));
     }
 
     #[test]

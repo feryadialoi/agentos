@@ -37,18 +37,12 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
     // Panels are rounded cards with their title in the top border, as in
     // CodeOS: the conversation card, the input card under it, and one
     // status line at the bottom. Sessions open from Ctrl+P.
-    // One column of margin at each side of the screen.
-    let framed = Rect {
-        x: area.x + 1,
-        width: area.width.saturating_sub(2),
-        ..area
-    };
-    let [body, status] =
-        Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(framed);
+    let [body, status] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
     let main = body;
     // Inside a card: a border and one column of padding on each side.
-    // Text sits inside a card's border with 2 columns of padding each side.
-    let text_w = (main.width.saturating_sub(6) as usize).min(MAX_TEXT);
+    // Spacing is one cell everywhere: text sits one column inside a
+    // card's border, and one blank row separates the cards.
+    let text_w = (main.width.saturating_sub(4) as usize).min(MAX_TEXT);
     let comp_cols = text_w.max(10);
     app.composer_cols = comp_cols;
     // Input box height follows its text, up to 8 rows.
@@ -62,6 +56,7 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
 
     let rows = Layout::vertical([
         Constraint::Min(3),
+        Constraint::Length(1),
         Constraint::Length(queue_h),
         Constraint::Length(card_h),
         Constraint::Length(comp_rows + 2),
@@ -82,16 +77,16 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
                     0 => String::new(),
                     n => format!(" +{n} image{}", if n == 1 { "" } else { "s" }),
                 };
-                let room = text_w.saturating_sub(10 + images.len());
+                let room = text_w.saturating_sub(9 + images.len());
                 Line::from(vec![
-                    Span::styled("   queued ", Style::default().fg(theme::WARN)),
+                    Span::styled("  queued ", Style::default().fg(theme::WARN)),
                     Span::styled(truncate(&q.text.replace('\n', " ⏎ "), room), theme::dim()),
                     Span::styled(images, theme::faint()),
                 ])
             })
             .collect();
         if !app.attachments.is_empty() {
-            let mut spans = vec![Span::raw("   ")];
+            let mut spans = vec![Span::raw("  ")];
             for a in &app.attachments {
                 spans.push(Span::styled(
                     format!(" ▣ {} {}×{} ", truncate(&a.label, 24), a.dims.0, a.dims.1),
@@ -109,7 +104,7 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
             Rect {
                 x: lower_x,
                 width: lower_w,
-                ..rows[1]
+                ..rows[2]
             },
         );
     }
@@ -120,7 +115,7 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
             Rect {
                 x: lower_x,
                 width: lower_w,
-                ..rows[2]
+                ..rows[3]
             },
             lines,
         );
@@ -131,7 +126,7 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
         Rect {
             x: lower_x,
             width: lower_w,
-            ..rows[3]
+            ..rows[4]
         },
         comp_layout,
         comp_rows,
@@ -142,7 +137,7 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
     let matches = app.slash_matches();
     if !matches.is_empty() && app.overlay.is_none() {
         let h = matches.len() as u16 + 2;
-        let y = rows[3].y.saturating_sub(h);
+        let y = rows[4].y.saturating_sub(h);
         let r = Rect {
             x: lower_x,
             y,
@@ -224,11 +219,12 @@ fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect, text_w: usize) -> Fram
     );
     let inner = block.inner(r);
     f.render_widget(block, r);
-    // A blank row under the top border and 2 columns at each side.
+    // One cell of padding: a blank row under the top border and one
+    // column at each side.
     let area = Rect {
-        x: inner.x + 2,
+        x: inner.x + 1,
         y: inner.y + 1,
-        width: (text_w as u16).min(inner.width.saturating_sub(4)),
+        width: (text_w as u16).min(inner.width.saturating_sub(2)),
         height: inner.height.saturating_sub(1),
     };
     app.regions.transcript = area;
@@ -301,10 +297,10 @@ fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect, text_w: usize) -> Fram
 }
 
 fn draw_welcome(f: &mut Frame, app: &App, r: Rect) {
+    // Same column as messages: no indent of its own.
     let mut lines = vec![
-        Line::default(),
         Line::from(vec![
-            Span::styled("  agentos", theme::key()),
+            Span::styled("agentos", theme::key()),
             Span::styled("  chat with your coding agent", theme::dim()),
         ]),
         Line::default(),
@@ -314,14 +310,14 @@ fn draw_welcome(f: &mut Frame, app: &App, r: Rect) {
             lines.extend(wrap(
                 &[Span::styled(why.clone(), Style::default().fg(theme::ERR))],
                 r.width as usize,
-                &[Span::raw("  ✕ ")],
-                &[Span::raw("    ")],
+                &[Span::raw("✕ ")],
+                &[Span::raw("  ")],
             ));
             lines.push(Line::default());
         }
         Phase::Starting => {
             lines.push(Line::styled(
-                "  starting the agent and connecting tools…",
+                "starting the agent and connecting tools…",
                 theme::dim(),
             ));
             lines.push(Line::default());
@@ -331,7 +327,8 @@ fn draw_welcome(f: &mut Frame, app: &App, r: Rect) {
     for (k, v) in [
         ("Enter", "send   ·   Shift+Enter or Ctrl+J for a new line"),
         ("Esc", "stop the answer while it runs"),
-        ("/", "commands: /model /sessions /new /copy /help"),
+        ("/", "commands: /model /sessions /new /copy"),
+        ("/help", "every key and command"),
         ("Shift+Tab", "auto-approve tool calls on or off"),
         (
             "drag",
@@ -339,7 +336,7 @@ fn draw_welcome(f: &mut Frame, app: &App, r: Rect) {
         ),
     ] {
         lines.push(Line::from(vec![
-            Span::styled(format!("  {k:<10}"), theme::key()),
+            Span::styled(format!("{k:<10}"), theme::key()),
             Span::styled(v, theme::dim()),
         ]));
     }
@@ -351,8 +348,8 @@ fn draw_welcome(f: &mut Frame, app: &App, r: Rect) {
                 Style::default().fg(theme::WARN),
             )],
             r.width as usize,
-            &[Span::raw("  ⚠ ")],
-            &[Span::raw("    ")],
+            &[Span::raw("⚠ ")],
+            &[Span::raw("  ")],
         ));
     }
     f.render_widget(Paragraph::new(lines), r);
@@ -502,10 +499,10 @@ fn draw_composer(
     let block = card("", !blocked);
     let inner = block.inner(r);
     f.render_widget(block, r);
-    // The same 2 columns as the conversation, so their text lines up.
+    // The same one column as the conversation, so their text lines up.
     let text_area = Rect {
-        x: inner.x + 2,
-        width: inner.width.saturating_sub(4),
+        x: inner.x + 1,
+        width: inner.width.saturating_sub(2),
         ..inner
     };
     // Scroll the input so the cursor row stays visible.
@@ -579,8 +576,8 @@ fn draw_status(f: &mut Frame, app: &App, r: Rect) {
         ),
         Phase::Unavailable(_) => ("no agent".to_owned(), theme::ERR),
     };
+    // The badge starts at column 0, under the cards' left border.
     let mut left: Vec<Span> = vec![
-        Span::raw(" "),
         Span::styled(
             format!(" {badge} "),
             Style::default()
@@ -676,19 +673,19 @@ fn draw_help(f: &mut Frame, area: Rect) {
     let mut lines = vec![Line::default()];
     for (k, v) in rows {
         lines.push(Line::from(vec![
-            Span::styled(format!("  {k:<32}"), theme::key()),
+            Span::styled(format!(" {k:<32}"), theme::key()),
             Span::styled(*v, Style::default()),
         ]));
     }
     lines.push(Line::default());
     for c in COMMANDS {
         lines.push(Line::from(vec![
-            Span::styled(format!("  {:<32}", c.name), theme::accent()),
+            Span::styled(format!(" {:<32}", c.name), theme::accent()),
             Span::styled(c.help, theme::dim()),
         ]));
     }
     lines.push(Line::default());
-    lines.push(Line::styled("  any key closes", theme::faint()));
+    lines.push(Line::styled(" any key closes", theme::dim()));
     let r = centered(area, 86, lines.len() as u16 + 2);
     f.render_widget(Clear, r);
     f.render_widget(
@@ -854,7 +851,11 @@ mod tests {
         if std::env::var("SHOW").is_ok() {
             println!("{}", s.join("\n"));
         }
-        assert!(s[0].starts_with(" ╭ Fix the parser newline bug "), "{}", s[0]);
+        assert!(
+            s[0].starts_with("╭ Fix the parser newline bug "),
+            "{}",
+            s[0]
+        );
         assert!(s[0].contains("opencode/glm-5.3"));
         assert!(s.iter().any(|l| l.contains("fix the failing test")));
         assert!(

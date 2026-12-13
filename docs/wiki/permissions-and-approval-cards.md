@@ -1,6 +1,6 @@
 ---
 title: Permissions and approval cards
-last_synthesized: 2026-12-07
+last_synthesized: 2026-12-13
 sources: [ADR 0003, ADR 0042, ADR 0049, ADR 0050]
 ---
 
@@ -19,7 +19,9 @@ crashes and repeated clicks, so they are checked with a TLA+ model (ADR 0050).
   runs without a card for an operator, like a terminal agent runs `ls` or `df`
   (`command_risk::is_read_only`, since 2026-12-07): every part is a known reader
   (`df`, `du`, `ls`, `cat`, `ps`, `systemctl status`, `docker ps`, `git log`...)
-  with no sudo, no write redirect, no `$` and no backtick. Any other principal
+  with no sudo, no write redirect, no `$` and no backtick. A `|` or `;` inside
+  quotes is an argument (`grep -Ev 'tmpfs|proc'`), and `mount` counts only when
+  it lists (no arguments, `-l`, `-t TYPE`). Any other principal
   still gets a card (`CARD_FOR_NON_OPERATOR`).
 - **Request.** The executor asks the broker. A durable row in
   `permission_requests` is `pending`, and a single-use sender sits in an

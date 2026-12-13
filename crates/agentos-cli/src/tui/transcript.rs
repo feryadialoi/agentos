@@ -263,13 +263,20 @@ const INDENT: usize = 2;
 fn render_entry(entry: &Entry, cols: usize) -> Vec<Line<'static>> {
     match entry {
         Entry::User(text) => {
-            let style = Style::default().add_modifier(Modifier::BOLD);
-            wrap(
-                &[Span::styled(text.clone(), style)],
-                cols,
-                &[Span::styled("❯ ", theme::key())],
-                &[Span::raw("  ")],
-            )
+            // Labelled like an answer, so who said what reads at a glance.
+            let mut out = vec![Line::from(vec![
+                Span::styled("● ", theme::accent()),
+                Span::styled("you", theme::key()),
+            ])];
+            for para in text.split('\n') {
+                out.extend(wrap(
+                    &[Span::raw(para.to_owned())],
+                    cols,
+                    &[Span::raw("  ")],
+                    &[Span::raw("  ")],
+                ));
+            }
+            out
         }
         Entry::Assistant { text, label } => {
             let mut out = Vec::new();
@@ -617,9 +624,9 @@ mod tests {
         tr.push(Entry::Tool(tool("read_file", json!({"path": "b"}))));
         let r = tr.render(40);
         let text: Vec<String> = r.lines.iter().map(line_text).collect();
-        assert_eq!(text.len(), 4);
-        assert_eq!(text[1], "");
-        assert_eq!(r.owner, vec![0, 1, 1, 2]);
+        assert_eq!(text.len(), 5);
+        assert_eq!(text[2], "");
+        assert_eq!(r.owner, vec![0, 0, 1, 1, 2]);
     }
 
     #[test]
@@ -634,7 +641,7 @@ mod tests {
             thumb: None,
         }]));
         let text: Vec<String> = tr.render(40).lines.iter().map(line_text).collect();
-        assert_eq!(text, vec!["❯ look", "  ▣ a.png · 40×20 · 2 KB"]);
+        assert_eq!(text, vec!["● you", "  look", "  ▣ a.png · 40×20 · 2 KB"]);
         tr.set_thumb(
             9,
             Thumb {
@@ -644,10 +651,10 @@ mod tests {
             },
         );
         let r = tr.render(40);
-        assert_eq!(r.lines.len(), 4);
-        assert_eq!(width(&line_text(&r.lines[1])), 5);
-        assert_eq!(r.lines[1].spans[1].content, placeholder(0, 0));
-        assert_eq!(r.lines[1].spans[1].style.fg, Some(id_color(5)));
+        assert_eq!(r.lines.len(), 5);
+        assert_eq!(width(&line_text(&r.lines[2])), 5);
+        assert_eq!(r.lines[2].spans[1].content, placeholder(0, 0));
+        assert_eq!(r.lines[2].spans[1].style.fg, Some(id_color(5)));
     }
 
     #[test]

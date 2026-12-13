@@ -1300,7 +1300,8 @@ impl App {
                 }
                 let s = self.regions.sidebar;
                 if hit(s) && m.row >= s.y + 3 {
-                    let idx = (m.row - s.y - 3) as usize / 2;
+                    // Each session takes 3 rows: title, time, gap.
+                    let idx = (m.row - s.y - 3) as usize / 3;
                     if let Some(id) = self.sessions.get(idx).map(|x| x.id) {
                         if self.session.as_ref().is_some_and(|c| c.id == id) {
                             return (Vec::new(), false);

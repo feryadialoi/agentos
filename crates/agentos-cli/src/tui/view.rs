@@ -58,6 +58,7 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
 
     let rows = Layout::vertical([
         Constraint::Length(1),
+        Constraint::Length(1),
         Constraint::Min(3),
         Constraint::Length(queue_h),
         Constraint::Length(card_h),
@@ -66,9 +67,10 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
     ])
     .split(area);
 
-    draw_header(f, app, rows[0]);
+    draw_header(f, app, rows[0], show_sidebar);
+    draw_rule(f, rows[1], show_sidebar.then_some(SIDEBAR));
 
-    let body = rows[1];
+    let body = rows[2];
     let convo = Rect {
         x: main_x,
         width: main_w,
@@ -78,7 +80,7 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
         // The sidebar runs from under the header to above the key hints.
         let full = Rect {
             y: body.y,
-            height: rows[5].y - body.y,
+            height: rows[6].y - body.y,
             ..body
         };
         let side = Rect {
@@ -140,7 +142,7 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
             Rect {
                 x: lower_x,
                 width: lower_w,
-                ..rows[2]
+                ..rows[3]
             },
         );
     }
@@ -151,7 +153,7 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
             Rect {
                 x: lower_x,
                 width: lower_w,
-                ..rows[3]
+                ..rows[4]
             },
             lines,
         );
@@ -162,18 +164,18 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
         Rect {
             x: lower_x,
             width: lower_w,
-            ..rows[4]
+            ..rows[5]
         },
         comp_layout,
         comp_rows,
     );
-    draw_footer(f, app, rows[5]);
+    draw_footer(f, app, rows[6]);
 
     // Slash command popup above the input box.
     let matches = app.slash_matches();
     if !matches.is_empty() && app.overlay.is_none() {
         let h = matches.len() as u16 + 2;
-        let y = rows[4].y.saturating_sub(h);
+        let y = rows[5].y.saturating_sub(h);
         let r = Rect {
             x: lower_x,
             y,
@@ -215,18 +217,43 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
     info
 }
 
-fn draw_header(f: &mut Frame, app: &App, r: Rect) {
-    let mut left = vec![
-        Span::styled(" agentos ", theme::key()),
-        Span::styled(app.workspace.clone(), theme::dim()),
-    ];
+/// The line under the header, joined to the sidebar's edge.
+fn draw_rule(f: &mut Frame, r: Rect, join: Option<u16>) {
+    let mut s = "─".repeat(r.width as usize);
+    if let Some(x) = join.filter(|x| *x < r.width) {
+        let i = s
+            .char_indices()
+            .nth(x as usize)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        s.replace_range(i..i + "─".len(), "┬");
+    }
+    f.render_widget(Paragraph::new(Line::styled(s, theme::faint())), r);
+}
+
+fn draw_header(f: &mut Frame, app: &App, r: Rect, sidebar: bool) {
+    // Left: where. Right: the agent's state and model. The session title
+    // shows here only when the sidebar, which highlights it, is hidden.
+    let mut place = app.workspace.clone();
     if let Some(b) = &app.branch {
-        left.push(Span::styled(format!("  ⎇ {b}"), theme::dim()));
+        place.push_str(&format!(" · {b}"));
     }
-    if let Some(s) = &app.session {
-        let title = truncate(&s.title, 40);
-        left.push(Span::styled(format!("  · {title}"), theme::faint()));
+    let mut left = vec![Span::styled(" agentos", theme::key())];
+    if !sidebar {
+        if let Some(t) = app
+            .session
+            .as_ref()
+            .map(|s| s.title.lines().next().unwrap_or("").trim().to_owned())
+            .filter(|t| !t.is_empty())
+        {
+            left.push(Span::styled(
+                format!("   {}", truncate(&t, 50)),
+                theme::bold(),
+            ));
+        }
     }
+    // Last, so a narrow screen drops it first.
+    left.push(Span::styled(format!("   {place}"), theme::dim()));
     let (state, style) = match &app.phase {
         Phase::Starting => ("starting…".to_owned(), theme::dim()),
         _ if !app.approvals.is_empty() => (
@@ -248,8 +275,8 @@ fn draw_header(f: &mut Frame, app: &App, r: Rect) {
     ];
     let right_w: usize = right.iter().map(|s| width(&s.content)).sum();
     let total = r.width as usize;
-    // Narrow: drop the session title, then the branch, keeping a gap of 2.
-    while left.len() > 2
+    // Narrow: drop the place, then the title, keeping a gap of 2.
+    while left.len() > 1
         && left.iter().map(|s| width(&s.content)).sum::<usize>() + right_w + 2 > total
     {
         left.pop();
@@ -266,11 +293,11 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, r: Rect) {
     app.regions.sidebar = r;
     let w = r.width as usize;
     let mut lines = vec![
-        Line::from(Span::styled(" Sessions", theme::bold())),
-        Line::from(vec![
-            Span::styled(" + New session", theme::accent()),
-            Span::styled("  ^N", theme::faint()),
-        ]),
+        Line::from(Span::styled(
+            " SESSIONS",
+            theme::dim().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(" + New session", theme::accent())),
         Line::default(),
     ];
     app.regions.sidebar_new = Some(Rect {
@@ -287,7 +314,7 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, r: Rect) {
     let now = now_ms();
     let current = app.session.as_ref().map(|s| s.id);
     for s in &app.sessions {
-        if lines.len() + 2 > r.height as usize {
+        if lines.len() + 3 > r.height as usize {
             break;
         }
         let is_current = Some(s.id) == current;
@@ -315,8 +342,10 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, r: Rect) {
                 ago(now, s.updated_at_ms),
                 s.message_count
             ),
-            theme::faint(),
+            theme::dim(),
         ));
+        // A gap so each session reads as one item.
+        lines.push(Line::default());
     }
     f.render_widget(Paragraph::new(lines), r);
 }
@@ -599,27 +628,12 @@ fn draw_composer(
     } else if app.running() {
         Style::default().fg(theme::WARN)
     } else {
-        theme::accent()
+        theme::dim()
     };
-    let title = match &app.phase {
-        _ if !app.approvals.is_empty() => " answer the tool call above ".to_owned(),
-        Phase::Running { .. } => " Enter queues a message · Esc stops ".to_owned(),
-        _ => " message ".to_owned(),
-    };
-    let mut block = Block::default()
+    let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(border)
-        .title(Span::styled(title, border));
-    if app.auto_approve {
-        block = block.title_top(
-            Line::from(Span::styled(
-                " auto-approve on ",
-                Style::default().fg(theme::WARN),
-            ))
-            .right_aligned(),
-        );
-    }
+        .border_style(border);
     let inner = block.inner(r);
     f.render_widget(block, r);
     let text_area = Rect {
@@ -633,10 +647,12 @@ fn draw_composer(
     app.regions.composer_first = first;
     if app.composer.is_empty() {
         let hint = match &app.phase {
+            _ if !app.approvals.is_empty() => "answer the tool call above first",
             _ if blocked => "",
             Phase::Starting => "starting… you can type already",
             Phase::Unavailable(_) => "no agent: pick a model with /model",
-            _ => "Ask anything · / for commands",
+            Phase::Running { .. } => "working… Esc stops it, or type to queue a message",
+            _ => "Ask anything   (/ for commands, F1 for keys)",
         };
         f.render_widget(
             Paragraph::new(Span::styled(
@@ -684,32 +700,8 @@ fn draw_composer(
 }
 
 fn draw_footer(f: &mut Frame, app: &App, r: Rect) {
-    let keys: &[(&str, &str)] = if !app.approvals.is_empty() {
-        &[
-            ("y", "allow"),
-            ("a", "always"),
-            ("n", "deny"),
-            ("⇧Tab", "auto-approve"),
-        ]
-    } else if app.overlay.is_some() {
-        &[("↑↓", "choose"), ("Enter", "open"), ("Esc", "close")]
-    } else if app.running() {
-        &[
-            ("Esc", "stop"),
-            ("Enter", "queue"),
-            ("^O", "tool details"),
-            ("PgUp", "scroll"),
-        ]
-    } else {
-        &[
-            ("Enter", "send"),
-            ("/", "commands"),
-            ("^P", "sessions"),
-            ("^O", "tool details"),
-            ("⇧Tab", "auto-approve"),
-            ("F1", "help"),
-        ]
-    };
+    // The status line carries messages, not a list of keys: those are in
+    // F1, and each place that needs one names it where it is used.
     let mut left: Vec<Span> = vec![Span::raw(" ")];
     if let Some((t, _)) = &app.toast {
         left.push(Span::styled(t.clone(), Style::default().fg(theme::OK)));
@@ -718,19 +710,11 @@ fn draw_footer(f: &mut Frame, app: &App, r: Rect) {
             "press Ctrl+C again to quit",
             Style::default().fg(theme::WARN),
         ));
-    } else {
-        // Only whole hints: drop the ones that do not fit.
-        let mut used = 1;
-        for (k, v) in keys {
-            let hint = format!(" {v}   ");
-            let w = width(k) + width(&hint);
-            if used + w > r.width as usize {
-                break;
-            }
-            used += w;
-            left.push(Span::styled(*k, theme::key()));
-            left.push(Span::styled(hint, theme::dim()));
-        }
+    } else if app.auto_approve {
+        left.push(Span::styled(
+            "auto-approve is on: tool calls run without asking",
+            Style::default().fg(theme::WARN),
+        ));
     }
     let mut right = String::new();
     if app.context_tokens > 0 {
@@ -973,9 +957,10 @@ mod tests {
         if std::env::var("SHOW").is_ok() {
             println!("{}", s.join("\n"));
         }
-        assert!(s[1].starts_with(" Sessions"));
+        assert!(s[1].contains("┬"));
+        assert!(s[2].starts_with(" SESSIONS"));
         assert!(s.iter().any(|l| l.contains("● Fix the parser newline bug")));
-        assert!(s.iter().any(|l| l.contains("❯ fix the failing test")));
+        assert!(s.iter().any(|l| l.contains("fix the failing test")));
         assert!(
             s.iter()
                 .any(|l| l.contains("✓ read_file  src/parser.rs") && l.ends_with("12ms"))

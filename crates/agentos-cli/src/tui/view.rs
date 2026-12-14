@@ -306,7 +306,6 @@ fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect, text_w: usize) -> Fram
 /// AgentOS mark, then the name and version, the model and the folder.
 /// It scrolls up with the messages. A blank row follows it.
 pub(super) fn header_lines(app: &App) -> Vec<Line<'static>> {
-    const ICON: [&str; 3] = [" ▄██▄ ", "██▄▄██", "██  ██"];
     let mut place = app.workspace.clone();
     if let Some(b) = &app.branch {
         place.push_str(&format!(" · {b}"));
@@ -319,17 +318,54 @@ pub(super) fn header_lines(app: &App) -> Vec<Line<'static>> {
         vec![Span::styled(app.model.clone(), theme::dim())],
         vec![Span::styled(place, theme::dim())],
     ];
-    let mut lines: Vec<Line<'static>> = ICON
-        .iter()
+    let mut lines: Vec<Line<'static>> = icon_rows()
+        .into_iter()
         .zip(text)
-        .map(|(icon, rest)| {
-            let mut spans = vec![Span::styled(*icon, theme::accent()), Span::raw("  ")];
+        .map(|(mut spans, rest)| {
+            spans.push(Span::raw("  "));
             spans.extend(rest);
             Line::from(spans)
         })
         .collect();
     lines.push(Line::default());
     lines
+}
+
+/// The AgentOS mark: a small terminal window, blue title bar over a gray
+/// body, with a cyan prompt and cursor. Drawn on a pixel grid of 10 by 6;
+/// each cell holds two pixels stacked with a half block, so pixels are
+/// square. Colors are the terminal's own, through the theme.
+const ICON: [&str; 6] = [
+    "bbbbbbbbbb",
+    "gggggggggg",
+    "gcgggggggg",
+    "ggcggggggg",
+    "gcgggccggg",
+    "gggggggggg",
+];
+
+fn icon_rows() -> Vec<Vec<Span<'static>>> {
+    let color = |p: u8| match p {
+        b'b' => Some(theme::ACCENT),
+        b'g' => Some(theme::DIM),
+        b'c' => Some(theme::FOCUS),
+        _ => None,
+    };
+    ICON.chunks(2)
+        .map(|pair| {
+            let (top, bottom) = (pair[0].as_bytes(), pair[1].as_bytes());
+            top.iter()
+                .zip(bottom)
+                .map(|(&t, &b)| match (color(t), color(b)) {
+                    (Some(t), Some(b)) if t == b => Span::styled("█", Style::default().fg(t)),
+                    (Some(t), Some(b)) => Span::styled("▀", Style::default().fg(t).bg(b)),
+                    (Some(t), None) => Span::styled("▀", Style::default().fg(t)),
+                    (None, Some(b)) => Span::styled("▄", Style::default().fg(b)),
+                    (None, None) => Span::raw(" "),
+                })
+                .collect()
+        })
+        .collect()
 }
 
 fn draw_welcome(f: &mut Frame, app: &App, r: Rect) {
@@ -901,10 +937,12 @@ mod tests {
         // A session: the header is the first rows, before the first message.
         let mut app = sample();
         let s = screen(&mut app, 130, 40);
-        assert!(s[1].contains(" ▄██▄   AgentOS "), "{}", s[1]);
+        // The mark: title bar over the body, then the prompt and cursor.
+        assert!(s[1].contains("▀▀▀▀▀▀▀▀▀▀  AgentOS "), "{}", s[1]);
+        assert!(s[2].contains("█▀▀███████  "), "{}", s[2]);
         assert!(s[1].contains(crate::VERSION), "{}", s[1]);
         assert!(s[2].contains("opencode/glm-5.3"), "{}", s[2]);
-        assert!(s[3].contains("██  ██"), "{}", s[3]);
+        assert!(s[3].contains("█▀███▀▀███  "), "{}", s[3]);
         let first_msg = s.iter().position(|l| l.contains("● you")).expect("message");
         assert_eq!(first_msg, 5, "header, a blank row, then the messages");
 

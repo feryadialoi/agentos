@@ -7,7 +7,6 @@ use std::time::Instant;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use serde_json::Value;
@@ -62,9 +61,7 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
     ])
     .split(main);
 
-    // With nothing between them, the two cards share one line.
-    let joined = queue_h == 0 && card_h == 0;
-    let info = draw_transcript(f, app, rows[0], text_w, joined);
+    let info = draw_transcript(f, app, rows[0], text_w);
 
     let lower_x = main.x;
     let lower_w = main.width;
@@ -131,7 +128,6 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
         },
         comp_layout,
         comp_rows,
-        joined,
     );
     draw_status(f, app, status);
 
@@ -205,15 +201,7 @@ fn card(title: &str, focused: bool) -> Block<'static> {
     ))
 }
 
-/// `joined`: the input card sits right below and draws the line between
-/// them, so this card has no bottom border of its own.
-fn draw_transcript(
-    f: &mut Frame,
-    app: &mut App,
-    r: Rect,
-    text_w: usize,
-    joined: bool,
-) -> FrameInfo {
+fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect, text_w: usize) -> FrameInfo {
     let title = app
         .session
         .as_ref()
@@ -224,12 +212,9 @@ fn draw_transcript(
         &title,
         (r.width as usize).saturating_sub(width(&app.model) + 12),
     );
-    let mut block = card(&title, false).title_top(
+    let block = card(&title, false).title_top(
         Line::from(Span::styled(format!(" {} ", app.model), theme::dim())).right_aligned(),
     );
-    if joined {
-        block = block.borders(Borders::TOP | Borders::LEFT | Borders::RIGHT);
-    }
     let inner = block.inner(r);
     f.render_widget(block, r);
     // One cell of padding: a blank row under the top border and one
@@ -505,20 +490,11 @@ fn draw_composer(
     r: Rect,
     layout: super::composer::Layout,
     rows: u16,
-    joined: bool,
 ) {
     app.regions.composer = r;
     let blocked = !app.approvals.is_empty() || app.overlay.is_some();
-    // The input is where typing goes, so it is the focused card. Joined to
-    // the conversation card, its top border is the line they share.
-    let mut block = card("", !blocked);
-    if joined {
-        block = block.border_set(border::Set {
-            top_left: "├",
-            top_right: "┤",
-            ..border::ROUNDED
-        });
-    }
+    // The input is where typing goes, so it is the focused card.
+    let block = card("", !blocked);
     let inner = block.inner(r);
     f.render_widget(block, r);
     // The same one column as the conversation, so their text lines up.

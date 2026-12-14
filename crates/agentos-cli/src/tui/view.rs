@@ -39,9 +39,8 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
     // status line at the bottom. Sessions open from Ctrl+P.
     let [body, status] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
     let main = body;
-    // Inside a card: a border and one column of padding on each side.
-    // Spacing is one cell everywhere: text sits one column inside a
-    // card's border, and one blank row separates the cards.
+    // Text sits one column inside a card's border; cards stack with no
+    // gap between them, as CodeOS's panels do.
     let text_w = (main.width.saturating_sub(4) as usize).min(MAX_TEXT);
     let comp_cols = text_w.max(10);
     app.composer_cols = comp_cols;
@@ -56,7 +55,6 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
 
     let rows = Layout::vertical([
         Constraint::Min(3),
-        Constraint::Length(1),
         Constraint::Length(queue_h),
         Constraint::Length(card_h),
         Constraint::Length(comp_rows + 2),
@@ -104,7 +102,7 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
             Rect {
                 x: lower_x,
                 width: lower_w,
-                ..rows[2]
+                ..rows[1]
             },
         );
     }
@@ -115,7 +113,7 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
             Rect {
                 x: lower_x,
                 width: lower_w,
-                ..rows[3]
+                ..rows[2]
             },
             lines,
         );
@@ -126,7 +124,7 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
         Rect {
             x: lower_x,
             width: lower_w,
-            ..rows[4]
+            ..rows[3]
         },
         comp_layout,
         comp_rows,
@@ -137,7 +135,7 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
     let matches = app.slash_matches();
     if !matches.is_empty() && app.overlay.is_none() {
         let h = matches.len() as u16 + 2;
-        let y = rows[4].y.saturating_sub(h);
+        let y = rows[3].y.saturating_sub(h);
         let r = Rect {
             x: lower_x,
             y,

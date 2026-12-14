@@ -225,7 +225,16 @@ fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect, text_w: usize) -> Fram
         ..inner
     };
     app.regions.transcript = area;
-    let rendered = app.transcript.render(area.width as usize);
+    let mut rendered = app.transcript.render(area.width as usize);
+    if !rendered.lines.is_empty() {
+        // The header leads the conversation. Its rows belong to no entry,
+        // so a click on them toggles nothing.
+        let header = header_lines(app);
+        rendered
+            .owner
+            .splice(0..0, std::iter::repeat_n(usize::MAX, header.len()));
+        rendered.lines.splice(0..0, header);
+    }
     let total = rendered.lines.len();
     let h = area.height as usize;
 
@@ -293,15 +302,39 @@ fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect, text_w: usize) -> Fram
     FrameInfo { top, rendered }
 }
 
+/// The header at the top of every conversation, as in Claude Code: the
+/// AgentOS mark, then the name and version, the model and the folder.
+/// It scrolls up with the messages. A blank row follows it.
+pub(super) fn header_lines(app: &App) -> Vec<Line<'static>> {
+    const ICON: [&str; 3] = [" ▄██▄ ", "██▄▄██", "██  ██"];
+    let mut place = app.workspace.clone();
+    if let Some(b) = &app.branch {
+        place.push_str(&format!(" · {b}"));
+    }
+    let text = [
+        vec![
+            Span::styled("AgentOS", theme::bold()),
+            Span::styled(format!(" {}", crate::VERSION), theme::dim()),
+        ],
+        vec![Span::styled(app.model.clone(), theme::dim())],
+        vec![Span::styled(place, theme::dim())],
+    ];
+    let mut lines: Vec<Line<'static>> = ICON
+        .iter()
+        .zip(text)
+        .map(|(icon, rest)| {
+            let mut spans = vec![Span::styled(*icon, theme::accent()), Span::raw("  ")];
+            spans.extend(rest);
+            Line::from(spans)
+        })
+        .collect();
+    lines.push(Line::default());
+    lines
+}
+
 fn draw_welcome(f: &mut Frame, app: &App, r: Rect) {
     // Same column as messages: no indent of its own.
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled("agentos", theme::key()),
-            Span::styled("  chat with your coding agent", theme::dim()),
-        ]),
-        Line::default(),
-    ];
+    let mut lines = header_lines(app);
     match &app.phase {
         Phase::Unavailable(why) => {
             lines.extend(wrap(
@@ -861,6 +894,26 @@ mod tests {
         );
         let last = s.last().expect("status line");
         assert!(last.contains(" ready ") && !last.contains("F1"), "{last}");
+    }
+
+    #[test]
+    fn header_leads_the_conversation_and_the_welcome() {
+        // A session: the header is the first rows, before the first message.
+        let mut app = sample();
+        let s = screen(&mut app, 130, 40);
+        assert!(s[1].contains(" ▄██▄   AgentOS "), "{}", s[1]);
+        assert!(s[1].contains(crate::VERSION), "{}", s[1]);
+        assert!(s[2].contains("opencode/glm-5.3"), "{}", s[2]);
+        assert!(s[3].contains("██  ██"), "{}", s[3]);
+        let first_msg = s.iter().position(|l| l.contains("● you")).expect("message");
+        assert_eq!(first_msg, 5, "header, a blank row, then the messages");
+
+        // A new chat: the same header above the key list.
+        let mut app = App::new("~/p".into(), None, "m/x".into(), None);
+        let s = screen(&mut app, 100, 20);
+        assert!(s[1].contains("AgentOS"), "{}", s[1]);
+        assert!(s[3].contains("~/p"), "{}", s[3]);
+        assert!(s.iter().any(|l| l.contains("Enter     send")));
     }
 
     #[test]

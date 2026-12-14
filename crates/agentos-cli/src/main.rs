@@ -527,6 +527,26 @@ async fn open_session_store(resolved: &ResolvedConfig) -> Option<Arc<dyn Session
     }
 }
 
+/// Bot mode only: the companion persona (v0.12 identity subsystem, Orbi by
+/// default) shapes how the bots present themselves. A missing or degraded
+/// package keeps the neutral block and never blocks startup. It is
+/// presentation only: the identity cannot alter permissions, commands or
+/// operational policy.
+fn with_identity(mut builder: AgentBuilder, resolved: &ResolvedConfig) -> AgentBuilder {
+    let identity_dir = resolved
+        .identity_package
+        .clone()
+        .unwrap_or_else(|| resolved.workspace.join("identities").join("orbi"));
+    if identity_dir.join("SOUL.md").is_file() {
+        let service = agentos_identity::FileIdentityService::load(&identity_dir);
+        builder = builder.persona_block(agentos_identity::persona_prompt_guarded(
+            agentos_identity::IdentityService::active_identity(&service),
+            &agentos_identity::IdentityService::load_status(&service),
+        ));
+    }
+    builder
+}
+
 /// Builds an agent, or reports why it cannot be built. Interactive flows
 /// use the `None` case to defer model selection to a `/model` command
 /// instead of exiting.
@@ -645,24 +665,10 @@ async fn build_agent_builder(
     approvals: Option<Arc<dyn ApprovalHandler>>,
     memory: Option<Arc<dyn agentos_memory::Memory>>,
 ) -> Result<AgentBuilder> {
+    // No persona here: the interactive modes (TUI, run, REPL) answer as
+    // plain agentos. Bot mode adds the companion persona with
+    // `with_identity`.
     let mut builder = Agent::builder().name(&resolved.agent_name);
-
-    // Companion persona (v0.12 identity subsystem): the active identity
-    // package shapes how the agent presents itself across every
-    // interface. A missing or degraded package keeps the neutral block
-    // and never blocks startup. This is presentation-only — the identity
-    // cannot alter permissions, commands, or operational policy.
-    let identity_dir = resolved
-        .identity_package
-        .clone()
-        .unwrap_or_else(|| resolved.workspace.join("identities").join("orbi"));
-    if identity_dir.join("SOUL.md").is_file() {
-        let service = agentos_identity::FileIdentityService::load(&identity_dir);
-        builder = builder.persona_block(agentos_identity::persona_prompt_guarded(
-            agentos_identity::IdentityService::active_identity(&service),
-            &agentos_identity::IdentityService::load_status(&service),
-        ));
-    }
 
     // Provider instances from configuration: registered under their
     // config names; resolution and family fallbacks are provider-neutral
@@ -1151,6 +1157,7 @@ async fn serve(
         memory.clone(),
     )
     .await?;
+    builder = with_identity(builder, &resolved_for_agent);
     if fallback_mock {
         builder = builder.with_mock_provider(vec![]);
     }
@@ -1995,6 +2002,23 @@ mod tests {
         ] {
             assert!(UNTRUSTED_CONTENT_NOTE.contains(part), "{part}");
         }
+    }
+
+    /// Orbi is a bot feature: only `serve` adds the persona. The builder
+    /// shared with the TUI, `run` and the REPL must not.
+    #[test]
+    fn only_bot_mode_gets_the_persona() {
+        let source = include_str!("main.rs");
+        let shared = source
+            .split("async fn build_agent_builder(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("build_agent_builder body");
+        assert!(!shared.contains("persona_block"));
+        let call = ["with_identity(builder, &resolved", "_for_agent)"].concat();
+        assert_eq!(source.matches(&call).count(), 1);
+        let serve = source.split("async fn serve(").nth(1).expect("serve fn");
+        assert!(serve.contains(&call), "with_identity is called in serve");
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use serde_json::Value;
@@ -331,10 +331,10 @@ pub(super) fn header_lines(app: &App) -> Vec<Line<'static>> {
     lines
 }
 
-/// The AgentOS mark: a small terminal window, blue title bar over a gray
+/// The AgentOS mark: a small terminal window, blue title bar over a black
 /// body, with a cyan prompt and cursor. Drawn on a pixel grid of 10 by 6;
 /// each cell holds two pixels stacked with a half block, so pixels are
-/// square. Colors are the terminal's own, through the theme.
+/// square. Colors come from the terminal's own palette.
 const ICON: [&str; 6] = [
     "bbbbbbbbbb",
     "gggggggggg",
@@ -345,10 +345,12 @@ const ICON: [&str; 6] = [
 ];
 
 fn icon_rows() -> Vec<Vec<Span<'static>>> {
+    // Bright blue over black with a bright cyan prompt: the plain blue,
+    // cyan and dark gray read muddy as a filled shape.
     let color = |p: u8| match p {
-        b'b' => Some(theme::ACCENT),
-        b'g' => Some(theme::DIM),
-        b'c' => Some(theme::FOCUS),
+        b'b' => Some(Color::LightBlue),
+        b'g' => Some(Color::Black),
+        b'c' => Some(Color::LightCyan),
         _ => None,
     };
     ICON.chunks(2)

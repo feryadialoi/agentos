@@ -58,7 +58,8 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
         Constraint::Min(3),
         Constraint::Length(queue_h),
         Constraint::Length(card_h),
-        Constraint::Length(comp_rows + 2),
+        // Border plus one blank row of padding above and below the text.
+        Constraint::Length(comp_rows + 4),
     ])
     .split(main);
 
@@ -524,8 +525,9 @@ fn draw_composer(
     // The same one column as the conversation, so their text lines up.
     let text_area = Rect {
         x: inner.x + 1,
+        y: inner.y + 1,
         width: inner.width.saturating_sub(2),
-        ..inner
+        height: inner.height.saturating_sub(2),
     };
     // Scroll the input so the cursor row stays visible.
     let first = layout.cursor_row.saturating_sub(rows as usize - 1);

@@ -217,13 +217,12 @@ fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect, text_w: usize) -> Fram
     );
     let inner = block.inner(r);
     f.render_widget(block, r);
-    // One cell of padding: a blank row under the top border and one
-    // column at each side.
+    // As in CodeOS: text starts on the first row, one column in from the
+    // border.
     let area = Rect {
         x: inner.x + 1,
-        y: inner.y + 1,
         width: (text_w as u16).min(inner.width.saturating_sub(2)),
-        height: inner.height.saturating_sub(1),
+        ..inner
     };
     app.regions.transcript = area;
     let rendered = app.transcript.render(area.width as usize);

@@ -240,7 +240,7 @@ pub fn aggregate(
         .iter()
         .filter(|t| t.quality.task_success == TaskSuccess::Passed)
         .count() as u32;
-    let success_rate = (!trials.is_empty()).then(|| successes as f64 / trials.len() as f64);
+    let success_rate = (!trials.is_empty()).then_some(successes as f64 / trials.len() as f64);
     let mut latencies: Vec<u64> = trials.iter().filter_map(|t| t.quality.latency_ms).collect();
     latencies.sort_unstable();
     let median = median_of(&latencies);

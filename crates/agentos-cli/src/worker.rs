@@ -739,10 +739,10 @@ async fn start_job(
         .filter(|t| !t.trim().is_empty())
         .ok_or("`task` is required")?;
     let agent = agent.unwrap_or_else(|| worker.default_agent.clone());
-    if !worker
+    if worker
         .commands
         .get(agent.as_str())
-        .is_some_and(|c| !c.is_empty())
+        .is_none_or(|c| c.is_empty())
     {
         return Err(format!(
             "unknown agent {agent:?}; use one of {:?}",

@@ -35,6 +35,8 @@ Deterministic rules:
 - `openai`/`anthropic` entries default to `OPENAI_API_KEY` /
   `ANTHROPIC_API_KEY`; `openai-compatible` instances need no credential
   by default (local servers such as Ollama).
+- `claude-code` entries use the login of the `claude` program and take no
+  key. See "Claude subscription" in [providers.md](providers.md).
 
 ## Reference example
 

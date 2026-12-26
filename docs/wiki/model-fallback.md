@@ -1,7 +1,7 @@
 ---
 title: Model fallback
-last_synthesized: 2026-11-16
-sources: [ADR 0046, ADR 0005, ADR 0044]
+last_synthesized: 2026-12-26
+sources: [ADR 0046, ADR 0005, ADR 0044, ADR 0052]
 ---
 
 # Model fallback
@@ -18,9 +18,14 @@ answers instead of every turn failing. Off unless `fallback_models` is set.
   left only after its own retry budget is spent. An entry that does not resolve
   stops the start.
 - **Which errors switch.** `ProviderError::is_fallback_eligible`: rate limit,
-  overloaded, network (transport, timeout, 5xx) and `Auth` (401, 403, and 402 for
-  quota and credit). `InvalidRequest` and `Protocol` do not, because another model
-  would fail the same way.
+  overloaded, network (transport, timeout, 5xx), `Auth` (401, 403, and 402 for
+  quota and credit) and `PlanLimit` (the usage limit of a plan, not retried).
+  `InvalidRequest` and `Protocol` do not, because another model would fail the same
+  way.
+- **Whom a model serves.** A provider can refuse a requester (`Provider::serves`): the
+  [Claude subscription](claude-subscription.md) answers only the owner. The chain
+  leaves such a model out for that request. It did not fail, so there is no cool-down
+  and no alert; the `model.fallback` event has the class `not_served`.
 - **Streaming boundary.** A switch happens only before any event of the failed
   attempt reached the caller: failed establishment, or a stream whose first item is
   an error. After one event was forwarded the stream passes through and errors

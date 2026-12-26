@@ -39,6 +39,7 @@ fn ctx_at(root: &std::path::Path) -> ToolContext {
         cancellation: CancellationToken::new(),
         approval: None,
         caller: None,
+        owner: false,
     }
 }
 

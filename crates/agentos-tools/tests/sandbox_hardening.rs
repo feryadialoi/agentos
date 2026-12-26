@@ -160,5 +160,6 @@ fn ctx(path: &std::path::Path) -> agentos_core::tool::ToolContext {
         cancellation: tokio_util::sync::CancellationToken::new(),
         approval: None,
         caller: None,
+        owner: false,
     }
 }

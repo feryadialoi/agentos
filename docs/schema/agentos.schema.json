@@ -1209,6 +1209,14 @@
             }
           ]
         },
+        "command": {
+          "description": "`claude-code` only: the program to run, as a name on `PATH` or a\npath (default `claude`).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "headers": {
           "description": "Extra HTTP headers attached to every request of this instance\n(gateway routing/session headers, e.g.\n`\"x-opencode-session\": \"<stable-id>\"`).",
           "type": [
@@ -1250,6 +1258,11 @@
           "description": "Any chat-completions endpoint: OpenRouter, Ollama, vLLM,\nLM Studio, LiteLLM, custom gateways. Requires `baseURL`.",
           "type": "string",
           "const": "openai-compatible"
+        },
+        {
+          "description": "The owner's Claude subscription, through the installed and signed-in\n`claude` program (Claude Code). Answers only the owner; needs no key.",
+          "type": "string",
+          "const": "claude-code"
         }
       ]
     },

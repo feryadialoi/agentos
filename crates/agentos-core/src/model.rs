@@ -5,7 +5,7 @@
 //! them; everything else is normalized so the runtime can treat providers
 //! uniformly.
 
-use crate::ids::ToolCallId;
+use crate::ids::{RunId, ToolCallId};
 use crate::message::{ContentBlock, Message};
 
 /// A tool exposed to the model.
@@ -69,6 +69,17 @@ pub struct ModelRequest {
     pub max_output_tokens: u32,
     /// Sampling temperature, if configured.
     pub temperature: Option<f32>,
+}
+
+/// Which run a model request belongs to, and for whom. Handed to
+/// [`crate::provider::Provider::complete_stream_for`]. The default is a
+/// request of unknown origin, which is never treated as the owner's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestOrigin {
+    /// The run that sends the request; `None` for a request outside a run.
+    pub run: Option<RunId>,
+    /// Whether the request is made for the owner of this deployment.
+    pub owner: bool,
 }
 
 /// A completed model response with assembled content blocks.

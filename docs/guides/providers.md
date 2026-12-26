@@ -70,6 +70,39 @@ No provider is privileged: bare model ids route to the single
 registered provider, or to the single family whose credential (and only
 that one) exists; two candidate families fail as ambiguous.
 
+## Claude subscription
+
+Type `claude-code` answers with your own Claude plan (Pro, Max or Team), through
+the `claude` program you are signed in to. No API key is used and none is billed.
+
+```jsonc
+{
+  "model": "claude/opus",
+  "fallback_models": ["ollama/qwen3-coder"],
+  "providers": {
+    "claude": { "type": "claude-code" },
+    "ollama": { "type": "openai-compatible", "baseURL": "http://localhost:11434/v1" }
+  }
+}
+```
+
+1. Install Claude Code and sign in with `claude auth login`. On a server without a
+   browser, run `claude setup-token` on your own machine and set
+   `CLAUDE_CODE_OAUTH_TOKEN` for the AgentOS process.
+2. Check it with `agentos doctor`.
+
+It answers only you: the CLI, a Discord user bound to `operator`, and HTTP requests
+with the configured API key. Anthropic does not allow a personal plan to answer
+other people, so they get the next fallback model. Set one if anyone else talks to
+your bots. The plan's limits are shared with your own use of Claude Code, and the
+fallback model also takes over when a limit is reached.
+
+`command` names another program or path. `apiKey`, `apiKeyEnv`, `baseURL` and
+`headers` are refused. For the Claude API with a key, use type `anthropic`.
+
+To stop using it, change `model` and remove the entry. Conversations go on with the
+new model.
+
 ## Fallback models
 
 `fallback_models` is an ordered list of models that take over when
@@ -109,6 +142,8 @@ that is spent and the error is one another provider could fix:
 | HTTP 429 that outlasts the retries (`rate_limited`) | yes |
 | Overload, HTTP 529 (`overloaded`) | yes |
 | HTTP 401, 402, 403: bad key, expired plan, no credit (`auth`) | yes, without retries |
+| Usage limit of a plan (`plan_limit`) | yes, without retries |
+| The model answers only the owner (`not_served`) | yes, and it gets no cool-down |
 | HTTP 400, 404, 405, 422 (`invalid_request`) | no |
 | Malformed response (`protocol`) | no |
 | Context over the budget, output token limit, cancelled run | no |

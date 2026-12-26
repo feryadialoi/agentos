@@ -4,7 +4,8 @@ use std::pin::Pin;
 
 use futures::Stream;
 
-use crate::model::{ModelRequest, ProviderEvent};
+use crate::ids::RunId;
+use crate::model::{ModelRequest, ProviderEvent, RequestOrigin};
 
 /// A stream of provider events. Dropping the stream cancels the underlying
 /// model request.
@@ -28,6 +29,11 @@ pub enum ProviderError {
     Network(String),
     #[error("protocol error: {0}")]
     Protocol(String),
+    /// The usage limit of the account's plan is reached. Waiting a few
+    /// seconds does not help, so it is not retried; the text says when the
+    /// limit resets, when the provider reports it.
+    #[error("plan limit reached: {0}")]
+    PlanLimit(String),
 }
 
 impl ProviderError {
@@ -51,7 +57,7 @@ impl ProviderError {
     /// failures, which belong to one account. Request-shape and protocol
     /// errors would fail the same way elsewhere, so they are not eligible.
     pub fn is_fallback_eligible(&self) -> bool {
-        self.is_retryable() || matches!(self, ProviderError::Auth(_))
+        self.is_retryable() || matches!(self, ProviderError::Auth(_) | ProviderError::PlanLimit(_))
     }
 
     /// Stable short name of the error class, for logs and alerts.
@@ -63,6 +69,7 @@ impl ProviderError {
             ProviderError::InvalidRequest(_) => "invalid_request",
             ProviderError::Network(_) => "network",
             ProviderError::Protocol(_) => "protocol",
+            ProviderError::PlanLimit(_) => "plan_limit",
         }
     }
 }
@@ -180,4 +187,27 @@ pub trait Provider: Send + Sync {
     /// Starts a streaming completion. The stream always terminates with
     /// [`ProviderEvent::Completed`] on success.
     async fn complete_stream(&self, request: ModelRequest) -> Result<ModelStream, ProviderError>;
+
+    /// Like [`Provider::complete_stream`], for a request whose run and
+    /// requester are known. Providers that keep state per run or serve only
+    /// some requesters override it, and wrappers must pass it on; for every
+    /// other provider the origin makes no difference.
+    async fn complete_stream_for(
+        &self,
+        request: ModelRequest,
+        _origin: RequestOrigin,
+    ) -> Result<ModelStream, ProviderError> {
+        self.complete_stream(request).await
+    }
+
+    /// Whether this provider answers requests of this origin. A fallback
+    /// chain leaves out a provider that does not; that is not a failure of
+    /// the provider.
+    fn serves(&self, _origin: &RequestOrigin) -> bool {
+        true
+    }
+
+    /// Tells the provider that a run is over, however it ended, so it can
+    /// release what it holds for that run. Must return at once.
+    fn run_finished(&self, _run: RunId) {}
 }

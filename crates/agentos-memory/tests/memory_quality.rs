@@ -149,6 +149,7 @@ impl Actor {
                 user_id: Some(self.scope.user_id.clone()),
                 conversation: self.scope.conversation.clone(),
             }),
+            owner: false,
         }
     }
 }

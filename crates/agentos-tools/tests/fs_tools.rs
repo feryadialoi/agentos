@@ -12,6 +12,7 @@ fn ctx() -> ToolContext {
         cancellation: CancellationToken::new(),
         approval: None,
         caller: None,
+        owner: false,
     }
 }
 

@@ -59,6 +59,9 @@ pub struct EngineConfig {
     /// Fallback models and chains shared with the operator's own agent;
     /// empty (the default) keeps role agents on a single model.
     pub model_fallback: agentos::ModelFallback,
+    /// Whether the workflow runs for the owner of the deployment. Off by
+    /// default.
+    pub owner: bool,
 }
 
 impl std::fmt::Debug for EngineConfig {
@@ -104,6 +107,7 @@ impl EngineConfig {
             rounds: Arc::new(crate::factory::RoundRegistry::default()),
             named_providers: Vec::new(),
             model_fallback: agentos::ModelFallback::default(),
+            owner: false,
         }
     }
 }
@@ -307,14 +311,15 @@ impl Engine {
                 .map_err(|e| WorkflowError::Config(e.to_string()))?;
         }
 
-        let runtime = Arc::new(agentos_multi::MultiAgentRuntime::new(
+        let runtime = agentos_multi::MultiAgentRuntime::new(
             registry,
             agentos_multi::RuntimeLimits {
                 max_concurrent: team.workflow.max_concurrent,
                 max_depth: 2,
             },
             factory,
-        ));
+        );
+        let runtime = Arc::new(runtime.acting_for(config.owner));
 
         let bus = config.bus.clone().unwrap_or_default();
         Ok(Engine {

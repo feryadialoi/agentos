@@ -227,6 +227,7 @@ fn ctx(caller: Option<ToolCaller>) -> ToolContext {
         cancellation: tokio_util::sync::CancellationToken::new(),
         approval: None,
         caller,
+        owner: false,
     }
 }
 

@@ -23,7 +23,8 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use tracing::{info, warn};
 
-use agentos_core::model::{ModelRequest, ProviderEvent};
+use agentos_core::ids::RunId;
+use agentos_core::model::{ModelRequest, ProviderEvent, RequestOrigin};
 use agentos_core::provider::{Capabilities, ModelStream, Provider, ProviderError};
 
 /// Default time a failed model is skipped before it is probed again.
@@ -162,12 +163,17 @@ impl FallbackProvider {
     /// group in configured order. A model whose cool-down just ended is
     /// claimed for one probe: its cool-down is pushed forward so
     /// concurrent requests keep skipping it until the probe reports back.
-    fn plan(&self) -> Vec<usize> {
+    /// A model whose provider does not serve this requester is left out and
+    /// its health is not touched: it did not fail.
+    fn plan(&self, origin: &RequestOrigin) -> Vec<usize> {
         let now = self.clock.now();
         let mut health = self.lock();
         let mut ready = Vec::new();
         let mut cooling = Vec::new();
         for (index, target) in health.targets.iter_mut().enumerate() {
+            if !self.targets[index].provider.serves(origin) {
+                continue;
+            }
             match target.retry_at {
                 Some(at) if at > now => cooling.push(index),
                 Some(_) => {
@@ -225,8 +231,15 @@ impl FallbackProvider {
     /// Runs the request on one model and looks at the first stream item,
     /// so a failure is seen before anything is forwarded. `has_next` says
     /// whether another model is left to try.
-    async fn attempt(&self, index: usize, request: ModelRequest, has_next: bool) -> Attempt {
-        let mut stream = match self.targets[index].provider.complete_stream(request).await {
+    async fn attempt(
+        &self,
+        index: usize,
+        request: ModelRequest,
+        origin: RequestOrigin,
+        has_next: bool,
+    ) -> Attempt {
+        let provider = &self.targets[index].provider;
+        let mut stream = match provider.complete_stream_for(request, origin).await {
             Ok(stream) => stream,
             Err(error) => return Attempt::Failed(error),
         };
@@ -281,14 +294,48 @@ impl Provider for FallbackProvider {
     }
 
     async fn complete_stream(&self, request: ModelRequest) -> Result<ModelStream, ProviderError> {
-        let order = self.plan();
+        self.complete_stream_for(request, RequestOrigin::default())
+            .await
+    }
+
+    fn serves(&self, origin: &RequestOrigin) -> bool {
+        self.targets
+            .iter()
+            .any(|target| target.provider.serves(origin))
+    }
+
+    fn run_finished(&self, run: RunId) {
+        for target in &self.targets {
+            target.provider.run_finished(run);
+        }
+    }
+
+    async fn complete_stream_for(
+        &self,
+        request: ModelRequest,
+        origin: RequestOrigin,
+    ) -> Result<ModelStream, ProviderError> {
+        let order = self.plan(&origin);
+        if order.is_empty() {
+            // Nobody in the chain serves this requester: the primary says
+            // why, and stays healthy.
+            let mut request = request;
+            request.model.clone_from(&self.targets[0].model);
+            return self.targets[0]
+                .provider
+                .complete_stream_for(request, origin)
+                .await;
+        }
         let mut last_error = None;
         for (position, &index) in order.iter().enumerate() {
             let target = &self.targets[index];
             let mut attempt_request = request.clone();
             attempt_request.model.clone_from(&target.model);
             let next = order.get(position + 1).copied();
-            match self.attempt(index, attempt_request, next.is_some()).await {
+            match self
+                .attempt(index, attempt_request, origin, next.is_some())
+                .await
+            {
                 Attempt::Answered(stream) => {
                     self.record_success(index);
                     if index == 0 {
@@ -297,7 +344,11 @@ impl Provider for FallbackProvider {
                     let notice = ProviderEvent::FallbackModel {
                         primary: self.targets[0].spec.clone(),
                         model: target.spec.clone(),
-                        error_class: self.primary_error_class(),
+                        error_class: if self.targets[0].provider.serves(&origin) {
+                            self.primary_error_class()
+                        } else {
+                            "not_served".to_owned()
+                        },
                     };
                     return Ok(Box::pin(futures::stream::iter([Ok(notice)]).chain(stream)));
                 }

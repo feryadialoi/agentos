@@ -101,6 +101,7 @@ fn tool_ctx(workspace: &std::path::Path) -> ToolContext {
         cancellation: tokio_util::sync::CancellationToken::new(),
         approval: None,
         caller: None,
+        owner: false,
     }
 }
 

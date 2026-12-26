@@ -257,7 +257,7 @@ enum ProviderCommand {
     Add {
         /// Instance name used in `<instance>/<model>` specs.
         name: String,
-        /// Provider type: openai | anthropic | openai-compatible.
+        /// Provider type: openai | anthropic | openai-compatible | claude-code.
         #[arg(long)]
         r#type: String,
         /// Endpoint root (must include the version path, e.g. …/v1).
@@ -516,7 +516,8 @@ async fn try_build_agent(
 ) -> Result<Option<Agent>> {
     let builder =
         build_agent_builder(resolved, &model_fallback_of(resolved), store, None, None).await?;
-    let agent = match builder.build() {
+    // Only its owner uses the command line.
+    let agent = match builder.owner_runs(true).build() {
         Ok(agent) => Some(agent),
         Err(agentos::builder::BuildError::AmbiguousModel(_)) if resolved.model.is_none() => None,
         Err(e) => return Err(e).context("building agent"),
@@ -1253,9 +1254,7 @@ async fn serve(
         .map(|(name, entry)| ProviderMeta {
             name: name.clone(),
             kind: match entry.kind {
-                Some(agentos::config::ProviderKind::Openai) => "openai".into(),
-                Some(agentos::config::ProviderKind::Anthropic) => "anthropic".into(),
-                Some(agentos::config::ProviderKind::OpenAiCompatible) => "openai-compatible".into(),
+                Some(kind) => kind.as_config_str().into(),
                 None => "unknown".into(),
             },
             base_url: entry.base_url.clone(),
@@ -1656,6 +1655,11 @@ async fn doctor() -> Result<()> {
             let mut providers_ok = true;
             let mut provider_detail: Vec<String> = Vec::new();
             for (instance, entry) in &resolved.providers {
+                if entry.kind == Some(agentos::config::ProviderKind::ClaudeCode) {
+                    let (signed_in, detail) = claude_code_check(entry.claude_command());
+                    check(&format!("provider {instance}"), signed_in, &detail, &mut ok);
+                    continue;
+                }
                 match resolve_provider_credential(entry) {
                     Ok(Some(env)) => provider_detail.push(format!(
                         "{instance}: credential from {env} ({})", // CFG value redacted
@@ -1687,7 +1691,7 @@ async fn doctor() -> Result<()> {
                     },
                     &mut ok,
                 );
-            } else {
+            } else if !provider_detail.is_empty() {
                 check(
                     "providers",
                     providers_ok,
@@ -1814,14 +1818,12 @@ async fn provider_add(
         kind: Some(kind.as_str().parse().map_err(|_| {
             anyhow::anyhow!(
                 "invalid provider type {kind:?}; expected openai, \
-                                     anthropic or openai-compatible"
+                 anthropic, openai-compatible or claude-code"
             )
         })?),
         base_url,
         api_key_env,
-        api_key: None,
-        headers: None,
-        capabilities: None,
+        ..agentos::config::ProviderEntry::default()
     };
     agentos::config::construct_provider(&name, &entry).map_err(|e| anyhow::anyhow!("{e}"))?;
 
@@ -1870,6 +1872,21 @@ async fn provider_add(
     std::fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
     println!("wrote {} with provider instance {name}", path.display());
     Ok(())
+}
+
+/// Whether the `claude` program can answer, and what to tell about it.
+/// Sends no model request.
+fn claude_code_check(command: &str) -> (bool, String) {
+    match agentos_provider::claude_code::status(command) {
+        Ok(status) => match status.login {
+            Some(login) => (true, format!("{}, signed in ({login})", status.version)),
+            None => (
+                false,
+                format!("{}, signed out; run `{command} auth login`", status.version),
+            ),
+        },
+        Err(reason) => (false, reason),
+    }
 }
 
 /// Resolves the credential environment variable name for a provider
@@ -1934,7 +1951,13 @@ async fn provider_test(name: String, model_flag: Option<String>) -> Result<()> {
         entry.base_url.clone().unwrap_or_default()
     );
     let mut stream = provider
-        .complete_stream(request)
+        .complete_stream_for(
+            request,
+            agentos_core::model::RequestOrigin {
+                run: None,
+                owner: true,
+            },
+        )
         .await
         .map_err(|e| anyhow::anyhow!("provider request failed: {e}"))?;
     use futures::StreamExt;
@@ -1958,6 +1981,39 @@ async fn provider_test(name: String, model_flag: Option<String>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: claude-subscription.R-002
+    #[test]
+    fn doctor_tells_the_version_and_the_login_of_claude() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let program = dir.path().join("claude");
+        let command = program.display().to_string();
+        let check = |status: &str| {
+            // Only these two questions; anything else would reach the model.
+            let script = format!(
+                "#!/bin/sh\ncase \"$*\" in\n--version) echo '2.1.358 (Claude Code)';;\n\
+                 'auth status') echo '{status}';;\n*) echo \"$*\" > '{command}.asked';;\nesac\n"
+            );
+            std::fs::write(&program, script).expect("script");
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+                .expect("executable");
+            claude_code_check(&command)
+        };
+        assert_eq!(
+            check(r#"{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}"#),
+            (true, "2.1.358 (Claude Code), signed in (max)".to_owned())
+        );
+        let (ok, detail) = check(r#"{"loggedIn":false,"authMethod":"none"}"#);
+        assert!(!ok);
+        assert!(detail.contains("signed out; run"), "{detail}");
+        assert!(!dir.path().join("claude.asked").exists());
+
+        let (ok, detail) = claude_code_check("/nonexistent/claude");
+        assert!(!ok);
+        assert!(detail.contains("was not found"), "{detail}");
+    }
 
     /// Both system prompts (assistant and coding) carry the untrusted
     /// content note. The prompts are built inline, so this checks the source:

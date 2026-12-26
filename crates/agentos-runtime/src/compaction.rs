@@ -10,7 +10,7 @@
 use async_trait::async_trait;
 
 use agentos_core::message::{ContentBlock, Message};
-use agentos_core::model::ModelRequest;
+use agentos_core::model::{ModelRequest, RequestOrigin};
 use agentos_core::provider::Provider;
 
 /// Errors while compacting.
@@ -32,6 +32,18 @@ pub trait ContextCompactor: Send + Sync {
         messages: &[Message],
         keep_last: usize,
     ) -> Result<Vec<Message>, CompactError>;
+
+    /// Like [`ContextCompactor::compact`], for a run whose requester is
+    /// known. A strategy that calls a model overrides it, so the call counts
+    /// as made by the person whose run it is.
+    async fn compact_for(
+        &self,
+        messages: &[Message],
+        keep_last: usize,
+        _origin: RequestOrigin,
+    ) -> Result<Vec<Message>, CompactError> {
+        self.compact(messages, keep_last).await
+    }
 }
 
 /// No-op compaction: keep the conversation as-is.
@@ -272,7 +284,11 @@ impl SummarizingCompactor {
             .cloned()
     }
 
-    async fn summarize(&self, input: String) -> Result<String, CompactError> {
+    async fn summarize(
+        &self,
+        input: String,
+        origin: RequestOrigin,
+    ) -> Result<String, CompactError> {
         use futures::StreamExt;
         let request = ModelRequest {
             model: self.model.clone(),
@@ -284,7 +300,15 @@ impl SummarizingCompactor {
         };
         let mut stream = self
             .provider
-            .complete_stream(request)
+            // Not part of the run's own conversation, so without its run id:
+            // a provider that keeps state per run must not mix the two.
+            .complete_stream_for(
+                request,
+                RequestOrigin {
+                    run: None,
+                    ..origin
+                },
+            )
             .await
             .map_err(|e| CompactError::Summarize(e.to_string()))?;
         loop {
@@ -311,6 +335,16 @@ impl ContextCompactor for SummarizingCompactor {
         messages: &[Message],
         keep_last: usize,
     ) -> Result<Vec<Message>, CompactError> {
+        self.compact_for(messages, keep_last, RequestOrigin::default())
+            .await
+    }
+
+    async fn compact_for(
+        &self,
+        messages: &[Message],
+        keep_last: usize,
+        origin: RequestOrigin,
+    ) -> Result<Vec<Message>, CompactError> {
         let keep_last = keep_last.max(1);
         let dropping = droppable_prefix(messages, keep_last);
         // Message 0 always stays, so a cut of 1 would remove nothing.
@@ -336,7 +370,8 @@ impl ContextCompactor for SummarizingCompactor {
             if let Some(earlier) = &prior {
                 input = format!("Earlier summary:\n{earlier}\n\nConversation since then:\n{input}");
             }
-            let fresh = match tokio::time::timeout(SUMMARY_TIMEOUT, self.summarize(input)).await {
+            let summarizing = self.summarize(input, origin);
+            let fresh = match tokio::time::timeout(SUMMARY_TIMEOUT, summarizing).await {
                 Ok(Ok(text)) if !text.trim().is_empty() => Some(text),
                 Ok(Ok(_)) => {
                     tracing::warn!("compaction summary came back empty");

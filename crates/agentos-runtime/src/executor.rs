@@ -13,7 +13,9 @@ use tracing::warn;
 use agentos_core::events::{AgentEvent, ToolCallView};
 use agentos_core::ids::{RunId, SessionId, ToolCallId};
 use agentos_core::message::{ContentBlock, Message};
-use agentos_core::model::{ModelRequest, ModelResponse, ProviderEvent, StopReason, Usage};
+use agentos_core::model::{
+    ModelRequest, ModelResponse, ProviderEvent, RequestOrigin, StopReason, Usage,
+};
 use agentos_core::permission::{
     ApprovalHandler, ApprovalOutcome, Decision, PermissionPolicy, PermissionRequest,
 };
@@ -62,6 +64,10 @@ pub struct RunToolPolicy {
     /// for tools classed `ReadOnly` that a non-operator should not run
     /// unprompted.
     pub card_tools: HashSet<String>,
+    /// Whether the run is made for the owner of this deployment. Model
+    /// requests carry it ([`RequestOrigin::owner`]) and tools see it
+    /// ([`ToolContext::owner`]). Off unless whoever starts the run knows.
+    pub owner: bool,
 }
 
 /// Messages waiting to join a running turn ("steer"). Once the run has
@@ -128,13 +134,15 @@ impl RunToolPolicy {
     pub fn allow_only(names: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
             allowed_tools: Some(names.into_iter().map(Into::into).collect()),
-            workspace: None,
-            caller: None,
-            steer: None,
-            ephemeral_context: None,
-            token_budget: None,
-            card_tools: HashSet::new(),
+            ..Self::default()
         }
+    }
+
+    /// Marks the run as made for the owner, or not (see
+    /// [`RunToolPolicy::owner`]).
+    pub fn with_owner(mut self, owner: bool) -> Self {
+        self.owner = owner;
+        self
     }
 
     /// Makes these tools ask for a permission card in this run (see
@@ -301,7 +309,21 @@ fn midstream_retryable(err: &ProviderError) -> bool {
         ProviderError::Protocol(message) => {
             message.starts_with("bad SSE data") || message.starts_with("malformed SSE data")
         }
-        ProviderError::Auth(_) | ProviderError::InvalidRequest(_) => false,
+        ProviderError::Auth(_) | ProviderError::InvalidRequest(_) | ProviderError::PlanLimit(_) => {
+            false
+        }
+    }
+}
+
+/// Tells the provider that the run is over when it goes out of scope.
+struct RunFinished<'a> {
+    provider: &'a dyn Provider,
+    run_id: RunId,
+}
+
+impl Drop for RunFinished<'_> {
+    fn drop(&mut self) {
+        self.provider.run_finished(self.run_id);
     }
 }
 
@@ -861,6 +883,11 @@ impl Executor {
         tool_policy: RunToolPolicy,
     ) -> Result<RunResult, AgentError> {
         let run_id = RunId::new();
+        // Dropped on every way out, also when this future is dropped.
+        let _finished = RunFinished {
+            provider: self.provider.as_ref(),
+            run_id,
+        };
         let started_at_ms = now_ms();
         let started_instant = Instant::now();
         let mut state = AgentState::Created;
@@ -1029,6 +1056,10 @@ impl Executor {
         approval_override: Option<Arc<dyn ApprovalHandler>>,
         tool_policy: &RunToolPolicy,
     ) -> Result<(), AgentError> {
+        let origin = RequestOrigin {
+            run: Some(run_id),
+            owner: tool_policy.owner,
+        };
         let mut repeats = RepeatTracker::default();
         // This run's user message: the last one when the loop starts.
         let anchor = messages.last().map(|message| message.id);
@@ -1074,7 +1105,7 @@ impl Executor {
                     if estimate > budget && worthwhile {
                         let compacted = tokio::select! {
                             () = cancel.cancelled() => return Err(AgentError::Cancelled),
-                            compacted = compactor.compact(messages, keep_last) => compacted,
+                            compacted = compactor.compact_for(messages, keep_last, origin) => compacted,
                         }
                         .map_err(|e| AgentError::Internal(e.to_string()))?;
                         let compacted = retain_loaded_skills(messages, compacted);
@@ -1168,7 +1199,7 @@ impl Executor {
                 // not wait for it.
                 let established = tokio::select! {
                     _ = cancel.cancelled() => return Err(AgentError::Cancelled),
-                    established = self.provider.complete_stream(request.clone()) => established,
+                    established = self.provider.complete_stream_for(request.clone(), origin) => established,
                 };
                 // An establishment error is final here: the provider layer
                 // (`RetryingProvider`) already spent its own retry budget on
@@ -1611,12 +1642,11 @@ impl Executor {
 
         let workspace = tool_policy.workspace.as_deref().unwrap_or(&self.workspace);
         let approval = &approval;
-        let caller = tool_policy.caller.as_ref();
         let mut executed = futures::stream::iter(runnable)
             .map(|(i, call)| async move {
                 (
                     i,
-                    self.execute_one(&call, cancel, events, workspace, approval, caller)
+                    self.execute_one(&call, cancel, events, workspace, approval, tool_policy)
                         .await,
                 )
             })
@@ -1664,7 +1694,7 @@ impl Executor {
         events: &EventSink,
         workspace: &std::path::Path,
         approval: &Arc<dyn ApprovalHandler>,
-        caller: Option<&agentos_core::tool::ToolCaller>,
+        tool_policy: &RunToolPolicy,
     ) -> ContentBlock {
         let (id, name, input) = call;
         let started = Instant::now();
@@ -1687,7 +1717,8 @@ impl Executor {
                         workspace: workspace.to_path_buf(),
                         cancellation: cancel.child_token(),
                         approval: Some(approval.clone()),
-                        caller: caller.cloned(),
+                        caller: tool_policy.caller.clone(),
+                        owner: tool_policy.owner,
                     };
                     let fut = tool.execute(input, &ctx);
                     tokio::select! {

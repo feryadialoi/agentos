@@ -439,6 +439,7 @@ mod tests {
             cancellation: CancellationToken::new(),
             approval: None,
             caller: None,
+            owner: false,
         }
     }
 

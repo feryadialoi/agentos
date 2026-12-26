@@ -87,7 +87,7 @@ impl std::fmt::Debug for ProviderCatalog {
 
 // ---------------------------------------------------------------- registry
 
-const KINDS: &[&str] = &["openai", "anthropic", "openai-compatible"];
+const KINDS: &[&str] = &["openai", "anthropic", "openai-compatible", "claude-code"];
 
 /// Purposes an operator can mark a model for.
 pub const MODEL_PURPOSES: &[&str] = &["coding", "planning", "review", "low-cost"];
@@ -478,6 +478,7 @@ impl ProviderRegistry {
             kind: match row.kind.as_str() {
                 "openai" => Some(agentos::config::ProviderKind::Openai),
                 "anthropic" => Some(agentos::config::ProviderKind::Anthropic),
+                "claude-code" => Some(agentos::config::ProviderKind::ClaudeCode),
                 _ => Some(agentos::config::ProviderKind::OpenAiCompatible),
             },
             base_url: row.base_url.clone(),
@@ -495,6 +496,7 @@ impl ProviderRegistry {
                 .map(serde_json::from_value)
                 .transpose()
                 .map_err(|e| format!("capabilities: {e}"))?,
+            command: None,
         };
         agentos::config::construct_provider(&row.name, &entry).map_err(|e| e.to_string())
     }
@@ -839,6 +841,10 @@ pub fn classify_provider_error(error: &ProviderError) -> (&'static str, String) 
             VERIFY_DEGRADED,
             "The endpoint is overloaded; the credential itself works.".into(),
         ),
+        ProviderError::PlanLimit(detail) => (
+            VERIFY_DEGRADED,
+            format!("The plan's usage limit is reached ({detail}); the login itself works."),
+        ),
         ProviderError::InvalidRequest(detail) | ProviderError::Protocol(detail) => (
             VERIFY_DEGRADED,
             format!("The endpoint answered unexpectedly: {detail}"),
@@ -848,7 +854,11 @@ pub fn classify_provider_error(error: &ProviderError) -> (&'static str, String) 
 
 /// Runs a tiny real completion against `provider` (the CLI `provider
 /// test` probe): proves reachability, credential, and protocol.
-async fn probe(provider: &dyn Provider, model: &str) -> Result<String, ProviderError> {
+async fn probe(
+    provider: &dyn Provider,
+    model: &str,
+    origin: agentos_core::model::RequestOrigin,
+) -> Result<String, ProviderError> {
     let request = agentos_core::model::ModelRequest {
         model: model.to_owned(),
         system: None,
@@ -857,7 +867,7 @@ async fn probe(provider: &dyn Provider, model: &str) -> Result<String, ProviderE
         max_output_tokens: 16,
         temperature: None,
     };
-    let mut stream = provider.complete_stream(request).await?;
+    let mut stream = provider.complete_stream_for(request, origin).await?;
     use futures::StreamExt;
     let mut text = String::new();
     while let Some(event) = stream.next().await {
@@ -882,6 +892,7 @@ pub async fn verify_provider(
     catalog: &ProviderCatalog,
     name: &str,
     requested_model: Option<String>,
+    origin: agentos_core::model::RequestOrigin,
 ) -> Result<VerifyResult, Response> {
     let Some(provider) = catalog.get(name) else {
         return Err(crate::api::ApiError::not_found("provider instance", name).into_response());
@@ -950,7 +961,7 @@ pub async fn verify_provider(
                 models: None,
                 model: None,
             },
-            Some(model) => match probe(provider.as_ref(), &model).await {
+            Some(model) => match probe(provider.as_ref(), &model, origin).await {
                 Ok(_text) => VerifyResult {
                     name: name.to_owned(),
                     status: VERIFY_CONNECTED.to_owned(),
@@ -1364,6 +1375,7 @@ pub async fn verify_provider_handler(
         &state.providers_catalog,
         &name,
         model,
+        state.request_origin(),
     )
     .await
     {
@@ -1490,7 +1502,8 @@ pub async fn verify_model_entry(
         return crate::api::ApiError::not_found("provider instance", &provider).into_response();
     };
     let now = agentos_team::now_ms();
-    let (status, detail) = match probe(instance.as_ref(), &model).await {
+    let origin = state.request_origin();
+    let (status, detail) = match probe(instance.as_ref(), &model, origin).await {
         Ok(_) => ("verified".to_owned(), None),
         Err(error) => {
             let (status, text) = classify_provider_error(&error);

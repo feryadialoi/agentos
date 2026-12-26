@@ -65,6 +65,14 @@ const PROVIDER_KINDS = [
       "OpenRouter, Ollama, vLLM, LM Studio, LiteLLM, or any chat-completions endpoint. Requires a base URL.",
     needsBaseUrl: true,
   },
+  {
+    id: "claude-code",
+    label: "Claude subscription",
+    description:
+      "Your own Claude plan, through the claude program signed in on the server. Answers only you; other people get a fallback model. No key needed.",
+    needsBaseUrl: false,
+    ownLogin: true,
+  },
 ];
 
 const PURPOSES = ["coding", "planning", "review", "low-cost"] as const;
@@ -440,7 +448,9 @@ function ProviderWizard({ open, onOpenChange }: { open: boolean; onOpenChange: (
   const kindInfo = PROVIDER_KINDS.find((k) => k.id === kind) ?? PROVIDER_KINDS[2];
   const nameValid = /^[a-z0-9][a-z0-9-_]*$/i.test(name.trim());
   const baseUrlValid = !kindInfo.needsBaseUrl || /^https?:\/\//.test(baseUrl.trim());
-  const headersValid = headers.trim() === "" || parseHeaders(headers) !== null;
+  // This type has no endpoint of its own: the fields below stay hidden and unsent.
+  const ownLogin = kindInfo.ownLogin === true;
+  const headersValid = ownLogin || headers.trim() === "" || parseHeaders(headers) !== null;
   const canSubmit = nameValid && baseUrlValid && headersValid && !upsert.isPending;
 
   const reset = () => {
@@ -456,17 +466,18 @@ function ProviderWizard({ open, onOpenChange }: { open: boolean; onOpenChange: (
       {
         name: name.trim(),
         kind,
-        baseUrl: baseUrl.trim() || null,
-        credential:
-          credentialMode === "env"
+        baseUrl: (kindInfo.needsBaseUrl && baseUrl.trim()) || null,
+        credential: ownLogin
+          ? null
+          : credentialMode === "env"
             ? apiKeyEnv.trim()
               ? { apiKeyEnv: apiKeyEnv.trim() }
               : null
             : apiKey.trim()
               ? { apiKey: apiKey.trim() }
               : null,
-        capabilities: { modelDiscovery },
-        headers: headers.trim() ? (parseHeaders(headers) ?? undefined) : undefined,
+        capabilities: { modelDiscovery: ownLogin || modelDiscovery },
+        headers: !ownLogin && headers.trim() ? (parseHeaders(headers) ?? undefined) : undefined,
       },
       {
         onSuccess: () => {
@@ -537,6 +548,7 @@ function ProviderWizard({ open, onOpenChange }: { open: boolean; onOpenChange: (
               {!baseUrlValid && <span className="text-failed">Include the version path, e.g. https://…/api/v1</span>}
             </label>
           )}
+          {!ownLogin && (<>
           <fieldset className="grid gap-1.5">
             <legend className="text-xs font-medium">Credential</legend>
             <div className="flex gap-1.5">
@@ -597,6 +609,7 @@ function ProviderWizard({ open, onOpenChange }: { open: boolean; onOpenChange: (
             />
             {!headersValid && <span className="text-failed">Must be a JSON object of header name → value.</span>}
           </label>
+          </>)}
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>

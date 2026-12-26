@@ -123,6 +123,44 @@ fn main_agent(setup: &Setup) -> Agent {
         .expect("main agent")
 }
 
+// spec: claude-subscription.R-023
+#[tokio::test]
+async fn a_subagent_acts_for_the_person_who_delegated() {
+    use agentos::{MockProvider, MockTurn};
+
+    for owner in [true, false] {
+        let model = Arc::new(MockProvider::new(vec![MockTurn::Text("found it".into())]));
+        let mut registry = AgentRegistry::new();
+        registry
+            .register(AgentSpec::new("researcher"))
+            .expect("register");
+        let (runtime, _) = MultiAgentRuntime::with_default_factory_and_models(
+            registry,
+            RuntimeLimits::default(),
+            ChildModels {
+                providers: vec![("mock".into(), model.clone() as Arc<dyn Provider>)],
+                default_model: Some("mock/model".into()),
+                fallback: ModelFallback::default(),
+            },
+        );
+        let workspace = tempfile::tempdir().expect("workspace");
+        let context = agentos_core::tool::ToolContext {
+            workspace: workspace.path().to_path_buf(),
+            cancellation: tokio_util::sync::CancellationToken::new(),
+            approval: None,
+            caller: None,
+            owner,
+        };
+        let input = serde_json::json!({ "agent": "researcher", "task": "look into it" });
+        agentos_multi::delegate_tool(runtime, 0)
+            .execute(&input, &context)
+            .await
+            .expect("delegation");
+        let asked: Vec<bool> = model.origins().iter().map(|origin| origin.owner).collect();
+        assert_eq!(asked, [owner]);
+    }
+}
+
 async fn delegate(setup: &Setup) -> agentos_multi::ChildOutcome {
     setup
         .runtime

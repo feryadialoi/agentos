@@ -51,6 +51,9 @@ pub struct ToolContext {
     /// state (memory) scope by it. `None` means no caller identity: such a
     /// tool must fail closed rather than guess a scope.
     pub caller: Option<ToolCaller>,
+    /// Whether the run acts for the owner of this deployment. A tool that
+    /// starts another run (delegation) passes it on.
+    pub owner: bool,
 }
 
 /// Identity of the person a run acts for.
@@ -74,6 +77,7 @@ impl std::fmt::Debug for ToolContext {
             .field("cancellation", &self.cancellation)
             .field("approval", &self.approval.is_some())
             .field("caller", &self.caller)
+            .field("owner", &self.owner)
             .finish()
     }
 }

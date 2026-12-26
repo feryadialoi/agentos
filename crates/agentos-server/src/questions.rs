@@ -772,6 +772,7 @@ mod tests {
             cancellation: CancellationToken::new(),
             approval: None,
             caller,
+            owner: false,
         }
     }
 

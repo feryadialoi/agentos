@@ -240,6 +240,9 @@ pub enum ProviderKind {
     /// LM Studio, LiteLLM, custom gateways. Requires `baseURL`.
     #[serde(rename = "openai-compatible")]
     OpenAiCompatible,
+    /// The owner's Claude subscription, through the installed and signed-in
+    /// `claude` program (Claude Code). Answers only the owner; needs no key.
+    ClaudeCode,
 }
 
 /// One configured provider instance in `agentos.jsonc`.
@@ -282,7 +285,22 @@ pub struct ProviderEntry {
     /// Capability declarations refine the derived set for this
     /// instance; see [`CapabilitiesOverride`].
     pub capabilities: Option<CapabilitiesOverride>,
+    /// `claude-code` only: the program to run, as a name on `PATH` or a
+    /// path (default `claude`).
+    pub command: Option<String>,
 }
+
+impl ProviderEntry {
+    /// The program of a `claude-code` instance.
+    pub fn claude_command(&self) -> &str {
+        self.command
+            .as_deref()
+            .unwrap_or(agentos_provider::claude_code::DEFAULT_COMMAND)
+    }
+}
+
+/// The provider types, as told in error messages.
+const PROVIDER_KINDS: &str = "openai, anthropic, openai-compatible or claude-code";
 
 impl ProviderKind {
     /// String used in configuration (`"type"` key).
@@ -291,6 +309,7 @@ impl ProviderKind {
             ProviderKind::Openai => "openai",
             ProviderKind::Anthropic => "anthropic",
             ProviderKind::OpenAiCompatible => "openai-compatible",
+            ProviderKind::ClaudeCode => "claude-code",
         }
     }
 }
@@ -302,9 +321,8 @@ impl std::str::FromStr for ProviderKind {
             "openai" => Ok(ProviderKind::Openai),
             "anthropic" => Ok(ProviderKind::Anthropic),
             "openai-compatible" => Ok(ProviderKind::OpenAiCompatible),
-            other => Err(format!(
-                "expected openai, anthropic or openai-compatible; got {other:?}"
-            )),
+            "claude-code" => Ok(ProviderKind::ClaudeCode),
+            other => Err(format!("expected {PROVIDER_KINDS}; got {other:?}")),
         }
     }
 }
@@ -999,11 +1017,21 @@ pub fn construct_provider(
     entry: &ProviderEntry,
 ) -> Result<Arc<dyn agentos_core::provider::Provider>, ConfigError> {
     use agentos_core::provider::Capabilities;
-    use agentos_provider::{AnthropicConfig, AnthropicProvider, OpenAiConfig, OpenAiProvider};
+    use agentos_provider::{
+        AnthropicConfig, AnthropicProvider, ClaudeCodeConfig, ClaudeCodeProvider, OpenAiConfig,
+        OpenAiProvider,
+    };
 
+    if entry.command.is_some() && entry.kind != Some(ProviderKind::ClaudeCode) {
+        return Err(ConfigError::InvalidProvider {
+            instance: instance.to_owned(),
+            message: "`command` is only for type claude-code".to_owned(),
+        });
+    }
     let capabilities = entry.capabilities.map(|overrides| {
         let base = match entry.kind {
             Some(ProviderKind::OpenAiCompatible) => Capabilities::compatible_gateway_assumptions(),
+            Some(ProviderKind::ClaudeCode) => agentos_provider::claude_code::default_capabilities(),
             _ => Capabilities::verified_protocol_defaults(),
         };
         let mut resolved = base;
@@ -1101,6 +1129,28 @@ pub fn construct_provider(
                 message: e.to_string(),
             })
         }
+        Some(ProviderKind::ClaudeCode) => {
+            // Refused, not ignored: someone who sets a key here expects it
+            // to be used.
+            if entry.base_url.is_some()
+                || entry.headers.is_some()
+                || !matches!(credential, (None, None))
+            {
+                return Err(ConfigError::InvalidProvider {
+                    instance: instance.to_owned(),
+                    message: "claude-code uses the login of the `claude` program and takes no \
+                              baseURL, headers, apiKey or apiKeyEnv; for the Claude API with a \
+                              key use type anthropic"
+                        .to_owned(),
+                });
+            }
+            Ok(Arc::new(ClaudeCodeProvider::new(ClaudeCodeConfig {
+                name: instance.to_owned(),
+                command: entry.claude_command().to_owned(),
+                capabilities,
+                ..ClaudeCodeConfig::default()
+            })))
+        }
         Some(ProviderKind::OpenAiCompatible) => {
             let base_url = entry
                 .base_url
@@ -1135,8 +1185,7 @@ pub fn construct_provider(
         }
         None => Err(ConfigError::InvalidProvider {
             instance: instance.to_owned(),
-            message: "missing provider type; expected openai, anthropic or openai-compatible"
-                .to_owned(),
+            message: format!("missing provider type; expected {PROVIDER_KINDS}"),
         }),
     }
 }
@@ -1536,7 +1585,7 @@ mod header_tests {
             api_key_env: None,
             api_key: None,
             headers,
-            capabilities: None,
+            ..ProviderEntry::default()
         }
     }
 

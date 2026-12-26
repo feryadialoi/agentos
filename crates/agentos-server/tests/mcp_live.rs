@@ -59,6 +59,7 @@ impl Harness {
             cancellation: CancellationToken::new(),
             approval: None,
             caller: None,
+            owner: false,
         };
         let out = tool
             .execute(&json!({ "code": code }), &context)

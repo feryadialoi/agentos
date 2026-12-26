@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use agentos_core::model::ModelRequest;
+use agentos_core::ids::RunId;
+use agentos_core::model::{ModelRequest, RequestOrigin};
 use agentos_core::permission::{ApprovalHandler, PermissionPolicy};
 use agentos_core::provider::{ModelStream, Provider, ProviderError};
 use agentos_core::tool::Tool;
@@ -130,6 +131,19 @@ impl Provider for ProviderBox {
     async fn complete_stream(&self, request: ModelRequest) -> Result<ModelStream, ProviderError> {
         self.0.complete_stream(request).await
     }
+    async fn complete_stream_for(
+        &self,
+        request: ModelRequest,
+        origin: RequestOrigin,
+    ) -> Result<ModelStream, ProviderError> {
+        self.0.complete_stream_for(request, origin).await
+    }
+    fn serves(&self, origin: &RequestOrigin) -> bool {
+        self.0.serves(origin)
+    }
+    fn run_finished(&self, run: RunId) {
+        self.0.run_finished(run);
+    }
 }
 
 /// Chains held by a [`ModelFallback`], keyed by primary model spec and
@@ -233,6 +247,7 @@ pub struct AgentBuilder {
     read_file_elide_unchanged: bool,
     shell_block_internal_hosts: bool,
     mcp_hub: Option<Arc<crate::mcp_hub::McpHub>>,
+    owner_runs: bool,
 }
 
 impl Default for AgentBuilder {
@@ -268,11 +283,21 @@ impl Default for AgentBuilder {
             read_file_elide_unchanged: false,
             shell_block_internal_hosts: false,
             mcp_hub: None,
+            owner_runs: false,
         }
     }
 }
 
 impl AgentBuilder {
+    /// Declares that every run of this agent is made for the owner of the
+    /// deployment. True for a program only its owner uses, such as the CLI.
+    /// A server that answers several people leaves it off (the default) and
+    /// marks each run instead ([`agentos_runtime::RunToolPolicy::owner`]).
+    pub fn owner_runs(mut self, owner: bool) -> Self {
+        self.owner_runs = owner;
+        self
+    }
+
     /// Display name of the agent, used in its default system prompt.
     pub fn name(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
@@ -708,6 +733,7 @@ impl AgentBuilder {
             tool_registry: registry,
             mcp_hub: self.mcp_hub,
             fallback,
+            owner_runs: self.owner_runs,
         })
     }
 

@@ -1369,6 +1369,29 @@ async fn later_turns_summarize_only_the_new_messages() {
     assert!(!inputs[1].contains("message 3"), "{}", inputs[1]);
 }
 
+// spec: claude-subscription.R-026
+#[tokio::test]
+async fn a_summary_is_asked_for_the_person_whose_run_it_is() {
+    use agentos_core::model::RequestOrigin;
+    use agentos_runtime::compaction::{ContextCompactor, SummarizingCompactor};
+
+    for owner in [true, false] {
+        let provider = Arc::new(MockProvider::new(vec![MockTurn::Text("summary".into())]));
+        let compactor = SummarizingCompactor::new(provider.clone(), "mock/summary".into());
+        let origin = RequestOrigin {
+            run: Some(agentos_core::ids::RunId::new()),
+            owner,
+        };
+        compactor
+            .compact_for(&chat(10), 2, origin)
+            .await
+            .expect("compact");
+        // Without the run: a provider that keeps state per run must not take
+        // the summary for the next request of the conversation.
+        assert_eq!(provider.origins(), [RequestOrigin { run: None, owner }]);
+    }
+}
+
 #[tokio::test]
 async fn a_failed_delta_keeps_the_last_good_summary() {
     use agentos_runtime::compaction::ContextCompactor;

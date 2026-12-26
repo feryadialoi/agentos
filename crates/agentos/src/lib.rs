@@ -72,6 +72,8 @@ pub struct Agent {
     mcp_hub: Option<Arc<mcp_hub::McpHub>>,
     /// The model chain, when fallback models are configured.
     fallback: Option<Arc<agentos_provider::FallbackProvider>>,
+    /// Every run is made for the owner ([`AgentBuilder::owner_runs`]).
+    owner_runs: bool,
 }
 
 impl Agent {
@@ -130,8 +132,20 @@ impl Agent {
     /// emitted to observers; use [`Agent::stream`] for observable runs.
     pub async fn run(&self, prompt: &str) -> Result<RunResult, AgentError> {
         self.executor
-            .run(prompt, tokio_util::sync::CancellationToken::new(), None)
+            .run_with_images_and_policy(
+                prompt,
+                Vec::new(),
+                tokio_util::sync::CancellationToken::new(),
+                None,
+                None,
+                self.default_policy(),
+            )
             .await
+    }
+
+    /// The policy of a run started without per-run overrides.
+    fn default_policy(&self) -> RunToolPolicy {
+        RunToolPolicy::default().with_owner(self.owner_runs)
     }
 
     /// Continues an existing durable session owned by this agent's store.
@@ -141,11 +155,14 @@ impl Agent {
         prompt: &str,
     ) -> Result<RunResult, AgentError> {
         self.executor
-            .run_in_session(
+            .run_in_session_with_images_and_policy(
                 session,
                 prompt,
+                Vec::new(),
                 tokio_util::sync::CancellationToken::new(),
                 None,
+                None,
+                self.default_policy(),
             )
             .await
     }
@@ -189,7 +206,8 @@ impl Agent {
         let prompt = prompt.to_owned();
         let approval = options.approval;
         let images = options.images;
-        let tool_policy = options.tool_policy;
+        let mut tool_policy = options.tool_policy;
+        tool_policy.owner |= self.owner_runs;
 
         let handle = tokio::spawn(async move {
             match session {

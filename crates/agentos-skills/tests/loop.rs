@@ -140,6 +140,7 @@ async fn load_skill_tool_does_not_execute_content() {
         cancellation: CancellationToken::new(),
         approval: None,
         caller: None,
+        owner: false,
     };
     let out = tool
         .execute(&serde_json::json!({"name": "helper"}), &ctx)

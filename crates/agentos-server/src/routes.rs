@@ -283,6 +283,10 @@ async fn request_id_handler(request: axum::extract::Request, next: Next) -> Resp
     response
 }
 
+/// Principal of a request that carried the configured API key. Only the
+/// owner has that key, so its runs count as the owner's.
+pub(crate) const KEY_PRINCIPAL: &str = "bearer";
+
 /// Authentication (brief §15): everything except the health endpoints and
 /// CORS preflights requires a valid bearer token when one is configured.
 async fn auth_middleware(
@@ -307,7 +311,7 @@ async fn auth_middleware(
     }
 
     let principal = match (&state.settings.api_key, bearer(&headers)) {
-        (Some(expected), Some(token)) if token == expected => Principal("bearer"),
+        (Some(expected), Some(token)) if token == expected => Principal(KEY_PRINCIPAL),
         (Some(_), _) => return ApiError::unauthorized().into_response(),
         (None, _) => Principal("local"),
     };

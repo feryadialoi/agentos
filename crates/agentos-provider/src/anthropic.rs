@@ -286,13 +286,16 @@ impl Provider for AnthropicProvider {
 }
 
 #[derive(Default)]
-struct ResponseAccumulator {
+pub(crate) struct ResponseAccumulator {
     blocks: Vec<BlockBuilder>,
     usage: Usage,
     stop_reason: Option<StopReason>,
 }
 
 enum BlockBuilder {
+    /// A block this adapter does not carry (thinking, server tools). It
+    /// holds the index, and leaves nothing in the response.
+    Skipped,
     Text(String),
     ToolUse {
         id: ToolCallId,
@@ -338,7 +341,7 @@ fn stream_fail_text(e: crate::idle::ByteFail) -> String {
     }
 }
 
-fn handle_sse_event(
+pub(crate) fn handle_sse_event(
     acc: &mut ResponseAccumulator,
     event: &sse::SseEvent,
 ) -> Result<Option<ProviderEvent>, ProviderError> {
@@ -351,11 +354,16 @@ fn handle_sse_event(
         }
         "message_start" => {
             let data: Value = parse_data(&event.data)?;
-            let input = data
-                .pointer("/message/usage/input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            acc.usage.input_tokens = input;
+            // The API reports what it read from and wrote to the prompt cache
+            // apart from the rest; the model read all of it.
+            acc.usage.input_tokens = [
+                "/message/usage/input_tokens",
+                "/message/usage/cache_creation_input_tokens",
+                "/message/usage/cache_read_input_tokens",
+            ]
+            .iter()
+            .filter_map(|field| data.pointer(field)?.as_u64())
+            .fold(0, u64::saturating_add);
             Ok(None)
         }
         "content_block_start" => {
@@ -513,6 +521,9 @@ fn build_response(acc: &mut ResponseAccumulator) -> Result<ModelResponse, Provid
     let mut truncated = false;
     for block in acc.blocks.drain(..) {
         match block {
+            BlockBuilder::Skipped => {}
+            // The API refuses a request whose history holds an empty text.
+            BlockBuilder::Text(text) if text.is_empty() => {}
             BlockBuilder::Text(text) => content.push(ContentBlock::Text { text }),
             BlockBuilder::ToolUse { id, name, json } => {
                 let (input, recovery) = crate::tool_input::parse_tool_input_reported(&json)
@@ -547,7 +558,7 @@ fn build_response(acc: &mut ResponseAccumulator) -> Result<ModelResponse, Provid
 
 fn ensure_len(acc: &mut ResponseAccumulator, index: usize) {
     while acc.blocks.len() <= index {
-        acc.blocks.push(BlockBuilder::Text(String::new()));
+        acc.blocks.push(BlockBuilder::Skipped);
     }
 }
 
@@ -921,6 +932,9 @@ mod tests {
             })
             .expect("completed event");
         assert_eq!(completed.text(), "Hello");
+        // The skipped block used to leave an empty text block in front, and
+        // the API refuses a history that holds one.
+        assert_eq!(completed.content.len(), 1);
     }
 
     #[test]

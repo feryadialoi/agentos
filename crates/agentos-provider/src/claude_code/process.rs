@@ -1,0 +1,372 @@
+//! Starting, reading and ending the `claude` program.
+
+use std::ffi::OsString;
+use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use agentos_core::provider::ProviderError;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader, Lines};
+use tokio::process::{ChildStdin, ChildStdout, Command};
+
+use crate::mcp_bridge::McpBridge;
+
+/// Name of the bridge in the child's MCP configuration.
+const SERVER: &str = "agentos";
+/// What the child puts in front of the name of a tool of that server.
+pub(super) const TOOL_PREFIX: &str = "mcp__agentos__";
+
+/// Time a child gets to end after SIGTERM, before SIGKILL. Under the 5 s in
+/// which nothing of a run may be left.
+const EXIT_GRACE: Duration = Duration::from_secs(2);
+
+/// Bytes of the child's error output kept for error messages.
+const STDERR_TAIL: u64 = 4 * 1024;
+
+/// The variables the child gets. Everything else stays out, above all
+/// `ANTHROPIC_API_KEY`: it takes precedence over the plan's login and would
+/// bill the API without a word.
+const PASSED_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "TERM",
+    "TMPDIR",
+    "SHELL",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "NODE_EXTRA_CA_CERTS",
+    // Where the login is, and the long-lived login for a server.
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+];
+
+pub(super) fn child_env(
+    source: impl Iterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    let mut env: Vec<_> = source
+        .filter(|(name, value)| {
+            !value.is_empty()
+                && name
+                    .to_str()
+                    .is_some_and(|name| PASSED_ENV.contains(&name) || name.starts_with("LC_"))
+        })
+        .collect();
+    for (name, value) in [
+        // A call may wait for a person as long as it takes.
+        ("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "0"),
+        // Results are bounded by AgentOS's own tools.
+        ("MAX_MCP_OUTPUT_TOKENS", "500000"),
+        ("DISABLE_AUTOUPDATER", "1"),
+    ] {
+        env.push((name.into(), value.into()));
+    }
+    env
+}
+
+/// Runs the program with its input from a file, and ends it when AgentOS is
+/// gone, however that happened: a `claude` nobody listens to would go on
+/// using the owner's plan.
+///
+/// Standard input is a pipe on which AgentOS never writes. The system closes
+/// it when AgentOS ends, also after `kill -9` or Ctrl+C. The watcher waits
+/// for that, then ends the process group: SIGTERM, and SIGKILL 2 s later. The
+/// shell itself outlives SIGTERM (`trap :`) so that it ends after the
+/// program and not before.
+const RUN_WITH_LIFELINE: &str = r#"
+dir=$1; shift
+trap : TERM
+exec 3<&0
+( trap '' TERM; cat <&3; kill -TERM 0; rm -rf "$dir"; sleep 2; kill -KILL 0 ) >/dev/null 2>&1 &
+exec 3<&-
+"$@" <"$dir/input.json"
+"#;
+
+/// Where the program is. Looked up here because the shell that starts it
+/// reports a missing one only as text.
+fn find_program(command: &str) -> std::io::Result<PathBuf> {
+    let found = if command.contains('/') {
+        Some(PathBuf::from(command)).filter(|path| path.is_file())
+    } else {
+        std::env::var_os("PATH").and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(command))
+                .find(|path| path.is_file())
+        })
+    };
+    // Absolute, because the program starts in a folder of its own.
+    std::path::absolute(found.ok_or(std::io::ErrorKind::NotFound)?)
+}
+
+/// Why the program could not be started, with what to do about it.
+pub(super) fn start_error(command: &str, error: &std::io::Error) -> ProviderError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        return ProviderError::Auth(format!(
+            "the program `{command}` was not found; install Claude Code \
+             (https://code.claude.com/docs/en/setup) or set `command` in the provider entry"
+        ));
+    }
+    ProviderError::Network(format!("could not start `{command}`: {error}"))
+}
+
+/// A running `claude`. Dropping it ends the program and all it started.
+pub(super) struct Process {
+    lines: Lines<BufReader<ChildStdout>>,
+    stderr: Arc<Mutex<String>>,
+    child: Option<tokio::process::Child>,
+    /// Open as long as AgentOS wants the program ([`RUN_WITH_LIFELINE`]).
+    _lifeline: Option<ChildStdin>,
+    /// Holds the prompt and the bridge's token; removed with the child.
+    files: Option<tempfile::TempDir>,
+}
+
+pub(super) struct Launch<'a> {
+    pub(super) command: &'a str,
+    pub(super) model: &'a str,
+    pub(super) system: Option<&'a str>,
+    pub(super) bridge: Option<&'a McpBridge>,
+    /// Content blocks of the user message.
+    pub(super) content: Vec<Value>,
+}
+
+impl Process {
+    pub(super) fn start(launch: Launch<'_>) -> Result<Self, ProviderError> {
+        let setup = |error: std::io::Error| {
+            ProviderError::Network(format!("could not prepare the claude program: {error}"))
+        };
+        let program =
+            find_program(launch.command).map_err(|error| start_error(launch.command, &error))?;
+        // Only this user can read the folder, and nothing secret is on the
+        // command line, which every user of the machine can see.
+        let files = tempfile::Builder::new()
+            .prefix("agentos-claude-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .map_err(setup)?;
+        let cwd = files.path().join("cwd");
+        std::fs::create_dir(&cwd).map_err(setup)?;
+
+        let input = json!({
+            "type": "user",
+            "message": { "role": "user", "content": launch.content },
+        });
+        private_file(&files.path().join("input.json"), &format!("{input}\n")).map_err(setup)?;
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", RUN_WITH_LIFELINE, "agentos-claude"])
+            .arg(files.path())
+            .arg(program)
+            .args(["-p", "--model", launch.model])
+            // Nothing of its own: no tools, settings, hooks, skills or stored
+            // sessions. What it can do is what AgentOS offers it.
+            .args([
+                "--tools",
+                "",
+                "--setting-sources",
+                "",
+                "--strict-mcp-config",
+            ])
+            .args(["--disable-slash-commands", "--no-session-persistence"])
+            .args(["--input-format", "stream-json"])
+            .args(["--output-format", "stream-json"])
+            .args(["--include-partial-messages", "--verbose"]);
+        let system = files.path().join("system.txt");
+        private_file(&system, launch.system.unwrap_or_default()).map_err(setup)?;
+        command.arg("--system-prompt-file").arg(&system);
+        if let Some(bridge) = launch.bridge {
+            let config = files.path().join("mcp.json");
+            private_file(&config, &mcp_config(bridge).to_string()).map_err(setup)?;
+            command.arg("--mcp-config").arg(&config);
+            // Allowed here because AgentOS decides about every single call.
+            command.args(["--allowedTools", &format!("mcp__{SERVER}")]);
+        }
+        let mut child = command
+            .current_dir(&cwd)
+            .env_clear()
+            .envs(child_env(std::env::vars_os()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .map_err(|error| start_error(launch.command, &error))?;
+
+        let (lifeline, stderr) = (child.stdin.take(), child.stderr.take());
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let tail = Arc::new(Mutex::new(String::new()));
+        if let Some(mut stderr) = stderr {
+            let tail = tail.clone();
+            tokio::spawn(async move {
+                let mut start = Vec::new();
+                let _ = (&mut stderr)
+                    .take(STDERR_TAIL)
+                    .read_to_end(&mut start)
+                    .await;
+                *tail.lock().unwrap_or_else(|e| e.into_inner()) =
+                    String::from_utf8_lossy(&start).trim().to_owned();
+                // Keep reading, or a full pipe would stop the child.
+                let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+            });
+        }
+        Ok(Self {
+            lines: BufReader::new(stdout).lines(),
+            stderr: tail,
+            child: Some(child),
+            _lifeline: lifeline,
+            files: Some(files),
+        })
+    }
+
+    /// The next event; `None` when the child has ended.
+    pub(super) async fn next_event(&mut self) -> std::io::Result<Option<Value>> {
+        while let Some(line) = self.lines.next_line().await? {
+            if let Ok(event @ Value::Object(_)) = serde_json::from_str(&line) {
+                return Ok(Some(event));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn stderr(&self) -> String {
+        self.stderr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let (Some(mut child), files) = (self.child.take(), self.files.take()) else {
+            return;
+        };
+        let Some(group) = child.id().map(|pid| pid as i32) else {
+            return;
+        };
+        // Both now, not in the task below, which may not get to run. A child
+        // that has answered has nothing left to do either: it stores no
+        // session.
+        signal_group(group, libc::SIGTERM);
+        drop(files);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            let _ = tokio::time::timeout(EXIT_GRACE, child.wait()).await;
+            // Also when it ended: nothing it started may stay.
+            signal_group(group, libc::SIGKILL);
+            let _ = child.wait().await;
+        });
+    }
+}
+
+fn signal_group(group: i32, signal: i32) {
+    // SAFETY: killpg has no memory effects; a missing group returns ESRCH.
+    let _ = unsafe { libc::killpg(group, signal) };
+}
+
+fn private_file(path: &Path, text: &str) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(text.as_bytes())
+}
+
+fn mcp_config(bridge: &McpBridge) -> Value {
+    json!({ "mcpServers": { SERVER: {
+        "type": "http",
+        "url": bridge.url(),
+        "headers": { "Authorization": format!("Bearer {}", bridge.token()) },
+        // Milliseconds: 24 days, the longest a JavaScript timer can wait.
+        "timeout": i32::MAX,
+    }}})
+}
+
+/// What `agentos doctor` tells about the program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeCodeStatus {
+    pub version: String,
+    /// The plan of the login (`max`, `pro`), or how it signed in when the
+    /// program names no plan. `None` when it is signed out.
+    pub login: Option<String>,
+}
+
+/// Looks the program up and asks whether it is signed in. Sends no model
+/// request. The error says what to do.
+pub fn status(command: &str) -> Result<ClaudeCodeStatus, String> {
+    let ask = |args: &[&str]| {
+        std::process::Command::new(command)
+            .args(args)
+            .env_clear()
+            .envs(child_env(std::env::vars_os()))
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| start_error(command, &error).to_string())
+    };
+    let version = String::from_utf8_lossy(&ask(&["--version"])?.stdout)
+        .trim()
+        .to_owned();
+    let answer = ask(&["auth", "status"])?;
+    let answer: Value = serde_json::from_slice(&answer.stdout)
+        .map_err(|_| format!("`{command} auth status` gave no usable answer"))?;
+    let login = (answer["loggedIn"] == true).then(|| {
+        ["subscriptionType", "authMethod"]
+            .iter()
+            .find_map(|field| answer[*field].as_str())
+            .unwrap_or("signed in")
+            .to_owned()
+    });
+    Ok(ClaudeCodeStatus { version, login })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: claude-subscription.R-003
+    #[test]
+    fn the_child_never_gets_an_api_key() {
+        let source = [
+            ("HOME", "/home/me"),
+            ("LC_ALL", "C.UTF-8"),
+            ("ANTHROPIC_API_KEY", "sk-ant-api"),
+            ("ANTHROPIC_AUTH_TOKEN", "token"),
+            ("ANTHROPIC_BASE_URL", "http://proxy"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat"),
+            ("AGENTOS_API_KEY", "secret"),
+            ("CLAUDECODE", "1"),
+        ]
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+        let env = child_env(source.into_iter());
+        let has = |name: &str| env.iter().any(|(n, _)| n == name);
+        for passed in ["HOME", "LC_ALL", "CLAUDE_CODE_OAUTH_TOKEN"] {
+            assert!(has(passed), "{passed}");
+        }
+        for kept_out in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "AGENTOS_API_KEY",
+            "CLAUDECODE",
+        ] {
+            assert!(!has(kept_out), "{kept_out}");
+        }
+    }
+}

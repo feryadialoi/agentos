@@ -11,7 +11,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tracing::warn;
 
-use agentos_core::model::ModelRequest;
+use agentos_core::ids::RunId;
+use agentos_core::model::{ModelRequest, RequestOrigin};
 use agentos_core::provider::{ModelStream, Provider, ProviderError};
 
 /// Bounded retry configuration with exponential backoff and jitter.
@@ -71,11 +72,32 @@ impl Provider for RetryingProvider {
     }
 
     async fn complete_stream(&self, request: ModelRequest) -> Result<ModelStream, ProviderError> {
+        self.complete_stream_for(request, RequestOrigin::default())
+            .await
+    }
+
+    fn serves(&self, origin: &RequestOrigin) -> bool {
+        self.inner.serves(origin)
+    }
+
+    fn run_finished(&self, run: RunId) {
+        self.inner.run_finished(run);
+    }
+
+    async fn complete_stream_for(
+        &self,
+        request: ModelRequest,
+        origin: RequestOrigin,
+    ) -> Result<ModelStream, ProviderError> {
         let mut attempt: u32 = 1;
         let mut delay = self.policy.initial_delay;
 
         loop {
-            match self.inner.complete_stream(request.clone()).await {
+            match self
+                .inner
+                .complete_stream_for(request.clone(), origin)
+                .await
+            {
                 Ok(stream) => return Ok(stream),
                 Err(err) if err.is_retryable() => {
                     if attempt >= self.policy.max_attempts {

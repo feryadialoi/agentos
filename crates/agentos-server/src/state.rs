@@ -221,6 +221,16 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    /// Origin of a model request an HTTP handler makes outside a run. With
+    /// an API key configured, the middleware let only its holder, the
+    /// owner, get this far.
+    pub(crate) fn request_origin(&self) -> agentos_core::model::RequestOrigin {
+        agentos_core::model::RequestOrigin {
+            run: None,
+            owner: self.settings.api_key.is_some(),
+        }
+    }
+
     /// Whether the process has begun its shutdown.
     pub fn is_shutting_down(&self) -> bool {
         self.shutdown.is_cancelled()
@@ -313,6 +323,7 @@ impl ServerState {
             providers: providers_catalog.clone(),
             mcp_control: Some(mcp_manager.control()),
             model_fallback: config.model_fallback.clone(),
+            owner: settings.api_key.is_some(),
         });
 
         // Identity loads at startup and never fails the deployment: a

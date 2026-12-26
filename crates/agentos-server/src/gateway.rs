@@ -4360,7 +4360,8 @@ async fn run_discord_chat(
         agentos::RunToolPolicy::default()
     };
     let tool_policy = restrict_to_principal(tool_policy, principal_tools.as_ref());
-    let tool_policy = require_cards_for_principal(tool_policy, &principal);
+    let tool_policy = require_cards_for_principal(tool_policy, &principal)
+        .with_owner(principal == UNRESTRICTED_PRINCIPAL);
     // Memory tools scope every read and write to this caller; reminder
     // tools deliver back to this user in this conversation.
     let tool_policy = tool_policy.with_caller(agentos_core::tool::ToolCaller {
@@ -7633,6 +7634,7 @@ mod tests {
         app: Arc<GatewayApp>,
         state: Arc<ServerState>,
         discord: Arc<FakeDiscord>,
+        model: Arc<agentos::MockProvider>,
         tag: &'static str,
         _dir: tempfile::TempDir,
     }
@@ -7642,17 +7644,18 @@ mod tests {
             let dir = tempfile::tempdir().expect("tempdir");
             let sessions: Arc<dyn agentos::SessionStore> =
                 Arc::new(agentos::session::memory::MemoryStore::new());
+            let model = Arc::new(agentos::MockProvider::new(
+                answers
+                    .iter()
+                    .map(|text| agentos::MockTurn::Text((*text).to_owned()))
+                    .collect(),
+            ));
             let agent = agentos::Agent::builder()
                 .name("budget-chat")
                 .workspace(dir.path())
                 .model("mock/text")
                 .with_session_store(sessions.clone())
-                .with_mock_provider(
-                    answers
-                        .iter()
-                        .map(|text| agentos::MockTurn::Text((*text).to_owned()))
-                        .collect(),
-                )
+                .with_provider(model.clone())
                 .build()
                 .expect("agent");
             let settings = crate::config::ServerSettings {
@@ -7695,6 +7698,7 @@ mod tests {
                 app: Arc::new(app),
                 state,
                 discord,
+                model,
                 tag,
                 _dir: dir,
             }
@@ -7746,6 +7750,19 @@ mod tests {
                 .map(|row| (row.subject, row.input_tokens + row.output_tokens, row.turns))
                 .collect()
         }
+    }
+
+    // spec: claude-subscription.R-023
+    #[tokio::test]
+    async fn only_a_turn_of_the_operator_asks_the_model_as_the_owner() {
+        let answers = ["one", "two"];
+        let chat = BudgetChat::start("asowner", BudgetSettings::default(), &answers).await;
+        chat.say("as1", "ann", "hello").await;
+        chat.say("as2", "olivia", "hello").await;
+        let origins = chat.model.origins();
+        let owner: Vec<bool> = origins.iter().map(|origin| origin.owner).collect();
+        assert_eq!(owner, [false, true], "a member, then the operator");
+        assert!(origins.iter().all(|origin| origin.run.is_some()));
     }
 
     #[tokio::test]

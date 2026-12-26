@@ -1655,6 +1655,7 @@ mod tests {
                 user_id: Some(user.into()),
                 conversation: Some("thread-1".into()),
             }),
+            owner: false,
         }
     }
 

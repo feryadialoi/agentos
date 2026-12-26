@@ -32,6 +32,7 @@ fn ctx() -> ToolContext {
         cancellation: CancellationToken::new(),
         approval: None,
         caller: None,
+        owner: false,
     }
 }
 
@@ -282,6 +283,7 @@ async fn cancellation_maps_to_cancelled_error() {
         workspace: std::path::PathBuf::default(),
         approval: None,
         caller: None,
+        owner: false,
         cancellation: {
             let token = CancellationToken::new();
             let trigger = token.clone();
@@ -330,6 +332,7 @@ async fn cancelled_call_sends_cancelled_notification() {
         workspace: std::path::PathBuf::default(),
         approval: None,
         caller: None,
+        owner: false,
         cancellation: token.clone(),
     };
     let trigger = token.clone();

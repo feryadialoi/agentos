@@ -1,4 +1,16 @@
 {
+	// Your own Claude plan as the model, through the signed-in `claude` program. It answers
+	// only you; other people get the fallback model. See docs/guides/providers.md.
+	// "model": "claude/opus",
+	// "fallback_models": ["opencode/glm-5.3-flash"],
+	// "providers": {
+	// 	"claude": { "type": "claude-code" },
+	// 	"opencode": {
+	// 		"type": "openai-compatible",
+	// 		"baseURL": "https://opencode.ai/zen/go/v1",
+	// 		"apiKeyEnv": "AGENTOS_OPENCODE_GO_API_KEY"
+	// 	}
+	// },
 	"sessions": {
 		"enabled": true,
 		// SQLite is the zero-setup local default.

@@ -104,10 +104,10 @@ impl Tool for DelegateTool {
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
         let wait = parsed.wait.unwrap_or(true);
         let child_token = ctx.cancellation.child_token();
+        let runtime = self.runtime.acting_for(ctx.owner);
 
         if wait {
-            let outcome = self
-                .runtime
+            let outcome = runtime
                 .delegate(
                     &parsed.agent,
                     &parsed.task,
@@ -125,8 +125,7 @@ impl Tool for DelegateTool {
                 metadata: Some(value),
             })
         } else {
-            let child = self
-                .runtime
+            let child = runtime
                 .spawn_detached(
                     &parsed.agent,
                     &parsed.task,

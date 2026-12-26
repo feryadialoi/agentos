@@ -157,7 +157,10 @@ impl Supervisor {
             principal,
             idempotency_key,
             request_hash,
-            RunToolPolicy::default(),
+            // An HTTP request counts as the owner's only when it carried the
+            // configured API key. Without a key anyone who reaches the port
+            // could be asking.
+            RunToolPolicy::default().with_owner(principal == crate::routes::KEY_PRINCIPAL),
             Vec::new(),
             None,
             None,
@@ -1630,6 +1633,37 @@ mod tests {
             .await
             .expect("store read")
             .expect("row present")
+    }
+
+    // spec: claude-subscription.R-023
+    #[tokio::test]
+    async fn an_http_run_is_the_owners_only_with_the_api_key() {
+        let answers = vec![MockTurn::Text("one".into()), MockTurn::Text("two".into())];
+        let (supervisor, provider, _dir) = scripted_supervisor(answers, None).await;
+        for principal in ["local", crate::routes::KEY_PRINCIPAL] {
+            let session = supervisor
+                .session_store
+                .create_session("owner test")
+                .await
+                .expect("session");
+            let submission = supervisor
+                .submit(
+                    session.to_string(),
+                    "go".into(),
+                    None,
+                    None,
+                    principal,
+                    None,
+                    "hash",
+                )
+                .await;
+            let Ok(Submission::Created(entry)) = submission else {
+                panic!("submission was not accepted");
+            };
+            wait_for_terminal_row(&supervisor, &entry).await;
+        }
+        let owner: Vec<bool> = provider.origins().iter().map(|o| o.owner).collect();
+        assert_eq!(owner, [false, true]);
     }
 
     /// Keeps a run busy long enough for a test to act while it is running.

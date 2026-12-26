@@ -49,6 +49,9 @@ pub struct WorkflowApi {
     /// Fallback models and chains role agents share with the operator's
     /// own agent. Empty in tests that build the API directly.
     pub model_fallback: agentos::ModelFallback,
+    /// Whether every caller of this API is the owner: true when requests
+    /// must carry the configured API key.
+    pub owner: bool,
 }
 
 impl std::fmt::Debug for WorkflowApi {
@@ -68,6 +71,7 @@ impl WorkflowApi {
             providers: catalog,
             mcp_control: None,
             model_fallback: agentos::ModelFallback::default(),
+            owner: false,
         })
     }
 
@@ -116,6 +120,7 @@ impl WorkflowApi {
         // ... and the same fallback models and chains, so a primary the
         // operator's agent found failing is skipped here too.
         config.model_fallback = self.model_fallback.clone();
+        config.owner = self.owner;
         self.launch(team, plan, config).await
     }
     async fn launch(
@@ -753,10 +758,13 @@ pub async fn validate_workspace(
 async fn collect_completion(
     provider: &dyn agentos_core::provider::Provider,
     request: agentos_core::model::ModelRequest,
+    origin: agentos_core::model::RequestOrigin,
 ) -> Result<String, agentos_core::provider::ProviderError> {
     for attempt in 0..2 {
         // Connect-phase errors are deterministic: no retry.
-        let mut stream = provider.complete_stream(request.clone()).await?;
+        let mut stream = provider
+            .complete_stream_for(request.clone(), origin)
+            .await?;
         use futures::StreamExt;
         let mut text = String::new();
         let mut mid_stream_failure = false;
@@ -887,7 +895,8 @@ pub async fn propose_plan(
         max_output_tokens: 4096,
         temperature: Some(0.2),
     };
-    let raw = match collect_completion(provider.as_ref(), request).await {
+    let origin = state.request_origin();
+    let raw = match collect_completion(provider.as_ref(), request, origin).await {
         Ok(raw) => raw,
         Err(error) => {
             let (status, detail) = crate::providers::classify_provider_error(&error);
@@ -1139,7 +1148,8 @@ pub async fn propose_mission(
         max_output_tokens: 4096,
         temperature: Some(0.3),
     };
-    let raw = match collect_completion(provider.as_ref(), request).await {
+    let origin = state.request_origin();
+    let raw = match collect_completion(provider.as_ref(), request, origin).await {
         Ok(raw) => raw,
         Err(error) => {
             let (status, detail) = crate::providers::classify_provider_error(&error);

@@ -456,8 +456,8 @@ pub(super) fn compile(
             on_success: compile_success(raw_behavior.on_success.as_ref()),
             on_failure: compile_failure(raw_behavior.on_failure.as_ref()),
             on_approval: compile_approval_style(raw_behavior.on_approval.as_ref()),
-            on_ambiguity: raw_behavior.on_ambiguity.as_ref().map_or_else(
-                || AmbiguityStyle {
+            on_ambiguity: raw_behavior.on_ambiguity.as_ref().map_or(
+                AmbiguityStyle {
                     ask_focused_question: true,
                     never_guess_state_changing_targets: true,
                 },
@@ -468,8 +468,8 @@ pub(super) fn compile(
                         .unwrap_or(true),
                 },
             ),
-            on_long_running_work: raw_behavior.on_long_running_work.as_ref().map_or_else(
-                || LongRunningStyle {
+            on_long_running_work: raw_behavior.on_long_running_work.as_ref().map_or(
+                LongRunningStyle {
                     avoid_routine_noise: true,
                     notify_on_meaningful_change: true,
                 },

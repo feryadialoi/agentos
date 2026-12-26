@@ -13,6 +13,7 @@ format and upkeep rules are in [CONVENTIONS.md](CONVENTIONS.md).
 - [Owner alerts and digest](owner-alerts-and-digest.md): how the owner hears about a dead bot or failing provider, and the daily summary.
 - [Backups and restore](backups-and-restore.md): SQLite snapshot sets, their limits, and the manual restore.
 - [Model fallback](model-fallback.md): ordered fallback models, which errors trigger a switch, and the cool-down.
+- [Claude subscription](claude-subscription.md): the owner's own Claude plan as a model, through the signed-in `claude` program, for the owner only.
 - [Token budgets](token-budgets.md): the usage ledger, daily and per-turn limits, and reservations at admission.
 - [Release, deploy and rollback](release-deploy-and-rollback.md): how a release is checked on the VPS and when it is rolled back.
 - [Evals and verification](evals-and-verification.md): property tests, the TLA+ permission model, the memory and persona evals, and what CI asserts.

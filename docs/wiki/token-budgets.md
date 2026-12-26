@@ -1,7 +1,7 @@
 ---
 title: Token budgets
-last_synthesized: 2026-11-16
-sources: [ADR 0047, ADR 0044, ADR 0051]
+last_synthesized: 2026-12-26
+sources: [ADR 0047, ADR 0044, ADR 0051, ADR 0052]
 ---
 
 # Token budgets
@@ -19,6 +19,11 @@ currency, because prices are not in the codebase.
   user id; a peer bot's turns share one row per bot), written in the transaction that
   stamps the execution terminal. Failed and cancelled turns count; each turn counts
   once. Written whether or not a limit is set. Rows older than 90 days are pruned.
+- **Cached input counts in full.** For Claude models the input includes what was read
+  from and written to the prompt cache, so a turn with several tool calls counts the
+  conversation once per model request. Turns on the
+  [Claude subscription](claude-subscription.md) are counted the same way, although
+  they cost no money.
 - **Limits.** `daily_tokens_per_bot`, `daily_tokens_per_user` (per user per bot),
   `daily_tokens_global`, `max_tokens_per_turn`. `owner_exempt` (true) lets `operator`
   skip the per-user limit only. `0` means not set. Daily limits reset 00:00 UTC.

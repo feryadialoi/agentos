@@ -415,6 +415,7 @@ version = "0.1.0"
 dependencies = [
  "agentos-core",
  "async-trait",
+ "futures",
  "glob",
  "jsonschema",
  "libc",

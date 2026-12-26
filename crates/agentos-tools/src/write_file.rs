@@ -10,7 +10,9 @@ use serde_json::Value;
 
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 
-use crate::fs_safety::{atomic_write, canonical_workspace, effective_workspace, looks_like_text};
+use crate::fs_safety::{
+    atomic_write, canonical_workspace, effective_workspace, lock_for_change, looks_like_text,
+};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(
@@ -99,6 +101,9 @@ impl Tool for WriteFileTool {
         }
         let root = effective_workspace(&self.root, &ctx.workspace)?;
         let target = root.join(normalized);
+        // Not between the read and the write of an edit, which would then
+        // put the old text back.
+        let _changing = lock_for_change(&target).await;
         if !allow_overwrite && tokio::fs::try_exists(&target).await.unwrap_or(false) {
             return Err(ToolError::Execution(format!(
                 "{} already exists and allow_overwrite is false",

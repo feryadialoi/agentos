@@ -11,7 +11,7 @@ use serde_json::Value;
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 
 use crate::fs_safety::{
-    atomic_write, canonical_workspace, effective_workspace, resolve_in_workspace,
+    atomic_write, canonical_workspace, effective_workspace, lock_for_change, resolve_in_workspace,
 };
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -83,6 +83,7 @@ impl Tool for EditFileTool {
         // Existence + containment via the read-path resolver.
         let root = effective_workspace(&self.root, &ctx.workspace)?;
         let path = resolve_in_workspace(&root, &parsed.path)?;
+        let _changing = lock_for_change(&path).await;
         let bytes = tokio::fs::read(&path)
             .await
             .map_err(|e| ToolError::Execution(format!("{}: {e}", parsed.path)))?;

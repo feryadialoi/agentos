@@ -9,7 +9,7 @@ format and upkeep rules are in [CONVENTIONS.md](CONVENTIONS.md).
 - [Permissions and approval cards](permissions-and-approval-cards.md): who may decide a tool call, how the card, grants and timeouts work, and the model that checks it.
 - [Tool safety](tool-safety.md): what an injected prompt can and cannot reach through tools, and the defaults that limit it.
 - [Coding handoff](coding-handoff.md): how a chat turn hands coding work to a worker (VPS or Mac), and how the job is contained and reported.
-- [Coding harness](coding-harness.md): project rules, command output, trusted read-only tools, and the check that must pass before work counts as finished.
+- [Coding harness](coding-harness.md): project rules, command output, trusted read-only tools, the check that must pass before work counts as finished, task list, background commands and undo.
 - [Reminders and morning brief](reminders-and-morning-brief.md): one-shot and recurring reminders, and reminders that run as a model turn.
 - [Owner alerts and digest](owner-alerts-and-digest.md): how the owner hears about a dead bot or failing provider, and the daily summary.
 - [Backups and restore](backups-and-restore.md): SQLite snapshot sets, their limits, and the manual restore.

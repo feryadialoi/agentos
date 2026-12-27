@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use agentos_core::ids::RunId;
 use agentos_core::model::ToolDefinition;
 use agentos_core::tool::{Tool, ToolError};
 
@@ -46,6 +47,46 @@ impl ToolRegistry {
         *self.definitions_cache.lock().expect("registry mutex") = None;
         self.validators.lock().expect("registry mutex").clear();
         Ok(())
+    }
+
+    /// The registry of one run, when any tool keeps state within a run (see
+    /// [`Tool::for_run`]). Compiled validators are shared with this one.
+    pub fn for_run(&self, run: RunId) -> Option<ToolRegistry> {
+        let own: Vec<_> = self.tools.values().flat_map(|t| t.for_run(run)).collect();
+        if own.is_empty() {
+            return None;
+        }
+        let mut tools = self.tools.clone();
+        let mut validators = self.validators.lock().expect("registry mutex").clone();
+        for tool in own {
+            validators.remove(tool.name());
+            tools.insert(tool.name().to_owned(), tool);
+        }
+        Some(ToolRegistry {
+            tools,
+            definitions_cache: Mutex::default(),
+            validators: Mutex::new(validators),
+        })
+    }
+
+    /// What the tools have to say to the model now, in the order of their
+    /// names. See [`Tool::take_notice`].
+    pub fn take_notices(&self) -> Vec<String> {
+        let names = self.names();
+        names
+            .iter()
+            .filter_map(|name| self.tools.get(name)?.take_notice())
+            .collect()
+    }
+
+    /// State the tools repeat after compaction. See
+    /// [`Tool::after_compaction`].
+    pub fn after_compaction(&self) -> Vec<String> {
+        let names = self.names();
+        names
+            .iter()
+            .filter_map(|name| self.tools.get(name)?.after_compaction())
+            .collect()
     }
 
     /// Looks up a registered tool by name.

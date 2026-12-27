@@ -64,6 +64,12 @@ enum Command {
         #[arg(long)]
         max_turns: Option<u32>,
     },
+    /// Take back what the file tools changed in the last run that changed
+    /// files. Changes made by shell commands or subagents are not covered.
+    Undo {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
     /// List registered tools.
     Tools,
     /// Model and provider inspection.
@@ -426,6 +432,7 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
+        Some(Command::Undo { workspace }) => undo(workspace).await,
         Some(Command::Session { command }) => session_command(command).await,
         Some(Command::Mcp { command }) => {
             let resolved =
@@ -659,10 +666,13 @@ async fn build_agent_builder(
     builder = builder.model_fallback(model_fallback.clone());
     builder = builder.workspace(&resolved.workspace);
     builder = builder.with_default_tools().max_turns(resolved.max_turns);
-    // Not for the assistant: several people talk to it, and one who gets it to
-    // write an AGENTS.md would then give it standing orders for everyone.
-    builder =
-        builder.project_rules(resolved.agent_profile == agentos::config::AgentProfile::Coding);
+    if resolved.agent_profile == agentos::config::AgentProfile::Coding {
+        // Not for the assistant: several people talk to it, and one who gets it
+        // to write an AGENTS.md would then give it standing orders for everyone.
+        builder = builder.project_rules(true);
+        builder = builder.undoable(true);
+        builder = builder.with_tool(Arc::new(agentos_tools::TaskListTool::new()));
+    }
     builder = builder.finish_check(resolved.finish_check.clone());
 
     // Policy assembly: default-class base + per-tool overrides, decided by
@@ -970,7 +980,39 @@ fn default_tool_summaries() -> Vec<(&'static str, &'static str)> {
             "shell",
             "Run a shell command inside the workspace (requires approval)",
         ),
+        (
+            "background_command",
+            "Read or stop a command the shell started in the background",
+        ),
+        ("task_list", "Keep a list of tasks (coding profile)"),
     ]
+}
+
+/// `agentos undo`. Fails when a file could not be taken back.
+async fn undo(workspace: Option<PathBuf>) -> Result<()> {
+    let workspace = workspace
+        .unwrap_or_else(|| PathBuf::from("."))
+        .canonicalize()?;
+    let undone = agentos_tools::undo::undo(&workspace).await?;
+    let lists = [("restored", &undone.restored), ("deleted", &undone.removed)];
+    for (what, paths) in lists {
+        for path in paths {
+            println!("{what:<9} {path}");
+        }
+    }
+    for (path, reason) in &undone.left {
+        println!("left      {path} ({reason})");
+    }
+    if undone == Default::default() {
+        println!("Nothing to undo in {}.", workspace.display());
+    }
+    println!("Changes made by shell commands or subagents are not covered.");
+    anyhow::ensure!(
+        undone.left.is_empty(),
+        "{} file(s) were left as they are",
+        undone.left.len()
+    );
+    Ok(())
 }
 
 async fn run_session_checked(agent: &Agent, session_id: SessionId, prompt: &str) -> Result<()> {
@@ -992,6 +1034,13 @@ async fn print_event_stream(mut stream: EventStream) -> Result<()> {
         match event {
             AgentEvent::ModelResponseChunk { text } => {
                 let _ = out.write_all(text.as_bytes());
+                let _ = out.flush();
+            }
+            AgentEvent::ToolCallRequested { call }
+                if call.tool == agentos_tools::task_list::TASK_LIST
+                    && let Some(list) = agentos_tools::task_list::as_text(&call.input) =>
+            {
+                writeln!(out, "\n→ tasks\n{list}")?;
                 let _ = out.flush();
             }
             AgentEvent::ToolCallRequested { call } => {
@@ -1622,10 +1671,10 @@ async fn session_command(command: SessionCommand) -> Result<()> {
 }
 
 fn truncate_for_display(s: &str) -> String {
-    if s.len() <= 120 {
-        s.to_owned()
-    } else {
-        format!("{}…", &s[..120.min(s.len())])
+    // By characters: cutting at a byte can hit the middle of one, and panics.
+    match s.char_indices().nth(120) {
+        None => s.to_owned(),
+        Some((end, _)) => format!("{}…", &s[..end]),
     }
 }
 

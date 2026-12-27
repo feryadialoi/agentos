@@ -16,8 +16,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::process::Command;
 
+use agentos_core::ids::RunId;
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 
+use crate::background::{BackgroundTool, Jobs, RUN_WITH_LIFELINE};
 use crate::capture::Capture;
 use crate::fs_safety::{canonical_workspace, effective_workspace, resolve_in_workspace};
 use crate::sandbox;
@@ -67,13 +69,22 @@ struct ShellInput {
     /// Timeout in seconds; clamped to the configured maximum.
     #[serde(default)]
     timeout_secs: Option<u32>,
+    /// Return at once and let the command go on, for a server or a long
+    /// build while you do other work. You are told when it ends;
+    /// `background_command` reads its output or stops it. It has no time
+    /// limit and ends with your turn. Default: false.
+    #[serde(default)]
+    background: bool,
 }
 
 /// Executes shell commands inside the workspace (Unix only).
+#[derive(Clone)]
 pub struct ShellTool {
     root: Arc<PathBuf>,
     schema: Value,
     config: ShellConfig,
+    /// The background commands of the run this tool serves.
+    jobs: Option<Arc<Jobs>>,
 }
 
 impl ShellTool {
@@ -89,7 +100,31 @@ impl ShellTool {
             schema: serde_json::to_value(schemars::schema_for!(ShellInput))
                 .unwrap_or_else(|_| Value::Object(Default::default())),
             config,
+            jobs: None,
         })
+    }
+
+    /// `sh -c` in `cwd` with the filtered environment, in the sandbox when
+    /// there is one. The script and its arguments are still to be added.
+    fn sh_in(&self, cwd: &std::path::Path) -> Result<Command, ToolError> {
+        let mut sh =
+            match sandbox::prepare(self.config.sandbox, cwd).map_err(ToolError::Execution)? {
+                Some((program, args)) => {
+                    let mut cmd = Command::new(&program);
+                    for argument in &args {
+                        cmd.arg(argument);
+                    }
+                    // Inside the sandbox, run the same sh shell.
+                    cmd.arg("sh");
+                    cmd
+                }
+                None => Command::new("sh"),
+            };
+        sh.arg("-c")
+            .current_dir(cwd)
+            .env_clear()
+            .envs(filtered_env(&self.config.env_passthrough));
+        Ok(sh)
     }
 }
 
@@ -144,6 +179,15 @@ impl Tool for ShellTool {
         self.config.max_timeout + Duration::from_secs(10)
     }
 
+    fn for_run(&self, _run: RunId) -> Vec<Arc<dyn Tool>> {
+        let jobs = Arc::<Jobs>::default();
+        let shell = Self {
+            jobs: Some(jobs.clone()),
+            ..self.clone()
+        };
+        vec![Arc::new(shell), Arc::new(BackgroundTool::new(jobs))]
+    }
+
     async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let parsed: ShellInput = serde_json::from_value(input.clone())
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
@@ -172,31 +216,28 @@ impl Tool for ShellTool {
             ));
         }
 
+        let mut outer = self.sh_in(&cwd)?;
+        if parsed.background {
+            let jobs = self.jobs.as_ref().ok_or_else(|| {
+                ToolError::InvalidInput("this agent cannot run commands in the background".into())
+            })?;
+            outer
+                .arg(RUN_WITH_LIFELINE)
+                .arg("agentos-background")
+                .arg(&parsed.command);
+            return jobs
+                .start(&parsed.command, outer, self.config.max_output_bytes)
+                .map(ToolOutput::text);
+        }
+
         let requested = parsed
             .timeout_secs
             .map(|s| Duration::from_secs(u64::from(s)))
             .unwrap_or(self.config.default_timeout);
         let timeout = requested.clamp(Duration::from_secs(1), self.config.max_timeout);
 
-        let mut outer =
-            match sandbox::prepare(self.config.sandbox, &cwd).map_err(ToolError::Execution)? {
-                Some((program, args)) => {
-                    let mut cmd = Command::new(&program);
-                    for argument in &args {
-                        cmd.arg(argument);
-                    }
-                    // Inside the sandbox, run the same sh shell.
-                    cmd.arg("sh");
-                    cmd
-                }
-                None => Command::new("sh"),
-            };
         outer
-            .arg("-c")
             .arg(&parsed.command)
-            .current_dir(&cwd)
-            .env_clear()
-            .envs(filtered_env(&self.config.env_passthrough))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -484,7 +525,7 @@ impl Drop for GroupGuard {
 
 /// Kills the entire process group spawned by the tool.
 #[cfg(unix)]
-fn kill_group(pid: u32) {
+pub(crate) fn kill_group(pid: u32) {
     let pgid = pid as libc::pid_t;
     // ESRCH/SRCH if the group is already gone; nothing to do then.
     let _ = unsafe { libc::killpg(pgid, libc::SIGKILL) };

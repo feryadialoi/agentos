@@ -8,11 +8,13 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
+use agentos_core::ids::RunId;
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 
 use crate::fs_safety::{
     atomic_write, canonical_workspace, effective_workspace, lock_for_change, looks_like_text,
 };
+use crate::undo::ChangeLog;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(
@@ -33,10 +35,14 @@ struct WriteFileInput {
 }
 
 /// Creates or replaces a text file inside the workspace.
+#[derive(Clone)]
 pub struct WriteFileTool {
     root: Arc<PathBuf>,
     schema: Value,
     max_bytes: usize,
+    undoable: bool,
+    /// The changes of the run this tool serves.
+    changes: Option<ChangeLog>,
 }
 
 impl WriteFileTool {
@@ -52,7 +58,15 @@ impl WriteFileTool {
             schema: serde_json::to_value(schemars::schema_for!(WriteFileInput))
                 .unwrap_or_else(|_| Value::Object(Default::default())),
             max_bytes,
+            undoable: false,
+            changes: None,
         })
+    }
+
+    /// Records changes, so that [`crate::undo::undo`] can take them back.
+    pub fn undoable(mut self, enabled: bool) -> Self {
+        self.undoable = enabled;
+        self
     }
 }
 
@@ -72,6 +86,16 @@ impl Tool for WriteFileTool {
 
     fn side_effect(&self) -> SideEffect {
         SideEffect::MutatesWorkspace
+    }
+
+    fn for_run(&self, run: RunId) -> Vec<Arc<dyn Tool>> {
+        if !self.undoable {
+            return Vec::new();
+        }
+        vec![Arc::new(Self {
+            changes: Some(ChangeLog::new(run)),
+            ..self.clone()
+        })]
     }
 
     async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
@@ -112,7 +136,24 @@ impl Tool for WriteFileTool {
         }
         let _ = parsed.create_directories; // dirs are always created by atomic_write
 
+        let before = match &self.changes {
+            Some(_) => Some(tokio::fs::read(&target).await),
+            None => None,
+        };
         atomic_write(&root, &parsed.path, bytes).await?;
+        if let (Some(changes), Some(before)) = (&self.changes, before) {
+            match before {
+                Ok(before) => {
+                    let before = Some(before);
+                    changes.record(&root, &parsed.path, before, bytes).await;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    changes.record(&root, &parsed.path, None, bytes).await;
+                }
+                // Recorded as new, undo would delete it.
+                Err(error) => tracing::warn!(%error, "this change cannot be undone"),
+            }
+        }
 
         Ok(ToolOutput {
             content: format!("wrote {} bytes to {}", bytes.len(), parsed.path),

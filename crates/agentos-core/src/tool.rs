@@ -1,8 +1,11 @@
 //! The [`Tool`] trait and its execution contract.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
+
+use crate::ids::RunId;
 
 /// How a tool affects the world. Used by permission policies to classify
 /// operations without knowing individual tools.
@@ -162,4 +165,25 @@ pub trait Tool: Send + Sync {
         input: &serde_json::Value,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError>;
+
+    /// For a tool that keeps state within a run: the tools that serve the
+    /// run `run`, one of them usually in place of this one. They are dropped
+    /// when the run ends, and must then let go of everything they started.
+    /// Empty, the default, means that all runs share this tool.
+    fn for_run(&self, _run: RunId) -> Vec<Arc<dyn Tool>> {
+        Vec::new()
+    }
+
+    /// Something the model should hear although it did not ask, such as the
+    /// end of a background command. Asked after every batch of tool calls
+    /// and told once, next to their results.
+    fn take_notice(&self) -> Option<String> {
+        None
+    }
+
+    /// State of this run to repeat to the model after compaction dropped the
+    /// messages that held it.
+    fn after_compaction(&self) -> Option<String> {
+        None
+    }
 }

@@ -96,7 +96,10 @@ async fn stream_loop(
 
     // Live channel first: nothing after this point can be missed; the
     // durable log replays whatever came before with sequence dedupe.
-    let live = source.entry.as_ref().map(|entry| entry.subscribe());
+    let live = match &source.entry {
+        Some(entry) => Some(entry.subscribe_after_history().await),
+        None => None,
+    };
 
     // Bootstrap: durable rows after the cursor, ordered by sequence.
     let mut terminal_seen = false;
@@ -161,6 +164,9 @@ async fn stream_loop(
                 // Slow subscriber: re-bootstrap from the durable log so no
                 // required event is lost, then continue tailing.
                 agentos_core::metrics::global().event_delivery_failure();
+                if let Some(entry) = &source.entry {
+                    entry.all_saved().await;
+                }
                 let batch = match source.store.load_events(&source.record.id, last_sent).await {
                     Ok(batch) => batch,
                     Err(message) => {

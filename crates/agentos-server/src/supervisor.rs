@@ -692,16 +692,18 @@ async fn run_pump(
     // Bounded persistence writer; bytes are tiny, the cap bounds DB pressure.
     let (writer_tx, mut writer_rx) = mpsc::channel::<Arc<crate::events::EventEnvelope>>(1024);
     let writer_store = supervisor.store.clone();
-    let writer_id = entry.spec.id.clone();
+    let writer_entry = entry.clone();
     let writer_task = tokio::spawn(async move {
+        let writer_id = &writer_entry.spec.id;
         while let Some(envelope) = writer_rx.recv().await {
             let json = serde_json::to_string(envelope.as_ref()).unwrap_or_else(|_| "{}".into());
             if let Err(message) = writer_store
-                .append_event(&writer_id, envelope.seq, envelope.ts_ms, &json)
+                .append_event(writer_id, envelope.seq, envelope.ts_ms, &json)
                 .await
             {
                 tracing::error!(execution = %writer_id, %message, "persisting execution event");
             }
+            writer_entry.saved(envelope.seq);
         }
     });
 
@@ -770,6 +772,8 @@ async fn run_pump(
             tracing::error!(execution = %entry.spec.id, "event persistence writer panicked");
         }
     }
+    // Nothing more comes from the writer, also when it panicked.
+    entry.saved(u64::MAX);
 
     let finished_ms = now_ms();
     match outcome {
@@ -834,14 +838,18 @@ async fn publish(
 ) {
     let envelope = entry.stamp(event).await;
     let arc = Arc::new(envelope);
-    if writer.try_send(arc.clone()).is_err() {
-        if arc.elidable_under_backpressure() {
-            // Delta-class events are recoverable from the message history.
-            agentos_core::metrics::global().event_persist_dropped();
-        } else {
-            // Correctness-required event: wait for the writer.
-            let _ = writer.send(arc.clone()).await;
-        }
+    let queued = if writer.try_send(arc.clone()).is_ok() {
+        true
+    } else if arc.elidable_under_backpressure() {
+        // Delta-class events are recoverable from the message history.
+        agentos_core::metrics::global().event_persist_dropped();
+        false
+    } else {
+        // Correctness-required event: wait for the writer.
+        writer.send(arc.clone()).await.is_ok()
+    };
+    if queued {
+        entry.queued_for_saving(arc.seq);
     }
     entry.broadcast(arc);
 }
@@ -1154,6 +1162,26 @@ async fn finish_failed(
 mod tests {
     use super::*;
     use tokio_util::sync::CancellationToken;
+
+    /// Someone who joins after an event was broadcast and before it was
+    /// saved still gets it, from the store.
+    #[tokio::test]
+    async fn joining_waits_until_earlier_events_are_saved() {
+        let (supervisor, _dir) = test_supervisor().await;
+        let entry = entry_for(&supervisor, uuid::Uuid::now_v7().to_string()).await;
+        let (writer, mut to_save) = mpsc::channel(8);
+        let delta = ExecutionEvent::MessageDelta { delta: "hi".into() };
+        publish(&entry, &writer, delta).await;
+
+        let mut joining = std::pin::pin!(entry.subscribe_after_history());
+        assert!(
+            futures::poll!(joining.as_mut()).is_pending(),
+            "the event is not in the store yet"
+        );
+        entry.saved(to_save.recv().await.expect("queued").seq);
+        let mut live = joining.await;
+        assert!(live.try_recv().is_err(), "it was broadcast before the join");
+    }
 
     #[test]
     fn required_artifacts_are_runtime_postconditions() {

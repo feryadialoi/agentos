@@ -246,7 +246,9 @@ impl StandIn {
     fn log(&self) -> Vec<Value> {
         std::fs::read_to_string(self.dir.path().join("log"))
             .unwrap_or_default()
-            .lines()
+            .split_inclusive('\n')
+            // The last one may still be half written.
+            .filter(|line| line.ends_with('\n'))
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
     }

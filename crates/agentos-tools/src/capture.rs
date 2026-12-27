@@ -4,11 +4,12 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::io::{AsyncRead, AsyncReadExt as _};
+use tokio::sync::Notify;
 
 /// Output kept so far. Clones share it, so it can be read while, or after,
 /// the command is still printing.
 #[derive(Clone)]
-pub(crate) struct Capture(Arc<Mutex<Kept>>);
+pub(crate) struct Capture(Arc<Mutex<Kept>>, Arc<Notify>);
 
 struct Kept {
     /// The first quarter of the limit: what was started, with which settings.
@@ -22,14 +23,21 @@ struct Kept {
 
 impl Capture {
     pub(crate) fn new(max_bytes: usize) -> Self {
+        Self::notifying(max_bytes, Arc::default())
+    }
+
+    /// Like [`Capture::new`], and wakes the waiters of `added` whenever
+    /// output arrives.
+    pub(crate) fn notifying(max_bytes: usize, added: Arc<Notify>) -> Self {
         let max_start = max_bytes / 4;
-        Self(Arc::new(Mutex::new(Kept {
+        let kept = Kept {
             start: Vec::new(),
             end: VecDeque::new(),
             max_start,
             max_end: max_bytes - max_start,
             left_out: 0,
-        })))
+        };
+        Self(Arc::new(Mutex::new(kept)), added)
     }
 
     fn kept(&self) -> std::sync::MutexGuard<'_, Kept> {
@@ -46,7 +54,22 @@ impl Capture {
                 return Ok(());
             }
             self.kept().push(&chunk[..read]);
+            self.1.notify_waiters();
         }
+    }
+
+    /// The text since the last call of this, and starts afresh.
+    pub(crate) fn take_text(&self) -> String {
+        let mut kept = self.kept();
+        let text = kept.text();
+        kept.start.clear();
+        kept.end.clear();
+        kept.left_out = 0;
+        text
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.kept().start.is_empty()
     }
 
     pub(crate) fn is_cut(&self) -> bool {
@@ -55,21 +78,24 @@ impl Capture {
 
     /// The text, with a line that says how much is missing where it is cut.
     pub(crate) fn text(&self) -> String {
-        let kept = self.kept();
-        let (a, b) = kept.end.as_slices();
-        if kept.left_out == 0 {
-            return String::from_utf8_lossy(&[&kept.start, a, b].concat()).into_owned();
-        }
-        format!(
-            "{}\n[output truncated: {} bytes left out here]\n{}",
-            String::from_utf8_lossy(&kept.start),
-            kept.left_out,
-            String::from_utf8_lossy(&[a, b].concat())
-        )
+        self.kept().text()
     }
 }
 
 impl Kept {
+    fn text(&self) -> String {
+        let (a, b) = self.end.as_slices();
+        if self.left_out == 0 {
+            return String::from_utf8_lossy(&[&self.start, a, b].concat()).into_owned();
+        }
+        format!(
+            "{}\n[output truncated: {} bytes left out here]\n{}",
+            String::from_utf8_lossy(&self.start),
+            self.left_out,
+            String::from_utf8_lossy(&[a, b].concat())
+        )
+    }
+
     fn push(&mut self, bytes: &[u8]) {
         let room = self.max_start - self.start.len();
         let (start, rest) = bytes.split_at(room.min(bytes.len()));

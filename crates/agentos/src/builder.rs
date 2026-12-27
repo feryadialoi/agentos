@@ -250,6 +250,7 @@ pub struct AgentBuilder {
     owner_runs: bool,
     project_rules: bool,
     finish_check: Option<String>,
+    undoable: bool,
 }
 
 impl Default for AgentBuilder {
@@ -288,6 +289,7 @@ impl Default for AgentBuilder {
             owner_runs: false,
             project_rules: false,
             finish_check: None,
+            undoable: false,
         }
     }
 }
@@ -533,6 +535,13 @@ impl AgentBuilder {
         self
     }
 
+    /// Makes the default file tools record what a run changes, so that
+    /// `agentos_tools::undo::undo` can take it back. Off by default.
+    pub fn undoable(mut self, on: bool) -> Self {
+        self.undoable = on;
+        self
+    }
+
     /// Configures durable sessions with the given store. Runs then create
     /// or resume sessions automatically (see [`Agent::run_resuming`]).
     pub fn with_session_store(mut self, store: Arc<dyn SessionStore>) -> Self {
@@ -657,8 +666,10 @@ impl AgentBuilder {
                 ),
             )?;
             register_tool(&mut registry, Arc::new(ListFilesTool::new(&workspace)?))?;
-            register_tool(&mut registry, Arc::new(WriteFileTool::new(&workspace)?))?;
-            register_tool(&mut registry, Arc::new(EditFileTool::new(&workspace)?))?;
+            let write_file = WriteFileTool::new(&workspace)?.undoable(self.undoable);
+            register_tool(&mut registry, Arc::new(write_file))?;
+            let edit_file = EditFileTool::new(&workspace)?.undoable(self.undoable);
+            register_tool(&mut registry, Arc::new(edit_file))?;
             register_tool(&mut registry, Arc::new(GrepTool::new(&workspace)?))?;
             register_tool(&mut registry, Arc::new(GlobTool::new(&workspace)?))?;
             register_tool(&mut registry, Arc::new(GitStatusTool::new(&workspace)?))?;

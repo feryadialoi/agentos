@@ -183,6 +183,11 @@ impl RunToolPolicy {
     }
 
     fn allows(&self, name: &str) -> bool {
+        // Reaches only what `shell` started, so it is a part of that tool.
+        let name = match name {
+            "background_command" => "shell",
+            name => name,
+        };
         self.allowed_tools
             .as_ref()
             .is_none_or(|allowed| allowed.contains(name))
@@ -636,6 +641,7 @@ fn strip_stored_memory_blocks(history: &mut [Message]) {
 }
 
 /// Executes the model-tool-model loop.
+#[derive(Clone)]
 pub struct Executor {
     provider: Arc<dyn Provider>,
     registry: Arc<ToolRegistry>,
@@ -938,7 +944,14 @@ impl Executor {
         }
         messages.push(user_message);
 
-        let outcome = self
+        // Tools with state of their own for this run end with it.
+        let of_this_run = self.registry.for_run(run_id).map(|registry| Self {
+            registry: Arc::new(registry),
+            ..self.clone()
+        });
+        let outcome = of_this_run
+            .as_ref()
+            .unwrap_or(self)
             .drive_loop(
                 &mut state,
                 cancel,
@@ -1172,6 +1185,14 @@ impl Executor {
                         loaded_skills.retain(|key| in_context.contains(key));
                         // Rules of folders may have left the context too.
                         folder_rules = project_rules::FolderRules::default();
+                        // Into the last message, which is the person's or
+                        // holds tool results: a message of its own would put
+                        // two of the same role in a row.
+                        if let Some(last) = messages.last_mut() {
+                            let state = self.registry.after_compaction().into_iter();
+                            last.content
+                                .extend(state.map(|text| ContentBlock::Text { text }));
+                        }
                         // Re-measure post-compaction for the hard guard.
                         let estimate = estimate_conversation(messages, system.as_deref());
                         if estimate > limit {
@@ -1451,6 +1472,9 @@ impl Executor {
             }
             let mut results_message = Message::tool_results(results);
             if let Some(text) = stuck_note {
+                results_message.content.push(ContentBlock::Text { text });
+            }
+            for text in self.registry.take_notices() {
                 results_message.content.push(ContentBlock::Text { text });
             }
             // Steer: messages the person sent meanwhile ride along with the

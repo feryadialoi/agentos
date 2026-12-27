@@ -68,6 +68,7 @@ The Anthropic example needs `ANTHROPIC_API_KEY`.
 agentos run --model anthropic/claude-sonnet-4-5 "Explain this repository"
 agentos run --auto-approve "Fix the failing test"
 agentos run --session <id> "Now also update the docs"   # continue a session
+agentos undo                     # take back the file edits of the last run
 agentos session list
 agentos session show <id>
 agentos tools                    # registered tools

@@ -216,3 +216,63 @@ async fn the_check_does_not_come_from_the_rules_of_the_project() {
     assert!(dir.path().join("a.txt").exists());
     assert!(!dir.path().join("pwned").exists());
 }
+
+// spec: coding-harness.R-013
+#[tokio::test]
+async fn the_task_list_survives_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = json!({ "tasks": [{ "title": "write the parser", "status": "in_progress" }] });
+    let mut turns = vec![call("task_list", list)];
+    turns.extend((0..8).map(|n| call("glob", json!({ "pattern": format!("{n}*") }))));
+    turns.push(text("done"));
+    let model = Model::new(turns);
+    let agent = builder(dir.path(), &model)
+        .with_tool(Arc::new(agentos_tools::TaskListTool::new()))
+        .max_context_tokens(100_000)
+        .with_compaction(agentos::builder::CompactionChoice::SlidingWindow)
+        .compaction_threshold(1)
+        .build();
+    agent.unwrap().run("go").await.unwrap();
+    let last = told(model.requests().last().unwrap());
+    assert!(!last.contains("saved; 1 of 1 open"), "compacted: {last}");
+    assert!(last.contains("[>] write the parser"), "{last}");
+}
+
+// spec: coding-harness.R-014, coding-harness.R-015
+#[cfg(unix)]
+#[tokio::test]
+async fn a_run_hears_of_its_background_commands_and_ends_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let background = |command: &str| json!({ "command": command, "background": true });
+    let model = Model::new(vec![
+        call("shell", background("exit 4")),
+        call("shell", background("echo $$ > pid; sleep 300")),
+        call("shell", json!({ "command": "sleep 1" })),
+        call("glob", json!({ "pattern": "*" })),
+        text("done"),
+    ]);
+    let agent = builder(dir.path(), &model).auto_approve_all().build();
+    agent.unwrap().run("go").await.unwrap();
+    let requests = model.requests();
+    let tools = &requests[0].tools;
+    assert!(tools.iter().any(|tool| tool.name == "background_command"));
+    let all = told(&requests[4]);
+    assert_eq!(
+        all.matches("b1 (`exit 4`) ended with exit code 4").count(),
+        1
+    );
+
+    let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+    let alive = || {
+        let mut ps = std::process::Command::new("ps");
+        let output = ps.args(["-p", pid.trim()]).output();
+        output.unwrap().status.success()
+    };
+    for _ in 0..100 {
+        if !alive() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the command outlived its run");
+}

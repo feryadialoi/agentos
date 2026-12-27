@@ -61,9 +61,10 @@ Found on 2026-12-26 with Sonnet on a small Rust project, not assumed:
 
 ### Undo
 
-- R-016: `/undo` restores the files that the last run changed with the file tools, new files included.
+- R-016: `agentos undo` restores the files that the last run changed with the file tools, new files included.
+  Why a command: `agentos` has no interactive chat yet. The chat on `feat/tui` can offer the same as `/undo`.
 - R-017: A file changed by something else since then is left alone and named.
-- R-018: `/undo` says that changes made by shell commands are not covered.
+- R-018: `agentos undo` says that changes made by shell commands or subagents are not covered.
 
 ## Success criteria
 

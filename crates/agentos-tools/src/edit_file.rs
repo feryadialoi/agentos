@@ -8,11 +8,13 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
+use agentos_core::ids::RunId;
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 
 use crate::fs_safety::{
     atomic_write, canonical_workspace, effective_workspace, lock_for_change, resolve_in_workspace,
 };
+use crate::undo::ChangeLog;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(
@@ -32,9 +34,13 @@ struct EditFileInput {
 }
 
 /// Applies an exact string replacement to a text file, atomically.
+#[derive(Clone)]
 pub struct EditFileTool {
     root: Arc<PathBuf>,
     schema: Value,
+    undoable: bool,
+    /// The changes of the run this tool serves.
+    changes: Option<ChangeLog>,
 }
 
 impl EditFileTool {
@@ -44,7 +50,15 @@ impl EditFileTool {
             root: Arc::new(canonical_workspace(root)?),
             schema: serde_json::to_value(schemars::schema_for!(EditFileInput))
                 .unwrap_or_else(|_| Value::Object(Default::default())),
+            undoable: false,
+            changes: None,
         })
+    }
+
+    /// Records changes, so that [`crate::undo::undo`] can take them back.
+    pub fn undoable(mut self, enabled: bool) -> Self {
+        self.undoable = enabled;
+        self
     }
 }
 
@@ -64,6 +78,16 @@ impl Tool for EditFileTool {
 
     fn side_effect(&self) -> SideEffect {
         SideEffect::MutatesWorkspace
+    }
+
+    fn for_run(&self, run: RunId) -> Vec<Arc<dyn Tool>> {
+        if !self.undoable {
+            return Vec::new();
+        }
+        vec![Arc::new(Self {
+            changes: Some(ChangeLog::new(run)),
+            ..self.clone()
+        })]
     }
 
     async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
@@ -120,6 +144,11 @@ impl Tool for EditFileTool {
         // Raw byte length may differ from the lossy view for invalid UTF-8,
         // but files are pre-validated as text above, so lossy == original.
         atomic_write(&root, &parsed.path, updated.as_bytes()).await?;
+        if let Some(changes) = &self.changes {
+            changes
+                .record(&root, &parsed.path, Some(bytes.clone()), updated.as_bytes())
+                .await;
+        }
 
         Ok(ToolOutput {
             content: format!(

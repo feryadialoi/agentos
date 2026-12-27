@@ -1072,7 +1072,7 @@ impl Executor {
             owner: tool_policy.owner,
         };
         let workspace = tool_policy.workspace.as_deref().unwrap_or(&self.workspace);
-        let run_started = std::time::SystemTime::now();
+        let run_started = finish_check::run_start();
         let mut system = self.system.clone();
         if self.config.project_rules {
             system = project_rules::with_root_rules(system, workspace);

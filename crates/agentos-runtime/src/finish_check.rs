@@ -1,7 +1,7 @@
 //! The command that must pass before a run that changed files may finish.
 
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use agentos_tools::fs_safety::SKIPPED_DIRS;
 
@@ -35,6 +35,13 @@ pub(crate) fn failed_message(command: &str, output: &str, failures: u32) -> Stri
 /// Added to the answer when the run ends although the check fails.
 pub(crate) fn gave_up_note(command: &str) -> String {
     format!("\n\n[Not finished: `{command}` still fails after {MAX_FAILURES} tries.]")
+}
+
+/// The `since` for [`changed_since`] of a run that starts now. Linux stamps
+/// files with a clock that is up to one kernel tick (10 ms at most) behind,
+/// so a file changed right after this would look older than the run.
+pub(crate) fn run_start() -> SystemTime {
+    SystemTime::now() - Duration::from_millis(10)
 }
 
 /// Whether a file in the workspace was written, added or removed since
@@ -71,7 +78,6 @@ pub(crate) fn changed_since(folder: &Path, since: SystemTime) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     // spec: coding-harness.R-011
     #[test]
@@ -85,8 +91,8 @@ mod tests {
         std::fs::write(at("src/deep/b.rs"), "b").unwrap();
         let changed_by = |change: &dyn Fn()| {
             std::thread::sleep(Duration::from_millis(20));
-            let since = SystemTime::now();
-            std::thread::sleep(Duration::from_millis(20));
+            // With no pause before the change: that failed on Linux.
+            let since = run_start();
             change();
             changed_since(dir.path(), since)
         };

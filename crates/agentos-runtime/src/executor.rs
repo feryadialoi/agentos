@@ -32,6 +32,7 @@ use crate::compaction::{
     retain_loaded_skills, successful_skill_loads,
 };
 use crate::error::AgentError;
+use crate::{finish_check, project_rules};
 
 /// Per-run tool exposure and execution policy. This mirrors the Agent SDK's
 /// `allowed_tools` boundary: tools outside the allowlist are neither shown to
@@ -222,6 +223,14 @@ pub struct ExecutionConfig {
     /// note that the call is not making progress; one more identical call
     /// stops the run. `0` disables.
     pub stuck_call_threshold: u32,
+    /// Gives the model the rules in the workspace's `AGENTS.md` files. For
+    /// agents that work on a project; off for one that only chats, because
+    /// whoever can write into its workspace could then instruct it.
+    pub project_rules: bool,
+    /// Shell command that must pass before a run that changed files may
+    /// finish. It runs without an approval, so it may only come from the
+    /// owner's configuration, never from the workspace's rules.
+    pub finish_check: Option<String>,
 }
 
 impl Default for ExecutionConfig {
@@ -236,6 +245,8 @@ impl Default for ExecutionConfig {
             compact_keep_last: 8,
             midstream_retry_attempts: 4,
             stuck_call_threshold: 4,
+            project_rules: false,
+            finish_check: None,
         }
     }
 }
@@ -1060,6 +1071,19 @@ impl Executor {
             run: Some(run_id),
             owner: tool_policy.owner,
         };
+        let workspace = tool_policy.workspace.as_deref().unwrap_or(&self.workspace);
+        let run_started = std::time::SystemTime::now();
+        let mut system = self.system.clone();
+        if self.config.project_rules {
+            system = project_rules::with_root_rules(system, workspace);
+        }
+        if let Some(command) = &self.config.finish_check {
+            let system = system.get_or_insert_default();
+            system.push_str("\n\n");
+            system.push_str(&finish_check::announcement(command));
+        }
+        let mut folder_rules = project_rules::FolderRules::default();
+        let mut check_failures = 0;
         let mut repeats = RepeatTracker::default();
         // This run's user message: the last one when the loop starts.
         let anchor = messages.last().map(|message| message.id);
@@ -1084,7 +1108,7 @@ impl Executor {
             // compactor is installed and the soft threshold is exceeded;
             // fail fast before sending a request the provider will reject.
             if let Some(limit) = self.config.max_context_tokens {
-                let estimate = estimate_conversation(messages, self.system.as_deref());
+                let estimate = estimate_conversation(messages, system.as_deref());
                 if let (Some(threshold), Some(compactor)) =
                     (self.config.compaction_threshold, self.compactor.as_ref())
                 {
@@ -1117,7 +1141,7 @@ impl Executor {
                                 compacted.len(),
                             )));
                         }
-                        let after = estimate_conversation(&compacted, self.system.as_deref());
+                        let after = estimate_conversation(&compacted, system.as_deref());
                         agentos_core::metrics::global().compaction();
                         tracing::info!(
                             dropped = messages.len().saturating_sub(compacted.len()),
@@ -1146,8 +1170,10 @@ impl Executor {
                             .filter_map(|(_, _, input)| skill_request_key(input))
                             .collect();
                         loaded_skills.retain(|key| in_context.contains(key));
+                        // Rules of folders may have left the context too.
+                        folder_rules = project_rules::FolderRules::default();
                         // Re-measure post-compaction for the hard guard.
-                        let estimate = estimate_conversation(messages, self.system.as_deref());
+                        let estimate = estimate_conversation(messages, system.as_deref());
                         if estimate > limit {
                             return Err(AgentError::ContextOverflow { estimate, limit });
                         }
@@ -1166,15 +1192,15 @@ impl Executor {
                 .into_iter()
                 .filter(|definition| tool_policy.allows(&definition.name))
                 .collect();
-            let (system, request_messages) = request_view(
+            let (request_system, request_messages) = request_view(
                 messages,
-                self.system.as_ref(),
+                system.as_ref(),
                 anchor,
                 tool_policy.ephemeral_context.as_deref(),
             );
             let request = ModelRequest {
                 model: self.model.clone(),
-                system,
+                system: request_system,
                 messages: request_messages,
                 tools,
                 max_output_tokens: self.config.max_output_tokens,
@@ -1312,6 +1338,35 @@ impl Executor {
                     return Err(AgentError::MaxOutputTokens);
                 }
                 *final_text = messages.last().map(Message::text).unwrap_or_default();
+                if let Some(command) = &self.config.finish_check {
+                    let checked = self
+                        .run_finish_check(command, workspace, run_started, &cancel, events)
+                        .await?;
+                    let note = match checked {
+                        None => None,
+                        Some(Ok(())) => Some(finish_check::passed_note(command)),
+                        Some(Err(output)) => {
+                            check_failures += 1;
+                            if check_failures < finish_check::MAX_FAILURES {
+                                let message = Message::user_text(finish_check::failed_message(
+                                    command,
+                                    &output,
+                                    check_failures,
+                                ));
+                                if let Some(handle) = session {
+                                    handle.persist(&message).await;
+                                }
+                                messages.push(message);
+                                continue;
+                            }
+                            Some(finish_check::gave_up_note(command))
+                        }
+                    };
+                    if let Some(text) = note {
+                        final_text.push_str(&text);
+                        emit(events, AgentEvent::ModelResponseChunk { text }).await;
+                    }
+                }
                 emit(
                     events,
                     AgentEvent::TurnCompleted {
@@ -1376,6 +1431,21 @@ impl Executor {
                             "tool `{name}` was called {count} times in a row with identical \
                              arguments and an identical result; the run stopped as stuck"
                         ));
+                    }
+                }
+            }
+            if self.config.project_rules {
+                for ((_, _, input), result) in tool_uses.iter().zip(&mut results) {
+                    let ContentBlock::ToolResult {
+                        content,
+                        is_error: false,
+                        ..
+                    } = result
+                    else {
+                        continue;
+                    };
+                    if let Some(rules) = folder_rules.new_for(workspace, input) {
+                        content.push_str(&rules);
                     }
                 }
             }
@@ -1682,6 +1752,68 @@ impl Executor {
                 })
             })
             .collect()
+    }
+
+    /// Runs the finish check when the run changed files; `None` when it did
+    /// not, and the output as the error when the check fails. It is shown
+    /// like a shell call of the model, and the shell tool bounds its time,
+    /// output and environment.
+    async fn run_finish_check(
+        &self,
+        command: &str,
+        workspace: &std::path::Path,
+        run_started: std::time::SystemTime,
+        cancel: &CancellationToken,
+        events: &EventSink,
+    ) -> Result<Option<Result<(), String>>, AgentError> {
+        let folder = workspace.to_path_buf();
+        let changed =
+            tokio::task::spawn_blocking(move || finish_check::changed_since(&folder, run_started));
+        if !changed.await.unwrap_or(true) {
+            return Ok(None);
+        }
+        let Some(shell) = self.registry.get("shell") else {
+            warn!("the finish check needs the shell tool, which this agent does not have");
+            return Ok(None);
+        };
+        let call_id = format!("finish-check-{}", RunId::new());
+        let input = serde_json::json!({ "command": command, "timeout_secs": 600 });
+        let started = Instant::now();
+        emit(
+            events,
+            AgentEvent::ToolCallRequested {
+                call: ToolCallView::new(call_id.clone(), "shell", input.clone()),
+            },
+        )
+        .await;
+        let context = ToolContext {
+            workspace: workspace.to_path_buf(),
+            cancellation: cancel.child_token(),
+            approval: None,
+            caller: None,
+            owner: false,
+        };
+        let outcome = tokio::select! {
+            _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+            outcome = shell.execute(&input, &context) => outcome,
+        };
+        let event = match &outcome {
+            Ok(output) => AgentEvent::ToolExecutionCompleted {
+                call_id,
+                duration_ms: elapsed_ms(started),
+                output_bytes: output.content.len(),
+            },
+            Err(error) => AgentEvent::ToolExecutionFailed {
+                call_id,
+                error: error.to_string(),
+            },
+        };
+        emit(events, event).await;
+        match outcome {
+            Ok(_) => Ok(Some(Ok(()))),
+            Err(ToolError::Cancelled) => Err(AgentError::Cancelled),
+            Err(error) => Ok(Some(Err(error.to_string()))),
+        }
     }
 
     /// Executes a single tool call with schema validation, timeout, and

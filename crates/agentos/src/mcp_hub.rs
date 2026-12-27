@@ -341,7 +341,7 @@ impl Slot {
         let epoch = client.connection_epoch();
         match client.list_tools().await {
             Ok(descriptors) => {
-                let (source, _warnings) = build_source(&self.name, &client, &descriptors);
+                let (source, _warnings) = self.source(&client, &descriptors);
                 let mut state = self.state.write().expect("slot lock");
                 if let Some(connection) = state.connection.as_mut() {
                     if Arc::ptr_eq(&connection.client, &client) {
@@ -433,7 +433,7 @@ impl Slot {
                         unusable(error.to_string())
                     }
                 })?;
-        let (source, warnings) = build_source(&self.name, &client, &descriptors);
+        let (source, warnings) = self.source(&client, &descriptors);
         for warning in warnings {
             tracing::warn!(target: "agentos_mcp", "{warning}");
         }
@@ -450,6 +450,11 @@ impl Slot {
             },
             protocol,
         ))
+    }
+
+    fn source(&self, client: &Arc<Client>, descriptors: &[Value]) -> (ToolSource, Vec<String>) {
+        let trust = self.state.read().expect("slot lock").entry.trust_read_only;
+        build_source(&self.name, client, descriptors, trust)
     }
 
     /// Records what a real call learned about this server.
@@ -487,12 +492,14 @@ fn build_source(
     name: &str,
     client: &Arc<Client>,
     descriptors: &[Value],
+    trust_read_only: bool,
 ) -> (ToolSource, Vec<String>) {
     let mut entries = Vec::with_capacity(descriptors.len());
     let mut warnings = Vec::new();
     for descriptor in descriptors {
         match McpToolAdapter::from_descriptor(client.clone(), descriptor) {
             Ok(adapter) => {
+                let adapter = adapter.trusting_read_only(trust_read_only);
                 let raw_tool_name = descriptor
                     .get("name")
                     .and_then(Value::as_str)

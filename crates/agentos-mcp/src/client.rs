@@ -172,6 +172,9 @@ pub struct ConnectionCapabilities {
     pub capabilities: Value,
     pub server_name: String,
     pub server_version: String,
+    /// How the server says its tools are meant to be used; empty when it
+    /// says nothing.
+    pub instructions: String,
     pub transport: TransportKind,
     /// Echoed `Mcp-Session-Id` (HTTP only; `None` on stdio and when the
     /// server does not issue sessions).
@@ -569,6 +572,12 @@ impl Client {
                 .get("version")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
+                .to_owned(),
+            instructions: result
+                .get("instructions")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
                 .to_owned(),
             transport: if self.http.read().expect("http lock").is_some() {
                 TransportKind::Http

@@ -8,6 +8,8 @@
 pub mod compaction;
 mod error;
 mod executor;
+mod finish_check;
+mod project_rules;
 
 pub use compaction::{
     CompactError, ContextCompactor, NoCompaction, SlidingWindowCompactor, SummarizingCompactor,

@@ -11,6 +11,7 @@
 //! execute with the runtime's OS privileges. True isolation requires an
 //! OS-level sandbox backend (planned).
 
+mod capture;
 pub mod command_risk;
 pub mod edit_file;
 pub mod fs_safety;

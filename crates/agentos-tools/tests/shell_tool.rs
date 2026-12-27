@@ -113,7 +113,7 @@ async fn shell_kills_on_timeout() {
         .execute(&serde_json::json!({"command": "sleep 30"}), &ctx())
         .await
         .expect_err("must time out");
-    assert!(matches!(err, ToolError::Timeout(_)));
+    assert!(err.to_string().contains("time limit of 1 s"), "{err}");
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "timeout should not wait for the full sleep"
@@ -160,6 +160,59 @@ async fn shell_output_truncated() {
         .await
         .expect("execute");
     assert!(out.content.contains("truncated"));
+}
+
+// spec: coding-harness.R-005
+#[tokio::test]
+async fn long_output_keeps_its_start_and_its_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = ShellConfig {
+        max_output_bytes: 4000,
+        ..ShellConfig::default()
+    };
+    let tool = ShellTool::with_config(dir.path(), config).expect("tool");
+    // About 230 KB. The command goes on after the limit: it used to be cut
+    // off from its output there, which kills it at the next line it prints.
+    let command = "echo FIRST; seq 1 40000; echo 'error: the reason'; echo ok > finished.txt";
+    let out = tool
+        .execute(&serde_json::json!({ "command": command }), &ctx())
+        .await
+        .expect("execute");
+    assert!(dir.path().join("finished.txt").exists(), "it was killed");
+    assert!(out.content.contains("FIRST\n1\n2\n"), "{}", out.content);
+    assert!(out.content.contains("\n40000\nerror: the reason"));
+    let missing = out
+        .content
+        .lines()
+        .find(|line| line.contains("bytes left out"))
+        .expect("a line that says what is missing");
+    // 6 + 228894 + 18 bytes printed, 4000 kept.
+    assert!(missing.contains("224918 bytes left out"), "{missing}");
+    let (start, end) = out.content.split_once(missing).expect("split");
+    let end = end.split("\nstderr:").next().unwrap_or_default();
+    assert!((900..1100).contains(&start.len()), "{}", start.len());
+    assert!((2900..3100).contains(&end.len()), "{}", end.len());
+}
+
+// spec: coding-harness.R-006
+#[tokio::test]
+async fn a_command_stopped_by_its_time_limit_returns_what_it_printed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tool = ShellTool::new(dir.path()).expect("tool");
+    let command = "echo 'Compiling 41 of 300'; echo 'warning: slow' >&2; sleep 30";
+    let started = std::time::Instant::now();
+    let error = tool
+        .execute(
+            &serde_json::json!({ "command": command, "timeout_secs": 1 }),
+            &ctx(),
+        )
+        .await
+        .expect_err("must time out")
+        .to_string();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    for part in ["time limit of 1 s", "Compiling 41 of 300", "warning: slow"] {
+        assert!(error.contains(part), "missing {part:?} in {error}");
+    }
 }
 
 /// True while `pid` names a live (non-zombie) process.

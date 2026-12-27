@@ -248,6 +248,8 @@ pub struct AgentBuilder {
     shell_block_internal_hosts: bool,
     mcp_hub: Option<Arc<crate::mcp_hub::McpHub>>,
     owner_runs: bool,
+    project_rules: bool,
+    finish_check: Option<String>,
 }
 
 impl Default for AgentBuilder {
@@ -284,6 +286,8 @@ impl Default for AgentBuilder {
             shell_block_internal_hosts: false,
             mcp_hub: None,
             owner_runs: false,
+            project_rules: false,
+            finish_check: None,
         }
     }
 }
@@ -515,6 +519,20 @@ impl AgentBuilder {
         self
     }
 
+    /// Gives the model the rules in the workspace's `AGENTS.md` files (see
+    /// [`ExecutionConfig::project_rules`]). Off by default.
+    pub fn project_rules(mut self, on: bool) -> Self {
+        self.project_rules = on;
+        self
+    }
+
+    /// A shell command that must pass before a run that changed files may
+    /// finish (see [`ExecutionConfig::finish_check`]). Needs the default tools.
+    pub fn finish_check(mut self, command: Option<String>) -> Self {
+        self.finish_check = command.filter(|command| !command.trim().is_empty());
+        self
+    }
+
     /// Configures durable sessions with the given store. Runs then create
     /// or resume sessions automatically (see [`Agent::run_resuming`]).
     pub fn with_session_store(mut self, store: Arc<dyn SessionStore>) -> Self {
@@ -720,6 +738,8 @@ impl AgentBuilder {
                 compact_keep_last: 8,
                 midstream_retry_attempts: self.midstream_retry_attempts,
                 stuck_call_threshold: self.stuck_call_threshold,
+                project_rules: self.project_rules,
+                finish_check: self.finish_check,
             },
             self.session_store,
             compactor,

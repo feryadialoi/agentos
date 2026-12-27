@@ -98,7 +98,8 @@ impl AgentFactory for DefaultAgentFactory {
         let mut builder = Agent::builder()
             .name(&ctx.spec.name)
             .workspace(&ctx.workspace)
-            .with_default_tools();
+            .with_default_tools()
+            .project_rules(true);
 
         if let Some(system) = &ctx.spec.system {
             builder = builder.system_prompt(system);

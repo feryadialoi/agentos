@@ -258,7 +258,10 @@ async fn handle_subscribe(
     };
 
     // Live hub BEFORE replay (no subscribe-window event loss).
-    let receiver = entry.as_ref().map(|entry| entry.subscribe());
+    let receiver = match &entry {
+        Some(entry) => Some(entry.subscribe_after_history().await),
+        None => None,
+    };
 
     // Bootstrap replay from the durable log (ordered, cursor-respecting).
     let mut cursor = last_seq;

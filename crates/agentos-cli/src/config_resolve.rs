@@ -16,6 +16,8 @@ pub struct ResolvedConfig {
     pub agent_name: String,
     /// `agent.profile`: which base system prompt the agent gets.
     pub agent_profile: agentos::config::AgentProfile,
+    /// `agent.finish_check`: must pass before a run that changed files ends.
+    pub finish_check: Option<String>,
     pub model: Option<String>,
     /// `fallback_models`: tried in order when `model` fails.
     pub fallback_models: Vec<String>,
@@ -156,6 +158,7 @@ impl ResolvedConfig {
                 .as_ref()
                 .and_then(|a| a.profile)
                 .unwrap_or_default(),
+            finish_check: config.agent.as_ref().and_then(|a| a.finish_check.clone()),
             model,
             fallback_models: config.fallback_models.clone().unwrap_or_default(),
             fallback_cooldown: config

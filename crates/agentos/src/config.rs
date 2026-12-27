@@ -211,6 +211,12 @@ pub struct AgentSection {
     /// that chats, remembers, sets reminders and hands substantial coding
     /// work to a coding agent.
     pub profile: Option<AgentProfile>,
+    /// Shell command that must pass before a run that changed files may
+    /// finish, such as `cargo test` or `specos check`. When it fails the
+    /// model gets the output and goes on, at most 3 times. It runs in the
+    /// workspace without an approval.
+    #[serde(alias = "finishCheck")]
+    pub finish_check: Option<String>,
 }
 
 /// The agent's base role, which picks its system prompt.
@@ -849,6 +855,12 @@ pub struct McpServerEntry {
     /// servers. Unset = static headers only.
     #[serde(default)]
     pub auth: Option<String>,
+    /// Believe the server when it marks a tool as read-only, and run those
+    /// tools without an approval, like the built-in reading tools. Only for a
+    /// server you trust: the mark is its own claim. Rules in
+    /// `permissions.mcp` still come first.
+    #[serde(default, alias = "trustReadOnly")]
+    pub trust_read_only: bool,
 }
 
 /// The `[code_mode]` section: sandbox runtime budget (ADR 0027).

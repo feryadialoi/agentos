@@ -659,6 +659,11 @@ async fn build_agent_builder(
     builder = builder.model_fallback(model_fallback.clone());
     builder = builder.workspace(&resolved.workspace);
     builder = builder.with_default_tools().max_turns(resolved.max_turns);
+    // Not for the assistant: several people talk to it, and one who gets it to
+    // write an AGENTS.md would then give it standing orders for everyone.
+    builder =
+        builder.project_rules(resolved.agent_profile == agentos::config::AgentProfile::Coding);
+    builder = builder.finish_check(resolved.finish_check.clone());
 
     // Policy assembly: default-class base + per-tool overrides, decided by
     // side-effect class so no read-only tool raises a card under `ask`.
@@ -790,6 +795,8 @@ async fn build_agent_builder(
             loaded.unavailable.join(", ")
         ));
     }
+
+    system_suffix.push_str(&loaded.instructions);
 
     // Extended system prompt: base + skills catalog + subagent identity
     // sheet, assembled once.

@@ -29,6 +29,7 @@
 //! are public and re-exported here so custom tools, providers and policies
 //! can be composed from the same vocabulary the runtime uses.
 
+pub mod auto_mode;
 pub mod builder;
 pub mod config;
 pub mod knowledge_registration;

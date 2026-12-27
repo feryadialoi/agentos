@@ -20,6 +20,7 @@ use agentos::{Agent, RunOptions, RunResult, RunToolPolicy, SessionId, SessionSto
 
 use crate::ServerSettings;
 use crate::api::{ApiError, RunStatus};
+use crate::auto_log::AutoLog;
 use crate::broker::PermissionBroker;
 use crate::events::{ExecutionEvent, error_class};
 use crate::persist::{ExecutionStore, now_ms};
@@ -27,6 +28,7 @@ use crate::registry::{ExecutionEntry, ExecutionRegistry, ExecutionSpec, Terminal
 
 /// AgentError import (cancellation detection + classification).
 use agentos::AgentError;
+use agentos::auto_mode::{AutoMode, AutoRun};
 
 /// A job waiting for a concurrency slot (still `queued`).
 struct Job {
@@ -53,6 +55,8 @@ pub struct Supervisor {
     /// Serializes check-insert-track-enqueue so two concurrent submits
     /// cannot both pass the session serialization check.
     submit_lock: tokio::sync::Mutex<()>,
+    /// Auto mode and its log; unset while every call asks.
+    pub(crate) auto: std::sync::OnceLock<(Arc<AutoMode>, Arc<AutoLog>)>,
 }
 
 /// Submission result (created or idempotent replay).
@@ -98,6 +102,7 @@ impl Supervisor {
             queue_tx,
             permits,
             submit_lock: tokio::sync::Mutex::new(()),
+            auto: std::sync::OnceLock::new(),
         });
 
         let dispatcher_supervisor = supervisor.clone();
@@ -707,12 +712,49 @@ async fn run_pump(
         }
     });
 
+    // Auto mode acts only for the owner, and only while they are around.
+    let auto = supervisor
+        .auto
+        .get()
+        .filter(|_| tool_policy.owner && !tool_policy.unattended);
+    let steer = tool_policy.steer.clone();
+    let auto_run = auto.map(|(auto, log)| {
+        let said = {
+            let (log, steer) = (log.clone(), steer.clone());
+            let (session, principal) =
+                (entry.spec.session_id.clone(), entry.spec.principal.clone());
+            move || {
+                let (log, steer) = (log.clone(), steer.clone());
+                let (session, principal) = (session.clone(), principal.clone());
+                Box::pin(async move {
+                    let mut said = log
+                        .said(&session, &principal)
+                        .await
+                        .unwrap_or_else(|error| {
+                            tracing::error!(%error, "reading what the owner said");
+                            Vec::new()
+                        });
+                    said.extend(steer.iter().flat_map(|steer| steer.read_so_far()));
+                    said
+                }) as futures::future::BoxFuture<'static, Vec<String>>
+            }
+        };
+        Arc::new(AutoRun::new(
+            auto.clone(),
+            entry.spec.session_id.clone(),
+            entry.spec.id.clone(),
+            supervisor.agent.workspace().to_path_buf(),
+            Arc::new(said),
+        ))
+    });
+
     // Per-run approval handler (permission broker correlation).
     let scoped_approval = supervisor.broker.scoped_with_slot(
         entry.spec.id.clone(),
         entry.spec.session_id.clone(),
         entry.cancel.clone(),
         Some(slot.clone()),
+        auto_run,
     );
 
     // `budgets.max_tokens_per_turn` rides on the run's policy: the executor
@@ -761,6 +803,12 @@ async fn run_pump(
         }
         Err(agent_error) => Err(agent_error),
     };
+    // A limit the owner sent into this turn holds in the next ones too.
+    if let (Some((_, log)), Some(steer)) = (auto, steer) {
+        let (session, principal) = (&entry.spec.session_id, &entry.spec.principal);
+        log.keep_steers(session, principal, &steer.read_so_far())
+            .await;
+    }
 
     // Flush the writer so the terminal stamp can never precede its
     // predecessors in the durable log. The persistence writer is

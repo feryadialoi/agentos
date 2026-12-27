@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 
 use crate::state::ServerState;
 
+mod auto_commands;
 mod question_cards;
 pub use question_cards::DiscordQuestionCards;
 
@@ -1067,6 +1068,10 @@ pub async fn discord_interactions(
         discord::ParsedRequest::SlashCommand { command, options } if command == "skill" => {
             axum::Json(start_skill_turn(&app, &state, &interaction, options).await).into_response()
         }
+        discord::ParsedRequest::SlashCommand { command, .. } if is_auto_command(command) => {
+            axum::Json(auto_commands::slash_auto_reply(&app, &state, &interaction, command).await)
+                .into_response()
+        }
         discord::ParsedRequest::SlashCommand { command, options } => {
             slash_command(&app, &interaction, command, options.clone(), !state.ready()).await
         }
@@ -1085,6 +1090,11 @@ pub async fn discord_interactions(
             axum::Json(json!({ "type": 8, "data": { "choices": [] } })).into_response()
         }
     }
+}
+
+/// `/auto` or one of its subcommands, which arrive as `auto log`.
+fn is_auto_command(command: &str) -> bool {
+    command.split_whitespace().next() == Some("auto")
 }
 
 /// Reads the interaction options into a typed read-only command.
@@ -1939,6 +1949,10 @@ async fn send_permission_notices(
             }
         }
         let warning = permission_warning(&app.catalog, &notice.risk);
+        // Neither a root or dangerous command nor a call auto mode always
+        // asks about can be allowed for good.
+        let note = broker.card_note(&notice.id).await;
+        let once_only = notice.risk.is_risky() || note.as_ref().is_some_and(|note| note.once_only);
         let message = gw::domain::OutboundMessage {
             conversation,
             kind: gw::domain::MessageKind::Notice,
@@ -1958,6 +1972,7 @@ async fn send_permission_notices(
                         app.catalog.text("permission.card.body.risky")
                     )
                 }
+                None if once_only => app.catalog.text("permission.card.body.risky"),
                 None => permission_card_body(&app.catalog, &notice.tool, &notice.commands),
             },
             fields: {
@@ -1971,6 +1986,15 @@ async fn send_permission_notices(
                         value: notice.side_effect.clone(),
                     },
                 ];
+                if let Some(note) = &note {
+                    fields.push(gw::domain::MessageField {
+                        label: app.catalog.text("permission.card.field.reason"),
+                        value: truncate_permission_detail(
+                            &sanitize_permission_detail(&note.reason),
+                            300,
+                        ),
+                    });
+                }
                 if let Some(value) = command_field {
                     fields.push(gw::domain::MessageField {
                         label: app.catalog.text("permission.card.field.command"),
@@ -1993,8 +2017,7 @@ async fn send_permission_notices(
                     action: format!("gw:pmallow:{allow}"),
                     style: gw::domain::ActionStyle::Primary,
                 }];
-                // A root or dangerous command has no "always allow".
-                if !notice.risk.is_risky() {
+                if !once_only {
                     actions.push(gw::domain::MessageAction {
                         label: app.catalog.text("permission.button.always_allow"),
                         action: format!("gw:pmsession:{allow_session}"),
@@ -2430,6 +2453,10 @@ impl crate::reminders::Delivery for ReminderDelivery {
     }
 }
 
+/// Marks the payload of a turn that a reminder started, also while the turn
+/// waits in the queue: nobody is there to see what it does.
+const REMINDER_TURN: &str = "agentos_reminder_turn";
+
 /// Runs a reminder's text as a normal chat turn of the bot that owns it, as
 /// the person who set it: the same authorization, token budget (charged to
 /// that person), tools and memory as if they had sent the message, and the
@@ -2465,6 +2492,7 @@ async fn run_reminder_turn(
         "channel_id": reminder.conversation,
         "author": { "id": reminder.user_id },
         "content": reminder.text,
+        REMINDER_TURN: true,
     });
     if !reminder.guild.is_empty() {
         payload["guild_id"] = json!(reminder.guild);
@@ -2839,6 +2867,14 @@ async fn handle_socket_interaction(app: Arc<GatewayApp>, state: Arc<ServerState>
                 finish_deferred(&app, &interaction, &reply, false).await;
                 return;
             }
+            if is_auto_command(&command) {
+                // It reads the database, so it acknowledges first as well.
+                defer_interaction(&app, &interaction, 5).await;
+                let reply =
+                    auto_commands::slash_auto_reply(&app, &state, &interaction, &command).await;
+                finish_deferred(&app, &interaction, &reply, false).await;
+                return;
+            }
             let reply = slash_reply(&app, &interaction, &command, options, degraded).await;
             if let Err(error) = app
                 .api
@@ -3176,6 +3212,11 @@ async fn handle_socket_message(
                 ),
                 Vec::new(),
             ),
+            "auto" => {
+                let what = words.first().map(String::as_str);
+                let reply = auto_commands::auto_reply(&app, &state, &payload, what).await;
+                (Err(reply), Vec::new())
+            }
             "help" => (Err(help_text(&app.catalog)), Vec::new()),
             _ => (
                 Err(app.catalog.render(
@@ -4361,7 +4402,8 @@ async fn run_discord_chat(
     };
     let tool_policy = restrict_to_principal(tool_policy, principal_tools.as_ref());
     let tool_policy = require_cards_for_principal(tool_policy, &principal)
-        .with_owner(principal == UNRESTRICTED_PRINCIPAL);
+        .with_owner(principal == UNRESTRICTED_PRINCIPAL)
+        .with_unattended(payload.get(REMINDER_TURN).is_some());
     // Memory tools scope every read and write to this caller; reminder
     // tools deliver back to this user in this conversation.
     let tool_policy = tool_policy.with_caller(agentos_core::tool::ToolCaller {
@@ -7319,6 +7361,7 @@ mod tests {
         let sources = [
             include_str!("gateway.rs"),
             include_str!("gateway/question_cards.rs"),
+            include_str!("gateway/auto_commands.rs"),
             include_str!("mcp_status.rs"),
             include_str!("quiet_hours.rs"),
             include_str!("outbox.rs"),
@@ -7641,36 +7684,51 @@ mod tests {
 
     impl BudgetChat {
         async fn start(tag: &'static str, budgets: BudgetSettings, answers: &[&str]) -> Self {
+            let turns = answers
+                .iter()
+                .map(|text| agentos::MockTurn::Text((*text).to_owned()))
+                .collect();
+            Self::start_in(tag, budgets, turns, agentos::auto_mode::Mode::Ask).await
+        }
+
+        /// With the default tools, the `permissions.mode` given, and a
+        /// `member` who may use the shell and write files.
+        async fn start_in(
+            tag: &'static str,
+            budgets: BudgetSettings,
+            turns: Vec<agentos::MockTurn>,
+            mode: agentos::auto_mode::Mode,
+        ) -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let sessions: Arc<dyn agentos::SessionStore> =
                 Arc::new(agentos::session::memory::MemoryStore::new());
-            let model = Arc::new(agentos::MockProvider::new(
-                answers
-                    .iter()
-                    .map(|text| agentos::MockTurn::Text((*text).to_owned()))
-                    .collect(),
-            ));
-            let agent = agentos::Agent::builder()
+            let model = Arc::new(agentos::MockProvider::new(turns));
+            let mut agent = agentos::Agent::builder()
                 .name("budget-chat")
                 .workspace(dir.path())
                 .model("mock/text")
                 .with_session_store(sessions.clone())
-                .with_provider(model.clone())
-                .build()
-                .expect("agent");
+                .with_provider(model.clone());
+            let mut principal_tools = std::collections::BTreeMap::new();
+            if mode != agentos::auto_mode::Mode::Ask {
+                agent = agent.with_default_tools();
+                let tools = ["shell", "write_file"].map(str::to_owned);
+                principal_tools.insert("member".to_owned(), tools.to_vec());
+            }
+            let agent = agent.build().expect("agent");
             let settings = crate::config::ServerSettings {
                 budgets,
                 ..Default::default()
             };
-            let state = ServerState::start(crate::state::ServerConfig::new(
+            let config = crate::state::ServerConfig::new(
                 agent,
                 sessions,
-                dir.path().join("executions.sqlite3"),
+                dir.path().join(".agentos/executions.sqlite3"),
                 settings,
                 Vec::new(),
-            ))
-            .await
-            .expect("state");
+            )
+            .with_auto_mode(mode, None);
+            let state = ServerState::start(config).await.expect("state");
             let bind = |user: &str, principal: &str| {
                 (String::new(), format!("{tag}-{user}"), principal.to_owned())
             };
@@ -7681,6 +7739,7 @@ mod tests {
                     bind("olivia", "operator"),
                     bind("zorp", "peer"),
                 ],
+                principal_tools: principal_tools.into_iter().collect(),
                 ..Default::default()
             };
             let mut app = GatewayApp::build(
@@ -7763,6 +7822,150 @@ mod tests {
         let owner: Vec<bool> = origins.iter().map(|origin| origin.owner).collect();
         assert_eq!(owner, [false, true], "a member, then the operator");
         assert!(origins.iter().all(|origin| origin.run.is_some()));
+    }
+
+    fn tool_turn(tool: &str, input: Value) -> Vec<agentos::MockTurn> {
+        vec![
+            agentos::MockTurn::ToolUses(vec![(tool.to_owned(), input)]),
+            agentos::MockTurn::Text("done".into()),
+        ]
+    }
+
+    impl BudgetChat {
+        /// Refuses every card that comes until `turn` ends; returns the
+        /// notices the cards were made of.
+        async fn refuse_cards(&self, turn: impl Future<Output = ()>) -> Vec<PermissionNotice> {
+            let done = std::cell::Cell::new(false);
+            // Both at once: a turn that is not polled may be next in line for
+            // the database lock, and refusing a card would wait for ever.
+            let turn = async {
+                turn.await;
+                done.set(true);
+            };
+            tokio::join!(turn, self.refuse_until(&done)).1
+        }
+
+        async fn refuse_until(&self, done: &std::cell::Cell<bool>) -> Vec<PermissionNotice> {
+            let mut seen = Vec::new();
+            loop {
+                if done.get() {
+                    return seen;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                for entry in self.state.supervisor.registry.active_entries().await {
+                    let id = entry.spec.id.clone();
+                    for notice in pending_permission_notices(&en(), &self.state, &id).await {
+                        // The card is drawn from the notice a moment later.
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        let deny = crate::broker::Decision::Deny;
+                        let _ = self.state.broker.decide(&id, &notice.id, deny).await;
+                        seen.push(notice);
+                    }
+                }
+            }
+        }
+
+        /// The cards the turns so far queued for Discord.
+        async fn sent_cards(&self) -> String {
+            let mut texts = String::new();
+            while let Ok(Some(row)) = self.state.executions.claim_due_outbox(u64::MAX >> 1).await {
+                texts.push_str(&row.payload_json);
+            }
+            texts
+        }
+
+        async fn auto(&self, name: &str, what: &str) -> String {
+            let payload = self.payload("auto", name);
+            auto_commands::auto_reply(&self.app, &self.state, &payload, Some(what)).await
+        }
+    }
+
+    // spec: auto-mode.R-003, auto-mode.R-004
+    #[tokio::test]
+    async fn auto_mode_acts_for_the_present_operator_only() {
+        let write = || tool_turn("write_file", json!({ "path": "a.txt", "content": "x" }));
+        let turns = [write(), write(), write()].concat();
+        let auto = agentos::auto_mode::Mode::Auto;
+        let chat = BudgetChat::start_in("autowho", Default::default(), turns, auto).await;
+
+        let cards = chat.refuse_cards(chat.say("w1", "olivia", "go")).await;
+        assert!(cards.is_empty(), "{cards:?}");
+        let cards = chat.refuse_cards(chat.say("w2", "ann", "go")).await;
+        assert_eq!(cards.len(), 1);
+        let card = chat.sent_cards().await;
+        assert!(!card.contains("Why it asks"), "today's card: {card}");
+
+        let reminder = crate::reminders::Reminder {
+            id: 9,
+            user_id: chat.user("olivia"),
+            bot: BUDGET_BOT.into(),
+            conversation: "autowho-dm-olivia".into(),
+            text: "tidy up".into(),
+            due_ms: 0,
+            guild: String::new(),
+            repeat: None,
+            run_as_turn: true,
+            paused: false,
+        };
+        let turn = async {
+            run_reminder_turn(chat.app.clone(), chat.state.clone(), &reminder).await;
+        };
+        let cards = chat.refuse_cards(turn).await;
+        assert_eq!(cards.len(), 1, "nobody is there to look");
+        assert_eq!(chat.state.auto_log.latest(9).await.unwrap().len(), 1);
+    }
+
+    // spec: auto-mode.R-006, auto-mode.R-017
+    #[tokio::test]
+    async fn a_card_of_auto_mode_says_why_it_asks() {
+        let push = tool_turn("shell", json!({ "command": "git push" }));
+        let auto = agentos::auto_mode::Mode::Auto;
+        let chat = BudgetChat::start_in("autowhy", Default::default(), push, auto).await;
+        let cards = chat.refuse_cards(chat.say("y1", "olivia", "go")).await;
+        assert_eq!(cards.len(), 1);
+        let texts = chat.sent_cards().await;
+        assert!(texts.contains("Why it asks") && texts.contains("pushes, merges"));
+        assert!(texts.contains("There is no Always allow for it"));
+        assert!(!texts.contains("gw:pmsession"), "{texts}");
+    }
+
+    // spec: auto-mode.R-002, auto-mode.R-016, auto-mode.R-019
+    #[tokio::test]
+    async fn the_auto_command_switches_and_shows() {
+        let write = || tool_turn("write_file", json!({ "path": "a.txt", "content": "x" }));
+        let turns = [write(), write(), write()].concat();
+        let auto = agentos::auto_mode::Mode::Auto;
+        let chat = BudgetChat::start_in("autocmd", Default::default(), turns, auto).await;
+        for what in ["on", "off", "log", "report"] {
+            assert!(chat.auto("ann", what).await.contains("Only the operator"));
+        }
+        assert!(chat.auto("olivia", "off").await.contains("no conversation"));
+        assert!(chat.auto("olivia", "log").await.contains("nothing yet"));
+
+        chat.say("c1", "olivia", "go").await;
+        let log = chat.auto("olivia", "log").await;
+        assert!(log.contains("`write_file a.txt` ran (rules: "), "{log}");
+
+        assert!(chat.auto("olivia", "off").await.contains("is off"));
+        let cards = chat.refuse_cards(chat.say("c2", "olivia", "go")).await;
+        assert_eq!(cards.len(), 1, "it asks again");
+        assert!(chat.auto("olivia", "on").await.contains("is on"));
+        let cards = chat.refuse_cards(chat.say("c3", "olivia", "go")).await;
+        assert!(cards.is_empty());
+
+        // The trial run cannot be skipped from chat.
+        let shadow = agentos::auto_mode::Mode::Shadow;
+        let turns = [write(), write()].concat();
+        let chat = BudgetChat::start_in("autotrial", Default::default(), turns, shadow).await;
+        let cards = chat.refuse_cards(chat.say("t1", "olivia", "go")).await;
+        assert_eq!(cards.len(), 1);
+        let reply = chat.auto("olivia", "on").await;
+        assert!(reply.contains("Nothing changed") && reply.contains("`shadow`"));
+        let cards = chat.refuse_cards(chat.say("t2", "olivia", "go")).await;
+        assert_eq!(cards.len(), 1, "every card as today");
+        let report = chat.auto("olivia", "report").await;
+        assert!(report.contains("although you refused: 2"), "{report}");
+        assert!(report.contains("Not ready"), "{report}");
     }
 
     #[tokio::test]

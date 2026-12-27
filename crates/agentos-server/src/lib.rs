@@ -44,6 +44,7 @@
 
 pub mod alerts;
 pub mod api;
+pub mod auto_log;
 pub mod backup;
 pub mod broker;
 pub mod budgets;

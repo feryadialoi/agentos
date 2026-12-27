@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+use agentos::auto_mode::{AutoRun, CardAnswer, CardNote};
 use agentos_core::permission::{ApprovalHandler, ApprovalOutcome, PermissionRequest};
 use agentos_core::tool::SideEffect;
 
@@ -105,6 +106,10 @@ struct PendingGrip {
     /// A root or dangerous shell command: "always allow" on it is taken as
     /// "allow once", and no grant is ever written for it.
     no_grant: bool,
+    /// Why auto mode did not run the call by itself, for the card.
+    note: Option<CardNote>,
+    /// Its card never reached anyone, so its denial is nobody's.
+    undeliverable: std::sync::atomic::AtomicBool,
     response: StdMutex<Option<oneshot::Sender<PermissionOutcome>>>,
 }
 
@@ -137,17 +142,19 @@ impl PermissionBroker {
         session_id: String,
         cancel: CancellationToken,
     ) -> Arc<dyn ApprovalHandler> {
-        self.scoped_with_slot(execution_id, session_id, cancel, None)
+        self.scoped_with_slot(execution_id, session_id, cancel, None, None)
     }
 
     /// Like [`PermissionBroker::scoped`], for a run holding `slot`: the run
-    /// gives the slot back while a card waits for a person.
+    /// gives the slot back while a card waits for a person. With `auto`,
+    /// auto mode decides first which calls need a card.
     pub fn scoped_with_slot(
         self: &Arc<Self>,
         execution_id: String,
         session_id: String,
         cancel: CancellationToken,
         slot: Option<Arc<crate::supervisor::RunSlot>>,
+        auto: Option<Arc<AutoRun>>,
     ) -> Arc<dyn ApprovalHandler> {
         Arc::new(ScopedApproval {
             broker: self.clone(),
@@ -155,7 +162,14 @@ impl PermissionBroker {
             session_id,
             cancel,
             slot,
+            auto,
         })
+    }
+
+    /// What auto mode wants the card of a pending request to say.
+    pub async fn card_note(&self, permission_id: &str) -> Option<CardNote> {
+        let pending = self.pending.lock().await;
+        pending.get(permission_id)?.note.clone()
     }
 
     /// Records durably a grant that is already in the session cache.
@@ -224,6 +238,8 @@ impl PermissionBroker {
         let Some(sender) = grip.claim() else {
             return false;
         };
+        grip.undeliverable
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         if sender.send(PermissionOutcome::Denied).is_err() {
             return false;
         }
@@ -398,14 +414,16 @@ impl PermissionBroker {
     }
 
     /// The runtime path: persist a pending request, notify subscribers,
-    /// wait for decision/timeout/cancellation and resolve.
+    /// wait for decision/timeout/cancellation and resolve. Also returns what
+    /// a person decided, if one did.
     async fn request(
         self: &Arc<Self>,
         execution_id: &str,
         session_id: &str,
         request: &PermissionRequest,
+        note: Option<CardNote>,
         cancel: CancellationToken,
-    ) -> PermissionOutcome {
+    ) -> (PermissionOutcome, Option<bool>) {
         let permission_id = uuid::Uuid::now_v7().to_string();
         let input_json = serde_json::to_string(&request.input).unwrap_or_else(|_| "{}".into());
 
@@ -413,21 +431,21 @@ impl PermissionBroker {
         // (row, event) tells the world this request exists, so a fast
         // client's decision can never race the registration.
         let (tx, rx) = oneshot::channel();
-        let grip = PendingGrip {
+        let grip = Arc::new(PendingGrip {
             execution_id: execution_id.to_owned(),
             session_id: session_id.to_owned(),
             tool: request.tool.clone(),
             grant_keys: grant_keys(session_id, &request.tool, &input_json),
-            no_grant: agentos_tools::command_risk::needs_fresh_approval(
-                &request.tool,
-                &request.input,
-            ),
+            no_grant: note.as_ref().is_some_and(|note| note.once_only)
+                || agentos_tools::command_risk::needs_fresh_approval(&request.tool, &request.input),
+            note,
+            undeliverable: Default::default(),
             response: StdMutex::new(Some(tx)),
-        };
+        });
         self.pending
             .lock()
             .await
-            .insert(permission_id.clone(), Arc::new(grip));
+            .insert(permission_id.clone(), grip.clone());
 
         let row = crate::persist::PermissionRow {
             id: permission_id.clone(),
@@ -511,7 +529,14 @@ impl PermissionBroker {
             outcome,
         )
         .await;
-        outcome
+        let nobody = grip.undeliverable.load(std::sync::atomic::Ordering::SeqCst);
+        let person = match outcome {
+            _ if nobody => None,
+            PermissionOutcome::Allowed => Some(true),
+            PermissionOutcome::Denied => Some(false),
+            PermissionOutcome::Timeout | PermissionOutcome::Cancelled => None,
+        };
+        (outcome, person)
     }
 
     /// Resolves one request: durable state, audit, overlay restore, event.
@@ -611,6 +636,7 @@ struct ScopedApproval {
     session_id: String,
     cancel: CancellationToken,
     slot: Option<Arc<crate::supervisor::RunSlot>>,
+    auto: Option<Arc<AutoRun>>,
 }
 
 #[async_trait::async_trait]
@@ -630,6 +656,11 @@ impl ApprovalHandler for ScopedApproval {
         for key in &keys {
             granted = granted && self.broker.has_grant(&self.session_id, key).await;
         }
+        if let Some(auto) = &self.auto {
+            return auto
+                .resolve(request, granted, |note| self.card(request, note))
+                .await;
+        }
         if granted {
             self.broker
                 .store
@@ -645,7 +676,13 @@ impl ApprovalHandler for ScopedApproval {
                 .ok();
             return ApprovalOutcome::Approved;
         }
+        self.card(request, None).await.outcome
+    }
+}
 
+impl ScopedApproval {
+    /// Raises a card and waits for its end.
+    async fn card(&self, request: &PermissionRequest, note: Option<CardNote>) -> CardAnswer {
         // The ask runs on its own task: when a waiter is dropped (run
         // cancelled, tool timed out), the guard cancels the ask, which still
         // records its row and event and restores the status overlay.
@@ -658,21 +695,22 @@ impl ApprovalHandler for ScopedApproval {
         // Waiting on a person is not work: the slot goes back meanwhile so
         // other conversations keep answering.
         let lease = self.slot.as_ref().map(|slot| slot.lease());
-        let outcome = tokio::spawn(async move {
+        let (outcome, owner) = tokio::spawn(async move {
             broker
-                .request(&execution_id, &session_id, &request, ask_token)
+                .request(&execution_id, &session_id, &request, note, ask_token)
                 .await
         })
         .await
-        .unwrap_or(PermissionOutcome::Cancelled);
+        .unwrap_or((PermissionOutcome::Cancelled, None));
         if let Some(lease) = lease {
             lease.restore(&self.cancel).await;
         }
-        match outcome {
+        let outcome = match outcome {
             PermissionOutcome::Allowed => ApprovalOutcome::Approved,
             PermissionOutcome::Timeout => ApprovalOutcome::NoAnswer,
             PermissionOutcome::Denied | PermissionOutcome::Cancelled => ApprovalOutcome::Denied,
-        }
+        };
+        CardAnswer { outcome, owner }
     }
 }
 
@@ -752,6 +790,7 @@ mod tests {
             tool: "shell".into(),
             input: serde_json::json!({ "command": command }),
             side_effect: SideEffect::ExternalProcess,
+            workspace: None,
         }
     }
 

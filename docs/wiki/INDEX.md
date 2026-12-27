@@ -7,6 +7,7 @@ format and upkeep rules are in [CONVENTIONS.md](CONVENTIONS.md).
 - [Memory](memory.md): what a bot remembers per Discord user, how recall and forget work, and why it never delays a turn.
 - [Durable turns and restarts](durable-turns-and-restarts.md): what happens to a message when the server restarts mid-turn, and why a cut-off turn is not re-run.
 - [Permissions and approval cards](permissions-and-approval-cards.md): who may decide a tool call, how the card, grants and timeouts work, and the model that checks it.
+- [Auto mode](auto-mode.md): which calls of the operator run without a card, how a reviewer model judges unclear ones, and the trial run before it.
 - [Tool safety](tool-safety.md): what an injected prompt can and cannot reach through tools, and the defaults that limit it.
 - [Coding handoff](coding-handoff.md): how a chat turn hands coding work to a worker (VPS or Mac), and how the job is contained and reported.
 - [Coding harness](coding-harness.md): project rules, command output, trusted read-only tools, the check that must pass before work counts as finished, task list, background commands and undo.

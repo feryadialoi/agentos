@@ -2,7 +2,7 @@
 
 Fewer approval cards for the owner, without running anything the owner would have refused. Asked by
 兴来大人 on 2026-12-26: "i want smart auto mode in agentos, so not flooded with permission grant every
-single time". Status: draft of 2026-12-27, waiting for approval.
+single time". Status: approved on 2026-12-27.
 
 A call that raises a card today goes through three layers:
 

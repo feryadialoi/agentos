@@ -2,6 +2,7 @@
 
 /// The `agentos` command-line coding agent.
 mod approval;
+mod auto_cmd;
 mod backup_cmd;
 mod config_resolve;
 mod eval;
@@ -63,6 +64,11 @@ enum Command {
         session: Option<String>,
         #[arg(long)]
         max_turns: Option<u32>,
+    },
+    /// What auto mode decided, and what its trial run says.
+    Auto {
+        #[command(subcommand)]
+        command: crate::auto_cmd::AutoCommand,
     },
     /// Take back what the file tools changed in the last run that changed
     /// files. Changes made by shell commands or subagents are not covered.
@@ -353,8 +359,14 @@ async fn main() -> Result<()> {
                 Some(text) => Some(parse_session_id(text)?),
                 None => None,
             };
-            let agent = build_agent(&resolved, store.clone()).await?;
-            match (session_id, store) {
+            let auto =
+                crate::auto_cmd::for_run(&resolved, store.as_ref(), session_id, &prompt).await?;
+            let approvals = auto.clone().map(|run| {
+                let approval = crate::approval::AutoApproval::new(run, resolved.remember_approvals);
+                Arc::new(approval) as Arc<dyn ApprovalHandler>
+            });
+            let agent = build_agent_with(&resolved, store.clone(), approvals).await?;
+            let done = match (session_id, store) {
                 (Some(session_id), Some(_)) => {
                     run_session_checked(&agent, session_id, &prompt).await
                 }
@@ -362,8 +374,13 @@ async fn main() -> Result<()> {
                     "sessions are disabled; cannot continue a session"
                 )),
                 (None, _) => run_streaming(&agent, &prompt).await,
+            };
+            if let Some(auto) = auto {
+                auto.settle().await;
             }
+            done
         }
+        Some(Command::Auto { command }) => crate::auto_cmd::run(command).await,
         Some(Command::Tools) => {
             let resolved = ResolvedConfig::resolve(None, None, None, false, false)
                 .map_err(|e| anyhow::anyhow!(e))?;
@@ -421,6 +438,11 @@ async fn main() -> Result<()> {
                 resolved.permission_default, resolved.tool_permissions
             );
             println!("remember:        {}", resolved.remember_approvals);
+            println!(
+                "auto mode:       {} (reviewer: {})",
+                resolved.auto_mode.as_str(),
+                resolved.reviewer_model.as_deref().unwrap_or("none")
+            );
             let session_location = if resolved.session_database_url.is_some() {
                 "PostgreSQL (URL redacted)".to_owned()
             } else {
@@ -520,9 +542,10 @@ async fn open_session_store(resolved: &ResolvedConfig) -> Option<Arc<dyn Session
 async fn try_build_agent(
     resolved: &ResolvedConfig,
     store: Option<Arc<dyn SessionStore>>,
+    approvals: Option<Arc<dyn ApprovalHandler>>,
 ) -> Result<Option<Agent>> {
-    let builder =
-        build_agent_builder(resolved, &model_fallback_of(resolved), store, None, None).await?;
+    let fallback = model_fallback_of(resolved);
+    let builder = build_agent_builder(resolved, &fallback, store, approvals, None).await?;
     // Only its owner uses the command line.
     let agent = match builder.owner_runs(true).build() {
         Ok(agent) => Some(agent),
@@ -536,7 +559,17 @@ async fn build_agent(
     resolved: &ResolvedConfig,
     store: Option<Arc<dyn SessionStore>>,
 ) -> Result<Agent> {
-    match try_build_agent(resolved, store).await? {
+    build_agent_with(resolved, store, None).await
+}
+
+/// Like [`build_agent`], with something else than the terminal prompt to
+/// answer approvals.
+async fn build_agent_with(
+    resolved: &ResolvedConfig,
+    store: Option<Arc<dyn SessionStore>>,
+    approvals: Option<Arc<dyn ApprovalHandler>>,
+) -> Result<Agent> {
+    match try_build_agent(resolved, store, approvals).await? {
         Some(agent) => Ok(agent),
         None => Err(model_selection_hint(resolved).await),
     }
@@ -944,14 +977,16 @@ async fn build_agent_builder(
         builder = builder.system_prompt(format!("{base}\n{system_suffix}"));
     }
 
-    let interactive: Arc<dyn ApprovalHandler> =
-        approvals.unwrap_or_else(|| Arc::new(InteractiveApproval));
-    let handler: Arc<dyn ApprovalHandler> =
-        if resolved.remember_approvals && resolved.permission_default != Decision::Allow {
-            Arc::new(agentos::policies::CachingApproval::new(interactive))
-        } else {
-            interactive
-        };
+    let handler: Arc<dyn ApprovalHandler> = match approvals {
+        // It remembers by itself what may be remembered.
+        Some(approvals) => approvals,
+        None if resolved.remember_approvals && resolved.permission_default != Decision::Allow => {
+            Arc::new(agentos::policies::CachingApproval::new(Arc::new(
+                InteractiveApproval,
+            )))
+        }
+        None => Arc::new(InteractiveApproval),
+    };
     builder = builder.with_approval_handler(handler);
 
     if let Some(store) = store {
@@ -1351,6 +1386,10 @@ async fn serve(
         eprintln!("warning: backup.enabled is false: no SQLite snapshots are written");
     }
     server_config = server_config.with_backup(backup);
+    if resolved.auto_mode != agentos::auto_mode::Mode::Ask {
+        let reviewer = crate::auto_cmd::reviewer(&resolved)?;
+        server_config = server_config.with_auto_mode(resolved.auto_mode, reviewer);
+    }
     let state = ServerState::start(
         server_config
             .with_skill_roots(skill_roots_for_server(&resolved))

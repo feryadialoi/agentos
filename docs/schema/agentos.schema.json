@@ -1129,6 +1129,26 @@
       },
       "additionalProperties": false
     },
+    "Mode": {
+      "description": "`permissions.mode`.",
+      "oneOf": [
+        {
+          "description": "Every call that needs a person raises a card.",
+          "type": "string",
+          "const": "ask"
+        },
+        {
+          "description": "Like `Ask`, and the journal keeps what `Auto` would have done.",
+          "type": "string",
+          "const": "shadow"
+        },
+        {
+          "description": "Clear calls run by themselves.",
+          "type": "string",
+          "const": "auto"
+        }
+      ]
+    },
     "ModelSection": {
       "type": "object",
       "properties": {
@@ -1163,9 +1183,28 @@
             }
           ]
         },
+        "mode": {
+          "description": "Auto mode for the owner's runs: `ask` (default) raises a card for\nevery call that needs one; `shadow` does the same and records what\n`auto` would have done; `auto` runs clear calls by itself.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Mode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "remember_approvals": {
           "type": [
             "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "reviewer_model": {
+          "description": "`<provider>/<model-id>` that judges calls the rules of auto mode\ncannot. Without it, all of those raise a card.",
+          "type": [
+            "string",
             "null"
           ],
           "default": null

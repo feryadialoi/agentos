@@ -170,7 +170,7 @@ fn unquoted_segments(command: &str) -> Option<Vec<String>> {
 }
 
 /// The words of one segment with quote characters removed.
-fn words_of(segment: &str) -> Vec<String> {
+pub(crate) fn words_of(segment: &str) -> Vec<String> {
     segment
         .split_whitespace()
         .map(|word| word.replace(['\'', '"'], ""))
@@ -218,7 +218,7 @@ fn uses_root(words: &[String]) -> bool {
 
 /// The command word and its arguments once assignments, wrappers and
 /// privilege prefixes (and their options) are skipped.
-fn command_and_args(words: &[String]) -> (Option<String>, Vec<String>) {
+pub(crate) fn command_and_args(words: &[String]) -> (Option<String>, Vec<String>) {
     let mut index = 0;
     while index < words.len() {
         let word = &words[index];
@@ -254,11 +254,11 @@ fn command_and_args(words: &[String]) -> (Option<String>, Vec<String>) {
     (None, Vec::new())
 }
 
-fn is_flag(word: &str) -> bool {
+pub(crate) fn is_flag(word: &str) -> bool {
     word.starts_with('-') && word.len() > 1
 }
 
-fn short_flags_contain(args: &[String], letters: &[char]) -> bool {
+pub(crate) fn short_flags_contain(args: &[String], letters: &[char]) -> bool {
     args.iter().any(|arg| {
         arg.starts_with('-')
             && !arg.starts_with("--")

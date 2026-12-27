@@ -11,6 +11,7 @@
 //! execute with the runtime's OS privileges. True isolation requires an
 //! OS-level sandbox backend (planned).
 
+pub mod auto_rules;
 #[cfg(unix)]
 mod background;
 mod capture;

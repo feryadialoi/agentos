@@ -24,6 +24,9 @@ pub struct PermissionRequest {
     pub input: serde_json::Value,
     /// The tool's declared side-effect class.
     pub side_effect: SideEffect,
+    /// The folder the call works in, when whoever asks knows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<std::path::PathBuf>,
 }
 
 /// Decides whether a tool call may proceed.

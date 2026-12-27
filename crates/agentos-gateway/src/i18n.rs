@@ -161,7 +161,46 @@ const EN: &[(&str, &str)] = &[
     ),
     ("command.skill.option.name", "The skill to use"),
     ("command.skill.option.request", "What to do with it"),
+    (
+        "command.auto.description",
+        "Auto mode: fewer approval cards for the operator",
+    ),
+    (
+        "command.auto.on.description",
+        "Use auto mode in this conversation again",
+    ),
+    (
+        "command.auto.off.description",
+        "Ask for everything in this conversation",
+    ),
+    (
+        "command.auto.log.description",
+        "The latest decisions and their reasons",
+    ),
+    (
+        "command.auto.report.description",
+        "What the trial run says about auto mode",
+    ),
     ("command.help.description", "List gateway commands"),
+    // /auto.
+    ("auto.owner_only", "Only the operator can use /auto."),
+    (
+        "auto.usage",
+        "Usage: `/auto on`, `/auto off`, `/auto log` or `/auto report`. `permissions.mode` is `{mode}`.",
+    ),
+    (
+        "auto.not_enabled",
+        "Nothing changed: `permissions.mode` is `{mode}` in the configuration. Only `auto` lets calls run by themselves, and only the configuration can set it.",
+    ),
+    (
+        "auto.no_conversation",
+        "There is no conversation here yet. Send a message first.",
+    ),
+    ("auto.on", "Auto mode is on in this conversation."),
+    (
+        "auto.off",
+        "Auto mode is off in this conversation: every call that needs you raises a card.",
+    ),
     // Command parsing and help.
     ("usage.workflow_id", "pass `id: <workflow id>`"),
     ("usage.mcp_name", "pass `name: <server name>`"),
@@ -179,7 +218,7 @@ const EN: &[(&str, &str)] = &[
     ),
     (
         "help.text",
-        "Commands: /status, /workflows, /workflow <id>, /workflow-cancel <id>, /approvals [workflow], /mcp [list], /mcp show|tools|reconnect|toggle|login|logout <name>, /skills [name] [page], /skill <name> [request], /help. Typed in chat: /new starts a fresh conversation, /sessions lists earlier ones and /session <number> switches back. MCP state changes (reconnect, toggle, login, logout) need the operator principal; toggles confirm through a button. Turns have no time limit: send /stop or `stop` in the task's thread (mention me in a channel) to cancel one.",
+        "Commands: /status, /workflows, /workflow <id>, /workflow-cancel <id>, /approvals [workflow], /mcp [list], /mcp show|tools|reconnect|toggle|login|logout <name>, /skills [name] [page], /skill <name> [request], /auto on|off|log|report, /help. Typed in chat: /new starts a fresh conversation, /sessions lists earlier ones and /session <number> switches back. MCP state changes (reconnect, toggle, login, logout) need the operator principal; toggles confirm through a button. Turns have no time limit: send /stop or `stop` in the task's thread (mention me in a channel) to cancel one.",
     ),
     ("autocomplete.workflow", "{workflow} \u{2014} {goal}"),
     // /status.
@@ -539,6 +578,7 @@ const EN: &[(&str, &str)] = &[
         "WARNING: dangerous command ({matched}). Read the whole command below before you allow it.",
     ),
     ("permission.card.field.command", "Command"),
+    ("permission.card.field.reason", "Why it asks"),
     (
         "permission.card.command.split",
         "The full command is in the {count} messages above this card.",

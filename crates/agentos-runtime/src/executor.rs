@@ -69,6 +69,9 @@ pub struct RunToolPolicy {
     /// requests carry it ([`RequestOrigin::owner`]) and tools see it
     /// ([`ToolContext::owner`]). Off unless whoever starts the run knows.
     pub owner: bool,
+    /// Nobody sent this run just now: a reminder or another schedule started
+    /// it. Auto mode leaves such a run alone.
+    pub unattended: bool,
 }
 
 /// Messages waiting to join a running turn ("steer"). Once the run has
@@ -78,6 +81,8 @@ pub struct RunToolPolicy {
 #[derive(Debug, Default)]
 pub struct SteerQueue {
     inner: std::sync::Mutex<(bool, Vec<String>)>,
+    /// Messages the run has read.
+    read: std::sync::Mutex<Vec<String>>,
     /// Wakes a run waiting on a permission card when a message arrives.
     arrived: tokio::sync::Notify,
 }
@@ -120,7 +125,15 @@ impl SteerQueue {
         if inner.0 {
             return Vec::new();
         }
-        std::mem::take(&mut inner.1)
+        let waiting = std::mem::take(&mut inner.1);
+        let mut read = self.read.lock().expect("steer queue");
+        read.extend(waiting.iter().cloned());
+        waiting
+    }
+
+    /// Every message the run has read so far, oldest first.
+    pub fn read_so_far(&self) -> Vec<String> {
+        self.read.lock().expect("steer queue").clone()
     }
 
     /// Closes the queue and returns messages no model request has seen.
@@ -143,6 +156,13 @@ impl RunToolPolicy {
     /// [`RunToolPolicy::owner`]).
     pub fn with_owner(mut self, owner: bool) -> Self {
         self.owner = owner;
+        self
+    }
+
+    /// Marks the run as started without a person (see
+    /// [`RunToolPolicy::unattended`]).
+    pub fn with_unattended(mut self, unattended: bool) -> Self {
+        self.unattended = unattended;
         self
     }
 
@@ -1611,6 +1631,12 @@ impl Executor {
                     .get(name)
                     .map(|t| t.side_effect())
                     .unwrap_or(SideEffect::ExternalProcess),
+                workspace: Some(
+                    tool_policy
+                        .workspace
+                        .clone()
+                        .unwrap_or_else(|| self.workspace.clone()),
+                ),
             };
             let metrics = agentos_core::metrics::global();
             let decision = tokio::select! {

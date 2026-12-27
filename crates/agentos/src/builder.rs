@@ -825,6 +825,13 @@ impl AgentBuilder {
         .map_err(|e| BuildError::Setup(e.to_string()))
     }
 
+    /// The provider and the model id that `spec` (`<provider>/<model-id>`)
+    /// names, for a request outside the agent's own runs.
+    pub fn resolve_model(&self, spec: &str) -> Result<(Arc<dyn Provider>, String), BuildError> {
+        let (provider, model) = self.resolve_provider(spec)?;
+        Ok((Arc::from(provider), model))
+    }
+
     fn resolve_provider(&self, spec: &str) -> Result<(Box<dyn Provider>, String), BuildError> {
         if spec.is_empty() {
             return Err(BuildError::InvalidModelSpec(spec.to_owned()));

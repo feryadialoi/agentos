@@ -190,6 +190,7 @@ mod tests {
                 tool: tool.to_owned(),
                 input: serde_json::json!({}),
                 side_effect: class,
+                workspace: None,
             })
             .await
     }

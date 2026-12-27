@@ -31,6 +31,9 @@ pub struct ResolvedConfig {
     /// (ADR 0036): exact ids, flag patterns, server rules.
     pub mcp_rules: agentos::mcp_policy::McpToolRules,
     pub remember_approvals: bool,
+    /// `permissions.mode` and `permissions.reviewer_model`.
+    pub auto_mode: agentos::auto_mode::Mode,
+    pub reviewer_model: Option<String>,
     pub sessions_enabled: bool,
     pub session_db: PathBuf,
     /// Production PostgreSQL URL. `None` keeps the SQLite local default.
@@ -170,6 +173,15 @@ impl ResolvedConfig {
             tool_permissions,
             mcp_rules,
             remember_approvals,
+            auto_mode: config
+                .permissions
+                .as_ref()
+                .and_then(|p| p.mode)
+                .unwrap_or_default(),
+            reviewer_model: config
+                .permissions
+                .as_ref()
+                .and_then(|p| p.reviewer_model.clone()),
             sessions_enabled,
             session_db,
             session_database_url,

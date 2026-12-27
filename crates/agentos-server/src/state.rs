@@ -8,9 +8,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio_util::sync::CancellationToken;
 
 use agentos::Agent;
+use agentos::auto_mode::{Mode, Reviewer};
 use agentos::session::SessionStore;
 
 use crate::ServerSettings;
+use crate::auto_log::AutoLog;
 use crate::broker::PermissionBroker;
 use crate::persist::ExecutionStore;
 use crate::providers::ProviderCatalog;
@@ -69,6 +71,8 @@ pub struct ServerConfig {
     /// Scheduled SQLite snapshots and the databases they cover. `None` or
     /// `enabled: false` = the server writes no backups.
     pub backup: Option<crate::backup::BackupSettings>,
+    /// `permissions.mode`, and the model that reviews unclear calls.
+    pub auto_mode: (Mode, Option<Reviewer>),
 }
 
 impl ServerConfig {
@@ -96,7 +100,15 @@ impl ServerConfig {
             coding: None,
             questions: None,
             backup: None,
+            auto_mode: (Mode::Ask, None),
         }
+    }
+
+    /// Sets which calls of the owner need a card (see
+    /// [`agentos::auto_mode`]).
+    pub fn with_auto_mode(mut self, mode: Mode, reviewer: Option<Reviewer>) -> Self {
+        self.auto_mode = (mode, reviewer);
+        self
     }
 
     /// Sets the snapshot schedule and the SQLite files it covers (CLI
@@ -178,6 +190,9 @@ pub struct ServerState {
     pub executions: Arc<ExecutionStore>,
     /// Token budgets over the usage ledger in `executions`.
     pub budgets: Arc<crate::budgets::Budgets>,
+    /// The mode of the configuration, and what auto mode decided.
+    pub auto_mode: Mode,
+    pub auto_log: Arc<AutoLog>,
     pub supervisor: Arc<Supervisor>,
     /// Provider-neutral runtime control boundary used by gateways.
     pub runtime: Arc<dyn crate::runtime_control::ConversationRuntime>,
@@ -274,6 +289,19 @@ impl ServerState {
             shutdown.clone(),
         )
         .await;
+        let auto_log = Arc::new(match config.store.sqlite_pool_handle() {
+            Some(pool) => AutoLog::with_pool(pool).await?,
+            None => AutoLog::open(&config.db_path).await?,
+        });
+        let (auto_mode, reviewer) = config.auto_mode;
+        if auto_mode != Mode::Ask {
+            let auto = agentos::auto_mode::AutoMode {
+                mode: auto_mode,
+                reviewer,
+                journal: auto_log.clone(),
+            };
+            let _ = supervisor.auto.set((Arc::new(auto), auto_log.clone()));
+        }
 
         // Workflows bind a durable store on the same pool when the
         // sessions store is SQLite (one writer serialization point),
@@ -362,6 +390,8 @@ impl ServerState {
                 executions.clone(),
             )),
             executions,
+            auto_mode,
+            auto_log,
             supervisor: supervisor.clone(),
             runtime: supervisor.clone(),
             broker: supervisor.broker.clone(),
@@ -531,6 +561,10 @@ impl ServerState {
             }
             Ok(_) => {}
             Err(message) => tracing::error!(%message, "permission retention sweep failed"),
+        }
+        // What auto mode decided is kept longer: the trial run needs it.
+        if let Err(message) = self.auto_log.prune().await {
+            tracing::error!(%message, "auto mode retention sweep failed");
         }
         // Delivered and digested gateway outbox rows age out on the same
         // window; dead rows stay until an operator retries or deletes

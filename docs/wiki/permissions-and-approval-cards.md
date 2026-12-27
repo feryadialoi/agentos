@@ -1,6 +1,6 @@
 ---
 title: Permissions and approval cards
-last_synthesized: 2026-12-13
+last_synthesized: 2026-12-27
 sources: [ADR 0003, ADR 0042, ADR 0049, ADR 0050]
 ---
 
@@ -23,6 +23,8 @@ crashes and repeated clicks, so they are checked with a TLA+ model (ADR 0050).
   quotes is an argument (`grep -Ev 'tmpfs|proc'`), and `mount` counts only when
   it lists (no arguments, `-l`, `-t TYPE`). Any other principal
   still gets a card (`CARD_FOR_NON_OPERATOR`).
+- **Auto mode.** With `permissions.mode` set to `auto`, clear calls of the operator run
+  without a card, and some calls ignore an "Always allow" ([Auto mode](auto-mode.md)).
 - **Request.** The executor asks the broker. A durable row in
   `permission_requests` is `pending`, and a single-use sender sits in an
   in-memory map. The gateway posts the card through the outbox.

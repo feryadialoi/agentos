@@ -50,16 +50,11 @@ jobs:
 
   build:
     needs: version
-    strategy:
-      matrix:
-        include:
-          - runner: macos-15
-            asset: agentos-macos-aarch64
-          - runner: ubuntu-24.04
-            asset: agentos-linux-x86_64
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
-    steps:
+    env:
+      ASSET: agentos-linux-x86_64
+    steps: &build-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.SHA }}
@@ -75,24 +70,36 @@ jobs:
         run: ./target/release/agentos --version
       - name: Package
         run: |
-          tar -czf "${{ matrix.asset }}.tar.gz" -C target/release agentos
-          shasum -a 256 "${{ matrix.asset }}.tar.gz" > "${{ matrix.asset }}.tar.gz.sha256"
+          tar -czf "$ASSET.tar.gz" -C target/release agentos
+          shasum -a 256 "$ASSET.tar.gz" > "$ASSET.tar.gz.sha256"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ matrix.asset }}
-          path: ${{ matrix.asset }}.tar.gz*
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}.tar.gz*
           if-no-files-found: error
+
+  # Apart from the Linux build: GitHub is sometimes out of macOS runners and cancels the job after
+  # 15 minutes. The server needs only the Linux binary, so nothing but `release-macos` waits for this.
+  build-macos:
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      ASSET: agentos-macos-aarch64
+    steps: *build-steps
 
   release:
     needs: [version, build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-    steps:
+    env:
+      ASSET: agentos-linux-x86_64
+    steps: &release-steps
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: ${{ env.ASSET }}
           path: dist
-          merge-multiple: true
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -111,6 +118,17 @@ jobs:
             sleep $((attempt * 15))
           done
           exit 1
+
+  # Adds the macOS archive to the published release. When its build found no runner, re-running the
+  # failed jobs of that run adds it later.
+  release-macos:
+    needs: [version, release, build-macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      ASSET: agentos-macos-aarch64
+    steps: *release-steps
 
   # The server image, tagged with the release version and the commit. It packages the Linux binary
   # the build job already compiled instead of compiling it again inside Docker.

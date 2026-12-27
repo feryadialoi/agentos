@@ -282,6 +282,14 @@
     "AgentSection": {
       "type": "object",
       "properties": {
+        "finish_check": {
+          "description": "Shell command that must pass before a run that changed files may\nfinish, such as `cargo test` or `specos check`. When it fails the\nmodel gets the output and goes on, at most 3 times. It runs in the\nworkspace without an approval.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "max_turns": {
           "type": [
             "integer",
@@ -1006,6 +1014,11 @@
             "null"
           ],
           "default": null
+        },
+        "trust_read_only": {
+          "description": "Believe the server when it marks a tool as read-only, and run those\ntools without an approval, like the built-in reading tools. Only for a\nserver you trust: the mark is its own claim. Rules in\n`permissions.mcp` still come first.",
+          "type": "boolean",
+          "default": false
         },
         "url": {
           "description": "Streamable HTTP endpoint (when set, `command` is ignored).",

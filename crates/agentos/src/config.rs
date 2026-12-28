@@ -493,6 +493,11 @@ pub struct ServerExecutionSection {
     pub max_queued_runs: Option<usize>,
     /// Grace period for active executions on shutdown, seconds (default 30).
     pub shutdown_grace_seconds: Option<u64>,
+    /// Save each run's tool calls so that it can go on after a restart
+    /// (default false). For now this only saves them: a run that a restart
+    /// cuts off still ends as failed.
+    #[serde(alias = "resumeAfterRestart")]
+    pub resume_after_restart: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]

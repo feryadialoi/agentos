@@ -25,6 +25,7 @@ use crate::broker::PermissionBroker;
 use crate::events::{ExecutionEvent, error_class};
 use crate::persist::{ExecutionStore, now_ms};
 use crate::registry::{ExecutionEntry, ExecutionRegistry, ExecutionSpec, TerminalSnapshot};
+use crate::run_record::{SavedRun, StoreJournal};
 
 /// AgentError import (cancellation detection + classification).
 use agentos::AgentError;
@@ -238,6 +239,13 @@ impl Supervisor {
             return Err(ApiError::queue_full());
         }
 
+        let run_record = if self.settings.execution.resume_after_restart {
+            let account = usage_account.as_ref();
+            let saved = SavedRun::new(&tool_policy, &images, &required_files, account);
+            Some(saved.to_json().map_err(ApiError::internal)?)
+        } else {
+            None
+        };
         let entry = self
             .register_execution(
                 session_id.clone(),
@@ -249,6 +257,7 @@ impl Supervisor {
                 request_hash,
                 usage_account,
                 usage_reservation,
+                run_record,
             )
             .await?;
 
@@ -358,6 +367,7 @@ impl Supervisor {
         request_hash: &str,
         usage_account: Option<crate::budgets::UsageAccount>,
         usage_reservation: Option<crate::budgets::Reservation>,
+        run_record: Option<String>,
     ) -> Result<Arc<ExecutionEntry>, ApiError> {
         let id = uuid::Uuid::now_v7().to_string();
         let model_final = model.unwrap_or_else(|| self.agent.model().to_owned());
@@ -388,6 +398,7 @@ impl Supervisor {
                 principal,
                 idempotency_key.as_deref(),
                 Some(request_hash),
+                run_record.as_deref(),
             )
             .await
             .map_err(ApiError::internal)?;
@@ -763,6 +774,10 @@ async fn run_pump(
     let mut tool_policy = tool_policy;
     if tool_policy.token_budget.is_none() {
         tool_policy.token_budget = supervisor.settings.budgets.max_tokens_per_turn;
+    }
+    if supervisor.settings.execution.resume_after_restart {
+        let journal = StoreJournal::new(supervisor.store.clone(), entry.spec.id.clone());
+        tool_policy = tool_policy.with_journal(Arc::new(journal));
     }
 
     // The cancelled run carries the entry's token; lifecycle events are
@@ -1314,7 +1329,7 @@ mod tests {
         // target (finish_and_emit) cannot verify the row side.
         supervisor
             .store
-            .insert_execution(&row, "local", None, None)
+            .insert_execution(&row, "local", None, None, None)
             .await
             .expect("insert execution row");
         let _ = entry.transition_to(RunStatus::Running).await;
@@ -1615,6 +1630,22 @@ mod tests {
         turns: Vec<MockTurn>,
         max_tokens_per_turn: Option<u64>,
     ) -> (Arc<Supervisor>, Arc<MockProvider>, tempfile::TempDir) {
+        let settings = ServerSettings {
+            budgets: BudgetSettings {
+                max_tokens_per_turn,
+                ..BudgetSettings::default()
+            },
+            ..ServerSettings::default()
+        };
+        supervisor_with(turns, settings, Vec::new()).await
+    }
+
+    /// A supervisor over a scripted provider, with the delay tool and these.
+    async fn supervisor_with(
+        turns: Vec<MockTurn>,
+        settings: ServerSettings,
+        tools: Vec<Arc<dyn agentos::Tool>>,
+    ) -> (Arc<Supervisor>, Arc<MockProvider>, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("db.sqlite3");
         let session_store: Arc<dyn SessionStore> = Arc::new(
@@ -1623,23 +1654,18 @@ mod tests {
                 .expect("session store"),
         );
         let provider = Arc::new(MockProvider::new(turns));
-        let agent = Agent::builder()
+        let mut agent = Agent::builder()
             .name("budget-test")
             .workspace(dir.path())
             .model("mock/server")
             .with_provider(provider.clone())
             .with_tool(Arc::new(DelayTool))
-            .with_session_store(session_store.clone())
-            .build()
-            .expect("agent");
+            .with_session_store(session_store.clone());
+        for tool in tools {
+            agent = agent.with_tool(tool);
+        }
+        let agent = agent.build().expect("agent");
         let store = Arc::new(ExecutionStore::open(&path).await.expect("store"));
-        let settings = ServerSettings {
-            budgets: BudgetSettings {
-                max_tokens_per_turn,
-                ..BudgetSettings::default()
-            },
-            ..ServerSettings::default()
-        };
         let supervisor = Supervisor::start(
             settings,
             agent,
@@ -1774,6 +1800,159 @@ mod tests {
     /// One model response that calls the delay tool (30 tokens).
     fn tool_turn(step: u32) -> MockTurn {
         MockTurn::ToolUses(vec![("delay".into(), serde_json::json!({ "step": step }))])
+    }
+
+    /// Runs until the test opens it, so the test can look at a run while one
+    /// of its calls is in the middle.
+    #[derive(Default)]
+    struct GateTool {
+        entered: tokio::sync::Notify,
+        open: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl agentos::Tool for GateTool {
+        fn name(&self) -> &str {
+            "gate"
+        }
+        fn description(&self) -> &str {
+            "waits until it is opened"
+        }
+        fn input_schema(&self) -> &serde_json::Value {
+            static EMPTY: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+            EMPTY.get_or_init(|| serde_json::json!({"type": "object"}))
+        }
+        fn side_effect(&self) -> agentos::SideEffect {
+            agentos::SideEffect::ReadOnly
+        }
+        async fn execute(
+            &self,
+            _input: &serde_json::Value,
+            _ctx: &agentos::ToolContext,
+        ) -> Result<agentos::ToolOutput, agentos::ToolError> {
+            self.entered.notify_one();
+            self.open.notified().await;
+            Ok(agentos::ToolOutput::text("opened"))
+        }
+    }
+
+    /// Starts a run that calls `delay` and `gate` in one response and
+    /// returns once the gate call is in the middle.
+    async fn run_up_to_the_gate(
+        resume_after_restart: bool,
+    ) -> (
+        Arc<Supervisor>,
+        Arc<ExecutionEntry>,
+        Arc<GateTool>,
+        tempfile::TempDir,
+    ) {
+        let mut settings = ServerSettings::default();
+        settings.execution.resume_after_restart = resume_after_restart;
+        let gate = Arc::new(GateTool::default());
+        let calls = MockTurn::ToolUses(vec![
+            ("delay".into(), serde_json::json!({})),
+            ("gate".into(), serde_json::json!({})),
+        ]);
+        let (supervisor, _provider, dir) = supervisor_with(
+            vec![calls, MockTurn::Text("done".into())],
+            settings,
+            vec![gate.clone()],
+        )
+        .await;
+        let session = supervisor
+            .session_store
+            .create_session("saved run")
+            .await
+            .expect("session");
+        let submission = submit_turn(&supervisor, &session.to_string(), None, None, None).await;
+        let Ok(Submission::Created(entry)) = submission else {
+            panic!("submission was not accepted");
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), gate.entered.notified())
+            .await
+            .expect("the gate call starts");
+        (supervisor, entry, gate, dir)
+    }
+
+    /// Whether anything is saved for a run: its record, and its calls.
+    async fn saved(
+        supervisor: &Supervisor,
+        id: &str,
+    ) -> (Option<String>, Vec<crate::run_record::SavedStep>) {
+        (
+            supervisor.store.run_record(id).await.expect("record"),
+            supervisor.store.run_steps(id).await.expect("steps"),
+        )
+    }
+
+    // spec: durable-execution.R-004
+    // spec: durable-execution.R-005
+    // spec: durable-execution.R-006
+    #[tokio::test]
+    async fn each_call_is_saved_by_itself_and_the_end_of_the_run_deletes_it() {
+        let (supervisor, entry, gate, _dir) = run_up_to_the_gate(true).await;
+        let id = &entry.spec.id;
+
+        // The delay call ends while the gate call still runs.
+        let steps = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let (_, steps) = saved(&supervisor, id).await;
+                if steps.iter().any(|step| step.result.is_some()) {
+                    return steps;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the finished call is saved while the other one runs");
+        let mut calls: Vec<_> = steps
+            .iter()
+            .map(|step| (step.tool.as_str(), step.result.clone()))
+            .collect();
+        calls.sort();
+        assert_eq!(
+            calls,
+            [("delay", Some(("done".into(), false))), ("gate", None)]
+        );
+        let record = saved(&supervisor, id).await.0.expect("a saved run");
+        assert!(!SavedRun::from_json(&record).expect("record").policy().owner);
+
+        gate.open.notify_one();
+        let row = wait_for_terminal_row(&supervisor, &entry).await;
+        assert_eq!(row.status, RunStatus::Completed);
+        assert_eq!(saved(&supervisor, id).await, (None, Vec::new()));
+    }
+
+    // spec: durable-execution.R-006
+    #[tokio::test]
+    async fn a_cancelled_or_failed_run_leaves_nothing_saved() {
+        let (supervisor, entry, _gate, _dir) = run_up_to_the_gate(true).await;
+        assert!(saved(&supervisor, &entry.spec.id).await.0.is_some());
+        entry.cancel.cancel();
+        let row = wait_for_terminal_row(&supervisor, &entry).await;
+        assert_eq!(row.status, RunStatus::Cancelled);
+        assert_eq!(saved(&supervisor, &row.id).await, (None, Vec::new()));
+
+        let mut settings = ServerSettings::default();
+        settings.execution.resume_after_restart = true;
+        // One tool turn, then the script has run out and the provider fails.
+        let (supervisor, _provider, _dir) =
+            supervisor_with(vec![tool_turn(1)], settings, Vec::new()).await;
+        let row = run_to_end(&supervisor, None).await;
+        assert_eq!(row.status, RunStatus::Failed);
+        assert_eq!(saved(&supervisor, &row.id).await, (None, Vec::new()));
+    }
+
+    // spec: durable-execution.R-001
+    #[tokio::test]
+    async fn nothing_is_saved_unless_it_is_switched_on() {
+        let default = ServerSettings::default().execution.resume_after_restart;
+        assert!(!default);
+        let (supervisor, entry, gate, _dir) = run_up_to_the_gate(default).await;
+        assert_eq!(saved(&supervisor, &entry.spec.id).await, (None, Vec::new()));
+        gate.open.notify_one();
+        let row = wait_for_terminal_row(&supervisor, &entry).await;
+        assert_eq!(row.status, RunStatus::Completed);
     }
 
     async fn ledger(supervisor: &Supervisor) -> Vec<crate::persist::UsageRow> {

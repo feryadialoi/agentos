@@ -160,6 +160,23 @@ CREATE TABLE IF NOT EXISTS gateway_usage_marks (
     created_ms INTEGER NOT NULL,
     PRIMARY KEY (day, mark)
 );
+-- What an unfinished run needs to go on after a restart (ADR 0055). Rows
+-- are deleted when their execution ends.
+CREATE TABLE IF NOT EXISTS run_records (
+    execution_id TEXT PRIMARY KEY,
+    spec_json TEXT NOT NULL,
+    created_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS run_steps (
+    execution_id TEXT NOT NULL,
+    call_id TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    started_ms INTEGER NOT NULL,
+    finished_ms INTEGER,
+    is_error INTEGER,
+    content TEXT,
+    PRIMARY KEY (execution_id, call_id)
+);
 "#;
 
 /// One usage ledger row: what one subject used with one bot on one UTC day.
@@ -1268,8 +1285,14 @@ impl ExecutionStore {
         principal: &str,
         idempotency_key: Option<&str>,
         request_hash: Option<&str>,
+        run_record: Option<&str>,
     ) -> Result<bool, String> {
         let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
         let result = sqlx::query(
             "INSERT OR IGNORE INTO executions \
              (id, session_id, status, model, input_text, created_ms, working_directory, \
@@ -1286,10 +1309,125 @@ impl ExecutionStore {
         .bind(principal)
         .bind(idempotency_key)
         .bind(request_hash)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        let inserted = result.rows_affected() > 0;
+        if let Some(record) = run_record.filter(|_| inserted) {
+            sqlx::query(
+                "INSERT INTO run_records (execution_id, spec_json, created_ms) VALUES (?, ?, ?)",
+            )
+            .bind(&row.id)
+            .bind(record)
+            .bind(row.created_ms as i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("saving how a run started: {e}"))?;
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(inserted)
+    }
+
+    /// Saves that a tool call is about to run.
+    pub async fn start_step(
+        &self,
+        execution_id: &str,
+        call_id: &str,
+        tool: &str,
+    ) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        sqlx::query(
+            "INSERT INTO run_steps (execution_id, call_id, tool, started_ms) VALUES (?, ?, ?, ?)",
+        )
+        .bind(execution_id)
+        .bind(call_id)
+        .bind(tool)
+        .bind(now_ms() as i64)
         .execute(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
-        Ok(result.rows_affected() > 0)
+        Ok(())
+    }
+
+    /// Saves the result of a started tool call.
+    pub async fn finish_step(
+        &self,
+        execution_id: &str,
+        call_id: &str,
+        content: &str,
+        is_error: bool,
+    ) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let result = sqlx::query(
+            "UPDATE run_steps SET finished_ms = ?, is_error = ?, content = ? \
+             WHERE execution_id = ? AND call_id = ?",
+        )
+        .bind(now_ms() as i64)
+        .bind(is_error)
+        .bind(content)
+        .bind(execution_id)
+        .bind(call_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        if result.rows_affected() == 0 {
+            return Err("the start of this call was never saved".into());
+        }
+        Ok(())
+    }
+
+    /// How an unfinished run was started, when that was saved.
+    pub async fn run_record(&self, execution_id: &str) -> Result<Option<String>, String> {
+        sqlx::query_scalar("SELECT spec_json FROM run_records WHERE execution_id = ?")
+            .bind(execution_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// The saved tool calls of an unfinished run, in the order they started.
+    pub async fn run_steps(
+        &self,
+        execution_id: &str,
+    ) -> Result<Vec<crate::run_record::SavedStep>, String> {
+        let rows: Vec<(String, String, Option<String>, Option<bool>)> = sqlx::query_as(
+            "SELECT call_id, tool, content, is_error FROM run_steps \
+             WHERE execution_id = ? ORDER BY rowid",
+        )
+        .bind(execution_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(call_id, tool, content, is_error)| crate::run_record::SavedStep {
+                    call_id,
+                    tool,
+                    result: content.zip(is_error),
+                },
+            )
+            .collect())
+    }
+
+    /// Deletes what was saved for runs that have ended or no longer exist.
+    /// The end of a run deletes its own rows; this catches the others, such
+    /// as runs an older version ended after a rollback.
+    pub async fn prune_run_records(&self) -> Result<u64, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let mut pruned = 0;
+        for table in ["run_records", "run_steps"] {
+            pruned += sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE execution_id NOT IN \
+                 (SELECT id FROM executions \
+                  WHERE status NOT IN ('completed', 'failed', 'cancelled'))"
+            )))
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?
+            .rows_affected();
+        }
+        Ok(pruned)
     }
 
     /// Looks up an idempotency mapping: `(execution_id, request_hash)`.
@@ -1504,6 +1642,17 @@ impl ExecutionStore {
             .execute(&mut *conn)
             .await
             .map_err(|e| format!("appending terminal event: {e}"))?;
+            // An ended run never goes on, so what was saved for that goes.
+            for statement in [
+                "DELETE FROM run_records WHERE execution_id = ?",
+                "DELETE FROM run_steps WHERE execution_id = ?",
+            ] {
+                sqlx::query(statement)
+                    .bind(id)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| format!("deleting the saved run: {e}"))?;
+            }
             sqlx::raw_sql("COMMIT")
                 .execute(&mut *conn)
                 .await
@@ -2516,7 +2665,7 @@ mod tests {
         ];
         for (id, status, class, message, finished) in runs {
             store
-                .insert_execution(&row(id, RunStatus::Queued), "tester", None, None)
+                .insert_execution(&row(id, RunStatus::Queued), "tester", None, None, None)
                 .await
                 .expect("insert");
             sqlx::query(
@@ -2544,6 +2693,70 @@ mod tests {
         assert_eq!(empty, crate::alerts::ProviderWindow::default());
     }
 
+    // spec: durable-execution.R-006
+    #[tokio::test]
+    async fn what_is_saved_for_an_ended_or_missing_run_is_pruned() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExecutionStore::open(&dir.path().join("db.sqlite3"))
+            .await
+            .expect("store");
+        for (id, status) in [
+            ("live", RunStatus::Running),
+            ("ended", RunStatus::Completed),
+        ] {
+            assert!(
+                store
+                    .insert_execution(&row(id, status), "local", None, None, Some("{}"))
+                    .await
+                    .expect("insert")
+            );
+        }
+        for id in ["live", "ended", "missing"] {
+            store.start_step(id, "call", "shell").await.expect("start");
+        }
+
+        assert_eq!(store.prune_run_records().await.expect("prune"), 3);
+
+        assert!(store.run_record("live").await.expect("record").is_some());
+        assert_eq!(store.run_steps("live").await.expect("steps").len(), 1);
+        assert!(store.run_record("ended").await.expect("record").is_none());
+        for id in ["ended", "missing"] {
+            assert!(store.run_steps(id).await.expect("steps").is_empty());
+        }
+    }
+
+    /// SC-003 of specs/durable-execution.md: what saving costs one call.
+    /// Run it with `cargo test --release -p agentos-server --lib -- --ignored
+    /// --nocapture saving_a_call`.
+    #[tokio::test]
+    #[ignore = "a measurement, not a check"]
+    async fn saving_a_call_is_timed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExecutionStore::open(&dir.path().join("db.sqlite3"))
+            .await
+            .expect("store");
+        let result = "x".repeat(8 * 1024);
+        let mut times = Vec::new();
+        for call in 0..1_000 {
+            let call = call.to_string();
+            let begun = std::time::Instant::now();
+            store
+                .start_step("run", &call, "shell")
+                .await
+                .expect("start");
+            store
+                .finish_step("run", &call, &result, false)
+                .await
+                .expect("finish");
+            times.push(begun.elapsed());
+        }
+        times.sort();
+        println!(
+            "start and result of one call, 8 KiB: p50 {:?}, p95 {:?}, max {:?}",
+            times[500], times[950], times[999]
+        );
+    }
+
     /// The transactional terminal stamp writes the row and the terminal
     /// event together: log max seq is terminal and matches row.status.
     #[tokio::test]
@@ -2556,7 +2769,7 @@ mod tests {
         let queued = row("00000000-0000-0000-0000-000000000001", RunStatus::Queued);
         assert!(
             store
-                .insert_execution(&queued, "local", None, None)
+                .insert_execution(&queued, "local", None, None, None)
                 .await
                 .expect("insert")
         );

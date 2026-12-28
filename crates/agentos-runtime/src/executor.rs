@@ -20,6 +20,7 @@ use agentos_core::permission::{
     ApprovalHandler, ApprovalOutcome, Decision, PermissionPolicy, PermissionRequest,
 };
 use agentos_core::provider::{Provider, ProviderError};
+use agentos_core::run_journal::RunJournal;
 use agentos_core::state::AgentState;
 use agentos_core::tool::{SideEffect, ToolContext, ToolError};
 
@@ -72,6 +73,9 @@ pub struct RunToolPolicy {
     /// Nobody sent this run just now: a reminder or another schedule started
     /// it. Auto mode leaves such a run alone.
     pub unattended: bool,
+    /// Saves this run's tool calls as they start and end (ADR 0055). `None`
+    /// saves nothing.
+    pub journal: Option<Arc<dyn RunJournal>>,
 }
 
 /// Messages waiting to join a running turn ("steer"). Once the run has
@@ -191,6 +195,12 @@ impl RunToolPolicy {
 
     pub fn with_steer(mut self, steer: std::sync::Arc<SteerQueue>) -> Self {
         self.steer = Some(steer);
+        self
+    }
+
+    /// Saves the run's tool calls (see [`RunToolPolicy::journal`]).
+    pub fn with_journal(mut self, journal: Arc<dyn RunJournal>) -> Self {
+        self.journal = Some(journal);
         self
     }
 
@@ -1890,11 +1900,22 @@ impl Executor {
         )
         .await;
 
+        let journal = tool_policy.journal.as_deref();
+        let mut saved_start = false;
         let outcome = match self.registry.get(name) {
             None => Err(ToolError::Execution(format!("unknown tool {name:?}"))),
             Some(tool) => match self.registry.validate(name, input) {
                 Err(e) => Err(e),
-                Ok(()) => {
+                Ok(()) => 'run: {
+                    if let Some(journal) = journal {
+                        if let Err(error) = journal.started(id, name).await {
+                            tracing::error!(tool = %name, call_id = %id, %error, "saving the start of a tool call");
+                            break 'run Err(ToolError::Execution(
+                                "not run: the start of this call could not be saved".into(),
+                            ));
+                        }
+                        saved_start = true;
+                    }
                     let ctx = ToolContext {
                         workspace: workspace.to_path_buf(),
                         cancellation: cancel.child_token(),
@@ -1917,7 +1938,9 @@ impl Executor {
         let metrics = agentos_core::metrics::global();
         metrics.tool_duration_millis(duration_ms);
 
-        match outcome {
+        // What a cancelled call did is unknown, so it gets no saved result.
+        let save_result = saved_start && !matches!(outcome, Err(ToolError::Cancelled));
+        let (content, is_error) = match outcome {
             Ok(output) => {
                 metrics.tool_call(false);
                 emit(
@@ -1932,11 +1955,7 @@ impl Executor {
                 // Known secret values are masked here, the one point every
                 // tool result passes on its way to the model, the session
                 // store and the chat.
-                ContentBlock::ToolResult {
-                    tool_use_id: id.clone(),
-                    content: agentos_core::secrets::redact_owned(output.content),
-                    is_error: false,
-                }
+                (agentos_core::secrets::redact_owned(output.content), false)
             }
             Err(err) => {
                 // A failed command carries its stdout and stderr in the error.
@@ -1951,12 +1970,20 @@ impl Executor {
                     },
                 )
                 .await;
-                ContentBlock::ToolResult {
-                    tool_use_id: id.clone(),
-                    content: error,
-                    is_error: true,
-                }
+                (error, true)
             }
+        };
+        if let Some(journal) = journal.filter(|_| save_result) {
+            // The run goes on: after a crash the call then counts as one
+            // whose outcome is unknown, never as one that did not run.
+            if let Err(error) = journal.finished(id, &content, is_error).await {
+                tracing::error!(tool = %name, call_id = %id, %error, "saving the result of a tool call");
+            }
+        }
+        ContentBlock::ToolResult {
+            tool_use_id: id.clone(),
+            content,
+            is_error,
         }
     }
 }

@@ -1,7 +1,7 @@
 ---
 title: Durable turns and restarts
-last_synthesized: 2026-12-07
-sources: [ADR 0042, ADR 0038, ADR 0013]
+last_synthesized: 2026-12-28
+sources: [ADR 0042, ADR 0038, ADR 0013, ADR 0055]
 ---
 
 # Durable turns and restarts
@@ -13,8 +13,10 @@ silence and never get a turn run twice. When a restart cuts a turn off, the bot
 says so and asks for the message again, because the turn's tools may already
 have acted (owner decision, 2026-11-15).
 
-Not done: resuming a turn. There are no durable tool checkpoints, so executions
-are not resumed (`docs/reliability/failure-modes.md`, section 7).
+Not done yet: resuming a turn. `specs/durable-execution.md` is approved and being
+built in steps. The first step saves what a run needs to go on (see "Saved runs"
+below). Until the next one, a cut-off turn still ends as described here
+(`docs/reliability/failure-modes.md`, section 7).
 
 ## How it works
 
@@ -52,13 +54,20 @@ are not resumed (`docs/reliability/failure-modes.md`, section 7).
   Shutdown drains 30 s and cancels 5 s; compose `stop_grace_period` is 45 s.
 - **API runs.** An execution in flight at restart becomes `failed` with class
   `interrupted_by_restart`. No resume, no repeat.
+- **Saved runs.** Only with `resume_after_restart` on. `run_records` holds how a run
+  started: its rights, limits, context and images. `run_steps` holds one row per tool
+  call, written before the tool runs and completed with its masked result when it ends.
+  A row without a result means nobody knows what the call did. When the start cannot be
+  saved, the tool does not run. The end of the run deletes both, and boot deletes rows
+  whose run has ended. Nothing reads them yet.
 - **Session lookup.** A surface's latest session is found by title through an index;
   the in-memory session cache is an LRU of 4096 surfaces.
 
 ## Configuration
 
 `server.permissions.timeoutSeconds`, `server.permissions.question_timeout_seconds`,
-`server.execution.shutdownGraceSeconds`, `busy_input_mode`. Compose
+`server.execution.shutdown_grace_seconds`, `server.execution.resume_after_restart`
+(default false, also accepted as `resumeAfterRestart`), `busy_input_mode`. Compose
 `stop_grace_period` in `deploy/docker-compose.yml`.
 
 ## Failure modes
@@ -85,6 +94,8 @@ are not resumed (`docs/reliability/failure-modes.md`, section 7).
 - `crates/agentos-server/src/gateway.rs`: boot drain (search `chat.restarted`),
   `run_discord_chat`, `steer_running_turn`.
 - `crates/agentos-server/src/outbox.rs`: `OutboxPolicy` (`max_attempts: 6`).
+- `crates/agentos-core/src/run_journal.rs`, `crates/agentos-server/src/run_record.rs`:
+  what is saved of a run; `execute_one` in `crates/agentos-runtime/src/executor.rs` calls it.
 - `crates/agentos-server/tests/gateway_inbox_properties.rs`,
   `gateway_outbox_properties.rs`: the reference-model tests.
 - `crates/agentos-gateway/src/i18n.rs`: `chat.restarted`.

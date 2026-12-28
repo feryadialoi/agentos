@@ -30,7 +30,7 @@ const STDERR_TAIL: u64 = 4 * 1024;
 /// The variables the child gets. Everything else stays out, above all
 /// `ANTHROPIC_API_KEY`: it takes precedence over the plan's login and would
 /// bill the API without a word.
-const PASSED_ENV: &[&str] = &[
+pub const PASSED_ENV: &[&str] = &[
     "PATH",
     "HOME",
     "USER",

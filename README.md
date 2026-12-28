@@ -79,6 +79,7 @@ agentos mcp list                 # MCP servers: list|status|tools|inspect|test
 agentos skill list               # Agent Skills: list|inspect|validate|add|remove
 agentos knowledge --help         # knowledge base
 agentos team --help              # team workflows: run|status|events|approve
+agentos run --output-format json "..."   # events as JSON lines, for programs
 agentos eval --help              # evaluation and benchmarks
 agentos serve                    # HTTP server
 agentos doctor                   # environment checks

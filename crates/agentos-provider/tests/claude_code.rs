@@ -389,6 +389,8 @@ async fn an_answer_streams_and_counts_cached_input() {
     );
     assert_eq!(response.stop_reason, StopReason::EndTurn);
     assert_eq!(response.usage.input_tokens, 1202);
+    // What it wrote to the cache was read for the first time.
+    assert_eq!(response.usage.cached_input_tokens, 200);
     assert_eq!(response.usage.output_tokens, 30);
 }
 

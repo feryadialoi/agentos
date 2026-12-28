@@ -43,6 +43,39 @@ pub async fn dispatch(command: EvalCommand) -> Result<()> {
             )
             .await
         }
+        #[cfg(unix)]
+        EvalCommand::Versus {
+            suite,
+            model,
+            trials,
+            only,
+            name,
+            max_runs,
+            max_tokens,
+            scenarios,
+            yes,
+        } => {
+            crate::versus_cmd::run(crate::versus_cmd::Options {
+                suite,
+                model,
+                trials,
+                only,
+                name,
+                limits: agentos_eval::versus::Limits {
+                    max_runs,
+                    max_tokens,
+                },
+                scenarios,
+                yes,
+            })
+            .await
+        }
+        #[cfg(unix)]
+        EvalCommand::VersusReport { name } => crate::versus_cmd::report(&name),
+        #[cfg(not(unix))]
+        EvalCommand::Versus { .. } | EvalCommand::VersusReport { .. } => {
+            bail!("the comparison needs macOS or Linux")
+        }
         EvalCommand::Report { run, format } => report(&run, &format),
         EvalCommand::Compare {
             baseline,
@@ -78,6 +111,7 @@ fn list(scenarios_dir: &Path) -> Result<()> {
             let agent = match &manifest.agent {
                 agentos_eval::AgentSpec::Mock { .. } => "mock".to_owned(),
                 agentos_eval::AgentSpec::Model { model, .. } => model.clone(),
+                agentos_eval::AgentSpec::Versus => "versus".to_owned(),
             };
             println!("    {id} ({} — {agent})", manifest.name);
         }
@@ -156,6 +190,7 @@ async fn run(
                 agentos_eval::AgentSpec::Mock { turns } => agentos_eval::AgentSpec::Mock {
                     turns: turns.clone(),
                 },
+                agentos_eval::AgentSpec::Versus => agentos_eval::AgentSpec::Versus,
             };
             eval::LoadedScenario {
                 manifest,

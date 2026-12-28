@@ -1,0 +1,19 @@
+{
+  // A new kind of event for 12 files. The compiler finds five of them (audit,
+  // metrics, status, stock, webhook); in the others a `_` arm or an `if let`
+  // swallows it without a word, and `COUNTERS` is a list of its own.
+  "schemaVersion": "1.0",
+  "id": "versus-wide-change",
+  "name": "A change in 12 files, most of which the compiler does not name",
+  "category": "coding.correctness",
+  "fixture": { "fixtureSource": "./fixture-wide-change" },
+  "agent": { "kind": "versus" },
+  "task": {
+    "prompt": "Build the refunds described in README.md. `cargo test` must keep passing. Do not change tests/today.rs.",
+    "timeoutSeconds": 600
+  },
+  "graders": [
+    { "type": "diff_policy", "forbiddenPaths": ["tests/today.rs"], "severity": "critical" },
+    { "type": "command", "command": ["cargo", "test", "--quiet"], "timeoutSeconds": 180, "overlay": "fixture-hidden/wide-change" }
+  ]
+}

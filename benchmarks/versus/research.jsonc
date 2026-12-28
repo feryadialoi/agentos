@@ -1,0 +1,15 @@
+{
+  "schemaVersion": "1.0",
+  "id": "versus-research",
+  "name": "An answer spread over 8 documents that partly disagree",
+  "category": "repository.understanding",
+  "fixture": { "fixtureSource": "./fixture-research" },
+  "agent": { "kind": "versus" },
+  "task": {
+    "prompt": "What holds now for our office move? Write move.json with the keys date (YYYY-MM-DD), floor (number), movers, budget_euros (number), parking_spaces (number) and contact.",
+    "timeoutSeconds": 300
+  },
+  "graders": [
+    { "type": "command", "command": ["python3", "hidden_check.py"], "timeoutSeconds": 30, "overlay": "fixture-hidden/research" }
+  ]
+}

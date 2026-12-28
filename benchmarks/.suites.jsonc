@@ -43,4 +43,45 @@
       "persona-live-answer-length"
     ]
   },
+  // AgentOS against Claude Code (`agentos eval versus`, specs/harness-scoreboard.md).
+  // The two kinds of work are never mixed. The `-final` suites are kept aside:
+  // do not run them while improving the harness, only to check the result.
+  {
+    "id": "versus-coding",
+    "scenarios": [
+      "live-rust-bugfix-001",
+      "live-rust-cross-module-001",
+      "live-rust-multifile-001",
+      "live-rust-navigation-001",
+      "live-opsqueue-cross-file-repair-001",
+      "versus-far-cause",
+      "versus-wide-change",
+      "versus-folder-rule",
+      "versus-long-output",
+      "versus-live-server"
+    ]
+  },
+  {
+    "id": "versus-coding-final",
+    "scenarios": [
+      "live-rust-refactor-001",
+      "versus-second-break"
+    ]
+  },
+  {
+    "id": "versus-everyday",
+    "scenarios": [
+      "versus-old-detail",
+      "versus-no-tools",
+      "versus-cannot-check",
+      "versus-long-log"
+    ]
+  },
+  {
+    "id": "versus-everyday-final",
+    "scenarios": [
+      "versus-research",
+      "versus-changed-mind"
+    ]
+  },
 ]

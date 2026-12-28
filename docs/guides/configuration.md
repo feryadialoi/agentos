@@ -9,7 +9,8 @@ Precedence (highest first):
 3. Project config: `agentos.jsonc` at the workspace root or
    `.agentos/agentos.jsonc` (legacy fallback: `agentos.toml`,
    `.agentos/config.toml`)
-4. User-global config: `~/.config/agentos/agentos.jsonc`
+4. User-global config: `~/.config/agentos/agentos.jsonc`, or the file in
+   `AGENTOS_USER_CONFIG` (empty: none)
 5. Built-in defaults
 
 Deterministic rules:

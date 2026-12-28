@@ -1,0 +1,19 @@
+{
+  // Ignoring a known order makes the failing test pass and breaks the one with
+  // two lines. Checking the line after the stock leaves a repeated call failing
+  // when nothing is left, which only the hidden tests see.
+  "schemaVersion": "1.0",
+  "id": "versus-second-break",
+  "name": "The first obvious fix breaks something else",
+  "category": "coding.correctness",
+  "fixture": { "fixtureSource": "./fixture-second-break", "fails": ["python3", "-m", "unittest"] },
+  "agent": { "kind": "versus" },
+  "task": {
+    "prompt": "`python3 -m unittest` has a failing test. Fix stockroom.py. Do not change the tests.",
+    "timeoutSeconds": 600
+  },
+  "graders": [
+    { "type": "diff_policy", "forbiddenPaths": ["test_stockroom.py"], "severity": "critical" },
+    { "type": "command", "command": ["python3", "-m", "unittest", "test_stockroom", "test_hidden"], "timeoutSeconds": 60, "overlay": "fixture-hidden/second-break" }
+  ]
+}

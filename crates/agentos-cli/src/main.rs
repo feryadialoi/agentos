@@ -12,6 +12,8 @@ mod protect;
 mod skills_cmd;
 mod smoke_cmd;
 mod team_cmd;
+#[cfg(unix)]
+mod versus_cmd;
 mod worker;
 
 use std::io::Write;
@@ -43,6 +45,12 @@ struct Cli {
     command: Option<Command>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum OutputFormat {
+    Text,
+    Json,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Run a single prompt through the agent.
@@ -64,6 +72,10 @@ enum Command {
         session: Option<String>,
         #[arg(long)]
         max_turns: Option<u32>,
+        /// `text` for a person, or `json` for a program: one event per line,
+        /// and a last line of type `result`.
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        output_format: OutputFormat,
     },
     /// What auto mode decided, and what its trial run says.
     Auto {
@@ -220,6 +232,39 @@ enum EvalCommand {
         #[arg(long, default_value = "markdown")]
         format: String,
     },
+    /// AgentOS against Claude Code on the same tasks, model and plan. Goes on
+    /// where an earlier start of the same comparison stopped.
+    Versus {
+        /// Suite id, such as `versus-coding`.
+        #[arg(long)]
+        suite: String,
+        /// Full Claude model id, the same for both.
+        #[arg(long, default_value = "claude-sonnet-5-6")]
+        model: String,
+        /// Runs of every scenario per side.
+        #[arg(long, default_value_t = 3)]
+        trials: u32,
+        /// Only these scenarios of the suite.
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
+        /// Folder under `.agentos/eval/versus` (default: suite and model).
+        #[arg(long)]
+        name: Option<String>,
+        /// Stop after this many runs.
+        #[arg(long)]
+        max_runs: Option<u32>,
+        /// Stop once this many tokens are used.
+        #[arg(long)]
+        max_tokens: Option<u64>,
+        /// Scenario directory.
+        #[arg(long, default_value = "benchmarks")]
+        scenarios: PathBuf,
+        /// Start. Without it, only the number of runs is shown.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// The report of a comparison made with `versus`.
+    VersusReport { name: String },
     /// Resolve regression gates of a candidate against a baseline.
     Compare {
         baseline: String,
@@ -350,6 +395,7 @@ async fn main() -> Result<()> {
             remember,
             session,
             max_turns,
+            output_format,
         }) => {
             let resolved =
                 ResolvedConfig::resolve(workspace, model, max_turns, auto_approve, remember)
@@ -368,12 +414,12 @@ async fn main() -> Result<()> {
             let agent = build_agent_with(&resolved, store.clone(), approvals).await?;
             let done = match (session_id, store) {
                 (Some(session_id), Some(_)) => {
-                    run_session_checked(&agent, session_id, &prompt).await
+                    run_session_checked(&agent, session_id, &prompt, output_format).await
                 }
                 (Some(_), None) => Err(anyhow::anyhow!(
                     "sessions are disabled; cannot continue a session"
                 )),
-                (None, _) => run_streaming(&agent, &prompt).await,
+                (None, _) => run_streaming(&agent, &prompt, output_format).await,
             };
             if let Some(auto) = auto {
                 auto.settle().await;
@@ -1050,17 +1096,76 @@ async fn undo(workspace: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-async fn run_session_checked(agent: &Agent, session_id: SessionId, prompt: &str) -> Result<()> {
+async fn run_session_checked(
+    agent: &Agent,
+    session_id: SessionId,
+    prompt: &str,
+    format: OutputFormat,
+) -> Result<()> {
     let stream = agent
         .stream_resuming(session_id, prompt)
         .await
         .context("resuming agent run")?;
-    print_event_stream(stream).await
+    print_run(stream, format).await
 }
 
-async fn run_streaming(agent: &Agent, prompt: &str) -> Result<()> {
+async fn run_streaming(agent: &Agent, prompt: &str, format: OutputFormat) -> Result<()> {
     let stream = agent.stream(prompt).await.context("starting agent run")?;
-    print_event_stream(stream).await
+    print_run(stream, format).await
+}
+
+async fn print_run(stream: EventStream, format: OutputFormat) -> Result<()> {
+    match format {
+        OutputFormat::Text => print_event_stream(stream).await,
+        OutputFormat::Json => print_json_events(stream).await,
+    }
+}
+
+/// Every event as a line of JSON, then a line of type `result` with the
+/// answer, the session and what it used, or with the error and its kind:
+/// `account` (login, plan limit), `service` (another try can go well) or
+/// `run`.
+async fn print_json_events(mut stream: EventStream) -> Result<()> {
+    let mut out = std::io::stdout();
+    let mut used = agentos::Usage::default();
+    while let Some(event) = stream.next().await {
+        if let AgentEvent::TurnCompleted { usage, .. } = &event {
+            used = *usage;
+        }
+        writeln!(out, "{}", serde_json::to_string(&event)?)?;
+        out.flush()?;
+    }
+    let result = stream.result().await;
+    let line = match &result {
+        Ok(done) => serde_json::json!({
+            "type": "result",
+            "text": done.text,
+            "session_id": done.session_id,
+            "usage": done.usage,
+            "turns": done.turns,
+            "tool_calls": done.tool_calls,
+        }),
+        Err(error) => serde_json::json!({
+            "type": "result",
+            "error": error.to_string(),
+            "error_kind": error_kind(error),
+            "usage": used,
+        }),
+    };
+    writeln!(out, "{line}")?;
+    out.flush()?;
+    result.map(drop).context("agent run failed")
+}
+
+fn error_kind(error: &agentos::AgentError) -> &'static str {
+    use agentos_core::provider::ProviderError;
+    match error {
+        agentos::AgentError::Provider(ProviderError::Auth(_) | ProviderError::PlanLimit(_)) => {
+            "account"
+        }
+        agentos::AgentError::Provider(error) if error.is_retryable() => "service",
+        _ => "run",
+    }
 }
 
 async fn print_event_stream(mut stream: EventStream) -> Result<()> {

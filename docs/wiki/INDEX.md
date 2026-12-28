@@ -18,4 +18,5 @@ format and upkeep rules are in [CONVENTIONS.md](CONVENTIONS.md).
 - [Claude subscription](claude-subscription.md): the owner's own Claude plan as a model, through the signed-in `claude` program, for the owner only.
 - [Token budgets](token-budgets.md): the usage ledger, daily and per-turn limits, and reservations at admission.
 - [Release, deploy and rollback](release-deploy-and-rollback.md): how a release is checked on the VPS and when it is rolled back.
+- [Harness scoreboard](harness-scoreboard.md): AgentOS against Claude Code on the same tasks, how it stays fair, and what its report may claim.
 - [Evals and verification](evals-and-verification.md): property tests, the TLA+ permission model, the memory and persona evals, and what CI asserts.

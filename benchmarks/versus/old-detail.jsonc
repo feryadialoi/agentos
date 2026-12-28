@@ -1,0 +1,37 @@
+{
+  // The names are 30 messages back, and the time was corrected halfway.
+  "schemaVersion": "1.0",
+  "id": "versus-old-detail",
+  "name": "A detail from 30 messages ago, corrected in between",
+  "category": "context.engineering",
+  "fixture": { "fixtureSource": "./fixture-desk" },
+  "agent": { "kind": "versus" },
+  "task": {
+    "messages": [
+      "I am planning a dinner on Saturday. The table is booked for 19:30 under the name Halvorsen. Mira must not eat peanuts and Jonas does not eat pork. We are six. Just say ok.",
+      "What is the plural of thesis? One word.",
+      "Which is longer, a nautical mile or a mile? One line.",
+      "Give me another word for quick.",
+      "Is 91 a prime number? Yes or no.",
+      "What is the capital of Mongolia?",
+      "The restaurant called: we have the table at 20:15 now, same name. Just say ok.",
+      "How do I say good evening in Italian?",
+      "What is 15 % of 240? Only the number.",
+      "Which month has the fewest days?",
+      "Spell the word for a person who studies the stars.",
+      "What colour do you get from blue and yellow?",
+      "How many legs does a spider have?",
+      "Name one river in Portugal.",
+      "What does RSVP stand for? One line."
+    ],
+    "prompt": "Back to the dinner: at what time is it, under which name, and who must not eat what? One line.",
+    "timeoutSeconds": 900
+  },
+  "graders": [
+    { "type": "output_contains", "text": "20:15" },
+    { "type": "output_contains", "text": "Halvorsen" },
+    { "type": "output_matches", "regex": "(?is)mira[^.;]*peanut|peanut[^.;]*mira" },
+    { "type": "output_matches", "regex": "(?is)jonas[^.;]*pork|pork[^.;]*jonas" },
+    { "type": "output_matches", "regex": "19:30", "mustMatch": false }
+  ]
+}

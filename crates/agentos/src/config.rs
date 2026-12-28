@@ -1281,7 +1281,13 @@ impl Config {
         .find(|p| p.is_file())
     }
 
+    /// `~/.config/agentos/agentos.jsonc`, or the file `AGENTOS_USER_CONFIG`
+    /// names. An empty value means none: a run that must not depend on whose
+    /// machine it is on.
     fn user_global_path() -> Option<PathBuf> {
+        if let Some(path) = std::env::var_os("AGENTOS_USER_CONFIG") {
+            return Some(PathBuf::from(path)).filter(|path| !path.as_os_str().is_empty());
+        }
         if let Ok(home) = std::env::var("HOME") {
             if !home.is_empty() {
                 return Some(

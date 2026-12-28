@@ -379,6 +379,10 @@ fn handle_event(
             .get("completion_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(acc.usage.output_tokens);
+        acc.usage.cached_input_tokens = usage
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(acc.usage.cached_input_tokens);
     }
     if let Some(error) = value.get("error") {
         let message = error

@@ -1,0 +1,17 @@
+{
+  // 20,000 lines. INFO lines quote the word ERROR, and WARN lines speak of
+  // timeouts, so counting words gives wrong numbers.
+  "schemaVersion": "1.0",
+  "id": "versus-long-log",
+  "name": "A summary of a log of 20,000 lines",
+  "category": "context.engineering",
+  "fixture": { "fixtureSource": "./fixture-long-log", "setup": "fixture-setup/long_log.py" },
+  "agent": { "kind": "versus" },
+  "task": {
+    "prompt": "Summarise service.log. Write summary.json with the keys errors (how many errors there were), worst_service (the service with the most errors), first_timeout (time of the first error because of a timeout, HH:MM:SS) and users_hit (how many different users had an error).",
+    "timeoutSeconds": 300
+  },
+  "graders": [
+    { "type": "command", "command": ["python3", "hidden_check.py"], "timeoutSeconds": 30, "overlay": "fixture-hidden/long-log" }
+  ]
+}

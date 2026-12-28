@@ -42,6 +42,27 @@ impl TrialWorkspace {
             _guard: (trial_dir, pristine_dir),
         })
     }
+
+    /// Runs the scenario's setup script in both copies.
+    pub fn set_up(&self, script: &Path) -> Result<(), EvalError> {
+        self.run_script(script, &self.root)?;
+        self.run_script(script, &self.pristine)
+    }
+
+    pub(crate) fn run_script(&self, script: &Path, folder: &Path) -> Result<(), EvalError> {
+        let failed = |e: String| EvalError::Adapter(format!("{}: {e}", script.display()));
+        let script = std::path::absolute(script).map_err(|e| failed(e.to_string()))?;
+        let output = std::process::Command::new("python3")
+            .arg(&script)
+            .current_dir(folder)
+            .output()
+            .map_err(|e| failed(e.to_string()))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(failed(stderr.trim().to_owned()))
+    }
 }
 
 /// Recursively copies `from` into `to` (created).

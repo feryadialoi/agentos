@@ -8,4 +8,5 @@ pub(crate) mod lifecycle;
 pub use agent::{AgentAdapter, AgentRuntimeAdapter, MockScript, RunContext, RunOutcome};
 pub use budget::{RunBudget, RunBudgetState, SharedBudget};
 pub use isolation::TrialWorkspace;
+pub(crate) use isolation::copy_dir;
 pub use lifecycle::{ScenarioRunData, ScenarioRunner, TrialRecord};

@@ -364,6 +364,10 @@ pub(crate) fn handle_sse_event(
             .iter()
             .filter_map(|field| data.pointer(field)?.as_u64())
             .fold(0, u64::saturating_add);
+            acc.usage.cached_input_tokens = data
+                .pointer("/message/usage/cache_read_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             Ok(None)
         }
         "content_block_start" => {

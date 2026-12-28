@@ -132,6 +132,7 @@ impl Provider for MockProvider {
                     usage: Usage {
                         input_tokens: 10,
                         output_tokens: 5,
+                        ..Usage::default()
                     },
                 };
                 scripted_response_events(response)
@@ -157,6 +158,7 @@ impl Provider for MockProvider {
                     usage: Usage {
                         input_tokens: 10,
                         output_tokens: 20,
+                        ..Usage::default()
                     },
                 };
                 scripted_response_events(response)

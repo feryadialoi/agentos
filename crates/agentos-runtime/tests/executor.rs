@@ -1589,6 +1589,7 @@ impl ScriptedProvider {
             usage: Usage {
                 input_tokens: 10,
                 output_tokens: 20,
+                ..Usage::default()
             },
         })))]
     }

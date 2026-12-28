@@ -131,14 +131,15 @@ measured after that.
 - A model answer that was cut off is requested again, so its tokens are paid twice.
 - The full conversation is loaded again, so a compacted run may be compacted once more.
 - Output that a cut-off command had already printed is lost.
+- When the server dies while it posts an answer, the next one posts it again under the same Discord nonce.
+  Discord drops the copy only for some minutes, so after a longer outage the answer can show twice.
 
 ## Order
 
 1. Saving: R-003 to R-006. Nothing changes for people yet. Measure SC-003.
 2. Going on, the limits and the planned stop, for runs of the API: R-001, R-007 to R-016, R-020 to R-022,
    R-027. Run SC-001.
-3. Discord: R-002 and R-023 to R-026. Until then Discord turns, and reminders that run as one, end with a
-   restart as they do today. Going on unseen while the bot asks for the message again would do the work twice.
+3. Discord, with reminders that run as a turn: R-002 and R-023 to R-026.
 4. Cards: R-017 to R-019. Until then the call that waited raises a new card after the restart.
 5. 兴来大人 decides about `resumeAfterRestart`, then SC-002.
 

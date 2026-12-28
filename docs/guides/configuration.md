@@ -790,6 +790,8 @@ it is out of date.
 | `chat.busy.steer` | none | none |
 | `chat.busy.queue_failed` | none | none |
 | `chat.restarted` | none | none |
+| `chat.restarted.uncertain` | `{calls}` | none |
+| `chat.restarted.more` | `{count}` | none |
 | `chat.command_failed` | `{error}` | none |
 | `chat.permission_expired` | none | none |
 | `chat.permission_undeliverable` | none | none |

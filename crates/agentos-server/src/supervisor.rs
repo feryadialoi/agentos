@@ -177,6 +177,7 @@ impl Supervisor {
             Vec::new(),
             None,
             None,
+            None,
         )
         .await
     }
@@ -201,6 +202,7 @@ impl Supervisor {
         required_files: Vec<std::path::PathBuf>,
         usage_account: Option<crate::budgets::UsageAccount>,
         usage_reservation: Option<crate::budgets::Reservation>,
+        delivery: Option<run_record::ChatDelivery>,
     ) -> Result<Submission, ApiError> {
         if !self.accepting.load(Ordering::SeqCst) {
             return Err(ApiError::shutting_down());
@@ -248,7 +250,7 @@ impl Supervisor {
 
         let run_record = if self.settings.execution.resume_after_restart {
             let account = usage_account.as_ref();
-            let saved = SavedRun::new(&tool_policy, &images, &required_files, account);
+            let saved = SavedRun::new(&tool_policy, &images, &required_files, account, delivery);
             Some(saved.to_json().map_err(ApiError::internal)?)
         } else {
             None
@@ -296,9 +298,9 @@ impl Supervisor {
         Ok(Submission::Created(entry))
     }
 
-    /// Whether this run goes on after a restart instead of ending with it.
-    fn survives_restart(&self, entry: &ExecutionEntry) -> bool {
-        self.settings.execution.resume_after_restart && run_record::covers(&entry.spec.principal)
+    /// Whether runs go on after a restart instead of ending with it.
+    fn survives_restart(&self) -> bool {
+        self.settings.execution.resume_after_restart
     }
 
     /// Puts runs that a restart cut off back in the queue, under their old
@@ -309,6 +311,7 @@ impl Supervisor {
             run,
             saved,
             crashes,
+            steer,
         } in runs
         {
             self.store.requeue_run(&run, crashes).await?;
@@ -336,9 +339,11 @@ impl Supervisor {
                 run.row.started_ms,
             ));
             self.registry.track(entry.clone()).await;
+            let mut tool_policy = saved.policy();
+            tool_policy.steer = steer;
             jobs.push(Job {
                 entry,
-                tool_policy: saved.policy(),
+                tool_policy,
                 images: saved.images,
                 required_files: saved.required_files,
                 resume,
@@ -641,7 +646,7 @@ impl Supervisor {
         // A call that ignores its cancellation ends with the process. That
         // is still a planned stop, not a crash.
         for entry in self.registry.active_entries().await {
-            if self.survives_restart(&entry) {
+            if self.survives_restart() {
                 self.pause(&entry).await;
             }
         }
@@ -754,7 +759,7 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 /// Lets go of a queued job when the server stops: it stays in the queue of
 /// the next process, or ends now.
 async fn stop_queued(supervisor: &Arc<Supervisor>, entry: &Arc<ExecutionEntry>) {
-    if !(supervisor.survives_restart(entry) && supervisor.pause(entry).await) {
+    if !(supervisor.survives_restart() && supervisor.pause(entry).await) {
         shutdown_cancel(supervisor, entry).await;
     }
 }
@@ -888,7 +893,7 @@ async fn run_pump(
         let journal = StoreJournal::new(supervisor.store.clone(), entry.spec.id.clone());
         tool_policy = tool_policy.with_journal(Arc::new(journal));
     }
-    if supervisor.survives_restart(&entry) {
+    if supervisor.survives_restart() {
         tool_policy = tool_policy.with_pause(supervisor.shutdown.clone());
     }
 
@@ -1277,7 +1282,7 @@ async fn note_unanswered(supervisor: &Supervisor, entry: &ExecutionEntry, reason
     }
 }
 
-fn parse_session_id(text: &str) -> SessionId {
+pub(crate) fn parse_session_id(text: &str) -> SessionId {
     match uuid::Uuid::parse_str(text) {
         Ok(uuid) => SessionId::from_uuid(uuid),
         Err(_) => SessionId::from_uuid(uuid::Uuid::nil()),
@@ -1842,6 +1847,7 @@ mod tests {
                 Vec::new(),
                 account,
                 reservation,
+                None,
             )
             .await
     }

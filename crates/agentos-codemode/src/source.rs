@@ -135,6 +135,7 @@ impl McpCallGate for PolicyGate {
                 side_effect,
                 workspace: None,
                 after_interruption: false,
+                call_id: None,
             })
             .await
     }

@@ -35,7 +35,43 @@ pub struct SavedRun {
     card_tools: BTreeSet<String>,
     owner: bool,
     unattended: bool,
+    /// Where the answer of a Discord turn goes.
+    #[serde(default)]
+    pub delivery: Option<ChatDelivery>,
 }
+
+/// Everything needed to follow a Discord turn to its answer, for a process
+/// that did not see the message.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChatDelivery {
+    pub conversation_key: String,
+    /// The message that is answered, and the channel it is in.
+    pub message_id: String,
+    pub raw_channel: String,
+    pub parent_channel: String,
+    pub thread_id: Option<String>,
+    /// Where the answer is posted.
+    pub surface: String,
+    pub author_id: String,
+    pub guild_id: Option<String>,
+    pub installation_id: String,
+    pub principal_id: String,
+    /// Another bot wrote the message.
+    pub from_bot: bool,
+    /// The file the turn must leave behind.
+    pub expected_artifact: Option<PathBuf>,
+    /// The reminder that started the turn.
+    pub reminder: Option<i64>,
+}
+
+/// A call that a restart cut off and that may have done its work.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct UncertainCall {
+    pub tool: String,
+    pub input: serde_json::Value,
+}
+
+impl Eq for UncertainCall {}
 
 impl SavedRun {
     pub fn new(
@@ -43,6 +79,7 @@ impl SavedRun {
         images: &[ContentBlock],
         required_files: &[PathBuf],
         usage_account: Option<&UsageAccount>,
+        delivery: Option<ChatDelivery>,
     ) -> Self {
         // Without `..`, so that a new field of the policy does not compile
         // until it is decided here whether it is saved. A limit that is
@@ -74,6 +111,7 @@ impl SavedRun {
             card_tools: BTreeSet::from_iter(card_tools),
             owner,
             unattended,
+            delivery,
         }
     }
 
@@ -132,11 +170,9 @@ const MAX_CRASHES: u32 = 3;
 /// Nobody expects work to start again by itself after this long.
 const MAX_AGE_MS: u64 = 60 * 60 * 1000;
 
-/// Whether the runs of `principal` go on after a restart. Those of Discord
-/// do not yet: the person is asked to send the message again, so going on
-/// as well would do the work twice.
-pub fn covers(principal: &str) -> bool {
-    !principal.starts_with("gateway:")
+/// Whether a run is a turn of a Discord conversation.
+pub fn is_chat(principal: &str) -> bool {
+    principal.starts_with("gateway:")
 }
 
 /// An unfinished run that goes on.
@@ -146,19 +182,32 @@ pub struct GoingOn {
     pub saved: SavedRun,
     /// Crashes in a row, the latest one included.
     pub crashes: u32,
+    /// Takes follow-ups of the person while it runs.
+    pub steer: Option<Arc<agentos::SteerQueue>>,
 }
 
 /// Decides at the start of the server whether a run goes on; otherwise says
-/// why not.
-pub fn goes_on(run: UnfinishedRun, now_ms: u64) -> Result<GoingOn, String> {
-    if !covers(&run.principal) {
-        return Err("runs of Discord do not go on yet".into());
-    }
+/// why not. `serves` tells whether a bot of this server answers in a
+/// conversation.
+pub fn goes_on(
+    run: &UnfinishedRun,
+    now_ms: u64,
+    serves: impl Fn(&str) -> bool,
+) -> Result<GoingOn, String> {
     if run.row.status == RunStatus::Cancelling {
         return Err("it was being cancelled".into());
     }
     let record = run.record.as_deref();
     let saved = SavedRun::from_json(record.ok_or("how it started was not saved")?)?;
+    match &saved.delivery {
+        Some(delivery) if !serves(&delivery.conversation_key) => {
+            return Err("its bot is not configured any more".into());
+        }
+        None if is_chat(&run.principal) => {
+            return Err("where its answer goes was not saved".into());
+        }
+        _ => {}
+    }
     // A planned stop leaves no run `running`.
     let crashed = run.row.status == RunStatus::Running;
     let before = if run.steps() > run.crash_mark {
@@ -177,10 +226,45 @@ pub fn goes_on(run: UnfinishedRun, now_ms: u64) -> Result<GoingOn, String> {
         return Err("it was cut off more than an hour ago".into());
     }
     Ok(GoingOn {
-        run,
+        run: run.clone(),
         saved,
         crashes,
+        steer: None,
     })
+}
+
+/// The calls of a run that started, have no result and are not harmless to
+/// run twice. `repeatable` tells which tools are.
+pub async fn uncertain_calls(
+    run: &UnfinishedRun,
+    store: &ExecutionStore,
+    sessions: &dyn agentos::session::SessionStore,
+    repeatable: impl Fn(&str) -> bool,
+) -> Result<Vec<UncertainCall>, String> {
+    let mut steps = store.run_steps(&run.row.id).await?;
+    steps.retain(|step| step.result.is_none() && !repeatable(&step.tool));
+    if steps.is_empty() {
+        return Ok(Vec::new());
+    }
+    let session = crate::supervisor::parse_session_id(&run.row.session_id);
+    let messages = sessions
+        .load_messages(session)
+        .await
+        .map_err(|error| format!("reading the conversation of a run: {error}"))?;
+    let input_of = |call: &str| {
+        let blocks = messages.iter().rev().flat_map(|message| &message.content);
+        blocks.into_iter().find_map(|block| match block {
+            ContentBlock::ToolUse { id, input, .. } if id == call => Some(input.clone()),
+            _ => None,
+        })
+    };
+    Ok(steps
+        .into_iter()
+        .map(|step| UncertainCall {
+            input: input_of(&step.call_id).unwrap_or_default(),
+            tool: step.tool,
+        })
+        .collect())
 }
 
 /// What the runtime needs to go on with `run`.
@@ -279,13 +363,21 @@ mod tests {
             data: vec![1, 2, 3],
         }];
         let account = UsageAccount::for_caller("orbi", "42", "member");
-        let saved = SavedRun::new(&policy, &images, &["out.html".into()], Some(&account));
+        let delivery = delivery("discord:dm:42");
+        let saved = SavedRun::new(
+            &policy,
+            &images,
+            &["out.html".into()],
+            Some(&account),
+            Some(delivery.clone()),
+        );
 
         let read = SavedRun::from_json(&saved.to_json().expect("json")).expect("read back");
 
         assert_eq!(read, saved);
         assert_eq!(read.images, images);
         assert_eq!(read.usage_account, Some(account));
+        assert_eq!(read.delivery, Some(delivery));
         // The same policy again, compared field by field through its text;
         // sets are compared apart, because their order is not fixed.
         let again = read.policy();
@@ -298,10 +390,46 @@ mod tests {
         assert!(again.owner && again.unattended);
     }
 
+    fn delivery(conversation_key: &str) -> ChatDelivery {
+        ChatDelivery {
+            conversation_key: conversation_key.into(),
+            message_id: "1".into(),
+            raw_channel: "2".into(),
+            parent_channel: "3".into(),
+            thread_id: Some("2".into()),
+            surface: "2".into(),
+            author_id: "42".into(),
+            guild_id: Some("4".into()),
+            installation_id: "app".into(),
+            principal_id: "member".into(),
+            from_bot: true,
+            expected_artifact: Some("out.html".into()),
+            reminder: Some(7),
+        }
+    }
+
+    // spec: durable-execution.R-002
+    #[test]
+    fn a_discord_run_goes_on_only_with_an_address_and_a_bot() {
+        for (address, bot, expected) in [
+            (Some("discord:dm:42"), "discord:dm:42", true),
+            (Some("discord:dm:42"), "another", false),
+            (None, "discord:dm:42", false),
+        ] {
+            let mut run = unfinished(RunStatus::Running);
+            run.principal = "gateway:42".into();
+            let policy = RunToolPolicy::default();
+            let saved = SavedRun::new(&policy, &[], &[], None, address.map(delivery));
+            run.record = Some(saved.to_json().expect("json"));
+            let found = goes_on(&run, NOW, |key| key == bot).is_ok();
+            assert_eq!(found, expected, "{address:?}, {bot}");
+        }
+    }
+
     const NOW: u64 = 10 * MAX_AGE_MS;
 
     fn unfinished(status: RunStatus) -> UnfinishedRun {
-        let saved = SavedRun::new(&RunToolPolicy::default(), &[], &[], None);
+        let saved = SavedRun::new(&RunToolPolicy::default(), &[], &[], None, None);
         UnfinishedRun {
             row: crate::persist::ExecutionRow {
                 id: "run".into(),
@@ -349,7 +477,7 @@ mod tests {
         ] {
             let mut run = unfinished(status);
             (run.crashes, run.crash_mark) = (before, mark);
-            let found = goes_on(run, NOW).ok().map(|going_on| going_on.crashes);
+            let found = goes_on(&run, NOW, |_| true).ok().map(|on| on.crashes);
             assert_eq!(found, now, "{status:?}, {before} crashes at step {mark}");
         }
     }
@@ -365,25 +493,26 @@ mod tests {
         ] {
             let mut run = unfinished(status);
             run.last_ms = NOW - age;
-            assert_eq!(goes_on(run, NOW).is_ok(), expected, "{status:?}, {age}");
+            let found = goes_on(&run, NOW, |_| true).is_ok();
+            assert_eq!(found, expected, "{status:?}, {age}");
         }
     }
 
     // spec: durable-execution.R-016
     #[test]
     fn a_cancelled_run_and_one_without_a_readable_record_end() {
-        assert!(goes_on(unfinished(RunStatus::Cancelling), NOW).is_err());
+        assert!(goes_on(&unfinished(RunStatus::Cancelling), NOW, |_| true).is_err());
         for record in [None, Some("{}".to_owned())] {
             let mut run = unfinished(RunStatus::Running);
             run.record = record;
-            assert!(goes_on(run, NOW).is_err());
+            assert!(goes_on(&run, NOW, |_| true).is_err());
         }
     }
 
     // spec: durable-execution.R-003
     #[test]
     fn a_run_that_was_not_the_owners_does_not_become_theirs() {
-        let saved = SavedRun::new(&RunToolPolicy::default(), &[], &[], None);
+        let saved = SavedRun::new(&RunToolPolicy::default(), &[], &[], None, None);
         let read = SavedRun::from_json(&saved.to_json().expect("json")).expect("read back");
         assert!(!read.policy().owner);
         assert!(read.policy().allowed_tools.is_none());
@@ -391,7 +520,7 @@ mod tests {
 
     #[test]
     fn a_record_of_another_format_is_refused() {
-        let mut saved = SavedRun::new(&RunToolPolicy::default(), &[], &[], None);
+        let mut saved = SavedRun::new(&RunToolPolicy::default(), &[], &[], None, None);
         saved.version = VERSION + 1;
         assert!(SavedRun::from_json(&saved.to_json().expect("json")).is_err());
     }

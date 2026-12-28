@@ -757,6 +757,11 @@ const EN: &[(&str, &str)] = &[
         "chat.restarted",
         "I was restarted while working on your last message, so I stopped. Nothing is still running in the background. Please send it again.",
     ),
+    (
+        "chat.restarted.uncertain",
+        "I was restarted while working on your last message, so I stopped. Nothing is still running in the background. These steps had started, and I don't know whether they finished:\n{calls}\nPlease check them before you send the message again.",
+    ),
+    ("chat.restarted.more", "\u{2022} and {count} more"),
     ("chat.command_failed", "command failed: {error}"),
     (
         "chat.permission_expired",

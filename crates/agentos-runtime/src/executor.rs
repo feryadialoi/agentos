@@ -95,7 +95,20 @@ pub struct SteerQueue {
     arrived: tokio::sync::Notify,
 }
 
+/// How a message that joined a running turn starts in the conversation.
+pub const STEERED_PREFIX: &str = "<message-while-working>\n";
+
 impl SteerQueue {
+    /// The queue of a run that goes on after a restart: `read` are the
+    /// messages it had read, `waiting` the ones it had not.
+    pub fn going_on(read: Vec<String>, waiting: Vec<String>) -> Self {
+        Self {
+            inner: std::sync::Mutex::new((false, waiting)),
+            read: std::sync::Mutex::new(read),
+            arrived: tokio::sync::Notify::new(),
+        }
+    }
+
     /// Adds a message; `false` when the run already ended.
     pub fn push(&self, text: impl Into<String>) -> bool {
         {
@@ -1781,7 +1794,7 @@ impl Executor {
             if let Some(steer) = &tool_policy.steer {
                 for text in steer.drain() {
                     results_message.content.push(ContentBlock::Text {
-                        text: format!("<message-while-working>\n{text}\n</message-while-working>"),
+                        text: format!("{STEERED_PREFIX}{text}\n</message-while-working>"),
                     });
                 }
             }
@@ -1942,6 +1955,7 @@ impl Executor {
                         .unwrap_or_else(|| self.workspace.clone()),
                 ),
                 after_interruption: so_far.is_uncertain(name, input),
+                call_id: Some(id.to_string()),
             };
             let metrics = agentos_core::metrics::global();
             let decision = tokio::select! {

@@ -1,7 +1,7 @@
 # ADR 0055: Runs that go on after a restart
 
 Date: 2026-12-28
-Status: Accepted. Built for API runs. Discord turns and cards that outlive a restart are not.
+Status: Accepted. Built for API runs and Discord turns. Cards that outlive a restart are not.
 
 Spec: `specs/durable-execution.md`. Code: `crates/agentos-core/src/run_journal.rs`,
 `resume_in_session` in `crates/agentos-runtime/src/executor.rs`,
@@ -60,8 +60,12 @@ boot, so counting costs no write while the run works.
 **Off by default.** `server.execution.resume_after_restart` switches all of it on. With it off, nothing is
 saved and every cut-off run ends as failed.
 
-**Not for Discord yet.** The gateway still asks the person to send the message again. Going on as well would
-do the work twice, so runs with a `gateway:` principal end as before.
+**A Discord run is saved with its address.** The start of the run holds the conversation, the message to reply
+to, the author and the reminder, so there is never a run whose answer has nowhere to go. A run without an
+address, or whose bot is no longer configured, does not go on. New and resumed turns are followed by the same
+code (`follow_turn` in `gateway.rs`). Which follow-ups the run had read is taken from the conversation, not
+from an extra write. An answer is posted under a nonce made from the run id, so sending it again after a crash
+does not show it twice within the minutes that Discord checks nonces.
 
 ## Alternatives rejected
 

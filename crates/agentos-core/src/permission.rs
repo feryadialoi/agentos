@@ -32,6 +32,10 @@ pub struct PermissionRequest {
     /// mode counts.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub after_interruption: bool,
+    /// The model's tool call this is about. A request that waits when the
+    /// server stops is found again by it. `None` for a call of a script.
+    #[serde(skip)]
+    pub call_id: Option<String>,
 }
 
 /// Decides whether a tool call may proceed.

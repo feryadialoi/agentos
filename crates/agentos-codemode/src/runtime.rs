@@ -520,6 +520,7 @@ async fn ask_in_flight(
         side_effect: summary.side_effect,
         workspace: Some(state.ctx.workspace.clone()),
         after_interruption: false,
+        call_id: None,
     };
     tokio::select! {
         biased;

@@ -425,6 +425,7 @@ async fn run(ops: Vec<Op>, notices: Notices) -> Result<(), TestCaseError> {
                 store = ExecutionStore::with_pool(pool.clone())
                     .await
                     .expect("reopen");
+                store.recover_gateway(&[], &[]).await.expect("recover");
             }
             Op::Notify => {
                 let turns = store

@@ -513,6 +513,7 @@ fn an_answer_that_was_not_sent_yet_is_sent_after_the_restart() {
         let chat = Chat::new(tag, vec![Answer::Text("all done")]);
         let server = chat.start();
         chat.say("m1", "go");
+        chat.read(&server, "all done");
         chat.settle(&server);
         // As if the server had died a moment earlier.
         let pool = server.state.store.sqlite_pool_handle().expect("pool");

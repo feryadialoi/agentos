@@ -919,10 +919,10 @@ fn killed_chat_child() {
 #[test]
 fn killed_at_every_save_point_a_turn_is_answered_once() {
     let discord = discord();
-    let mut kills = 0;
+    let mut all_kills = 0;
     let mut answered = 0;
     for second in [usize::MAX, 12, 20] {
-        for commit in 1.. {
+        let (kills, cases) = at_every_commit(|commit| {
             let dir = tempfile::tempdir().expect("tempdir");
             let tag = format!("kill-{second}-{commit}");
             let bot = discord.bot(&format!("token-{tag}"));
@@ -971,9 +971,9 @@ fn killed_at_every_save_point_a_turn_is_answered_once() {
                 }
             };
             if child(commit) {
-                break;
+                return None;
             }
-            kills += 1;
+            let mut kills = 1;
             if !child(second) {
                 kills += 1;
                 assert!(child(usize::MAX));
@@ -986,16 +986,18 @@ fn killed_at_every_save_point_a_turn_is_answered_once() {
                 .map(Post::text)
                 .collect();
             assert_eq!(texts, ["all done"], "{tag}");
-            answered += 1;
             let ran = ran(&dir.path().join("ran.log"));
             for write in ["w1", "w2"] {
                 let times = ran.iter().filter(|n| *n == write).count();
                 assert!(times <= 1, "{tag}: {write} ran {times} times");
             }
-        }
+            Some(kills)
+        });
+        all_kills += kills;
+        answered += cases;
     }
-    println!("{kills} kills, {answered} turns, each answered once, 0 writes made twice");
-    assert!(kills >= 100, "only {kills} kills");
+    println!("{all_kills} kills, {answered} turns, each answered once, 0 writes made twice");
+    assert!(all_kills >= 100, "only {all_kills} kills");
 }
 
 /// Whether a killed server had accepted the message.

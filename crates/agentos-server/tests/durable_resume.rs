@@ -874,19 +874,45 @@ fn run_child(dir: &Path, commit: usize) -> bool {
     !killed
 }
 
+/// Runs `case` for commit 1, 2, 3 and so on, one per core at a time, until a
+/// run ends before its commit. `case` returns its number of kills, or `None`
+/// for that end. Returns all kills and the number of cases.
+fn at_every_commit(case: impl Fn(usize) -> Option<usize> + Sync) -> (usize, usize) {
+    let next = AtomicUsize::new(1);
+    let over = AtomicBool::new(false);
+    let (kills, cases) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    std::thread::scope(|scope| {
+        for _ in 0..cores {
+            scope.spawn(|| {
+                while !over.load(Ordering::SeqCst) {
+                    match case(next.fetch_add(1, Ordering::SeqCst)) {
+                        None => over.store(true, Ordering::SeqCst),
+                        Some(more) => {
+                            kills.fetch_add(more, Ordering::SeqCst);
+                            cases.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (kills.into_inner(), cases.into_inner())
+}
+
 /// SC-001 of specs/durable-execution.md: killed at every commit, and killed
 /// again at an early commit of the run that goes on.
 #[test]
 fn killed_at_every_save_point_no_write_happens_twice() {
-    let mut kills = 0;
+    let mut all_kills = 0;
     let mut ended = 0;
     for second in [usize::MAX, 3, 6, 9] {
-        for commit in 1.. {
+        let (kills, cases) = at_every_commit(|commit| {
             let dir = tempfile::tempdir().expect("tempdir");
             if run_child(dir.path(), commit) {
-                break;
+                return None;
             }
-            kills += 1;
+            let mut kills = 1;
             if !run_child(dir.path(), second) {
                 kills += 1;
                 assert!(run_child(dir.path(), usize::MAX));
@@ -895,7 +921,6 @@ fn killed_at_every_save_point_no_write_happens_twice() {
             let case = format!("commit {commit}, then {second}");
             let end = std::fs::read_to_string(dir.path().join("end")).expect("end");
             assert_eq!(end, "Completed", "{case}");
-            ended += 1;
             let ran = ran(&dir.path().join("ran.log"));
             for write in ["w2", "w3", "w4"] {
                 let times = ran.iter().filter(|n| *n == write).count();
@@ -905,8 +930,11 @@ fn killed_at_every_save_point_no_write_happens_twice() {
             // second when nobody knows what the first did.
             let times = ran.iter().filter(|n| *n == "w1").count();
             assert!(times <= 2, "{case}: w1 ran {times} times");
-        }
+            Some(kills)
+        });
+        all_kills += kills;
+        ended += cases;
     }
-    println!("{kills} kills, {ended} runs ended, 0 writes made twice");
-    assert!(kills >= 100, "only {kills} kills");
+    println!("{all_kills} kills, {ended} runs ended, 0 writes made twice");
+    assert!(all_kills >= 100, "only {all_kills} kills");
 }

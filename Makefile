@@ -12,7 +12,7 @@ lint:               ## format check and clippy
 	cargo fmt --all --check
 	$(FAST) cargo clippy $(SCOPE) --all-targets -- -D warnings
 
-test:               ## tests, needs cargo-nextest; CI runs the full `cargo test`
+test:               ## all tests in parallel, needs cargo-nextest
 	$(FAST) cargo nextest run $(SCOPE) $(T)
 
 install:            ## release build into ~/.cargo/bin, then drop the build dir

@@ -50,6 +50,9 @@ pub struct RuntimeTurnRequest {
     /// The tokens the turn's admission reserved. It goes with the
     /// execution; a request that creates none releases it by dropping it.
     pub usage_reservation: Option<crate::budgets::Reservation>,
+    /// Where the answer goes, saved so that the turn can go on after a
+    /// restart.
+    pub delivery: Option<crate::run_record::ChatDelivery>,
 }
 
 #[async_trait]
@@ -79,6 +82,7 @@ impl ConversationRuntime for Supervisor {
             request.required_files,
             request.usage_account,
             request.usage_reservation,
+            request.delivery,
         )
         .await
     }

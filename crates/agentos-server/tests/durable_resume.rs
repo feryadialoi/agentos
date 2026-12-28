@@ -12,6 +12,7 @@ use agentos::session::SessionStore;
 use agentos::session::sqlite::SqliteSessionStore;
 use agentos_core::message::{ContentBlock, Role};
 use agentos_core::model::{ModelRequest, ModelResponse, ProviderEvent, StopReason, Usage};
+use agentos_core::permission::{Decision as Rule, PermissionPolicy, PermissionRequest};
 use agentos_core::provider::{ModelStream, Provider, ProviderError};
 use agentos_server::api::RunStatus;
 use agentos_server::broker::Decision;
@@ -23,6 +24,9 @@ use agentos_server::{ServerSettings, ServerState};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
+
+#[path = "durable_resume/discord.rs"]
+mod discord;
 
 /// What the model answers, by how often it answered in the conversation.
 #[derive(Clone)]
@@ -86,12 +90,15 @@ impl Provider for Model {
 }
 
 /// Writes the `n` of each run of it as a line to a file, as an outside
-/// action that a crash cannot undo. With `hold` it then waits for the test.
+/// action that a crash cannot undo. With `hold` it then waits for the test,
+/// with `until` for a file of that name.
 struct Act {
     name: &'static str,
     repeatable: bool,
     log: PathBuf,
     open: CancellationToken,
+    /// Every call waits, also one without `hold`.
+    hold_all: bool,
 }
 
 #[async_trait::async_trait]
@@ -121,7 +128,13 @@ impl Tool for Act {
             .open(&self.log)
             .and_then(|mut file| writeln!(file, "{n}"))
             .expect("log");
-        if input.get("hold").is_some() {
+        if let Some(file) = input["until"].as_str() {
+            let file = self.log.with_file_name(file);
+            while !file.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        if self.hold_all || input.get("hold").is_some() {
             tokio::select! {
                 _ = self.open.cancelled() => {}
                 _ = ctx.cancellation.cancelled() => return Err(ToolError::Cancelled),
@@ -141,6 +154,19 @@ struct World {
     requests: Arc<Mutex<Vec<ModelRequest>>>,
     settings: ServerSettings,
     auto: Mode,
+    /// What the policy says to every call, also while a server runs.
+    rule: Arc<Mutex<Rule>>,
+    hold_all: bool,
+}
+
+/// Every call gets the same answer.
+struct Always(Arc<Mutex<Rule>>);
+
+#[async_trait::async_trait]
+impl PermissionPolicy for Always {
+    async fn evaluate(&self, _request: &PermissionRequest) -> Rule {
+        *self.0.lock().expect("rule")
+    }
 }
 
 struct Server {
@@ -171,7 +197,13 @@ impl World {
             requests: Arc::default(),
             settings,
             auto: Mode::Ask,
+            rule: Arc::new(Mutex::new(Rule::Allow)),
+            hold_all: false,
         }
+    }
+
+    fn set_rule(&self, rule: Rule) {
+        *self.rule.lock().expect("rule") = rule;
     }
 
     fn start(&self) -> Server {
@@ -200,6 +232,7 @@ impl World {
                 repeatable,
                 log: self.log(),
                 open: open.clone(),
+                hold_all: self.hold_all,
             })
         };
         let agent = Agent::builder()
@@ -211,7 +244,7 @@ impl World {
                 requests: self.requests.clone(),
             }))
             .with_session_store(sessions.clone())
-            .with_policy(Arc::new(agentos::policies::AllowAll))
+            .with_policy(Arc::new(Always(self.rule.clone())))
             .with_tool(act("act", false))
             .with_tool(act("look", true))
             .build()
@@ -283,6 +316,7 @@ async fn submit(state: &ServerState, principal: &str) -> String {
             "hash",
             agentos::RunToolPolicy::default().with_owner(true),
             Vec::new(),
+            None,
             None,
             None,
         )
@@ -744,6 +778,36 @@ fn kill_script() -> Vec<Answer> {
     ]
 }
 
+/// Opens the database so that commit number `last` kills this process. Only
+/// commits made while `counting` says so have a number.
+async fn killed_at(dir: &Path, last: usize, counting: fn() -> bool) -> SqliteSessionStore {
+    static COMMITS: AtomicUsize = AtomicUsize::new(0);
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(dir.join("db.sqlite3"))
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .busy_timeout(Duration::from_secs(5));
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(4)
+        .after_connect(move |connection, _| {
+            Box::pin(async move {
+                let mut handle = connection.lock_handle().await?;
+                handle.set_commit_hook(move || {
+                    if counting() && COMMITS.fetch_add(1, Ordering::SeqCst) + 1 == last {
+                        // The commit in progress is lost, all others hold.
+                        unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+                    }
+                    true
+                });
+                Ok(())
+            })
+        })
+        .connect_with(options)
+        .await
+        .expect("pool");
+    SqliteSessionStore::from_pool(pool).await.expect("sessions")
+}
+
 const CHILD_DIR: &str = "DURABLE_KILLS_DIR";
 const CHILD_COMMIT: &str = "DURABLE_KILLS_COMMIT";
 
@@ -757,7 +821,6 @@ fn killed_child() {
         .expect("commit")
         .parse()
         .expect("commit");
-    static COMMITS: AtomicUsize = AtomicUsize::new(0);
     static COUNTING: AtomicBool = AtomicBool::new(false);
     let dir = PathBuf::from(dir);
     let world = World::at(&dir, kill_script());
@@ -767,32 +830,7 @@ fn killed_child() {
     COUNTING.store(run.exists(), Ordering::SeqCst);
 
     runtime().block_on(async {
-        let options = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(dir.join("db.sqlite3"))
-            .create_if_missing(true)
-            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(4)
-            .after_connect(move |connection, _| {
-                Box::pin(async move {
-                    let mut handle = connection.lock_handle().await?;
-                    handle.set_commit_hook(move || {
-                        if COUNTING.load(Ordering::SeqCst)
-                            && COMMITS.fetch_add(1, Ordering::SeqCst) + 1 == last
-                        {
-                            // The commit in progress is lost, all others hold.
-                            unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
-                        }
-                        true
-                    });
-                    Ok(())
-                })
-            })
-            .connect_with(options)
-            .await
-            .expect("pool");
-        let sessions = SqliteSessionStore::from_pool(pool).await.expect("sessions");
+        let sessions = killed_at(&dir, last, || COUNTING.load(Ordering::SeqCst)).await;
         let state = world.server(sessions, &CancellationToken::new()).await;
         let id = match std::fs::read_to_string(&run) {
             Ok(id) => id,

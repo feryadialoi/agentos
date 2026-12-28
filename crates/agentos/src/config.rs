@@ -494,8 +494,8 @@ pub struct ServerExecutionSection {
     /// Grace period for active executions on shutdown, seconds (default 30).
     pub shutdown_grace_seconds: Option<u64>,
     /// Let a run that a restart cuts off go on from its last saved step
-    /// (default false). For now this covers runs started through the API; a
-    /// turn in Discord still ends, and the person is asked to send it again.
+    /// (default false). This covers runs started through the API and turns in
+    /// Discord. A permission card that waits is replaced by a new one.
     #[serde(alias = "resumeAfterRestart")]
     pub resume_after_restart: Option<bool>,
 }

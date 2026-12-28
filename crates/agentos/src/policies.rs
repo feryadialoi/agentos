@@ -192,6 +192,7 @@ mod tests {
                 side_effect: class,
                 workspace: None,
                 after_interruption: false,
+                call_id: None,
             })
             .await
     }

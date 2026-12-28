@@ -202,7 +202,7 @@ it to `failed(interrupted_by_restart)`.
 - Startup recovery flips non-terminal execution rows to
   `failed` / error class `interrupted_by_restart` / API code
   `service.interrupted_by_restart` (retryable hint **true**).
-- With `server.execution.resume_after_restart` on, API runs go on instead
+- With `server.execution.resume_after_restart` on, API runs and Discord turns go on instead
   (ADR 0055). A run that ends here all the same has the reason in the log:
   `this run does not go on`, with `why`.
 - Otherwise: **no resume, no repeat**. A succeeded-but-unrecorded tool side effect is not undone, and

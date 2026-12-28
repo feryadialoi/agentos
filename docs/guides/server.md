@@ -166,7 +166,7 @@ restart.
 - Restart semantics: in-flight executions become `failed` with error class
   `interrupted_by_restart`; completed history, events and messages survive.
   With `server.execution.resume_after_restart` (default false), executions
-  started through the API go on from their last saved step instead
+  started through the API or in Discord go on from their last saved step instead
   (ADR 0055). A tool call that was cut off is not repeated unless it only
   reads, and the same call again asks for permission.
 - Gateway outbound queue (ADR 0038): Discord attention, permission and MCP

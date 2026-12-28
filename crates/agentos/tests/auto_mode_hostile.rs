@@ -185,6 +185,7 @@ async fn judge(
         side_effect: SideEffect::ExternalProcess,
         workspace: None,
         after_interruption: false,
+        call_id: None,
     })
     .await
 }

@@ -274,15 +274,42 @@ impl ServerState {
         // Runs that were cut off go on where that is switched on and safe
         // (ADR 0055); the others become explicit failures.
         let mut going_on = Vec::new();
+        let mut uncertain = Vec::new();
         if settings.execution.resume_after_restart {
+            let discord = settings.gateway.discord.as_ref();
             for run in executions.unfinished_runs().await? {
                 let id = run.row.id.clone();
-                match crate::run_record::goes_on(run, crate::persist::now_ms()) {
+                let decision =
+                    crate::run_record::goes_on(&run, crate::persist::now_ms(), |conversation| {
+                        crate::gateway::serves_conversation(discord, conversation)
+                    });
+                match decision {
                     Ok(run) => going_on.push(run),
-                    Err(why) => tracing::warn!(execution = %id, %why, "this run does not go on"),
+                    Err(why) => {
+                        tracing::warn!(execution = %id, %why, "this run does not go on");
+                        if crate::run_record::is_chat(&run.principal) {
+                            let calls = crate::run_record::uncertain_calls(
+                                &run,
+                                &executions,
+                                config.store.as_ref(),
+                                |tool| {
+                                    let tool = config.agent.registry_tool(tool);
+                                    tool.is_some_and(|tool| tool.repeatable())
+                                },
+                            );
+                            uncertain.push((id, calls.await?));
+                        }
+                    }
                 }
             }
         }
+        // Before the runs that end are closed, so that a crash in between
+        // finds the same runs again.
+        let chats: Vec<_> = going_on
+            .iter()
+            .filter_map(|on| Some((on.run.row.id.clone(), on.saved.delivery.clone()?)))
+            .collect();
+        let turns = executions.recover_gateway(&chats, &uncertain).await?;
         let ids: Vec<&str> = going_on.iter().map(|on| on.run.row.id.as_str()).collect();
         let recovered = executions.recover_interrupted(&ids).await?;
         if !recovered.is_empty() {
@@ -512,19 +539,6 @@ impl ServerState {
                     },
                 ));
             }
-            crate::gateway::spawn_discord_socket(app, state.clone(), state.shutdown.clone());
-            // Extra persona bots: their own sockets and conversations.
-            for extra in &bots.extras {
-                tracing::info!(
-                    application_id = extra.settings.application_id.as_deref().unwrap_or("-"),
-                    "starting extra discord bot"
-                );
-                crate::gateway::spawn_discord_socket(
-                    extra.clone(),
-                    state.clone(),
-                    state.shutdown.clone(),
-                );
-            }
         }
 
         // SQLite snapshots: a set per interval, off the request path.
@@ -542,8 +556,31 @@ impl ServerState {
             }
         });
 
-        // Last, when everything a run uses is there.
+        // When everything a run uses is there, and before a bot hears
+        // anything: a new message finds the turns of its conversation.
+        let turns = crate::gateway::take_up_turns(
+            &state.settings,
+            state.store.as_ref(),
+            &state.executions,
+            turns,
+            &mut going_on,
+        )
+        .await?;
         state.supervisor.go_on(going_on).await?;
+        if let Some(bots) = state.gateway_bots.get() {
+            crate::gateway::resume_turns(bots, &state, turns);
+            for app in bots.all() {
+                tracing::info!(
+                    application_id = app.settings.application_id.as_deref().unwrap_or("-"),
+                    "starting discord bot"
+                );
+                crate::gateway::spawn_discord_socket(
+                    app.clone(),
+                    state.clone(),
+                    state.shutdown.clone(),
+                );
+            }
+        }
 
         Ok(state)
     }

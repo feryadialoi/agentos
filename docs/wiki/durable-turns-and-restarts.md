@@ -29,7 +29,15 @@ a turn in Discord, which still ends as described here
 - **Boot.** Interrupted turns get one `chat.restarted` notice in their channel
   ("I was restarted while working on your last message ... Please send it again").
   If the post fails the row stays and the next boot retries. Then queued
-  conversations start their oldest message.
+  conversations start their oldest message, unless a turn of them goes on. With
+  `resume_after_restart` on, the notice also names at most 5 calls that started and
+  have no result (`chat.restarted.uncertain`).
+- **Discord turns that go on.** With `resume_after_restart` on, a turn cut off by a
+  restart is followed to its answer by the next process: one reply, no notice, the
+  same status message. `/stop` and new messages reach it. Follow-ups it had read stay
+  read, the others wait for its next step. A run that had completed but was not
+  answered yet gets its saved answer posted. A reminder's turn records its outcome
+  when it really ends. A bot that is no longer configured ends its turns with the notice.
 - **Requeue rule.** A claimed message goes back to `queued` only when no turn
   began for it.
 - **Steered messages.** Recorded `steered` before reaching the turn. `done` when
@@ -70,7 +78,7 @@ a turn in Discord, which still ends as described here
   A row without a result means nobody knows what the call did. When the start cannot be
   saved, the tool does not run. `run_progress` holds where the run begins in the
   conversation, what it used, and its crashes. The end of the run deletes all three, and
-  boot deletes rows whose run has ended. Discord turns are saved too, but not read yet.
+  boot deletes rows whose run has ended. A Discord run also holds where its answer goes.
 - **Session lookup.** A surface's latest session is found by title through an index;
   the in-memory session cache is an LRU of 4096 surfaces.
 

@@ -541,7 +541,8 @@ fn classify_failure(error: &agentos::AgentError) -> (Reliability, String) {
         AgentError::MaxTurns(_)
         | AgentError::MaxOutputTokens
         | AgentError::TokenBudget { .. }
-        | AgentError::ContextOverflow { .. } => Reliability::Interrupted,
+        | AgentError::ContextOverflow { .. }
+        | AgentError::Paused => Reliability::Interrupted,
         AgentError::Cancelled => Reliability::Cancelled,
         AgentError::Internal(detail) if detail.contains("tool") => Reliability::ToolError,
         AgentError::Internal(_) => Reliability::Interrupted,

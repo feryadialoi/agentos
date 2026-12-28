@@ -414,6 +414,7 @@ async fn permission_clicks_are_authorized_then_decide_once() {
                 input: json!({"id": 7}),
                 side_effect: agentos_core::SideEffect::ExternalProcess,
                 workspace: None,
+                after_interruption: false,
             })
             .await
     });

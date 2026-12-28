@@ -186,4 +186,17 @@ pub trait Tool: Send + Sync {
     fn after_compaction(&self) -> Option<String> {
         None
     }
+
+    /// Whether a call that a restart cut off may simply run again, because a
+    /// second run does no more than the first. Not the same as
+    /// [`SideEffect::ReadOnly`], which also marks tools that act without
+    /// approval, such as setting a reminder.
+    fn repeatable(&self) -> bool {
+        false
+    }
+
+    /// The run goes on after a restart, and this call of it had succeeded
+    /// before. Called for each such call in order, so that a tool with state
+    /// of its own can restore it. It must not act.
+    fn resumed(&self, _input: &serde_json::Value) {}
 }

@@ -172,6 +172,10 @@ impl Tool for GitStatusTool {
         SideEffect::ReadOnly
     }
 
+    fn repeatable(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let _parsed = parse_input::<GitStatusInput>(input)?;
         let out = run_git(
@@ -237,6 +241,10 @@ impl Tool for GitDiffTool {
 
     fn side_effect(&self) -> SideEffect {
         SideEffect::ReadOnly
+    }
+
+    fn repeatable(&self) -> bool {
+        true
     }
 
     async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {

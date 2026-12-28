@@ -134,6 +134,10 @@ impl Tool for KnowledgeSearchTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::ReadOnly
     }
+
+    fn repeatable(&self) -> bool {
+        true
+    }
     async fn execute(&self, input: &Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let parsed: SearchInput = serde_json::from_value(input.clone())
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
@@ -184,6 +188,10 @@ impl Tool for KnowledgeReadTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::ReadOnly
+    }
+
+    fn repeatable(&self) -> bool {
+        true
     }
     async fn execute(&self, input: &Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let parsed: ReadInput = serde_json::from_value(input.clone())
@@ -249,6 +257,10 @@ impl Tool for KnowledgeListTool {
     }
     fn side_effect(&self) -> SideEffect {
         SideEffect::ReadOnly
+    }
+
+    fn repeatable(&self) -> bool {
+        true
     }
     async fn execute(&self, input: &Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let parsed: ListInput = serde_json::from_value(input.clone())

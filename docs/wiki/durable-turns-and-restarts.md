@@ -13,9 +13,9 @@ silence and never get a turn run twice. When a restart cuts a turn off, the bot
 says so and asks for the message again, because the turn's tools may already
 have acted (owner decision, 2026-11-15).
 
-Not done yet: resuming a turn. `specs/durable-execution.md` is approved and being
-built in steps. The first step saves what a run needs to go on (see "Saved runs"
-below). Until the next one, a cut-off turn still ends as described here
+`specs/durable-execution.md` changes this in steps. Built and off by default: a run
+of the API goes on after a restart (see "API runs" below). Not done yet: the same for
+a turn in Discord, which still ends as described here
 (`docs/reliability/failure-modes.md`, section 7).
 
 ## How it works
@@ -52,14 +52,25 @@ below). Until the next one, a cut-off turn still ends as described here
   way a terminal agent marks an interrupted request, so the next turn answers the
   newest message instead of taking the old request up again (`note_unanswered`).
   Shutdown drains 30 s and cancels 5 s; compose `stop_grace_period` is 45 s.
-- **API runs.** An execution in flight at restart becomes `failed` with class
-  `interrupted_by_restart`. No resume, no repeat.
+- **API runs.** Without `resume_after_restart`, an execution in flight at restart becomes
+  `failed` with class `interrupted_by_restart`. With it, the run goes on under its id:
+  - A saved result is used as it is. A call that started and has no result runs again only
+    when its tool is `repeatable()`. Any other gives the model an error, "may have partly
+    run", and the same call again needs a person, whatever a grant or auto mode says.
+  - Turns, tokens and limits go on from the saved values. The stream goes on with
+    `execution.resumed`. The model is told that background commands and subagents ended.
+  - It ends as `failed` after all when it was being cancelled, was cut off by a third
+    crash in a row without a new saved step, or gave its last sign of life more than an
+    hour ago (not when it waits for a card).
+  - A planned stop lets it finish its step, starts no new one, and leaves it `queued`.
+    Queued runs stay queued. A run that waits for a card gets a new card.
 - **Saved runs.** Only with `resume_after_restart` on. `run_records` holds how a run
   started: its rights, limits, context and images. `run_steps` holds one row per tool
   call, written before the tool runs and completed with its masked result when it ends.
   A row without a result means nobody knows what the call did. When the start cannot be
-  saved, the tool does not run. The end of the run deletes both, and boot deletes rows
-  whose run has ended. Nothing reads them yet.
+  saved, the tool does not run. `run_progress` holds where the run begins in the
+  conversation, what it used, and its crashes. The end of the run deletes all three, and
+  boot deletes rows whose run has ended. Discord turns are saved too, but not read yet.
 - **Session lookup.** A surface's latest session is found by title through an index;
   the in-memory session cache is an LRU of 4096 surfaces.
 
@@ -95,7 +106,11 @@ below). Until the next one, a cut-off turn still ends as described here
   `run_discord_chat`, `steer_running_turn`.
 - `crates/agentos-server/src/outbox.rs`: `OutboxPolicy` (`max_attempts: 6`).
 - `crates/agentos-core/src/run_journal.rs`, `crates/agentos-server/src/run_record.rs`:
-  what is saved of a run; `execute_one` in `crates/agentos-runtime/src/executor.rs` calls it.
+  what is saved of a run, and `goes_on`, which decides at boot. `execute_one` in
+  `crates/agentos-runtime/src/executor.rs` saves, `resume_in_session` goes on.
+- `crates/agentos-server/src/supervisor.rs`: `go_on` (boot), `pause` (planned stop).
+- `crates/agentos-server/tests/durable_resume.rs`: restarts of a whole server, and a
+  server killed at every commit.
 - `crates/agentos-server/tests/gateway_inbox_properties.rs`,
   `gateway_outbox_properties.rs`: the reference-model tests.
 - `crates/agentos-gateway/src/i18n.rs`: `chat.restarted`.

@@ -19,6 +19,11 @@ pub enum AgentError {
     TokenBudget { used: u64, limit: u64 },
     #[error("execution cancelled")]
     Cancelled,
+    /// The run stopped between two steps because it was asked to
+    /// (`RunToolPolicy::pause`), and can go on from what it saved. Not an
+    /// end of the run.
+    #[error("execution paused")]
+    Paused,
     #[error("internal error: {0}")]
     Internal(String),
 }

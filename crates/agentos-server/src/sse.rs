@@ -57,6 +57,9 @@ impl SseSource {
                 // withholding the `closed` sentinel keeps "clean end" and
                 // "delivery failure" distinguishable on the wire.
                 StreamEnd::DeliveryFailed => {}
+                // Without the sentinel a client reconnects with its cursor
+                // and finds the run after the restart.
+                StreamEnd::Paused => {}
                 StreamEnd::ClientGone => {}
             }
         });
@@ -71,6 +74,8 @@ enum StreamEnd {
     /// The durable-log read failed; an `error` event was delivered and the
     /// stream ends without the `closed` sentinel.
     DeliveryFailed,
+    /// The server stops; the run goes on after the restart.
+    Paused,
     /// The subscriber went away; nothing meaningful remains to send.
     ClientGone,
 }
@@ -153,12 +158,23 @@ async fn stream_loop(
     // No live channel means the execution is finished (or evicted): the
     // bootstrap replay above already delivered everything durably stored.
     let Some(receiver) = live else {
-        return StreamEnd::Completed;
+        return if source.record.status.is_active() {
+            StreamEnd::Paused
+        } else {
+            StreamEnd::Completed
+        };
     };
     let mut receiver = receiver;
+    let paused = source.entry.as_ref().map(|entry| entry.paused.clone());
+    let paused = paused.unwrap_or_default();
 
     loop {
-        let envelope: Arc<EventEnvelope> = match receiver.recv().await {
+        let received = tokio::select! {
+            biased;
+            received = receiver.recv() => received,
+            _ = paused.cancelled() => return StreamEnd::Paused,
+        };
+        let envelope: Arc<EventEnvelope> = match received {
             Ok(envelope) => envelope,
             Err(broadcast::error::RecvError::Lagged(_skipped)) => {
                 // Slow subscriber: re-bootstrap from the durable log so no

@@ -8,7 +8,9 @@
 //! - one active execution per session (submit rejects with
 //!   `409 session_busy`; see the registry module);
 //! - on shutdown the queue drains to cancellation and active runs get the
-//!   grace period before forced cancellation.
+//!   grace period before forced cancellation;
+//! - runs that go on after a restart (ADR 0055) end their step instead, and
+//!   the next process puts them back in the queue.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,13 +27,15 @@ use crate::broker::PermissionBroker;
 use crate::events::{ExecutionEvent, error_class};
 use crate::persist::{ExecutionStore, now_ms};
 use crate::registry::{ExecutionEntry, ExecutionRegistry, ExecutionSpec, TerminalSnapshot};
-use crate::run_record::{SavedRun, StoreJournal};
+use crate::run_record::{self, GoingOn, SavedRun, StoreJournal};
+use agentos_core::run_journal::Resumption;
 
 /// AgentError import (cancellation detection + classification).
 use agentos::AgentError;
 use agentos::auto_mode::{AutoMode, AutoRun};
 
 /// A job waiting for a concurrency slot (still `queued`).
+#[derive(Clone)]
 struct Job {
     entry: Arc<ExecutionEntry>,
     /// Image content blocks for this run's user turn (multimodal
@@ -39,6 +43,8 @@ struct Job {
     images: Vec<agentos_core::message::ContentBlock>,
     tool_policy: RunToolPolicy,
     required_files: Vec<std::path::PathBuf>,
+    /// What was saved of the run before a restart.
+    resume: Option<Resumption>,
 }
 
 /// Runs the bounded queue and the concurrency semaphore.
@@ -80,11 +86,12 @@ impl Supervisor {
         shutdown: CancellationToken,
     ) -> Arc<Self> {
         let registry = Arc::new(ExecutionRegistry::default());
-        let broker = Arc::new(PermissionBroker::new(
+        let broker = PermissionBroker::new(
             store.clone(),
             registry.clone(),
             settings.permissions.clone(),
-        ));
+        );
+        let broker = Arc::new(broker.with_stopping(shutdown.clone()));
         let permits = Arc::new(Semaphore::new(
             settings.execution.max_concurrent_runs.max(1),
         ));
@@ -278,6 +285,7 @@ impl Supervisor {
                 images,
                 tool_policy,
                 required_files,
+                resume: None,
             }))
             .is_err()
         {
@@ -286,6 +294,88 @@ impl Supervisor {
         }
 
         Ok(Submission::Created(entry))
+    }
+
+    /// Whether this run goes on after a restart instead of ending with it.
+    fn survives_restart(&self, entry: &ExecutionEntry) -> bool {
+        self.settings.execution.resume_after_restart && run_record::covers(&entry.spec.principal)
+    }
+
+    /// Puts runs that a restart cut off back in the queue, under their old
+    /// ids and with the rights and limits they had.
+    pub async fn go_on(self: &Arc<Self>, runs: Vec<GoingOn>) -> Result<(), String> {
+        let mut jobs = Vec::with_capacity(runs.len());
+        for GoingOn {
+            run,
+            saved,
+            crashes,
+        } in runs
+        {
+            self.store.requeue_run(&run, crashes).await?;
+            let steps = self.store.run_steps(&run.row.id).await?;
+            let resume = Some(run_record::resumption(&run, steps));
+            tracing::info!(execution = %run.row.id, crashes, "this run goes on after the restart");
+            let spec = ExecutionSpec {
+                id: run.row.id,
+                session_id: run.row.session_id,
+                input_text: run.row.input_text,
+                model: run
+                    .row
+                    .model
+                    .unwrap_or_else(|| self.agent.model().to_owned()),
+                working_directory: run.row.working_directory,
+                created_ms: run.row.created_ms,
+                principal: run.principal,
+                usage_account: saved.usage_account.clone(),
+                usage_reservation: None,
+            };
+            let entry = Arc::new(ExecutionEntry::going_on(
+                spec,
+                self.settings.events.subscriber_buffer_size,
+                run.last_seq,
+                run.row.started_ms,
+            ));
+            self.registry.track(entry.clone()).await;
+            jobs.push(Job {
+                entry,
+                tool_policy: saved.policy(),
+                images: saved.images,
+                required_files: saved.required_files,
+                resume,
+            });
+        }
+        // They were accepted before, so none is refused when there are more
+        // of them than the queue holds.
+        let supervisor = self.clone();
+        tokio::spawn(async move {
+            for job in jobs {
+                if let Err(refused) = supervisor.queue_tx.send(Arc::new(job)).await {
+                    stop_queued(&supervisor, &refused.0.entry).await;
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Lets go of a run that goes on after the restart. `false` when a
+    /// person cancelled it: then it ends now.
+    async fn pause(&self, entry: &Arc<ExecutionEntry>) -> bool {
+        let id = &entry.spec.id;
+        {
+            // Held until it is saved, so that a cancel comes before or after.
+            let live = entry.status.write().await;
+            if live.status == RunStatus::Cancelling {
+                return false;
+            }
+            if let Err(message) = self.store.pause_run(id).await {
+                tracing::error!(execution = %id, %message, "saving that a run was stopped");
+            }
+        }
+        self.registry.drop_entry(id).await;
+        entry.paused.cancel();
+        self.broker.finish_execution(id).await;
+        tracing::info!(execution = %id, "this run goes on after the restart");
+        true
     }
 
     /// Rolls back a saturated-queue rejection: untracks the entry, then
@@ -515,6 +605,9 @@ impl Supervisor {
     /// 2. the dispatcher drains queued jobs to `cancelled(shutdown)`;
     /// 3. active runs get `shutdown_grace` to finish;
     /// 4. the remainder is cancelled and stamped terminal.
+    ///
+    /// Runs that go on after the restart are paused instead: queued ones at
+    /// once, active ones at the end of the step they are in.
     pub async fn shutdown(&self) {
         self.accepting.store(false, Ordering::SeqCst);
         self.shutdown.cancel();
@@ -545,6 +638,13 @@ impl Supervisor {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+        // A call that ignores its cancellation ends with the process. That
+        // is still a planned stop, not a crash.
+        for entry in self.registry.active_entries().await {
+            if self.survives_restart(&entry) {
+                self.pause(&entry).await;
+            }
+        }
     }
 }
 /// Concurrency loop wait helper names for shutdown (clarity over cleverness).
@@ -558,8 +658,9 @@ async fn dispatcher(supervisor: Arc<Supervisor>, mut queue_rx: mpsc::Receiver<Ar
         let maybe = tokio::select! {
             // Shutdown drains the queue to cancellation (brief §17.5).
             _ = supervisor.shutdown.cancelled() => {
-                while let Ok(job) = queue_rx.try_recv() {
-                    shutdown_cancel(&supervisor, &job.entry).await;
+                queue_rx.close();
+                while let Some(job) = queue_rx.recv().await {
+                    stop_queued(&supervisor, &job.entry).await;
                 }
                 break;
             }
@@ -570,14 +671,16 @@ async fn dispatcher(supervisor: Arc<Supervisor>, mut queue_rx: mpsc::Receiver<Ar
         };
 
         let acquired = tokio::select! {
+            // First, or a slot that frees at the same time starts a run.
+            biased;
             _ = supervisor.shutdown.cancelled() => {
-                shutdown_cancel(&supervisor, &job.entry).await;
+                stop_queued(&supervisor, &job.entry).await;
                 continue;
             }
             acquired = supervisor.permits.clone().acquire_owned() => match acquired {
                 Ok(permit) => Some(permit),
                 Err(_closed) => {
-                    shutdown_cancel(&supervisor, &job.entry).await;
+                    stop_queued(&supervisor, &job.entry).await;
                     continue;
                 }
             },
@@ -588,17 +691,7 @@ async fn dispatcher(supervisor: Arc<Supervisor>, mut queue_rx: mpsc::Receiver<Ar
         };
 
         let entry = job.entry.clone();
-        let images = job.images.clone();
-        let tool_policy = job.tool_policy.clone();
-        let required_files = job.required_files.clone();
-        let handle = tokio::spawn(run_pump(
-            supervisor.clone(),
-            entry.clone(),
-            images,
-            tool_policy,
-            required_files,
-            permit,
-        ));
+        let handle = tokio::spawn(run_pump(supervisor.clone(), job, permit));
         // Panic witness: a panicked pump never stamps terminal itself, so
         // the entry would sit non-terminal forever (registry eviction only
         // reaps terminal entries) and the session would stay busy. The
@@ -658,6 +751,14 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     "unknown panic payload".into()
 }
 
+/// Lets go of a queued job when the server stops: it stays in the queue of
+/// the next process, or ends now.
+async fn stop_queued(supervisor: &Arc<Supervisor>, entry: &Arc<ExecutionEntry>) {
+    if !(supervisor.survives_restart(entry) && supervisor.pause(entry).await) {
+        shutdown_cancel(supervisor, entry).await;
+    }
+}
+
 /// Marks a never-started job as cancelled due to shutdown.
 async fn shutdown_cancel(supervisor: &Arc<Supervisor>, entry: &Arc<ExecutionEntry>) {
     terminal_stamp(
@@ -683,12 +784,18 @@ async fn shutdown_cancel(supervisor: &Arc<Supervisor>, entry: &Arc<ExecutionEntr
 /// events → stamp a single terminal event → snapshot.
 async fn run_pump(
     supervisor: Arc<Supervisor>,
-    entry: Arc<ExecutionEntry>,
-    images: Vec<agentos_core::message::ContentBlock>,
-    tool_policy: RunToolPolicy,
-    required_files: Vec<std::path::PathBuf>,
+    job: Arc<Job>,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) {
+    let Job {
+        entry,
+        images,
+        tool_policy,
+        required_files,
+        resume,
+    } = job.as_ref().clone();
+    // A run that was still queued when the server stopped starts as new.
+    let started_before = entry.status_async().await.started_at_ms.is_some();
     // Held for the whole run, except while a card waits for a person.
     let slot = RunSlot::new(supervisor.permits.clone(), permit);
     // Transition to running (a raced cancellation skips it).
@@ -698,11 +805,13 @@ async fn run_pump(
             .mark_started(&entry.spec.id, now_ms())
             .await;
     }
-    let envelope = entry
-        .stamp(ExecutionEvent::ExecutionStarted {
-            model: entry.spec.model.clone(),
-        })
-        .await;
+    let model = entry.spec.model.clone();
+    let event = if started_before {
+        ExecutionEvent::ExecutionResumed { model }
+    } else {
+        ExecutionEvent::ExecutionStarted { model }
+    };
+    let envelope = entry.stamp(event).await;
     supervisor.emit(&entry, envelope).await;
 
     // Bounded persistence writer; bytes are tiny, the cap bounds DB pressure.
@@ -779,6 +888,15 @@ async fn run_pump(
         let journal = StoreJournal::new(supervisor.store.clone(), entry.spec.id.clone());
         tool_policy = tool_policy.with_journal(Arc::new(journal));
     }
+    if supervisor.survives_restart(&entry) {
+        tool_policy = tool_policy.with_pause(supervisor.shutdown.clone());
+    }
+
+    // Tokens used so far, as of the last finished turn. A run that fails or
+    // is cancelled still paid for them, so its terminal stamp carries them.
+    let mut usage = resume
+        .as_ref()
+        .map_or_else(Usage::default, |saved| saved.progress.usage);
 
     // The cancelled run carries the entry's token; lifecycle events are
     // translated, terminal ones derived from the outcome below.
@@ -790,12 +908,10 @@ async fn run_pump(
             approval: Some(scoped_approval),
             images,
             tool_policy,
+            resume,
         },
     );
 
-    // Tokens used so far, as of the last finished turn. A run that fails or
-    // is cancelled still paid for them, so its terminal stamp carries them.
-    let mut usage = Usage::default();
     let outcome = match stream {
         Ok(mut stream) => {
             while let Some(event) = futures::StreamExt::next(&mut stream).await {
@@ -837,6 +953,17 @@ async fn run_pump(
     }
     // Nothing more comes from the writer, also when it panicked.
     entry.saved(u64::MAX);
+
+    let outcome = match outcome {
+        Err(AgentError::Paused) => {
+            if supervisor.pause(&entry).await {
+                return;
+            }
+            // A person cancelled it while the server stopped.
+            Err(AgentError::Cancelled)
+        }
+        outcome => outcome,
+    };
 
     let finished_ms = now_ms();
     match outcome {

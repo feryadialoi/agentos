@@ -117,6 +117,7 @@ fn request(tool: &str, input: Value, workspace: &Path) -> PermissionRequest {
         input,
         side_effect: SideEffect::ExternalProcess,
         workspace: Some(workspace.to_path_buf()),
+        after_interruption: false,
     }
 }
 

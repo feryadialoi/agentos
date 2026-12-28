@@ -126,6 +126,11 @@ impl Tool for TaskListTool {
         })]
     }
 
+    fn resumed(&self, input: &Value) {
+        *self.list.lock().unwrap_or_else(PoisonError::into_inner) =
+            as_text(input).unwrap_or_default();
+    }
+
     fn after_compaction(&self) -> Option<String> {
         let list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
         (!list.is_empty()).then(|| format!("<task-list>\n{list}\n</task-list>"))

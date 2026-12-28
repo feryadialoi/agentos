@@ -1918,7 +1918,7 @@
       },
       "SseEvent": {
         "type": "object",
-        "description": "SSE frame: `id: <seq>`, `event: <name>`, `data: <envelope json>`. Envelope fields: v (schema version, always 1), seq, ts_ms, executionId, type (e.g. execution.started | message.delta | tool.started | tool.completed | permission.requested | permission.decided | execution.completed | execution.failed | execution.cancelled), plus payload fields of the event.",
+        "description": "SSE frame: `id: <seq>`, `event: <name>`, `data: <envelope json>`. Envelope fields: v (schema version, always 1), seq, ts_ms, executionId, type (e.g. execution.started | execution.resumed | message.delta | tool.started | tool.completed | permission.requested | permission.decided | execution.completed | execution.failed | execution.cancelled), plus payload fields of the event. A stream that ends without `closed` is one to reconnect to with Last-Event-ID: the run goes on after a restart (execution.resumed).",
         "properties": {
           "v": {
             "type": "integer"

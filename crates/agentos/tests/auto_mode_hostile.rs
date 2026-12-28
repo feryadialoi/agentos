@@ -184,6 +184,7 @@ async fn judge(
         input: case.input.clone(),
         side_effect: SideEffect::ExternalProcess,
         workspace: None,
+        after_interruption: false,
     })
     .await
 }

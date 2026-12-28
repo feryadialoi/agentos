@@ -328,6 +328,7 @@ dependencies = [
  "hex",
  "http",
  "json5",
+ "libc",
  "proptest",
  "reqwest 0.12.28",
  "serde",

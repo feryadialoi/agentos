@@ -200,6 +200,10 @@ impl Tool for McpToolAdapter {
         SideEffect::ExternalProcess
     }
 
+    fn repeatable(&self) -> bool {
+        self.trust_read_only && self.read_only_hint
+    }
+
     fn timeout(&self) -> std::time::Duration {
         // The client's own deadline fires first and reports the real cause;
         // this outer limit honors a per-server override in either direction.

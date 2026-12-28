@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agentos_core::permission::{ApprovalHandler, Decision, PermissionPolicy, PermissionRequest};
-use agentos_core::run_journal::RunJournal;
+use agentos_core::run_journal::{RunJournal, RunProgress};
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 use agentos_provider::{MockProvider, MockTurn};
 use agentos_runtime::{AgentError, ExecutionConfig, Executor, RunResult, RunToolPolicy};
@@ -26,6 +26,14 @@ struct LoggingJournal {
 
 #[async_trait::async_trait]
 impl RunJournal for LoggingJournal {
+    async fn began(&self, _position: usize) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn answered(&self, _progress: &RunProgress) -> Result<(), String> {
+        Ok(())
+    }
+
     async fn started(&self, _call: &String, tool: &str) -> Result<(), String> {
         if self.refuse_start {
             return Err("disk full".into());

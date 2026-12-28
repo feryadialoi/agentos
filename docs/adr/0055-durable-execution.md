@@ -1,10 +1,12 @@
 # ADR 0055: Runs that go on after a restart
 
 Date: 2026-12-28
-Status: Accepted. Saving is built. Going on after a restart is not.
+Status: Accepted. Built for API runs. Discord turns and cards that outlive a restart are not.
 
 Spec: `specs/durable-execution.md`. Code: `crates/agentos-core/src/run_journal.rs`,
-`crates/agentos-server/src/run_record.rs`, and the tables in `crates/agentos-server/src/persist.rs`.
+`resume_in_session` in `crates/agentos-runtime/src/executor.rs`,
+`crates/agentos-server/src/run_record.rs`, `go_on` and `pause` in
+`crates/agentos-server/src/supervisor.rs`, and the tables in `crates/agentos-server/src/persist.rs`.
 
 ## Context
 
@@ -36,7 +38,30 @@ give a resumed run more rights.
 **Saved rows live as long as the run.** The transaction that ends a run deletes them. Rows that are left, for
 example after a rollback to an older version, are deleted at boot.
 
-**Off by default.** `server.execution.resume_after_restart` switches saving on. With it off, nothing is saved.
+**The conversation is the checkpoint.** A run goes on from its stored messages, not from a copy of its state.
+What the messages cannot say is saved beside them: where the run begins (`began`, a position, because stored
+messages keep no ids), its turns, tokens and last stop reason, and the calls.
+
+**One path for new and resumed runs.** An answer that is stored already takes the place of the model request.
+The code after it is the same, so limits, permissions and the finish check cannot differ.
+
+**An unknown call is never repeated by itself.** Only tools with `Tool::repeatable()` run again. It is `false`
+unless a tool says otherwise, because `SideEffect::ReadOnly` also stands on tools that act, such as
+`reminder_set`. For the others the model reads that the call may have partly run. When it makes the same call
+again, a person decides, whatever grant, rule or auto mode would allow it.
+
+**A planned stop pauses.** The run ends the step it is in and starts no new one. It gets no final status, and
+open event streams end without `closed`, so that nobody waits for an end that comes after the restart.
+
+**A crash is a run that is still `running` at boot.** A planned stop leaves none. Three crashes in a row
+without a new saved step end the run, because it may be what crashes the server. The steps are counted at
+boot, so counting costs no write while the run works.
+
+**Off by default.** `server.execution.resume_after_restart` switches all of it on. With it off, nothing is
+saved and every cut-off run ends as failed.
+
+**Not for Discord yet.** The gateway still asks the person to send the message again. Going on as well would
+do the work twice, so runs with a `gateway:` principal end as before.
 
 ## Alternatives rejected
 
@@ -45,11 +70,16 @@ example after a rollback to an older version, are deleted at boot.
 - **Write the results to the conversation one by one.** Providers want all results of a response in one
   message, and compaction and pairing depend on that.
 - **Copy the arguments into the steps.** The conversation already has them under the same call id.
-- **A workflow engine such as Temporal.** A second service to run on one VPS, for two tables.
+- **A workflow engine such as Temporal.** A second service to run on one VPS, for three tables.
+- **Columns in `executions`.** A new table lets an older version start on the same database after a rollback.
+- **A timer that writes signs of life.** The newest event or step is good enough for the age limit.
 
 ## Consequences
 
 - Each tool call costs two more small writes, and they wait for the same write lock as everything else.
-- Until resuming is built, switching the setting on only costs those writes.
+- Each model answer costs one more write.
+- A single call that ran for over an hour before a crash counts as too old, and its run ends.
+- After a crash a command can still be running. The model is told so.
+- Event numbers jump by 100,000 at a restart. A client may have seen events that were never saved.
 - Calls of subagents and of Code Mode scripts are not saved one by one, only the call that started them.
 - The finish check is not saved. It runs again.

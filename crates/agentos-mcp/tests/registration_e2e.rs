@@ -197,6 +197,8 @@ async fn a_trusted_server_runs_the_tools_it_marks_read_only_without_asking() {
                 let tool = agent.registry_tool("mcp_echo_echo").expect("registered");
                 let asks = tool.side_effect().requires_approval_default();
                 assert_eq!(!asks, runs, "{case}");
+                // spec: durable-execution.R-008
+                assert_eq!(tool.repeatable(), runs, "{case}");
                 continue;
             }
             let input = serde_json::json!({

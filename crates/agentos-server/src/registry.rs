@@ -52,7 +52,15 @@ pub struct ExecutionEntry {
     saved_seq: watch::Sender<u64>,
     /// Stamped exactly once when the run reaches a terminal state.
     pub terminal_snapshot: Mutex<Option<TerminalSnapshot>>,
+    /// Cancelled when the server stops and the run goes on after the
+    /// restart: no end follows here, so nobody may wait for one.
+    pub(crate) paused: CancellationToken,
 }
+
+/// Events of a run that goes on are numbered from this far after the last
+/// saved one. A client may have seen events that were never saved, and
+/// would skip new ones with the same numbers.
+const RESUMED_SEQ_GAP: u64 = 100_000;
 
 /// Live status: the state machine plus the started timestamp.
 #[derive(Debug, Clone)]
@@ -99,6 +107,24 @@ impl ExecutionEntry {
             queued_seq: AtomicU64::new(0),
             saved_seq: watch::Sender::new(0),
             terminal_snapshot: Mutex::new(None),
+            paused: CancellationToken::new(),
+        }
+    }
+
+    /// Builds the queued entry of a run that goes on after a restart.
+    pub(crate) fn going_on(
+        spec: ExecutionSpec,
+        hub_capacity: usize,
+        last_seq: u64,
+        started_at_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            status: RwLock::new(LiveStatus {
+                status: RunStatus::Queued,
+                started_at_ms,
+            }),
+            last_seq: Mutex::new(last_seq + RESUMED_SEQ_GAP),
+            ..Self::new(spec, RunStatus::Queued, hub_capacity)
         }
     }
 

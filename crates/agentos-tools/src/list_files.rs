@@ -64,6 +64,10 @@ impl Tool for ListFilesTool {
         SideEffect::ReadOnly
     }
 
+    fn repeatable(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let parsed: ListFilesInput = serde_json::from_value(input.clone())
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;

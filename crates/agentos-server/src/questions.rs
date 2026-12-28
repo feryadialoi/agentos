@@ -435,6 +435,11 @@ impl Tool for AskUserTool {
         SideEffect::ReadOnly
     }
 
+    /// It asks its question again.
+    fn repeatable(&self) -> bool {
+        true
+    }
+
     fn validate_input(&self, input: &Value) -> Result<(), ToolError> {
         parse_input(input).map(|_| ())
     }

@@ -9,6 +9,7 @@
 
 use std::path::Path;
 
+use agentos_core::run_journal::RunProgress;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 use std::str::FromStr as _;
 
@@ -176,6 +177,17 @@ CREATE TABLE IF NOT EXISTS run_steps (
     is_error INTEGER,
     content TEXT,
     PRIMARY KEY (execution_id, call_id)
+);
+-- `began`: where the run begins in the stored conversation. `crashes`: how
+-- often in a row it was cut off, when `crash_mark` steps were saved.
+-- `seen_ms`: when a server last stopped in good order, or started, with it.
+CREATE TABLE IF NOT EXISTS run_progress (
+    execution_id TEXT PRIMARY KEY,
+    began INTEGER,
+    progress_json TEXT,
+    crashes INTEGER NOT NULL DEFAULT 0,
+    crash_mark INTEGER NOT NULL DEFAULT 0,
+    seen_ms INTEGER NOT NULL DEFAULT 0
 );
 "#;
 
@@ -371,6 +383,33 @@ pub struct ExecutionRow {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub working_directory: Option<String>,
+}
+
+/// A run without an end, as a restart finds it.
+#[derive(Debug, Clone)]
+pub struct UnfinishedRun {
+    pub row: ExecutionRow,
+    pub principal: String,
+    /// How it was started ([`crate::run_record::SavedRun`]), when saved.
+    pub record: Option<String>,
+    pub began: Option<u64>,
+    pub progress: RunProgress,
+    /// Tool calls with a saved result.
+    pub results: u64,
+    /// How often in a row it was cut off by a crash before this restart,
+    /// and how many steps it had then.
+    pub crashes: u32,
+    pub crash_mark: u64,
+    pub last_seq: u64,
+    /// The last sign of life.
+    pub last_ms: u64,
+}
+
+impl UnfinishedRun {
+    /// Saved steps: answers of the model and results of tools.
+    pub fn steps(&self) -> u64 {
+        u64::from(self.progress.turns) + self.results
+    }
 }
 
 /// Terminal outcome fields for the transactional terminal stamp
@@ -1328,7 +1367,125 @@ impl ExecutionStore {
         Ok(inserted)
     }
 
-    /// Saves that a tool call is about to run.
+    /// Saves where a run begins in the stored conversation.
+    pub async fn run_began(&self, execution_id: &str, position: usize) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        sqlx::query(
+            "INSERT INTO run_progress (execution_id, began) VALUES (?, ?) \
+             ON CONFLICT (execution_id) DO UPDATE SET began = excluded.began",
+        )
+        .bind(execution_id)
+        .bind(position as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Saves what a run has used, as of the model's latest answer.
+    pub async fn run_answered(
+        &self,
+        execution_id: &str,
+        progress: &RunProgress,
+    ) -> Result<(), String> {
+        let json = serde_json::to_string(progress).map_err(|e| e.to_string())?;
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        sqlx::query(
+            "INSERT INTO run_progress (execution_id, progress_json) VALUES (?, ?) \
+             ON CONFLICT (execution_id) DO UPDATE SET progress_json = excluded.progress_json",
+        )
+        .bind(execution_id)
+        .bind(json)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Every run without an end, oldest first, with what was saved of it.
+    pub async fn unfinished_runs(&self) -> Result<Vec<UnfinishedRun>, String> {
+        sqlx::query_as(
+            "SELECT e.*, r.spec_json, p.began, p.progress_json, \
+                 COALESCE(p.crashes, 0) AS crashes, COALESCE(p.crash_mark, 0) AS crash_mark, \
+                 (SELECT COUNT(*) FROM run_steps s \
+                    WHERE s.execution_id = e.id AND s.finished_ms IS NOT NULL) AS results, \
+                 (SELECT COALESCE(MAX(v.seq), 0) FROM execution_events v \
+                    WHERE v.execution_id = e.id) AS last_seq, \
+                 MAX(e.created_ms, COALESCE(p.seen_ms, 0), \
+                     (SELECT COALESCE(MAX(v.ts_ms), 0) FROM execution_events v \
+                        WHERE v.execution_id = e.id), \
+                     (SELECT COALESCE(MAX(MAX(s.started_ms, COALESCE(s.finished_ms, 0))), 0) \
+                        FROM run_steps s WHERE s.execution_id = e.id)) AS last_ms \
+             FROM executions e \
+             LEFT JOIN run_records r ON r.execution_id = e.id \
+             LEFT JOIN run_progress p ON p.execution_id = e.id \
+             WHERE e.status NOT IN ('completed', 'failed', 'cancelled') \
+             ORDER BY e.created_ms, e.id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("reading unfinished runs: {e}"))
+    }
+
+    /// Puts a run back in the queue after a restart, before anything of it
+    /// runs: a crash from here on is counted from `crashes`.
+    pub async fn requeue_run(&self, run: &UnfinishedRun, crashes: u32) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE executions SET status = 'queued' WHERE id = ?")
+            .bind(&run.row.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query(
+            "INSERT INTO run_progress (execution_id, crashes, crash_mark, seen_ms) \
+             VALUES (?, ?, ?, ?) \
+             ON CONFLICT (execution_id) DO UPDATE SET crashes = excluded.crashes, \
+                 crash_mark = excluded.crash_mark, seen_ms = excluded.seen_ms",
+        )
+        .bind(&run.row.id)
+        .bind(crashes)
+        .bind(run.steps() as i64)
+        .bind(now_ms() as i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())
+    }
+
+    /// Records that a run was stopped in good order and goes on after the
+    /// restart. Only a run that is still `running` then was cut off by a
+    /// crash; one that waits for a card keeps saying so.
+    pub async fn pause_run(&self, execution_id: &str) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE executions SET status = 'queued' WHERE id = ? AND status = 'running'")
+            .bind(execution_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query(
+            "INSERT INTO run_progress (execution_id, seen_ms) VALUES (?, ?) \
+             ON CONFLICT (execution_id) DO UPDATE SET seen_ms = excluded.seen_ms",
+        )
+        .bind(execution_id)
+        .bind(now_ms() as i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())
+    }
+
+    /// Saves that a tool call is about to run. A repeatable call that a
+    /// restart cut off starts a second time.
     pub async fn start_step(
         &self,
         execution_id: &str,
@@ -1337,7 +1494,8 @@ impl ExecutionStore {
     ) -> Result<(), String> {
         let _guard = agentos_session::sqlite::global_write_lock().lock().await;
         sqlx::query(
-            "INSERT INTO run_steps (execution_id, call_id, tool, started_ms) VALUES (?, ?, ?, ?)",
+            "INSERT INTO run_steps (execution_id, call_id, tool, started_ms) VALUES (?, ?, ?, ?) \
+             ON CONFLICT (execution_id, call_id) DO UPDATE SET started_ms = excluded.started_ms",
         )
         .bind(execution_id)
         .bind(call_id)
@@ -1416,7 +1574,7 @@ impl ExecutionStore {
     pub async fn prune_run_records(&self) -> Result<u64, String> {
         let _guard = agentos_session::sqlite::global_write_lock().lock().await;
         let mut pruned = 0;
-        for table in ["run_records", "run_steps"] {
+        for table in ["run_records", "run_steps", "run_progress"] {
             pruned += sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE execution_id NOT IN \
                  (SELECT id FROM executions \
@@ -1450,12 +1608,16 @@ impl ExecutionStore {
 
     pub async fn mark_started(&self, id: &str, started_ms: u64) -> Result<(), String> {
         let _guard = agentos_session::sqlite::global_write_lock().lock().await;
-        sqlx::query("UPDATE executions SET status = 'running', started_ms = ? WHERE id = ?")
-            .bind(started_ms as i64)
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
+        // A run that goes on after a restart keeps its first start.
+        sqlx::query(
+            "UPDATE executions SET status = 'running', started_ms = COALESCE(started_ms, ?) \
+             WHERE id = ?",
+        )
+        .bind(started_ms as i64)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1646,6 +1808,7 @@ impl ExecutionStore {
             for statement in [
                 "DELETE FROM run_records WHERE execution_id = ?",
                 "DELETE FROM run_steps WHERE execution_id = ?",
+                "DELETE FROM run_progress WHERE execution_id = ?",
             ] {
                 sqlx::query(statement)
                     .bind(id)
@@ -1989,10 +2152,10 @@ impl ExecutionStore {
         })
     }
 
-    /// `failed`/`interrupted_by_restart` — no silent restart of side-effecting
-    /// tools. Returns the number recovered, plus appends an
-    /// `execution.failed` event per row.
-    pub async fn recover_interrupted(&self) -> Result<Vec<String>, String> {
+    /// Marks the runs a restart cut off, except `going_on`, as
+    /// `failed`/`interrupted_by_restart` and appends an `execution.failed`
+    /// event to each. Returns their ids.
+    pub async fn recover_interrupted(&self, going_on: &[&str]) -> Result<Vec<String>, String> {
         let now = now_ms();
         // A permission request the dead process was waiting on can never be
         // answered: its run is failed below and its card answers "expired".
@@ -2016,6 +2179,9 @@ impl ExecutionStore {
         .map_err(|e| e.to_string())?;
         let mut recovered = Vec::with_capacity(rows.len());
         for (id, last_seq) in rows {
+            if going_on.contains(&id.as_str()) {
+                continue;
+            }
             sqlx::query(
                 "UPDATE executions SET status = 'failed', error_class = 'interrupted_by_restart', \
                  error_message = 'the process restarted while this execution was \
@@ -2033,9 +2199,7 @@ impl ExecutionStore {
                 now,
                 &crate::events::ExecutionEvent::ExecutionFailed {
                     error_class: "interrupted_by_restart".into(),
-                    error: "interrupted by process restart; not resumed (no durable \
-                            checkpoints in this release)"
-                        .into(),
+                    error: "interrupted by process restart; not resumed".into(),
                 },
             );
             sqlx::query(
@@ -2368,6 +2532,43 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for ExecRowRaw {
             input_tokens: row.try_get("input_tokens")?,
             output_tokens: row.try_get("output_tokens")?,
             working_directory: row.try_get("working_directory")?,
+        })
+    }
+}
+
+impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for UnfinishedRun {
+    fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Self, sqlx::Error> {
+        use sqlx::Row;
+        let progress: Option<String> = row.try_get("progress_json")?;
+        let progress = progress.map_or(Ok(RunProgress::default()), |json| {
+            serde_json::from_str(&json)
+        });
+        // Without its limits a run cannot go on, but the server must start.
+        let record = match &progress {
+            Ok(_) => row.try_get("spec_json")?,
+            Err(error) => {
+                tracing::error!(%error, "reading the saved progress of a run");
+                None
+            }
+        };
+        let count = |column: &str| -> Result<u64, sqlx::Error> {
+            Ok(row.try_get::<i64, _>(column)?.max(0) as u64)
+        };
+        Ok(Self {
+            row: ExecRowRaw::from_row(row)?.into(),
+            principal: row
+                .try_get::<Option<String>, _>("principal")?
+                .unwrap_or_default(),
+            record,
+            began: row
+                .try_get::<Option<i64>, _>("began")?
+                .map(|began| began.max(0) as u64),
+            progress: progress.unwrap_or_default(),
+            results: count("results")?,
+            crashes: count("crashes")? as u32,
+            crash_mark: count("crash_mark")?,
+            last_seq: count("last_seq")?,
+            last_ms: count("last_ms")?,
         })
     }
 }
@@ -2982,7 +3183,7 @@ mod tests {
             .await
             .expect("decided row");
 
-        store.recover_interrupted().await.expect("recover");
+        store.recover_interrupted(&[]).await.expect("recover");
 
         for (id, expected) in [("waiting", "cancelled"), ("decided", "allowed_once")] {
             let row = store

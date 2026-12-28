@@ -27,6 +27,11 @@ pub struct PermissionRequest {
     /// The folder the call works in, when whoever asks knows it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<std::path::PathBuf>,
+    /// The same call was cut off by a restart earlier in this run, and nobody
+    /// knows what it did. Only a person may allow it: no grant, rule or auto
+    /// mode counts.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub after_interruption: bool,
 }
 
 /// Decides whether a tool call may proceed.

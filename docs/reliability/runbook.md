@@ -202,8 +202,10 @@ it to `failed(interrupted_by_restart)`.
 - Startup recovery flips non-terminal execution rows to
   `failed` / error class `interrupted_by_restart` / API code
   `service.interrupted_by_restart` (retryable hint **true**).
-- Semantics: **no resume, no repeat**. There are no durable tool checkpoints
-  (ADR 0017): a succeeded-but-unrecorded tool side effect is not undone, and
+- With `server.execution.resume_after_restart` on, API runs go on instead
+  (ADR 0055). A run that ends here all the same has the reason in the log:
+  `this run does not go on`, with `why`.
+- Otherwise: **no resume, no repeat**. A succeeded-but-unrecorded tool side effect is not undone, and
   nothing restarts the run automatically. Re-driving the work is a caller
   decision — new execution, ideally under an idempotency key if the
   AgentOS-internal record should stay unique.
@@ -227,9 +229,13 @@ Safe shutdown (SIGTERM/SIGINT → `shutdown_signal` → `Supervisor::shutdown`):
    with `503 shutting_down` (`shutdown_refuses_new_work`).
 2. Queued jobs drain the dispatcher and become `cancelled` with reason
    `shutdown`.
-3. Active runs get `execution.shutdownGraceSeconds` (default 30 s) to finish.
+3. Active runs get `execution.shutdown_grace_seconds` (default 30 s) to finish.
 4. Whatever is still active after the grace is cancel-token aborted, then
    terminal-stamped (`cancelled`) with a further ~5 s settle window.
+
+Runs that go on after the restart (ADR 0055) are not stamped. Queued ones stay
+`queued`, active ones finish the step they are in, and event streams end without
+`closed`.
 - A pump panic is witnessed: the run converges to terminal `failed(internally)`
   with the panic message recorded and the session freed
   (`pump_panic_witness_converges_to_terminal_failed`,
@@ -252,7 +258,7 @@ Defaults live in `config.rs`; JSONC `[server]` overlay validated by
 | `server.requestTimeoutSeconds` | 30 | ≥ 1 | JSON APIs only; SSE/WS exempt; miss → `408 request_timeout` |
 | `server.execution.maxConcurrentRuns` | 4 | ≥ 1 | global semaphore |
 | `server.execution.maxQueuedRuns` | 32 | ≥ 1 | full → `503 execution_queue_full` |
-| `server.execution.shutdownGraceSeconds` | 30 | ≥ 1 | active runs on shutdown |
+| `server.execution.shutdown_grace_seconds` | 30 | ≥ 1 | active runs on shutdown |
 | `server.events.retentionHours` | 24 | — | event rows only; `0` prunes up to the sweep |
 | `server.events.subscriberBufferSize` | 512 | ≥ 16 | live channel per execution |
 | `server.events.heartbeatSeconds` | 15 | ≥ 1 | SSE keep-alive + WS ping interval (dead peer at 2×) |

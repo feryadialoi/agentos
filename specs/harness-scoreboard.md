@@ -33,7 +33,8 @@ Found on 2026-12-28, not assumed:
   Code this is a list of allowed tools; its permission checks are never switched off.
 - R-005: The graders look at the resulting files and the final answer, never at which side it was. No model
   is a judge.
-- R-006: The runs of a scenario alternate between the sides, one at a time, so that a slow hour hits both.
+- R-006: The runs of a scenario alternate between the sides, one at a time.
+  Why: the service answers faster at some hours than at others, and that must hit both sides.
 - R-007: A run that ends because the plan's limit is reached, the login is gone or the service fails is
   not counted and is repeated later. A time limit counts as a failure.
 

@@ -178,6 +178,17 @@ CREATE TABLE IF NOT EXISTS run_steps (
     content TEXT,
     PRIMARY KEY (execution_id, call_id)
 );
+-- The buttons of permission cards, while their run lasts. `posted`: the card
+-- was handed to the outbox.
+CREATE TABLE IF NOT EXISTS gateway_card_tokens (
+    token TEXT PRIMARY KEY,
+    execution_id TEXT NOT NULL,
+    permission_id TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    expires_ms INTEGER NOT NULL,
+    posted INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS ix_card_tokens_execution ON gateway_card_tokens(execution_id);
 -- `began`: where the run begins in the stored conversation. `crashes`: how
 -- often in a row it was cut off, when `crash_mark` steps were saved.
 -- `seen_ms`: when a server last stopped in good order, or started, with it.
@@ -1812,7 +1823,12 @@ impl ExecutionStore {
     pub async fn prune_run_records(&self) -> Result<u64, String> {
         let _guard = agentos_session::sqlite::global_write_lock().lock().await;
         let mut pruned = 0;
-        for table in ["run_records", "run_steps", "run_progress"] {
+        for table in [
+            "run_records",
+            "run_steps",
+            "run_progress",
+            "gateway_card_tokens",
+        ] {
             pruned += sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE execution_id NOT IN \
                  (SELECT id FROM executions \
@@ -2047,6 +2063,7 @@ impl ExecutionStore {
                 "DELETE FROM run_records WHERE execution_id = ?",
                 "DELETE FROM run_steps WHERE execution_id = ?",
                 "DELETE FROM run_progress WHERE execution_id = ?",
+                "DELETE FROM gateway_card_tokens WHERE execution_id = ?",
             ] {
                 sqlx::query(statement)
                     .bind(id)
@@ -2163,12 +2180,20 @@ impl ExecutionStore {
         Ok(seq.unwrap_or(0).max(0) as u64)
     }
 
-    pub async fn insert_permission_request(&self, row: &PermissionRow) -> Result<(), String> {
+    /// `call_id` is the model's call that asks, `note_json` what the card
+    /// says beside it; both let the request outlive a restart.
+    pub async fn insert_permission_request(
+        &self,
+        row: &PermissionRow,
+        call_id: Option<&str>,
+        note_json: Option<&str>,
+    ) -> Result<(), String> {
         let _guard = agentos_session::sqlite::global_write_lock().lock().await;
         sqlx::query(
             "INSERT INTO permission_requests \
-             (id, execution_id, session_id, tool, input_json, side_effect, state, created_ms) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+             (id, execution_id, session_id, tool, input_json, side_effect, state, created_ms, \
+              call_id, note_json) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&row.id)
         .bind(&row.execution_id)
@@ -2178,10 +2203,104 @@ impl ExecutionStore {
         .bind(&row.side_effect)
         .bind(&row.state)
         .bind(row.created_ms as i64)
+        .bind(call_id)
+        .bind(note_json)
         .execute(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// The open and answered requests of a run for calls that never started:
+    /// the newest per call.
+    pub async fn carried_permissions(
+        &self,
+        execution_id: &str,
+    ) -> Result<Vec<CarriedPermission>, String> {
+        let calls: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, call_id, note_json FROM permission_requests p \
+             WHERE execution_id = ?1 AND call_id IS NOT NULL \
+               AND state IN ('pending', 'allowed_once', 'allowed_session', 'denied') \
+               AND NOT EXISTS (SELECT 1 FROM run_steps s \
+                               WHERE s.execution_id = ?1 AND s.call_id = p.call_id) \
+               AND NOT EXISTS (SELECT 1 FROM permission_requests later \
+                               WHERE later.execution_id = ?1 AND later.call_id = p.call_id \
+                                 AND later.rowid > p.rowid)",
+        )
+        .bind(execution_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        let mut carried = Vec::with_capacity(calls.len());
+        for (id, call_id, note_json) in calls {
+            if let Some(row) = self.get_permission(execution_id, &id).await? {
+                carried.push(CarriedPermission {
+                    row,
+                    call_id,
+                    note_json,
+                });
+            }
+        }
+        Ok(carried)
+    }
+
+    /// Saves the buttons of a card, so that they work after a restart.
+    pub async fn save_card_buttons(
+        &self,
+        execution_id: &str,
+        permission_id: &str,
+        buttons: &[CardButton],
+    ) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        for button in buttons {
+            sqlx::query(
+                "INSERT INTO gateway_card_tokens \
+                 (token, execution_id, permission_id, payload, expires_ms) \
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(&button.token)
+            .bind(execution_id)
+            .bind(permission_id)
+            .bind(&button.payload)
+            .bind(button.expires_ms as i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().await.map_err(|e| e.to_string())
+    }
+
+    /// The card is in the outbox, so the next process posts no second one.
+    pub async fn mark_card_posted(&self, permission_id: &str) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        sqlx::query("UPDATE gateway_card_tokens SET posted = 1 WHERE permission_id = ?")
+            .bind(permission_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// The buttons of a run's posted cards.
+    pub async fn card_buttons(&self, execution_id: &str) -> Result<Vec<CardButton>, String> {
+        let rows: Vec<(String, String, String, i64)> = sqlx::query_as(
+            "SELECT token, permission_id, payload, expires_ms FROM gateway_card_tokens \
+             WHERE execution_id = ? AND posted = 1",
+        )
+        .bind(execution_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|(token, permission_id, payload, expires_ms)| CardButton {
+                token,
+                permission_id,
+                payload,
+                expires_ms: expires_ms.max(0) as u64,
+            })
+            .collect())
     }
 
     /// Records the decision/outcome for a permission request.
@@ -2395,14 +2514,18 @@ impl ExecutionStore {
     /// event to each. Returns their ids.
     pub async fn recover_interrupted(&self, going_on: &[&str]) -> Result<Vec<String>, String> {
         let now = now_ms();
-        // A permission request the dead process was waiting on can never be
-        // answered: its run is failed below and its card answers "expired".
+        // A permission request the dead process was waiting on can only be
+        // answered when its run goes on and asks for the same call again.
+        // Otherwise the run is failed below and the card answers "expired".
         // Left `pending`, the row would list as an open approval forever.
+        let kept = serde_json::to_string(going_on).map_err(|e| e.to_string())?;
         sqlx::query(
             "UPDATE permission_requests SET state = 'cancelled', decided_ms = ? \
-             WHERE state = 'pending'",
+             WHERE state = 'pending' AND (call_id IS NULL \
+               OR execution_id NOT IN (SELECT value FROM json_each(?)))",
         )
         .bind(now as i64)
+        .bind(kept)
         .execute(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
@@ -2478,10 +2601,12 @@ impl ExecutionStore {
         Ok(result.rows_affected())
     }
 
-    /// Retention sweep for permission-request rows. Returns rows pruned.
+    /// Retention sweep for permission-request rows, except those that still
+    /// wait for an answer. Returns rows pruned.
     pub async fn prune_permission_requests(&self, older_than_ms: u64) -> Result<u64, String> {
         let _guard = agentos_session::sqlite::global_write_lock().lock().await;
-        let result = sqlx::query("DELETE FROM permission_requests WHERE created_ms < ?")
+        let old = "DELETE FROM permission_requests WHERE created_ms < ? AND state != 'pending'";
+        let result = sqlx::query(old)
             .bind(older_than_ms as i64)
             .execute(&self.pool)
             .await
@@ -2943,6 +3068,21 @@ async fn migrate_outbox(pool: &SqlitePool) -> Result<(), String> {
 
 /// Columns that came after their table. All may be empty, so an older
 /// version still reads and writes these tables.
+/// A permission request that its run may ask for again after a restart.
+pub struct CarriedPermission {
+    pub row: PermissionRow,
+    pub call_id: String,
+    pub note_json: Option<String>,
+}
+
+/// One button of a permission card.
+pub struct CardButton {
+    pub token: String,
+    pub permission_id: String,
+    pub payload: String,
+    pub expires_ms: u64,
+}
+
 async fn migrate_columns(pool: &SqlitePool) -> Result<(), String> {
     for (table, column) in [
         // Where the turn answers.
@@ -2954,6 +3094,10 @@ async fn migrate_columns(pool: &SqlitePool) -> Result<(), String> {
         ("gateway_interrupted_turns", "progress_message_id"),
         // `run_record::UncertainCall`s, for the notice.
         ("gateway_interrupted_turns", "uncertain_json"),
+        // For a request that outlives a restart: the call that asks, and
+        // what its card says beside it.
+        ("permission_requests", "call_id"),
+        ("permission_requests", "note_json"),
     ] {
         let present: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?")
@@ -3395,11 +3539,11 @@ mod tests {
             decided_ms: None,
         };
         store
-            .insert_permission_request(&request("waiting", "pending"))
+            .insert_permission_request(&request("waiting", "pending"), None, None)
             .await
             .expect("pending row");
         store
-            .insert_permission_request(&request("decided", "allowed_once"))
+            .insert_permission_request(&request("decided", "allowed_once"), None, None)
             .await
             .expect("decided row");
 

@@ -700,8 +700,8 @@ fn asks(tag: &str) -> Chat {
     chat
 }
 
+// spec: durable-execution.R-017
 #[test]
-#[ignore = "step 4 of the spec, R-017: cards do not survive a restart yet"]
 fn the_buttons_of_a_card_work_after_a_restart() {
     for planned in [true, false] {
         let tag = if planned { "card-stop" } else { "card-kill" };
@@ -732,8 +732,8 @@ fn the_buttons_of_a_card_work_after_a_restart() {
 
 /// One run slot, taken by another run: the click comes before the run that
 /// asked is back.
+// spec: durable-execution.R-017
 #[test]
-#[ignore = "step 4 of the spec, R-017: cards do not survive a restart yet"]
 fn a_click_before_the_run_is_back_counts() {
     let mut chat = asks("early");
     chat.world.settings.execution.max_concurrent_runs = 1;
@@ -772,8 +772,8 @@ fn allowed_just_before(server: &Server) {
     assert_eq!(done.rows_affected(), 1);
 }
 
+// spec: durable-execution.R-018
 #[test]
-#[ignore = "step 4 of the spec, R-018: cards do not survive a restart yet"]
 fn an_answer_given_just_before_the_restart_counts_for_that_call() {
     let chat = asks("answered");
     let server = chat.start();

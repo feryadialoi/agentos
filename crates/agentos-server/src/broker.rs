@@ -98,6 +98,21 @@ pub struct PermissionBroker {
     session_cache: tokio::sync::Mutex<HashMap<String, ()>>,
     /// Cancelled when the server stops.
     stopping: CancellationToken,
+    /// Whether runs go on after a restart, with the cards they wait for.
+    cards_outlive: bool,
+    /// Requests of the previous process whose run has not asked again yet.
+    carried: tokio::sync::Mutex<Vec<Carried>>,
+}
+
+/// A request the previous process raised, waiting for its run to ask again.
+struct Carried {
+    call_id: String,
+    permission_id: String,
+    input_json: String,
+    created_ms: u64,
+    grip: Arc<PendingGrip>,
+    /// Holds the answer when there is one already.
+    answer: oneshot::Receiver<PermissionOutcome>,
 }
 
 struct PendingGrip {
@@ -135,13 +150,126 @@ impl PermissionBroker {
             pending: tokio::sync::Mutex::new(HashMap::new()),
             session_cache: tokio::sync::Mutex::new(HashMap::new()),
             stopping: CancellationToken::new(),
+            cards_outlive: false,
+            carried: tokio::sync::Mutex::new(Vec::new()),
         }
     }
 
-    /// Tells the broker when the server stops.
-    pub fn with_stopping(mut self, stopping: CancellationToken) -> Self {
+    /// Tells the broker when the server stops, and whether waiting cards
+    /// stay open then.
+    pub fn with_stopping(mut self, stopping: CancellationToken, cards_outlive: bool) -> Self {
         self.stopping = stopping;
+        self.cards_outlive = cards_outlive;
         self
+    }
+
+    /// Where the buttons of a card are saved; `None` when no card outlives
+    /// the process.
+    pub(crate) fn card_store(&self) -> Option<&ExecutionStore> {
+        self.cards_outlive.then_some(&*self.store)
+    }
+
+    /// Takes over the requests of a run that goes on after a restart. An
+    /// open one can be answered from now on, also before the run asks again.
+    pub async fn carry(&self, execution_id: &str) -> Result<(), String> {
+        for saved in self.store.carried_permissions(execution_id).await? {
+            let row = saved.row;
+            let input = serde_json::from_str(&row.input_json).unwrap_or_default();
+            let note: Option<serde_json::Value> = saved
+                .note_json
+                .and_then(|note| serde_json::from_str(&note).ok());
+            let note = note.map(|note| CardNote {
+                reason: note["reason"].as_str().unwrap_or_default().to_owned(),
+                once_only: note["once_only"].as_bool().unwrap_or(true),
+            });
+            let (tx, answer) = oneshot::channel();
+            let open = match row.state.as_str() {
+                "pending" => Some(tx),
+                state => {
+                    let _ = tx.send(if state == "denied" {
+                        PermissionOutcome::Denied
+                    } else {
+                        PermissionOutcome::Allowed
+                    });
+                    None
+                }
+            };
+            let waits = open.is_some();
+            let grip = Arc::new(PendingGrip {
+                execution_id: row.execution_id.clone(),
+                session_id: row.session_id.clone(),
+                grant_keys: grant_keys(&row.session_id, &row.tool, &row.input_json),
+                no_grant: note.as_ref().is_some_and(|note| note.once_only)
+                    || agentos_tools::command_risk::needs_fresh_approval(&row.tool, &input),
+                tool: row.tool,
+                note,
+                undeliverable: Default::default(),
+                response: StdMutex::new(open),
+            });
+            if waits {
+                let mut pending = self.pending.lock().await;
+                pending.insert(row.id.clone(), grip.clone());
+            }
+            self.carried.lock().await.push(Carried {
+                call_id: saved.call_id,
+                permission_id: row.id,
+                input_json: row.input_json,
+                created_ms: row.created_ms,
+                grip,
+                answer,
+            });
+        }
+        Ok(())
+    }
+
+    async fn has_carried(&self, execution_id: &str, call_id: Option<&str>) -> bool {
+        let carried = self.carried.lock().await;
+        carried.iter().any(|held| {
+            held.grip.execution_id == execution_id && Some(held.call_id.as_str()) == call_id
+        })
+    }
+
+    /// The request of the previous process for exactly this call.
+    async fn take_carried(
+        &self,
+        execution_id: &str,
+        request: &PermissionRequest,
+        input_json: &str,
+    ) -> Option<Carried> {
+        let call_id = request.call_id.as_deref()?;
+        let mut carried = self.carried.lock().await;
+        let index = carried.iter().position(|held| {
+            held.grip.execution_id == execution_id
+                && held.call_id == call_id
+                && held.grip.tool == request.tool
+                && held.input_json == input_json
+        })?;
+        Some(carried.swap_remove(index))
+    }
+
+    /// Closes the requests of the previous process that the run did not ask
+    /// for again, such as one that a rule denies now. While the server stops
+    /// they stay open for the next process.
+    pub async fn drop_carried(&self, execution_id: &str) {
+        let left: Vec<Carried> = {
+            let mut carried = self.carried.lock().await;
+            let (left, others) = std::mem::take(&mut *carried)
+                .into_iter()
+                .partition(|held| held.grip.execution_id == execution_id);
+            *carried = others;
+            left
+        };
+        for held in left {
+            self.pending.lock().await.remove(&held.permission_id);
+            // Nobody claimed the channel, so nobody has decided.
+            if held.grip.claim().is_some() && !self.stopping.is_cancelled() {
+                let id = &held.permission_id;
+                let _ = self
+                    .store
+                    .resolve_permission_request(id, "cancelled", now_ms(), None)
+                    .await;
+            }
+        }
     }
 
     /// Builds the per-run handler; every ask carries the run identity.
@@ -222,6 +350,7 @@ impl PermissionBroker {
     /// Cleanup on terminal stamping (defensive: anything still pending for
     /// a finished run was cancelled via its own await already).
     pub async fn finish_execution(&self, execution_id: &str) {
+        self.drop_carried(execution_id).await;
         let mut pending = self.pending.lock().await;
         let doomed: Vec<String> = pending
             .iter()
@@ -433,44 +562,69 @@ impl PermissionBroker {
         note: Option<CardNote>,
         cancel: CancellationToken,
     ) -> (PermissionOutcome, Option<bool>) {
-        let permission_id = uuid::Uuid::now_v7().to_string();
         let reason = note.as_ref().map(|note| note.reason.clone());
         let input_json = serde_json::to_string(&request.input).unwrap_or_else(|_| "{}".into());
+        let carried = self.take_carried(execution_id, request, &input_json).await;
+        let is_new = carried.is_none();
+        let (permission_id, created_ms, grip, rx) = match carried {
+            Some(held) => (
+                held.permission_id,
+                held.created_ms,
+                held.grip,
+                held.answer,
+            ),
+            None => {
+                let permission_id = uuid::Uuid::now_v7().to_string();
+                let note_json = note.as_ref().map(|note| {
+                    serde_json::json!({ "reason": note.reason, "once_only": note.once_only })
+                        .to_string()
+                });
+                // Order matters: the decision grip is registered BEFORE
+                // anything (row, event) tells the world this request exists,
+                // so a fast client's decision can never race the
+                // registration.
+                let (tx, rx) = oneshot::channel();
+                let grip = Arc::new(PendingGrip {
+                    execution_id: execution_id.to_owned(),
+                    session_id: session_id.to_owned(),
+                    tool: request.tool.clone(),
+                    grant_keys: grant_keys(session_id, &request.tool, &input_json),
+                    no_grant: note.as_ref().is_some_and(|note| note.once_only)
+                        || agentos_tools::command_risk::needs_fresh_approval(
+                            &request.tool,
+                            &request.input,
+                        ),
+                    note,
+                    undeliverable: Default::default(),
+                    response: StdMutex::new(Some(tx)),
+                });
+                self.pending
+                    .lock()
+                    .await
+                    .insert(permission_id.clone(), grip.clone());
 
-        // Order matters: the decision grip is registered BEFORE anything
-        // (row, event) tells the world this request exists, so a fast
-        // client's decision can never race the registration.
-        let (tx, rx) = oneshot::channel();
-        let grip = Arc::new(PendingGrip {
-            execution_id: execution_id.to_owned(),
-            session_id: session_id.to_owned(),
-            tool: request.tool.clone(),
-            grant_keys: grant_keys(session_id, &request.tool, &input_json),
-            no_grant: note.as_ref().is_some_and(|note| note.once_only)
-                || agentos_tools::command_risk::needs_fresh_approval(&request.tool, &request.input),
-            note,
-            undeliverable: Default::default(),
-            response: StdMutex::new(Some(tx)),
-        });
-        self.pending
-            .lock()
-            .await
-            .insert(permission_id.clone(), grip.clone());
-
-        let row = crate::persist::PermissionRow {
-            id: permission_id.clone(),
-            execution_id: execution_id.to_owned(),
-            session_id: session_id.to_owned(),
-            tool: request.tool.clone(),
-            input_json: input_json.clone(),
-            side_effect: side_effect_text(request.side_effect).to_owned(),
-            state: "pending".into(),
-            created_ms: now_ms(),
-            decided_ms: None,
+                let row = crate::persist::PermissionRow {
+                    id: permission_id.clone(),
+                    execution_id: execution_id.to_owned(),
+                    session_id: session_id.to_owned(),
+                    tool: request.tool.clone(),
+                    input_json,
+                    side_effect: side_effect_text(request.side_effect).to_owned(),
+                    state: "pending".into(),
+                    created_ms: now_ms(),
+                    decided_ms: None,
+                };
+                let call_id = request.call_id.as_deref();
+                let saved = self
+                    .store
+                    .insert_permission_request(&row, call_id, note_json.as_deref())
+                    .await;
+                if let Err(message) = saved {
+                    tracing::error!(%message, %permission_id, "persisting permission request");
+                }
+                (permission_id, row.created_ms, grip, rx)
+            }
         };
-        if let Err(message) = self.store.insert_permission_request(&row).await {
-            tracing::error!(%message, %permission_id, "persisting permission request");
-        }
 
         let entry = self.registry.get(execution_id).await;
         // Overlay the execution status and broadcast the request event.
@@ -482,41 +636,50 @@ impl PermissionBroker {
             {
                 let _ = self.store.mark_waiting_permission(execution_id).await;
             }
-            let envelope = entry
-                .stamp(ExecutionEvent::PermissionRequested {
-                    permission_id: permission_id.clone(),
-                    tool: request.tool.clone(),
-                    input: request.input.clone(),
-                    side_effect: side_effect_text(request.side_effect).to_owned(),
-                    // 0: no limit, it waits for an answer.
-                    timeout_seconds: self.settings.timeout.map_or(0, |limit| limit.as_secs()),
-                    reason,
-                })
-                .await;
-            self.emit(entry, envelope).await;
+            if is_new {
+                let envelope = entry
+                    .stamp(ExecutionEvent::PermissionRequested {
+                        permission_id: permission_id.clone(),
+                        tool: request.tool.clone(),
+                        input: request.input.clone(),
+                        side_effect: side_effect_text(request.side_effect).to_owned(),
+                        // 0: no limit, it waits for an answer.
+                        timeout_seconds: self.settings.timeout.map_or(0, |limit| limit.as_secs()),
+                        reason,
+                    })
+                    .await;
+                self.emit(entry, envelope).await;
+            }
         }
 
-        agentos_core::metrics::global().approval_requested();
-        self.store
-            .audit(
-                "permission",
-                "runtime",
-                Some(execution_id),
-                Some(session_id),
-                "requested",
-                Some(&serde_json::json!({
-                    "permissionId": permission_id,
-                    "tool": request.tool,
-                })),
-            )
-            .await
-            .ok();
+        if is_new {
+            agentos_core::metrics::global().approval_requested();
+            self.store
+                .audit(
+                    "permission",
+                    "runtime",
+                    Some(execution_id),
+                    Some(session_id),
+                    "requested",
+                    Some(&serde_json::json!({
+                        "permissionId": permission_id,
+                        "tool": request.tool,
+                    })),
+                )
+                .await
+                .ok();
+        }
 
         // Sample starts before the resolve points: client decisions,
         // timeouts and cancellations each contribute one sample with the
         // full pending wait, whatever path resolved them.
         let wait_started = std::time::Instant::now();
-        let timeout = self.settings.timeout;
+        // The limit counts from when the card was raised.
+        let waited = std::time::Duration::from_millis(now_ms().saturating_sub(created_ms));
+        let timeout = self
+            .settings
+            .timeout
+            .map(|limit| limit.saturating_sub(waited));
         let expired = async {
             match timeout {
                 Some(limit) => tokio::time::sleep(limit).await,
@@ -524,6 +687,8 @@ impl PermissionBroker {
             }
         };
         let outcome = tokio::select! {
+            // An answer that is there counts, also past the limit.
+            biased;
             resolved = rx => resolved.unwrap_or(PermissionOutcome::Cancelled),
             _ = expired => PermissionOutcome::Timeout,
             _ = cancel.cancelled() => PermissionOutcome::Cancelled,
@@ -531,6 +696,17 @@ impl PermissionBroker {
         agentos_core::metrics::global().permission_decision_millis(
             u64::try_from(wait_started.elapsed().as_millis()).unwrap_or(u64::MAX),
         );
+
+        // The card stays open: the next process goes on waiting for it. When
+        // the run ends after all, the next start closes it.
+        if outcome == PermissionOutcome::Cancelled
+            && self.cards_outlive
+            && self.stopping.is_cancelled()
+            && request.call_id.is_some()
+        {
+            self.pending.lock().await.remove(&permission_id);
+            return (outcome, None);
+        }
 
         self.finish_request(
             &permission_id,
@@ -661,6 +837,15 @@ impl ApprovalHandler for ScopedApproval {
     }
 
     async fn request_approval_outcome(&self, request: &PermissionRequest) -> ApprovalOutcome {
+        // A person was asked about exactly this call before the restart, so
+        // their answer decides, not a grant or a mode.
+        if self
+            .broker
+            .has_carried(&self.execution_id, request.call_id.as_deref())
+            .await
+        {
+            return self.card(request, None).await.outcome;
+        }
         // Only a person can accept that an action may happen twice, so no
         // grant and no mode decides this one.
         if request.after_interruption {

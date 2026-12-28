@@ -88,6 +88,13 @@ impl ConfirmationRegistry {
         entry
     }
 
+    /// Puts back a token that an earlier process minted, so that its button
+    /// goes on working.
+    pub fn restore(&self, entry: ExpiringConfirmation) {
+        let mut entries = self.entries.lock().expect("confirmation registry");
+        entries.insert(entry.token.clone(), entry);
+    }
+
     /// Consumes a token: exact owner, not expired, exactly once.
     /// Failure reasons are uniform (no expiry vs reuse signaling).
     pub fn consume(

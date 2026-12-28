@@ -81,7 +81,8 @@ sequenceDiagram
 - `crates/agentos-cli/src/acp/describe.rs`: titles, diffs, results; `records.rs`; `setup.rs`
 - `crates/agentos-cli/src/main.rs`: `build_agent_builder`
 - `crates/agentos-tools/src/host.rs`: `HostFiles`, `show_output`
-- `crates/agentos-cli/tests/acp/`: an editor that checks every message against `schema-v1.json`
+- `crates/agentos-cli/tests/acp.rs`, `tests/acp/editor.rs`: an editor that checks every message against
+  `tests/acp/schema-v1.json`
 
 ## Related
 

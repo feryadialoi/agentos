@@ -1,7 +1,8 @@
 //! `agentos acp`, as an editor talks to it. Every message in both directions
 //! is checked against the published schema of the protocol
-//! (`schema-v1.json`, release 1.39.1 of agent-client-protocol, Apache-2.0).
+//! (`acp/schema-v1.json`,release 1.39.1 of agent-client-protocol, Apache-2.0).
 
+#[path = "acp/editor.rs"]
 mod editor;
 
 use std::time::{Duration, Instant};

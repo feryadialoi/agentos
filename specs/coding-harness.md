@@ -13,6 +13,40 @@ Found on 2026-12-26 with Sonnet on a small Rust project, not assumed:
 - Two edits of one file in the same response lost one of them. Fixed apart from this spec, on branch
   `fix/parallel-edits`.
 
+## Diagrams
+
+What each part adds around the model:
+
+```mermaid
+flowchart LR
+    rules["AGENTS.md of the project<br/>and its folders"] --> prompt["System prompt"]
+    notes["Instructions of<br/>MCP servers"] --> prompt
+    prompt --> model["Model"]
+    model <--> tasks["Task list"]
+    model --> edit["File tools"]
+    model --> shell["Shell"]
+    model --> mcp["MCP tools"]
+    edit --> undo[("Undo log")]
+    shell --> background["Background commands,<br/>end with the run"]
+    shell -->|"first quarter and last<br/>three quarters"| model
+    mcp -->|"read-only and trusted:<br/>no approval"| model
+```
+
+The finish check:
+
+```mermaid
+flowchart TD
+    done["Model wants to finish"] --> changed{"Files changed?"}
+    changed -->|no| finish["Run ends"]
+    changed -->|yes| check["Run the finish check"]
+    check --> ok{"Passed?"}
+    ok -->|yes| passed["Run ends:<br/>the check passed"]
+    ok -->|no| third{"Third failure?"}
+    third -->|no| back["Model gets the output<br/>and goes on"]
+    back --> done
+    third -->|yes| failed["Run ends:<br/>the check still fails"]
+```
+
 ## Requirements
 
 ### Project rules

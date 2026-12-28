@@ -3,13 +3,55 @@
 A run that a restart cuts off goes on from its last saved step, and no action is silently done twice.
 Asked by 兴来大人 on 2026-12-28. Status: approved on 2026-12-28.
 
+What is saved during a step, and in which order:
+
+```mermaid
+sequenceDiagram
+    participant Model
+    participant Run
+    participant Store
+    participant Tool
+    Model-->>Run: answer with tool calls
+    Run->>Store: save the calls
+    Run->>Store: save "started"
+    Run->>Tool: run
+    Tool-->>Run: result
+    Run->>Store: save the result
+    Run->>Model: next request
 ```
-model answers ─> save the calls ─> save "started" ─> run the tool ─> save the result ─> next request
-                      │                  │                │                 │
-restart here:     run them          safe to repeat? ──────┘           go on from here
-                                     ├── yes ─> run it again
-                                     └── no ──> tell the model: "may have partly run, check first"
+
+What happens to each call after a restart:
+
+```mermaid
+flowchart TD
+    restart["Restart"] --> result{"Result saved?"}
+    result -->|yes| use["Use it, the tool<br/>does not run again"]
+    result -->|no| started{"Saved as started?"}
+    started -->|no| check["Permission check,<br/>then run normally"]
+    started -->|yes| repeat{"Declared<br/>repeatable?"}
+    repeat -->|yes| again["Run it again"]
+    repeat -->|no| tell["Tell the model: may have<br/>partly run, check first"]
+    tell -->|"same call again"| card["Always a card"]
 ```
+
+The life of a run:
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Queued
+    Queued --> Running
+    Running --> Waiting: card raised
+    Waiting --> Running: answered
+    Running --> CutOff: restart
+    Waiting --> CutOff: restart
+    CutOff --> Running: goes on
+    CutOff --> Failed: 3 crashes without progress, or over 1 hour
+    Running --> [*]: done or cancelled
+    Failed --> [*]
+```
+
+A run that waited for a card has no time limit: its card stays, and the run goes on after the answer.
 
 Found in the code on 2026-12-28, not assumed:
 

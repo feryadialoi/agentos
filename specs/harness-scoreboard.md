@@ -18,6 +18,36 @@ Found on 2026-12-28, not assumed:
 - A run of `claude` with all permission checks off was refused by the safety check on this Mac on 2026-12-27.
   This spec does not use that mode.
 
+## Diagrams
+
+One scenario, two sides, the same graders:
+
+```mermaid
+flowchart LR
+    scenario["Scenario<br/>prompt, project, time limit"] --> a["agentos<br/>in its own copy"]
+    scenario --> b["claude-code<br/>in its own copy"]
+    plan["Same model id<br/>on the Claude plan"] --> a
+    plan --> b
+    a --> graders["Graders<br/>files and final answer only"]
+    b --> graders
+    graders --> runs[("Results and traces")]
+    runs --> report["Report per suite"]
+```
+
+What the report may say about a suite:
+
+```mermaid
+flowchart TD
+    runs["All runs of a suite"] --> interval{"Does the 95 % interval of the<br/>difference hold 0?"}
+    interval -->|no| winner["Names the side with the<br/>higher success rate"]
+    interval -->|yes| none["No difference shown"]
+    none --> cost{"Tokens and time both at least<br/>10 % lower for AgentOS?"}
+    cost -->|yes| cheaper["AgentOS wins on cost"]
+    cost -->|no| nothing["No winner"]
+```
+
+From 10 runs per side on, the report also says when a suite is too easy (R-012).
+
 ## Requirements
 
 ### Same conditions

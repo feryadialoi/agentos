@@ -652,8 +652,17 @@ fn a_turn_that_cannot_go_on_says_what_may_have_run() {
     let server = chat.start();
     chat.say("m1", "go");
     chat.ran(&server, 2);
-    // `act` ended, but nobody saved how.
+    // `act` ended, but nobody saved how. Its result is saved just after it
+    // ran, so wait for that before taking it away.
     let pool = server.state.store.sqlite_pool_handle().expect("pool");
+    server.until("the result of `act` is saved", async |_| {
+        let saved = "SELECT COUNT(*) FROM run_steps WHERE tool = 'act' AND finished_ms IS NOT NULL";
+        let saved: i64 = sqlx::query_scalar(saved)
+            .fetch_one(&pool)
+            .await
+            .expect("steps");
+        (saved == 1).then_some(())
+    });
     server.runtime.block_on(async {
         let forget = "UPDATE run_steps SET finished_ms = NULL, content = NULL WHERE tool = 'act'";
         sqlx::query(forget).execute(&pool).await.expect("forget");

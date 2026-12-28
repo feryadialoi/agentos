@@ -211,8 +211,25 @@ impl Agent {
         tool_policy.owner |= self.owner_runs;
 
         let handle = tokio::spawn(async move {
-            match session {
-                Some(session) => {
+            match (session, options.resume) {
+                (Some(session), Some(saved)) => {
+                    executor
+                        .resume_in_session(
+                            session,
+                            &prompt,
+                            images,
+                            saved,
+                            run_token,
+                            Some(sender),
+                            approval,
+                            tool_policy,
+                        )
+                        .await
+                }
+                (None, Some(_)) => Err(AgentError::Internal(
+                    "a run goes on only in its session".into(),
+                )),
+                (Some(session), None) => {
                     executor
                         .run_in_session_with_images_and_policy(
                             session,
@@ -225,7 +242,7 @@ impl Agent {
                         )
                         .await
                 }
-                None => {
+                (None, None) => {
                     executor
                         .run_with_images_and_policy(
                             &prompt,
@@ -284,6 +301,9 @@ pub struct RunOptions {
     /// Restricts which tools are exposed to and executable by the model for
     /// this run. The restriction is enforced again at dispatch time.
     pub tool_policy: RunToolPolicy,
+    /// Goes on with a run of this session that a restart cut off, from what
+    /// its journal saved. The prompt and `images` are those it started with.
+    pub resume: Option<agentos_core::run_journal::Resumption>,
 }
 
 /// An observable agent run: a stream of [`AgentEvent`] plus the eventual

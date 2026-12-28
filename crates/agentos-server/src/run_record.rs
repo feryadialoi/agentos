@@ -9,11 +9,12 @@ use std::sync::Arc;
 use agentos::RunToolPolicy;
 use agentos_core::ids::ToolCallId;
 use agentos_core::message::ContentBlock;
-use agentos_core::run_journal::RunJournal;
+use agentos_core::run_journal::{Resumption, RunJournal, RunProgress, SavedResult};
 use agentos_core::tool::ToolCaller;
 
+use crate::api::RunStatus;
 use crate::budgets::UsageAccount;
-use crate::persist::ExecutionStore;
+use crate::persist::{ExecutionStore, UnfinishedRun};
 
 /// Raised when an older record can no longer be read as it is.
 const VERSION: u32 = 1;
@@ -58,6 +59,7 @@ impl SavedRun {
             // Belong to the running process, which makes new ones.
             steer: _,
             journal: _,
+            pause: _,
         } = policy.clone();
         Self {
             version: VERSION,
@@ -107,6 +109,7 @@ impl SavedRun {
             unattended: self.unattended,
             steer: None,
             journal: None,
+            pause: None,
         }
     }
 }
@@ -120,6 +123,83 @@ pub struct SavedStep {
     /// The result and whether it is an error. `None` when the call started
     /// and its end was never saved, so nobody knows what it did.
     pub result: Option<(String, bool)>,
+}
+
+/// A run ends when it was cut off by this many crashes in a row and saved
+/// no new step in between: it may be what crashes the server.
+const MAX_CRASHES: u32 = 3;
+
+/// Nobody expects work to start again by itself after this long.
+const MAX_AGE_MS: u64 = 60 * 60 * 1000;
+
+/// Whether the runs of `principal` go on after a restart. Those of Discord
+/// do not yet: the person is asked to send the message again, so going on
+/// as well would do the work twice.
+pub fn covers(principal: &str) -> bool {
+    !principal.starts_with("gateway:")
+}
+
+/// An unfinished run that goes on.
+#[derive(Debug)]
+pub struct GoingOn {
+    pub run: UnfinishedRun,
+    pub saved: SavedRun,
+    /// Crashes in a row, the latest one included.
+    pub crashes: u32,
+}
+
+/// Decides at the start of the server whether a run goes on; otherwise says
+/// why not.
+pub fn goes_on(run: UnfinishedRun, now_ms: u64) -> Result<GoingOn, String> {
+    if !covers(&run.principal) {
+        return Err("runs of Discord do not go on yet".into());
+    }
+    if run.row.status == RunStatus::Cancelling {
+        return Err("it was being cancelled".into());
+    }
+    let record = run.record.as_deref();
+    let saved = SavedRun::from_json(record.ok_or("how it started was not saved")?)?;
+    // A planned stop leaves no run `running`.
+    let crashed = run.row.status == RunStatus::Running;
+    let before = if run.steps() > run.crash_mark {
+        0
+    } else {
+        run.crashes
+    };
+    let crashes = before + u32::from(crashed);
+    if crashes >= MAX_CRASHES {
+        return Err(format!(
+            "it was cut off {crashes} times in a row without a new step"
+        ));
+    }
+    let waits_for_a_person = run.row.status == RunStatus::WaitingPermission;
+    if !waits_for_a_person && now_ms.saturating_sub(run.last_ms) > MAX_AGE_MS {
+        return Err("it was cut off more than an hour ago".into());
+    }
+    Ok(GoingOn {
+        run,
+        saved,
+        crashes,
+    })
+}
+
+/// What the runtime needs to go on with `run`.
+pub fn resumption(run: &UnfinishedRun, steps: Vec<SavedStep>) -> Resumption {
+    let started_ms = run.row.started_ms.unwrap_or(run.row.created_ms);
+    Resumption {
+        began: run.began.map(|began| began as usize),
+        progress: run.progress,
+        calls: steps
+            .into_iter()
+            .map(|step| {
+                let result = step
+                    .result
+                    .map(|(content, is_error)| SavedResult { content, is_error });
+                (step.call_id, result)
+            })
+            .collect(),
+        started_at: std::time::UNIX_EPOCH + std::time::Duration::from_millis(started_ms),
+    }
 }
 
 /// Saves the tool calls of one execution.
@@ -147,6 +227,14 @@ impl std::fmt::Debug for StoreJournal {
 
 #[async_trait::async_trait]
 impl RunJournal for StoreJournal {
+    async fn began(&self, position: usize) -> Result<(), String> {
+        self.store.run_began(&self.execution_id, position).await
+    }
+
+    async fn answered(&self, progress: &RunProgress) -> Result<(), String> {
+        self.store.run_answered(&self.execution_id, progress).await
+    }
+
     async fn started(&self, call: &ToolCallId, tool: &str) -> Result<(), String> {
         self.store
             .start_step(&self.execution_id, call.as_ref(), tool)
@@ -208,6 +296,88 @@ mod tests {
         assert_eq!(again.ephemeral_context, policy.ephemeral_context);
         assert_eq!(again.token_budget, policy.token_budget);
         assert!(again.owner && again.unattended);
+    }
+
+    const NOW: u64 = 10 * MAX_AGE_MS;
+
+    fn unfinished(status: RunStatus) -> UnfinishedRun {
+        let saved = SavedRun::new(&RunToolPolicy::default(), &[], &[], None);
+        UnfinishedRun {
+            row: crate::persist::ExecutionRow {
+                id: "run".into(),
+                session_id: "session".into(),
+                status,
+                model: None,
+                input_text: "go".into(),
+                error_class: None,
+                error_message: None,
+                cancel_reason: None,
+                created_ms: 1,
+                started_ms: Some(2),
+                finished_ms: None,
+                turns: None,
+                tool_calls: None,
+                input_tokens: None,
+                output_tokens: None,
+                working_directory: None,
+            },
+            principal: "local".into(),
+            record: Some(saved.to_json().expect("json")),
+            began: Some(0),
+            progress: RunProgress::default(),
+            results: 4,
+            crashes: 0,
+            crash_mark: 0,
+            last_seq: 0,
+            last_ms: NOW,
+        }
+    }
+
+    // spec: durable-execution.R-014
+    // spec: durable-execution.R-015
+    #[test]
+    fn only_crashes_without_a_new_step_are_counted() {
+        // (status, crashes before, steps then, crashes now; there are 4 steps)
+        for (status, before, mark, now) in [
+            (RunStatus::Running, 0, 0, Some(1)),
+            (RunStatus::Running, 1, 4, Some(2)),
+            (RunStatus::Running, 2, 4, None),
+            (RunStatus::Running, 2, 3, Some(1)),
+            (RunStatus::Queued, 2, 4, Some(2)),
+            (RunStatus::Queued, 2, 3, Some(0)),
+            (RunStatus::WaitingPermission, 2, 4, Some(2)),
+        ] {
+            let mut run = unfinished(status);
+            (run.crashes, run.crash_mark) = (before, mark);
+            let found = goes_on(run, NOW).ok().map(|going_on| going_on.crashes);
+            assert_eq!(found, now, "{status:?}, {before} crashes at step {mark}");
+        }
+    }
+
+    // spec: durable-execution.R-020
+    #[test]
+    fn an_old_run_goes_on_only_when_it_waits_for_a_card() {
+        for (status, age, expected) in [
+            (RunStatus::Running, MAX_AGE_MS, true),
+            (RunStatus::Running, MAX_AGE_MS + 1, false),
+            (RunStatus::Queued, MAX_AGE_MS + 1, false),
+            (RunStatus::WaitingPermission, 5 * MAX_AGE_MS, true),
+        ] {
+            let mut run = unfinished(status);
+            run.last_ms = NOW - age;
+            assert_eq!(goes_on(run, NOW).is_ok(), expected, "{status:?}, {age}");
+        }
+    }
+
+    // spec: durable-execution.R-016
+    #[test]
+    fn a_cancelled_run_and_one_without_a_readable_record_end() {
+        assert!(goes_on(unfinished(RunStatus::Cancelling), NOW).is_err());
+        for record in [None, Some("{}".to_owned())] {
+            let mut run = unfinished(RunStatus::Running);
+            run.record = record;
+            assert!(goes_on(run, NOW).is_err());
+        }
     }
 
     // spec: durable-execution.R-003

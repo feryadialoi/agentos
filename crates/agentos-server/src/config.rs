@@ -17,8 +17,8 @@ pub struct ExecutionLimits {
     /// How long active executions have to finish when a shutdown signal is
     /// received; the remainder is cancelled.
     pub shutdown_grace: std::time::Duration,
-    /// Saves how each run started and its tool calls, so that it can go on
-    /// after a restart (ADR 0055). Resuming itself is not built yet.
+    /// Saves how each run started and its tool calls, and lets the runs of
+    /// the API go on after a restart (ADR 0055).
     pub resume_after_restart: bool,
 }
 

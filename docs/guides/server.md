@@ -41,7 +41,7 @@ configured AND the acknowledgment is explicit:
     "execution": {
       "maxConcurrentRuns": 4,
       "maxQueuedRuns": 32,              // saturation → 503 + Retry-After
-      "shutdownGraceSeconds": 30
+      "shutdown_grace_seconds": 30
     },
     "events": {
       "retentionHours": 24,
@@ -119,7 +119,7 @@ data: {"seq":12,"ts_ms":1792…,"executionId":"…","v":1,"type":"message.delta"
 ```
 
 Event catalog (type tags in `data`, SSE event names identical):
-`execution.queued`, `execution.started`, `turn.started`, `model.request_started`,
+`execution.queued`, `execution.started`, `execution.resumed`, `turn.started`, `model.request_started`,
 `message.delta`, `tool.call_requested`, `tool.started`, `tool.completed`,
 `tool.failed`, `tool.approval_requested`, `tool.resolved`,
 `permission.requested`, `permission.deciding`, `permission.decided`,
@@ -128,7 +128,13 @@ Event catalog (type tags in `data`, SSE event names identical):
 
 Reconnection: reconnect to the same URL with `Last-Event-ID: <last seq>` (or
 the browser default) — the server replays durable rows after that sequence and
-then tails live delivery without gaps.
+then tails live delivery without gaps. A stream that ends without `closed` is
+one to reconnect to: with `resume_after_restart` on, the server ends it when it
+stops, and the run goes on after the restart with `execution.resumed`. Its
+event numbers then jump, but only go up.
+
+`permission.requested` has a `reason` when the call needs a person although
+another like it would not, for example because a restart cut it off before.
 
 ## WebSocket (`/api/v1/ws`, secondary transport)
 
@@ -137,14 +143,16 @@ Authenticate at upgrade (bearer). Frames: `hello{protocolVersion}`,
 `execution.event` frames + `execution.ended`; decisions via
 `permission.decide{executionId, permissionId, decision}`; `ping`/`pong`.
 A saturated outbound queue closes the connection with `outbound_saturated`;
-clients reconnect and replay from their cursor.
+clients reconnect and replay from their cursor. `server_restarting` ends a
+subscription whose run goes on after the restart; subscribe again then.
 
 ## Execution lifecycle
 
 `queued → running → completed|failed|cancelled`, with the transient
 `waiting_permission` and `cancelling` overlays. Terminal states are immutable
 and serve their stored result. With shutdown, accepted-but-queued work is
-cancelled with reason `shutdown`.
+cancelled with reason `shutdown`, or stays `queued` when it goes on after the
+restart.
 
 ## Operations notes
 
@@ -157,7 +165,10 @@ cancelled with reason `shutdown`.
   request/session/execution ids.
 - Restart semantics: in-flight executions become `failed` with error class
   `interrupted_by_restart`; completed history, events and messages survive.
-  Executions are NOT resumed (no durable tool checkpoints).
+  With `server.execution.resume_after_restart` (default false), executions
+  started through the API go on from their last saved step instead
+  (ADR 0055). A tool call that was cut off is not repeated unless it only
+  reads, and the same call again asks for permission.
 - Gateway outbound queue (ADR 0038): Discord attention, permission and MCP
   sign-in notices are queued in the `gateway_outbox` table and sent by a
   worker that retries with backoff (2 s doubling, 5 min cap, 6 attempts;

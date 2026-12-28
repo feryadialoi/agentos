@@ -19,6 +19,9 @@ pub enum ExecutionEvent {
     ExecutionQueued,
     #[serde(rename = "execution.started")]
     ExecutionStarted { model: String },
+    /// A started run goes on after a restart of the server.
+    #[serde(rename = "execution.resumed")]
+    ExecutionResumed { model: String },
     #[serde(rename = "message.delta")]
     MessageDelta { delta: String },
     #[serde(rename = "turn.started")]
@@ -52,6 +55,9 @@ pub enum ExecutionEvent {
         input: serde_json::Value,
         side_effect: String,
         timeout_seconds: u64,
+        /// Why this call needs a person although another like it would not.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     #[serde(rename = "permission.deciding")]
     PermissionDeciding {
@@ -121,6 +127,7 @@ pub fn event_name(event: &ExecutionEvent) -> &'static str {
     match event {
         ExecutionEvent::ExecutionQueued => "execution.queued",
         ExecutionEvent::ExecutionStarted { .. } => "execution.started",
+        ExecutionEvent::ExecutionResumed { .. } => "execution.resumed",
         ExecutionEvent::MessageDelta { .. } => "message.delta",
         ExecutionEvent::TurnStarted { .. } => "turn.started",
         ExecutionEvent::ModelRequestStarted { .. } => "model.request_started",
@@ -161,6 +168,7 @@ pub fn legacy_event_name(event: &ExecutionEvent) -> Option<&'static str> {
         ExecutionEvent::ModelRequestStarted { .. } => "model_request_started",
         // Inputs the legacy surface did not know about.
         ExecutionEvent::ExecutionQueued
+        | ExecutionEvent::ExecutionResumed { .. }
         | ExecutionEvent::ModelFallback { .. }
         | ExecutionEvent::PermissionRequested { .. }
         | ExecutionEvent::PermissionDeciding { .. }
@@ -296,6 +304,7 @@ pub fn error_class(error: &agentos::AgentError) -> &'static str {
         E::MaxOutputTokens => "max_output_tokens",
         E::TokenBudget { .. } => crate::budgets::TOKEN_CAP_REASON,
         E::Cancelled => "cancelled",
+        E::Paused => "paused",
         E::Internal(_) => "internal",
     }
 }

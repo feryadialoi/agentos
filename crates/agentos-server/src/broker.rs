@@ -96,6 +96,8 @@ pub struct PermissionBroker {
     /// `permission_grants` table: a grant survives a restart and is read
     /// back the first time its session asks again.
     session_cache: tokio::sync::Mutex<HashMap<String, ()>>,
+    /// Cancelled when the server stops.
+    stopping: CancellationToken,
 }
 
 struct PendingGrip {
@@ -132,7 +134,14 @@ impl PermissionBroker {
             settings,
             pending: tokio::sync::Mutex::new(HashMap::new()),
             session_cache: tokio::sync::Mutex::new(HashMap::new()),
+            stopping: CancellationToken::new(),
         }
+    }
+
+    /// Tells the broker when the server stops.
+    pub fn with_stopping(mut self, stopping: CancellationToken) -> Self {
+        self.stopping = stopping;
+        self
     }
 
     /// Builds the per-run handler; every ask carries the run identity.
@@ -425,6 +434,7 @@ impl PermissionBroker {
         cancel: CancellationToken,
     ) -> (PermissionOutcome, Option<bool>) {
         let permission_id = uuid::Uuid::now_v7().to_string();
+        let reason = note.as_ref().map(|note| note.reason.clone());
         let input_json = serde_json::to_string(&request.input).unwrap_or_else(|_| "{}".into());
 
         // Order matters: the decision grip is registered BEFORE anything
@@ -480,6 +490,7 @@ impl PermissionBroker {
                     side_effect: side_effect_text(request.side_effect).to_owned(),
                     // 0: no limit, it waits for an answer.
                     timeout_seconds: self.settings.timeout.map_or(0, |limit| limit.as_secs()),
+                    reason,
                 })
                 .await;
             self.emit(entry, envelope).await;
@@ -589,8 +600,12 @@ impl PermissionBroker {
         }
         if let Some(entry) = self.registry.get(execution_id).await {
             let live = entry.status_async().await;
+            // A card that ends because the server stops still waits for its
+            // answer: such a run goes on after any time.
+            let stopped = outcome == PermissionOutcome::Cancelled && self.stopping.is_cancelled();
             if live.status == RunStatus::WaitingPermission
                 && !others_pending
+                && !stopped
                 && entry.transition_to(RunStatus::Running).await.is_ok()
             {
                 let _ = self.store.mark_running_again(execution_id).await;
@@ -646,6 +661,17 @@ impl ApprovalHandler for ScopedApproval {
     }
 
     async fn request_approval_outcome(&self, request: &PermissionRequest) -> ApprovalOutcome {
+        // Only a person can accept that an action may happen twice, so no
+        // grant and no mode decides this one.
+        if request.after_interruption {
+            let note = CardNote {
+                reason: "The server restarted while this call ran, so it may have happened \
+                         already."
+                    .into(),
+                once_only: true,
+            };
+            return self.card(request, Some(note)).await.outcome;
+        }
         // Session-scoped approvals apply before a request becomes pending.
         let input_json = serde_json::to_string(&request.input).unwrap_or_else(|_| "{}".into());
         let keys = grant_keys(&self.session_id, &request.tool, &input_json);
@@ -791,6 +817,7 @@ mod tests {
             input: serde_json::json!({ "command": command }),
             side_effect: SideEffect::ExternalProcess,
             workspace: None,
+            after_interruption: false,
         }
     }
 

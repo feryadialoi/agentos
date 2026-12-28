@@ -896,6 +896,10 @@ impl Tool for ListTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::ReadOnly
     }
+
+    fn repeatable(&self) -> bool {
+        true
+    }
     async fn execute(&self, _input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let caller = chat_caller(ctx)?;
         let pending = self

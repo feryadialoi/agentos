@@ -271,16 +271,26 @@ impl ServerState {
             None => Arc::new(ExecutionStore::open(&config.db_path).await?),
         };
 
-        // Restart semantics (brief §14): in-flight executions become
-        // explicit failures; nothing side-effecting silently restarts.
-        let recovered = executions.recover_interrupted().await?;
+        // Runs that were cut off go on where that is switched on and safe
+        // (ADR 0055); the others become explicit failures.
+        let mut going_on = Vec::new();
+        if settings.execution.resume_after_restart {
+            for run in executions.unfinished_runs().await? {
+                let id = run.row.id.clone();
+                match crate::run_record::goes_on(run, crate::persist::now_ms()) {
+                    Ok(run) => going_on.push(run),
+                    Err(why) => tracing::warn!(execution = %id, %why, "this run does not go on"),
+                }
+            }
+        }
+        let ids: Vec<&str> = going_on.iter().map(|on| on.run.row.id.as_str()).collect();
+        let recovered = executions.recover_interrupted(&ids).await?;
         if !recovered.is_empty() {
             tracing::warn!(
                 count = recovered.len(),
                 "recovered interrupted executions after restart"
             );
         }
-        // Runs are not resumed yet, so nothing saved for one is needed now.
         executions.prune_run_records().await?;
 
         let supervisor = Supervisor::start(
@@ -531,6 +541,9 @@ impl ServerState {
                 state_for_sweep.run_retention_sweep().await;
             }
         });
+
+        // Last, when everything a run uses is there.
+        state.supervisor.go_on(going_on).await?;
 
         Ok(state)
     }

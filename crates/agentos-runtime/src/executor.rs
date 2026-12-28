@@ -1,6 +1,6 @@
 //! The agent execution loop.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -11,8 +11,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use agentos_core::events::{AgentEvent, ToolCallView};
-use agentos_core::ids::{RunId, SessionId, ToolCallId};
-use agentos_core::message::{ContentBlock, Message};
+use agentos_core::ids::{MessageId, RunId, SessionId, ToolCallId};
+use agentos_core::message::{ContentBlock, Message, Role};
 use agentos_core::model::{
     ModelRequest, ModelResponse, ProviderEvent, RequestOrigin, StopReason, Usage,
 };
@@ -20,7 +20,7 @@ use agentos_core::permission::{
     ApprovalHandler, ApprovalOutcome, Decision, PermissionPolicy, PermissionRequest,
 };
 use agentos_core::provider::{Provider, ProviderError};
-use agentos_core::run_journal::RunJournal;
+use agentos_core::run_journal::{Resumption, RunJournal, RunProgress, SavedResult};
 use agentos_core::state::AgentState;
 use agentos_core::tool::{SideEffect, ToolContext, ToolError};
 
@@ -73,9 +73,13 @@ pub struct RunToolPolicy {
     /// Nobody sent this run just now: a reminder or another schedule started
     /// it. Auto mode leaves such a run alone.
     pub unattended: bool,
-    /// Saves this run's tool calls as they start and end (ADR 0055). `None`
-    /// saves nothing.
+    /// Saves this run's progress and its tool calls as they start and end
+    /// (ADR 0055). `None` saves nothing.
     pub journal: Option<Arc<dyn RunJournal>>,
+    /// Asks the run to stop at its next step, to go on later from what it
+    /// saved. It then ends with [`AgentError::Paused`]. Only for a run whose
+    /// owner resumes it.
+    pub pause: Option<CancellationToken>,
 }
 
 /// Messages waiting to join a running turn ("steer"). Once the run has
@@ -202,6 +206,16 @@ impl RunToolPolicy {
     pub fn with_journal(mut self, journal: Arc<dyn RunJournal>) -> Self {
         self.journal = Some(journal);
         self
+    }
+
+    /// Lets `pause` stop the run between steps (see [`RunToolPolicy::pause`]).
+    pub fn with_pause(mut self, pause: CancellationToken) -> Self {
+        self.pause = Some(pause);
+        self
+    }
+
+    fn is_pausing(&self) -> bool {
+        self.pause.as_ref().is_some_and(|p| p.is_cancelled())
     }
 
     /// Sets the per-run context (see [`RunToolPolicy::ephemeral_context`]);
@@ -453,6 +467,8 @@ async fn transition(
 struct SessionHandle {
     store: Arc<dyn SessionStore>,
     id: SessionId,
+    /// How many messages it held when the run was handed to it.
+    stored: usize,
 }
 
 impl SessionHandle {
@@ -509,6 +525,146 @@ impl SessionHandle {
             started_at_ms: run.started_at_ms,
             finished_at_ms: now_ms(),
         }
+    }
+}
+
+/// How a run starts.
+enum Start<'a> {
+    /// With what the person sent.
+    With(&'a str, Vec<ContentBlock>),
+    /// Again after a restart, with its own messages and what it saved.
+    Again(Vec<Message>, Resumption),
+}
+
+/// What the loop knows of its run. Empty for a new run; one that goes on
+/// after a restart gets it from its messages and from what it saved.
+struct RunSoFar {
+    /// Every tool-call id ever requested in this run; duplicates are
+    /// rejected instead of re-executed (double side effects).
+    seen_call_ids: HashSet<ToolCallId>,
+    /// Skill bodies are large, stable for the duration of a run, and
+    /// especially expensive after compaction. Loading the same skill
+    /// twice is never useful work.
+    loaded_skills: HashSet<String>,
+    repeats: RepeatTracker,
+    /// The message the run was started with.
+    anchor: Option<MessageId>,
+    started: std::time::SystemTime,
+    /// An answer that is stored already, whose tool calls have no stored
+    /// results yet or that ended the run.
+    answer: Option<ModelResponse>,
+    /// The saved calls of that answer.
+    calls: HashMap<ToolCallId, Option<SavedResult>>,
+    /// Calls that a restart cut off, by tool and arguments. Nobody knows
+    /// what they did, so only a person may allow the same call again.
+    uncertain: Vec<(String, serde_json::Value)>,
+    /// Told to the model with its next request.
+    note: Option<&'static str>,
+}
+
+const RESTART_NOTE: &str = "<system-note>\nThe server restarted while you worked. You go on from \
+     your last saved step. The background commands and subagents that you had started have ended, \
+     some maybe before they were done.\n</system-note>";
+
+/// The result of a call that started before a restart and has no saved end.
+const INTERRUPTED: &str = "The server restarted while this call ran, so its result is unknown. It \
+     may have partly run, and a command may still be running. Check what it did before you do it \
+     again: the same call needs the person's approval now.";
+
+impl RunSoFar {
+    fn new(anchor: Option<MessageId>) -> Self {
+        Self {
+            seen_call_ids: HashSet::new(),
+            loaded_skills: HashSet::new(),
+            repeats: RepeatTracker::default(),
+            anchor,
+            started: finish_check::run_start(),
+            answer: None,
+            calls: HashMap::new(),
+            uncertain: Vec::new(),
+            note: None,
+        }
+    }
+
+    /// Takes the answer the run was cut off in out of `own`, its messages.
+    fn after_restart(
+        own: &mut Vec<Message>,
+        mut saved: Resumption,
+        registry: &ToolRegistry,
+        stuck_call_threshold: u32,
+    ) -> Self {
+        let mut so_far = Self {
+            started: saved.started_at,
+            note: Some(RESTART_NOTE),
+            ..Self::new(own.first().map(|message| message.id))
+        };
+        let results: HashMap<ToolCallId, ContentBlock> = own
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult { tool_use_id, .. } => {
+                    Some((tool_use_id.clone(), block.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for block in own.iter().flat_map(|message| &message.content) {
+            let ContentBlock::ToolUse { id, name, input } = block else {
+                continue;
+            };
+            let tool = registry.get(name);
+            if let Some(end) = saved.calls.get(id) {
+                // It started, so a person had allowed any earlier one.
+                so_far.uncertain.retain(|(n, i)| (n, i) != (name, input));
+                if end.is_none() && !tool.as_ref().is_some_and(|tool| tool.repeatable()) {
+                    so_far.uncertain.push((name.clone(), input.clone()));
+                }
+            }
+            let Some(result) = results.get(id) else {
+                continue;
+            };
+            so_far.seen_call_ids.insert(id.clone());
+            so_far
+                .repeats
+                .observe(stuck_call_threshold, name, input, result);
+            if matches!(
+                result,
+                ContentBlock::ToolResult {
+                    is_error: false,
+                    ..
+                }
+            ) && let Some(tool) = tool
+            {
+                tool.resumed(input);
+            }
+        }
+        so_far.loaded_skills = successful_skill_loads(own)
+            .into_iter()
+            .filter_map(|(_, _, input)| skill_request_key(input))
+            .collect();
+        if own
+            .last()
+            .is_some_and(|message| message.role == Role::Assistant)
+        {
+            let answer = own.pop().expect("the last message");
+            let answer = ModelResponse {
+                content: answer.content,
+                stop_reason: saved.progress.stop_reason.unwrap_or(StopReason::Other),
+                // Counted in the saved progress.
+                usage: Usage::default(),
+            };
+            for (id, ..) in answer.tool_uses() {
+                if let Some(end) = saved.calls.remove(&id) {
+                    so_far.calls.insert(id, end);
+                }
+            }
+            so_far.answer = Some(answer);
+        }
+        so_far
+    }
+
+    fn is_uncertain(&self, name: &str, input: &serde_json::Value) -> bool {
+        self.uncertain.iter().any(|(n, i)| n == name && i == input)
     }
 }
 
@@ -798,14 +954,14 @@ impl Executor {
                 Some(SessionHandle {
                     store: store.clone(),
                     id,
+                    stored: 0,
                 })
             }
         };
         self.drive(
             session,
             Vec::new(),
-            input,
-            images,
+            Start::With(input, images),
             cancel,
             events,
             approval,
@@ -890,6 +1046,7 @@ impl Executor {
         // dangling pair at the tail; providers reject that on resume.
         // Trim to the last intact boundary instead of failing.
         let mut history = history;
+        let stored = history.len();
         let dropped = crate::compaction::resume_safe_tail(&mut history);
         if dropped > 0 {
             tracing::warn!(
@@ -903,10 +1060,72 @@ impl Executor {
             Some(SessionHandle {
                 store,
                 id: session_id,
+                stored,
             }),
             history,
-            input,
-            images,
+            Start::With(input, images),
+            cancel,
+            events,
+            approval,
+            tool_policy,
+        )
+        .await
+    }
+
+    /// Goes on with a run that a restart cut off, from what it saved (ADR
+    /// 0055). `input` and `images` are those the run was started with; they
+    /// are used only when it was cut off before it began.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resume_in_session(
+        &self,
+        session_id: SessionId,
+        input: &str,
+        images: Vec<agentos_core::message::ContentBlock>,
+        saved: Resumption,
+        cancel: CancellationToken,
+        events: EventSink,
+        approval: Option<Arc<dyn ApprovalHandler>>,
+        tool_policy: RunToolPolicy,
+    ) -> Result<RunResult, AgentError> {
+        let store = self
+            .store
+            .clone()
+            .ok_or_else(|| AgentError::Internal("no session store is configured".into()))?;
+        let mut history = store
+            .load_messages(session_id)
+            .await
+            .map_err(|e| AgentError::Internal(format!("loading session: {e}")))?;
+        let stored = history.len();
+        let Some(began) = saved.began.filter(|began| *began < stored) else {
+            // Starting from the beginning would repeat what the run did.
+            if saved.progress.turns > 0 || !saved.calls.is_empty() {
+                return Err(AgentError::Internal(
+                    "this run cannot go on: its messages are not in the stored conversation".into(),
+                ));
+            }
+            return self
+                .run_in_session_with_images_and_policy(
+                    session_id,
+                    input,
+                    images,
+                    cancel,
+                    events,
+                    approval,
+                    tool_policy,
+                )
+                .await;
+        };
+        let own = history.split_off(began);
+        crate::compaction::resume_safe_tail(&mut history);
+        strip_stored_memory_blocks(&mut history);
+        self.drive(
+            Some(SessionHandle {
+                store,
+                id: session_id,
+                stored,
+            }),
+            history,
+            Start::Again(own, saved),
             cancel,
             events,
             approval,
@@ -922,8 +1141,7 @@ impl Executor {
         &self,
         session: Option<SessionHandle>,
         history: Vec<Message>,
-        input: &str,
-        images: Vec<agentos_core::message::ContentBlock>,
+        start: Start<'_>,
         cancel: CancellationToken,
         events: EventSink,
         approval_override: Option<Arc<dyn ApprovalHandler>>,
@@ -938,13 +1156,6 @@ impl Executor {
         let started_at_ms = now_ms();
         let started_instant = Instant::now();
         let mut state = AgentState::Created;
-        // Every tool-call id ever requested in this run; duplicates are
-        // rejected instead of re-executed (double side effects).
-        let mut seen_call_ids = HashSet::new();
-        // Skill bodies are large, stable for the duration of a run, and
-        // especially expensive after compaction. Loading the same skill
-        // twice is never useful work.
-        let mut loaded_skills = HashSet::new();
 
         transition(&mut state, &events, run_id, AgentState::Ready).await?;
         agentos_core::metrics::global().run_started();
@@ -963,25 +1174,53 @@ impl Executor {
         let mut tool_calls_total: u32 = 0;
         let mut final_text = String::new();
 
-        let mut messages = history;
-        let user_message = if images.is_empty() {
-            Message::user_text(input)
-        } else {
-            Message::user_multimodal(input.to_owned(), images)
-        };
-        if let Some(handle) = &session {
-            handle.persist(&user_message).await;
-        }
-        messages.push(user_message);
-
         // Tools with state of their own for this run end with it.
         let of_this_run = self.registry.for_run(run_id).map(|registry| Self {
             registry: Arc::new(registry),
             ..self.clone()
         });
-        let outcome = of_this_run
-            .as_ref()
-            .unwrap_or(self)
+        let this_run = of_this_run.as_ref().unwrap_or(self);
+
+        let mut messages = history;
+        let mut so_far = match start {
+            Start::With(input, images) => {
+                let user_message = if images.is_empty() {
+                    Message::user_text(input)
+                } else {
+                    Message::user_multimodal(input.to_owned(), images)
+                };
+                if let Some(handle) = &session {
+                    match &tool_policy.journal {
+                        None => handle.persist(&user_message).await,
+                        Some(journal) => {
+                            journal.began(handle.stored).await.map_err(|e| {
+                                AgentError::Internal(format!("saving where the run began: {e}"))
+                            })?;
+                            // Without it the run could not go on later.
+                            handle.persist_required(&user_message).await?;
+                        }
+                    }
+                }
+                let so_far = RunSoFar::new(Some(user_message.id));
+                messages.push(user_message);
+                so_far
+            }
+            Start::Again(mut own, saved) => {
+                turn = saved.progress.turns;
+                usage = saved.progress.usage;
+                let so_far = RunSoFar::after_restart(
+                    &mut own,
+                    saved,
+                    &this_run.registry,
+                    self.config.stuck_call_threshold,
+                );
+                tool_calls_total = so_far.seen_call_ids.len() as u32;
+                messages.append(&mut own);
+                so_far
+            }
+        };
+
+        let outcome = this_run
             .drive_loop(
                 &mut state,
                 cancel,
@@ -993,12 +1232,17 @@ impl Executor {
                 &mut tool_calls_total,
                 &mut final_text,
                 &session,
-                &mut seen_call_ids,
-                &mut loaded_skills,
+                &mut so_far,
                 approval_override,
                 &tool_policy,
             )
             .await;
+        // Not an end of the run, so nothing below records one.
+        if let Err(AgentError::Paused | AgentError::Cancelled) = &outcome
+            && tool_policy.is_pausing()
+        {
+            return Err(AgentError::Paused);
+        }
 
         agentos_core::metrics::global().execution_duration_millis(elapsed_ms(started_instant));
 
@@ -1105,8 +1349,7 @@ impl Executor {
         tool_calls_total: &mut u32,
         final_text: &mut String,
         session: &Option<SessionHandle>,
-        seen_call_ids: &mut HashSet<ToolCallId>,
-        loaded_skills: &mut HashSet<String>,
+        so_far: &mut RunSoFar,
         approval_override: Option<Arc<dyn ApprovalHandler>>,
         tool_policy: &RunToolPolicy,
     ) -> Result<(), AgentError> {
@@ -1115,7 +1358,6 @@ impl Executor {
             owner: tool_policy.owner,
         };
         let workspace = tool_policy.workspace.as_deref().unwrap_or(&self.workspace);
-        let run_started = finish_check::run_start();
         let mut system = self.system.clone();
         if self.config.project_rules {
             system = project_rules::with_root_rules(system, workspace);
@@ -1127,20 +1369,28 @@ impl Executor {
         }
         let mut folder_rules = project_rules::FolderRules::default();
         let mut check_failures = 0;
-        let mut repeats = RepeatTracker::default();
-        // This run's user message: the last one when the loop starts.
-        let anchor = messages.last().map(|message| message.id);
         loop {
             if cancel.is_cancelled() {
                 return Err(AgentError::Cancelled);
             }
-            *turn += 1;
+            if tool_policy.is_pausing() {
+                return Err(AgentError::Paused);
+            }
+            // Only the first round after a restart has an answer already. It
+            // was counted when it arrived.
+            let answered_before = so_far.answer.is_some();
+            if !answered_before {
+                *turn += 1;
+                if let (Some(note), Some(last)) = (so_far.note.take(), messages.last_mut()) {
+                    last.content.push(ContentBlock::Text { text: note.into() });
+                }
+            }
             if *turn > self.config.max_turns {
                 return Err(AgentError::MaxTurns(self.config.max_turns));
             }
             // Token budget: checked here, ahead of compaction and the
             // request, so a run at its budget sends nothing more.
-            if let Some(limit) = tool_policy.token_budget {
+            if let Some(limit) = tool_policy.token_budget.filter(|_| !answered_before) {
                 let used = usage.total();
                 if used >= limit {
                     return Err(AgentError::TokenBudget { used, limit });
@@ -1212,7 +1462,7 @@ impl Executor {
                             .into_iter()
                             .filter_map(|(_, _, input)| skill_request_key(input))
                             .collect();
-                        loaded_skills.retain(|key| in_context.contains(key));
+                        so_far.loaded_skills.retain(|key| in_context.contains(key));
                         // Rules of folders may have left the context too.
                         folder_rules = project_rules::FolderRules::default();
                         // Into the last message, which is the person's or
@@ -1246,7 +1496,7 @@ impl Executor {
             let (request_system, request_messages) = request_view(
                 messages,
                 system.as_ref(),
-                anchor,
+                so_far.anchor,
                 tool_policy.ephemeral_context.as_deref(),
             );
             let request = ModelRequest {
@@ -1269,6 +1519,9 @@ impl Executor {
             let metrics = agentos_core::metrics::global();
             let mut attempt: u32 = 0;
             let response: ModelResponse = 'request: loop {
+                if let Some(answer) = so_far.answer.take() {
+                    break answer;
+                }
                 attempt += 1;
                 metrics.provider_request();
                 // Raced against cancellation: establishment (including the
@@ -1369,7 +1622,17 @@ impl Executor {
                 _ => None,
             };
             let assistant_message = Message::assistant(response.content);
-            if let Some(handle) = session {
+            if let Some(handle) = session.as_ref().filter(|_| !answered_before) {
+                if let Some(journal) = &tool_policy.journal {
+                    let progress = RunProgress {
+                        turns: *turn,
+                        usage: *usage,
+                        stop_reason: Some(response.stop_reason),
+                    };
+                    journal.answered(&progress).await.map_err(|e| {
+                        AgentError::Internal(format!("saving the progress of the run: {e}"))
+                    })?;
+                }
                 if tool_uses.is_empty() && cut_off_call.is_none() {
                     handle.persist(&assistant_message).await;
                 } else {
@@ -1390,8 +1653,11 @@ impl Executor {
                 }
                 *final_text = messages.last().map(Message::text).unwrap_or_default();
                 if let Some(command) = &self.config.finish_check {
+                    if tool_policy.is_pausing() {
+                        return Err(AgentError::Paused);
+                    }
                     let checked = self
-                        .run_finish_check(command, workspace, run_started, &cancel, events)
+                        .run_finish_check(command, workspace, so_far.started, &cancel, events)
                         .await?;
                     let note = match checked {
                         None => None,
@@ -1430,12 +1696,14 @@ impl Executor {
             }
 
             // Model requested tool calls: approve, execute, feed results back.
+            if tool_policy.is_pausing() {
+                return Err(AgentError::Paused);
+            }
             transition(state, events, run_id, AgentState::WaitingForTool).await?;
             let mut results = self
                 .process_tool_calls(
                     &tool_uses,
-                    seen_call_ids,
-                    loaded_skills,
+                    so_far,
                     state,
                     &cancel,
                     events,
@@ -1449,7 +1717,7 @@ impl Executor {
             // and every tool use still gets its result in order.
             if let Some((id, name)) = cut_off_call {
                 *tool_calls_total += 1;
-                seen_call_ids.insert(id.clone());
+                so_far.seen_call_ids.insert(id.clone());
                 tracing::warn!(tool = %name, call_id = %id, "tool call cut off by the output token limit was not run");
                 results.push(ContentBlock::ToolResult {
                     tool_use_id: id,
@@ -1467,7 +1735,8 @@ impl Executor {
             let mut stuck_note = None;
             let mut stuck_stop = None;
             for ((_, name, input), result) in tool_uses.iter().zip(&results) {
-                match repeats.observe(self.config.stuck_call_threshold, name, input, result) {
+                let threshold = self.config.stuck_call_threshold;
+                match so_far.repeats.observe(threshold, name, input, result) {
                     Repeat::Fine => {}
                     Repeat::Nudge(count) => {
                         stuck_note = Some(format!(
@@ -1546,8 +1815,7 @@ impl Executor {
     async fn process_tool_calls(
         &self,
         calls: &[(ToolCallId, String, serde_json::Value)],
-        seen_call_ids: &mut HashSet<ToolCallId>,
-        loaded_skills: &mut HashSet<String>,
+        so_far: &mut RunSoFar,
         state: &mut AgentState,
         cancel: &CancellationToken,
         events: &EventSink,
@@ -1575,9 +1843,35 @@ impl Executor {
             Vec::with_capacity(calls.len());
         let mut requested_skills = HashSet::new();
         for (index, call) in calls.iter().enumerate() {
+            // Calls that a restart cut off: a saved result is used as it is,
+            // and a call that had started runs again only when that does no
+            // harm. The others go the normal way.
+            let tool = self.registry.get(&call.1);
+            let known = match so_far.calls.remove(&call.0) {
+                Some(Some(result)) => {
+                    if let Some(tool) = tool.filter(|_| !result.is_error) {
+                        tool.resumed(&call.2);
+                    }
+                    Some(result)
+                }
+                Some(None) if !tool.is_some_and(|tool| tool.repeatable()) => Some(SavedResult {
+                    content: INTERRUPTED.into(),
+                    is_error: true,
+                }),
+                _ => None,
+            };
+            if let Some(SavedResult { content, is_error }) = known {
+                so_far.seen_call_ids.insert(call.0.clone());
+                results[index] = Some(ContentBlock::ToolResult {
+                    tool_use_id: call.0.clone(),
+                    content,
+                    is_error,
+                });
+                continue;
+            }
             let repeated_skill = call.1 == "load_skill"
                 && skill_request_key(&call.2).is_some_and(|key| {
-                    loaded_skills.contains(&key) || !requested_skills.insert(key)
+                    so_far.loaded_skills.contains(&key) || !requested_skills.insert(key)
                 });
             if repeated_skill {
                 results[index] = Some(ContentBlock::ToolResult {
@@ -1586,7 +1880,7 @@ impl Executor {
                         .into(),
                     is_error: true,
                 });
-            } else if seen_call_ids.insert(call.0.clone()) {
+            } else if so_far.seen_call_ids.insert(call.0.clone()) {
                 fresh.push((index, call));
             } else {
                 results[index] = Some(ContentBlock::ToolResult {
@@ -1647,6 +1941,7 @@ impl Executor {
                         .clone()
                         .unwrap_or_else(|| self.workspace.clone()),
                 ),
+                after_interruption: so_far.is_uncertain(name, input),
             };
             let metrics = agentos_core::metrics::global();
             let decision = tokio::select! {
@@ -1656,9 +1951,11 @@ impl Executor {
             };
             let decision = decision.map(|decision| {
                 // A root or dangerous shell command always raises a card,
-                // whatever the policy says about the shell.
+                // whatever the policy says about the shell, and so does a
+                // call that may have run already.
                 if decision == Decision::Allow
-                    && (tool_policy.card_tools.contains(name)
+                    && (request.after_interruption
+                        || tool_policy.card_tools.contains(name)
                         || agentos_tools::command_risk::needs_fresh_approval(name, input))
                 {
                     Decision::Ask
@@ -1716,9 +2013,16 @@ impl Executor {
                             None => std::future::pending().await,
                         }
                     };
+                    let pausing = async {
+                        match &tool_policy.pause {
+                            Some(pause) => pause.cancelled().await,
+                            None => std::future::pending().await,
+                        }
+                    };
                     let resolved = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => None,
+                        _ = pausing => return Err(AgentError::Paused),
                         _ = message_waiting => Some(None),
                         outcome = approval.request_approval_outcome(&request) => Some(Some(outcome)),
                     };
@@ -1731,7 +2035,10 @@ impl Executor {
                     )
                     .await;
                     match resolved {
-                        Some(Some(ApprovalOutcome::Approved)) => Clearance::Run,
+                        Some(Some(ApprovalOutcome::Approved)) => {
+                            so_far.uncertain.retain(|(n, i)| (n, i) != (name, input));
+                            Clearance::Run
+                        }
                         Some(Some(ApprovalOutcome::Denied)) => {
                             metrics.approval_denied();
                             Clearance::Denied("denied by user".into())
@@ -1782,13 +2089,19 @@ impl Executor {
             })
             .buffer_unordered(self.config.tool_concurrency.max(1));
 
+        let mut paused = false;
         while let Some((index, block)) = executed.next().await {
-            results[index] = Some(block);
+            paused |= block.is_none();
+            results[index] = block;
+        }
+        if paused {
+            // No results are stored: what each call did is in the journal.
+            return Err(AgentError::Paused);
         }
 
-        for (index, call) in &fresh {
+        for (index, call) in calls.iter().enumerate() {
             if call.1 == "load_skill"
-                && results[*index].as_ref().is_some_and(|block| {
+                && results[index].as_ref().is_some_and(|block| {
                     matches!(
                         block,
                         ContentBlock::ToolResult {
@@ -1799,7 +2112,7 @@ impl Executor {
                 })
             {
                 if let Some(key) = skill_request_key(&call.2) {
-                    loaded_skills.insert(key);
+                    so_far.loaded_skills.insert(key);
                 }
             }
         }
@@ -1878,7 +2191,8 @@ impl Executor {
 
     /// Executes a single tool call with schema validation, timeout, and
     /// cancellation. Failures become `is_error` tool results; the model sees
-    /// them and can react.
+    /// them and can react. `None` when the run pauses: the call did not
+    /// start, or was cut off when the time to finish it was over.
     async fn execute_one(
         &self,
         call: &(ToolCallId, String, serde_json::Value),
@@ -1887,9 +2201,12 @@ impl Executor {
         workspace: &std::path::Path,
         approval: &Arc<dyn ApprovalHandler>,
         tool_policy: &RunToolPolicy,
-    ) -> ContentBlock {
+    ) -> Option<ContentBlock> {
         let (id, name, input) = call;
         let started = Instant::now();
+        if tool_policy.is_pausing() {
+            return None;
+        }
 
         emit(
             events,
@@ -1939,7 +2256,11 @@ impl Executor {
         metrics.tool_duration_millis(duration_ms);
 
         // What a cancelled call did is unknown, so it gets no saved result.
-        let save_result = saved_start && !matches!(outcome, Err(ToolError::Cancelled));
+        let cancelled = matches!(outcome, Err(ToolError::Cancelled));
+        if cancelled && tool_policy.is_pausing() {
+            return None;
+        }
+        let save_result = saved_start && !cancelled;
         let (content, is_error) = match outcome {
             Ok(output) => {
                 metrics.tool_call(false);
@@ -1980,11 +2301,11 @@ impl Executor {
                 tracing::error!(tool = %name, call_id = %id, %error, "saving the result of a tool call");
             }
         }
-        ContentBlock::ToolResult {
+        Some(ContentBlock::ToolResult {
             tool_use_id: id.clone(),
             content,
             is_error,
-        }
+        })
     }
 }
 

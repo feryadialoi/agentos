@@ -87,6 +87,8 @@ Phase coverage note: ✅ = landed and tested; ☐ = still an open tracker item
 | Scenario | Behavior | Proof | Residual risk |
 |---|---|---|---|
 | Server killed mid-run | Startup recovery flips the row to `failed` / `interrupted_by_restart` (API code `service.interrupted_by_restart`, retryable hint true); **no resume, no repeat** | `events_survive_restart_and_recover_in_flight`, persist.rs `recover_interrupted` | An already-executed-but-unrecorded side effect (external API call, file write) is not undoable — at-least-once honesty, see retry-matrix.md |
+| Server killed mid-run, `resume_after_restart` on, API run | The run goes on from its last saved step; a cut-off call runs again only when its tool is repeatable, else the model is told and the same call needs a person | `durable_resume.rs`: `a_killed_run_goes_on_from_its_last_saved_step`, `killed_at_every_save_point_no_write_happens_twice` | A repeat in other words (`git push`, then `git push origin main`) gets only the normal permission check |
+| The run itself crashes the server | Ends as `interrupted_by_restart` after the third crash in a row without a new saved step | `the_third_crash_in_a_row_ends_the_run` | none |
 | Sessions/messages survive | Same SQLite file; completed history + events replayable | `events_survive_restart_and_recover_in_flight` | Retention prunes old event rows |
 | Survivor SSE/WS connections reconnect | Reconnect with `Last-Event-ID` replays + tails | `sse_replays_with_last_event_id_cursor`; subscriber-disconnect test (`subscriber_disconnect_does_not_stop_the_run`) | — |
 | Event ordering / terminal uniqueness | Envelope `v:1` + seq; exactly one terminal | `sse_orders_events_and_terminal_is_unique`; state.rs tests | Formal proptest suite still open (☐ Phase 6) |

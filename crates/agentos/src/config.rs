@@ -493,9 +493,9 @@ pub struct ServerExecutionSection {
     pub max_queued_runs: Option<usize>,
     /// Grace period for active executions on shutdown, seconds (default 30).
     pub shutdown_grace_seconds: Option<u64>,
-    /// Save each run's tool calls so that it can go on after a restart
-    /// (default false). For now this only saves them: a run that a restart
-    /// cuts off still ends as failed.
+    /// Let a run that a restart cuts off go on from its last saved step
+    /// (default false). For now this covers runs started through the API; a
+    /// turn in Discord still ends, and the person is asked to send it again.
     #[serde(alias = "resumeAfterRestart")]
     pub resume_after_restart: Option<bool>,
 }

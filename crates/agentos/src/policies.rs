@@ -191,6 +191,7 @@ mod tests {
                 input: serde_json::json!({}),
                 side_effect: class,
                 workspace: None,
+                after_interruption: false,
             })
             .await
     }

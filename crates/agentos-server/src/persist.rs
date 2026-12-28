@@ -2282,11 +2282,15 @@ impl ExecutionStore {
         Ok(())
     }
 
-    /// The buttons of a run's posted cards.
+    /// The buttons of a run's cards that were handed to the outbox. A crash
+    /// can come before `posted` is saved, so the outbox itself counts too;
+    /// it forgets old rows, which is what `posted` is for.
     pub async fn card_buttons(&self, execution_id: &str) -> Result<Vec<CardButton>, String> {
         let rows: Vec<(String, String, String, i64)> = sqlx::query_as(
             "SELECT token, permission_id, payload, expires_ms FROM gateway_card_tokens \
-             WHERE execution_id = ? AND posted = 1",
+             WHERE execution_id = ? AND (posted = 1 OR EXISTS \
+               (SELECT 1 FROM gateway_outbox \
+                WHERE kind = 'permission' AND instr(payload_json, token) > 0))",
         )
         .bind(execution_id)
         .fetch_all(&self.pool)
@@ -3835,6 +3839,35 @@ mod tests {
             thread_id: None,
             payload_json: "{}",
         }
+    }
+
+    /// The server can die between handing a card over and saving that.
+    #[tokio::test]
+    async fn a_card_in_the_outbox_counts_as_posted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExecutionStore::open(&dir.path().join("cards.sqlite3"))
+            .await
+            .expect("store");
+        let button = super::CardButton {
+            token: "abc123".into(),
+            permission_id: "permission".into(),
+            payload: "{}".into(),
+            expires_ms: 1,
+        };
+        store
+            .save_card_buttons("run", "permission", &[button])
+            .await
+            .expect("save");
+        let known = store.card_buttons("run").await.expect("buttons");
+        assert!(known.is_empty(), "nobody has seen this card");
+
+        let card = NewOutboxRow {
+            kind: "permission",
+            payload_json: r#"{"action":"gw:pmallow:abc123"}"#,
+            ..outbox_message("c-1")
+        };
+        store.enqueue_outbox(&card).await.expect("enqueue");
+        assert_eq!(store.card_buttons("run").await.expect("buttons").len(), 1);
     }
 
     #[tokio::test]

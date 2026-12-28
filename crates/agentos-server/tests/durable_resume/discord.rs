@@ -336,9 +336,19 @@ impl Chat {
             .collect()
     }
 
-    /// Waits for a card and returns its button for `kind`.
+    /// Waits for a card and returns its button for `kind`. The outbox knows
+    /// then that it arrived: a server killed before that sends it again.
     fn button(&self, server: &Server, kind: &str) -> String {
-        server.until("a card is posted", async |_| {
+        server.until("a card is posted", async |state| {
+            let pool = state.store.sqlite_pool_handle().expect("pool");
+            let open = "SELECT COUNT(*) FROM gateway_outbox WHERE state != 'delivered'";
+            let open: i64 = sqlx::query_scalar(open)
+                .fetch_one(&pool)
+                .await
+                .expect("outbox");
+            if open > 0 {
+                return None;
+            }
             let card = self.cards().pop()?;
             let prefix = format!("gw:{kind}:");
             card.buttons()

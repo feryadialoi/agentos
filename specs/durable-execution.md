@@ -133,6 +133,7 @@ measured after that.
 - Output that a cut-off command had already printed is lost.
 - When the server dies while it posts an answer, the next one posts it again under the same Discord nonce.
   Discord drops the copy only for some minutes, so after a longer outage the answer can show twice.
+- When the server dies while it posts a card, the card is posted again (ADR 0038). Both copies work.
 - A card that could not be posted before the restart, and then fails for good, no longer ends its run by
   itself. `/stop` does.
 

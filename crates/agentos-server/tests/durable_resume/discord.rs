@@ -46,7 +46,7 @@ struct Bot {
     clicks: Mutex<Vec<String>>,
     socket: Mutex<Option<UnboundedSender<Value>>>,
     /// Refuses this many posts that say "restarted".
-    refuse_notices: AtomicUsize,
+    refuse_notice: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -143,14 +143,7 @@ async fn create(
 ) -> Answered {
     let bot = asking(&discord, &headers);
     let text = payload["content"].as_str().unwrap_or_default();
-    let refused = text.contains("restarted")
-        && bot
-            .refuse_notices
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok();
-    if refused {
+    if text.contains("restarted") && bot.refuse_notice.swap(false, Ordering::SeqCst) {
         return (StatusCode::FORBIDDEN, axum::Json(json!({})));
     }
     let mut posts = bot.posts.lock().expect("posts");
@@ -645,7 +638,7 @@ fn a_turn_that_cannot_go_on_says_what_may_have_run() {
             held("look", "a"),
         ])],
     );
-    chat.bot.refuse_notices.store(1, Ordering::SeqCst);
+    chat.bot.refuse_notice.store(true, Ordering::SeqCst);
     let server = chat.start();
     chat.say("m1", "go");
     chat.ran(&server, 2);

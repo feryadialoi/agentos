@@ -111,6 +111,8 @@ fn owners_words(message: &Message) -> Option<String> {
         }
     }
     let text = texts.join("\n");
+    // An editor attaches files behind what they wrote.
+    let text = crate::acp::written(&text).to_owned();
     (!text.is_empty() && !text.starts_with("<finish-check>")).then_some(text)
 }
 

@@ -46,7 +46,16 @@ impl Capture {
 
     /// Reads to the end, also past the limit: a command whose output nobody
     /// reads any more is killed by the next thing it prints.
-    pub(crate) async fn read_all(&self, mut from: impl AsyncRead + Unpin) -> std::io::Result<()> {
+    pub(crate) async fn read_all(&self, from: impl AsyncRead + Unpin) -> std::io::Result<()> {
+        self.read_showing(from, None).await
+    }
+
+    /// Like [`Capture::read_all`], and gives every piece to `shown_to`.
+    pub(crate) async fn read_showing(
+        &self,
+        mut from: impl AsyncRead + Unpin,
+        shown_to: Option<&crate::host::Printed>,
+    ) -> std::io::Result<()> {
         let mut chunk = vec![0; 16 * 1024];
         loop {
             let read = from.read(&mut chunk).await?;
@@ -55,6 +64,9 @@ impl Capture {
             }
             self.kept().push(&chunk[..read]);
             self.1.notify_waiters();
+            if let Some(shown_to) = shown_to {
+                shown_to(&chunk[..read]);
+            }
         }
     }
 

@@ -97,6 +97,7 @@ impl SavedRun {
             steer: _,
             journal: _,
             pause: _,
+            output: _,
         } = policy.clone();
         Self {
             version: VERSION,
@@ -148,6 +149,7 @@ impl SavedRun {
             steer: None,
             journal: None,
             pause: None,
+            output: None,
         }
     }
 }

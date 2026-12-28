@@ -80,6 +80,15 @@ pub struct RunToolPolicy {
     /// saved. It then ends with [`AgentError::Paused`]. Only for a run whose
     /// owner resumes it.
     pub pause: Option<CancellationToken>,
+    /// Shows what a shell command prints while it runs.
+    pub output: Option<Arc<dyn OutputView>>,
+}
+
+/// Shows the output of tool calls while they run. Not masked for secrets and
+/// not kept: the result of the call comes separately.
+pub trait OutputView: Send + Sync + std::fmt::Debug {
+    /// `call` printed this. May be cut inside a character. Must not block.
+    fn printed(&self, call: &ToolCallId, bytes: &[u8]);
 }
 
 /// Messages waiting to join a running turn ("steer"). Once the run has
@@ -2255,6 +2264,16 @@ impl Executor {
                         owner: tool_policy.owner,
                     };
                     let fut = tool.execute(input, &ctx);
+                    let fut = async {
+                        match &tool_policy.output {
+                            Some(view) => {
+                                let (view, id) = (view.clone(), id.clone());
+                                let printed = Arc::new(move |bytes: &[u8]| view.printed(&id, bytes));
+                                agentos_tools::host::show_output(printed, fut).await
+                            }
+                            None => fut.await,
+                        }
+                    };
                     tokio::select! {
                         _ = cancel.cancelled() => Err(ToolError::Cancelled),
                         _ = tokio::time::sleep(tool.timeout()) => Err(ToolError::Timeout(tool.timeout())),

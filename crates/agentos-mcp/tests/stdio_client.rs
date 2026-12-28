@@ -15,6 +15,7 @@ async fn connect_prefix(prefix: &str) -> (Arc<Client>, Vec<McpToolAdapter>) {
         command: env!("CARGO_BIN_EXE_fake-mcp-server").into(),
         args: vec![],
         env: Default::default(),
+        folder: None,
     };
     let (client, descriptors) = Client::connect(&config)
         .await
@@ -320,6 +321,7 @@ async fn cancelled_call_sends_cancelled_notification() {
         env: [("FAKE_MCP_CANCEL_LOG".to_owned(), log.display().to_string())]
             .into_iter()
             .collect(),
+        folder: None,
     };
     let (client, _) = Client::connect(&config).await.expect("connect");
     let hang = agentos_mcp::tool::McpToolAdapter::from_descriptor(

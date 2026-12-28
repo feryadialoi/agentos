@@ -30,6 +30,7 @@ async fn connected_source() -> (Arc<Client>, Arc<dyn McpCapabilitySource>, Vec<S
     let (client, descriptors) = Client::connect(&agentos_mcp::client::McpServerConfig {
         name: "fake".into(),
         command: CARGO_BIN_EXE_FAKE.into(),
+        folder: None,
         args: vec![],
         env: Default::default(),
     })

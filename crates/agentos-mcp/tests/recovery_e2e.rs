@@ -287,6 +287,7 @@ async fn stdio_revive_failures_back_off_then_recover() {
         name: "fake".into(),
         command: FAKE_SERVER.into(),
         args: vec![],
+        folder: None,
         env: [
             (
                 "FAKE_MCP_REQUIRE_FILE".to_owned(),
@@ -337,6 +338,7 @@ async fn concurrent_calls_after_a_restart_stay_correlated() {
         command: FAKE_SERVER.into(),
         args: vec![],
         env: HashMap::new(),
+        folder: None,
     };
     let (client, _) = Client::connect(&config).await.expect("connects");
     let client = client.with_request_timeout(Duration::from_millis(300));

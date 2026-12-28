@@ -12,8 +12,9 @@ use agentos_core::ids::RunId;
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 
 use crate::fs_safety::{
-    atomic_write, canonical_workspace, effective_workspace, lock_for_change, looks_like_text,
+    canonical_workspace, effective_workspace, lock_for_change, looks_like_text, write_text,
 };
+use crate::host::HostFiles;
 use crate::undo::ChangeLog;
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -43,6 +44,7 @@ pub struct WriteFileTool {
     undoable: bool,
     /// The changes of the run this tool serves.
     changes: Option<ChangeLog>,
+    host: Option<Arc<dyn HostFiles>>,
 }
 
 impl WriteFileTool {
@@ -60,7 +62,14 @@ impl WriteFileTool {
             max_bytes,
             undoable: false,
             changes: None,
+            host: None,
         })
+    }
+
+    /// Writes through `host`.
+    pub fn with_host(mut self, host: Option<Arc<dyn HostFiles>>) -> Self {
+        self.host = host;
+        self
     }
 
     /// Records changes, so that [`crate::undo::undo`] can take them back.
@@ -140,15 +149,15 @@ impl Tool for WriteFileTool {
             Some(_) => Some(tokio::fs::read(&target).await),
             None => None,
         };
-        atomic_write(&root, &parsed.path, bytes).await?;
+        let written = write_text(&root, &parsed.path, &parsed.content, self.host.as_ref()).await?;
         if let (Some(changes), Some(before)) = (&self.changes, before) {
             match before {
                 Ok(before) => {
                     let before = Some(before);
-                    changes.record(&root, &parsed.path, before, bytes).await;
+                    changes.record(&root, &parsed.path, before, &written).await;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    changes.record(&root, &parsed.path, None, bytes).await;
+                    changes.record(&root, &parsed.path, None, &written).await;
                 }
                 // Recorded as new, undo would delete it.
                 Err(error) => tracing::warn!(%error, "this change cannot be undone"),

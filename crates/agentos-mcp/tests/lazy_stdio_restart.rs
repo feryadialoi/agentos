@@ -11,6 +11,7 @@ fn fake_server_config() -> McpServerConfig {
         command: env!("CARGO_BIN_EXE_fake-mcp-server").to_owned(),
         args: Vec::new(),
         env: HashMap::new(),
+        folder: None,
     }
 }
 

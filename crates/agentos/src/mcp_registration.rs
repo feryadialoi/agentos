@@ -80,6 +80,10 @@ pub fn transport_for(
 ) -> Result<agentos_mcp::client::Transport, String> {
     use agentos_mcp::client::{HttpConfig, Transport};
     let declared = entry.transport.as_deref().unwrap_or("stdio");
+    let expand = |value: &str| match entry.literal {
+        true => Some(value.to_owned()),
+        false => agentos_mcp::client::expand_env_vars(value),
+    };
     match declared {
         "http" => {
             let url = entry
@@ -90,7 +94,7 @@ pub fn transport_for(
             // bearer token can stay out of the config file.
             let mut headers = std::collections::HashMap::new();
             for (key, value) in &entry.headers {
-                let expanded = agentos_mcp::client::expand_env_vars(value).ok_or_else(|| {
+                let expanded = expand(value).ok_or_else(|| {
                     format!("server {name}: header {key} names a missing environment variable")
                 })?;
                 headers.insert(key.clone(), expanded);
@@ -118,7 +122,7 @@ pub fn transport_for(
     })?;
     // Spawn paths may carry `${VAR}` (e.g. `${AGENTOS_TEST_BIN_DIR}/…`);
     // paths are not secrets.
-    let command = agentos_mcp::client::expand_env_vars(&command).ok_or_else(|| {
+    let command = expand(&command).ok_or_else(|| {
         format!("server {name}: command references a missing environment variable")
     })?;
     let config = agentos_mcp::client::McpServerConfig {
@@ -126,7 +130,11 @@ pub fn transport_for(
         command,
         args: entry.args.clone(),
         env: entry.env.clone(),
+        folder: entry.folder.clone(),
     };
+    if entry.literal {
+        return Ok(Transport::Stdio(config));
+    }
     // `${VAR}` interpolation at spawn time keeps raw credentials out of
     // resolved snapshots and traces; missing vars fail the entry visibly.
     config
@@ -185,19 +193,46 @@ pub fn oauth_runtime_for(
 
 /// Connects configured MCP servers and installs the agent-facing tool
 /// surface according to `executionMode`.
-#[allow(clippy::too_many_lines)]
 pub async fn register_configured(
-    mut builder: AgentBuilder,
+    builder: AgentBuilder,
     workspace: &Path,
     policy_gate: agentos_codemode::GateRef,
     control: Option<std::sync::Arc<dyn McpRuntimeControl>>,
 ) -> Result<(AgentBuilder, LoadedMcp), String> {
+    register_with(builder, workspace, policy_gate, control, None).await
+}
+
+/// Servers that the program hosting the agent brings along.
+#[derive(Debug, Clone, Default)]
+pub struct HostServers {
+    /// By name; one of these takes the place of a configured server with
+    /// the same name.
+    pub servers: std::collections::BTreeMap<String, McpServerEntry>,
+    /// Where the configured stdio servers start.
+    pub folder: std::path::PathBuf,
+}
+
+/// Like [`register_configured`], with the servers of the hosting program.
+#[allow(clippy::too_many_lines)]
+pub async fn register_with(
+    mut builder: AgentBuilder,
+    workspace: &Path,
+    policy_gate: agentos_codemode::GateRef,
+    control: Option<std::sync::Arc<dyn McpRuntimeControl>>,
+    host: Option<&HostServers>,
+) -> Result<(AgentBuilder, LoadedMcp), String> {
     let config = Config::load(workspace).map_err(|e| format!("config: {e}"))?;
-    let servers = config
+    let mut servers = config
         .mcp
         .as_ref()
         .and_then(|m| m.servers.clone())
         .unwrap_or_default();
+    if let Some(host) = host {
+        for entry in servers.values_mut() {
+            entry.folder = Some(host.folder.clone());
+        }
+        servers.extend(host.servers.clone());
+    }
     let execution_mode = config
         .mcp
         .as_ref()

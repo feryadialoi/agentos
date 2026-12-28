@@ -1,6 +1,7 @@
 //! The `agentos` command-line coding agent.
 
 /// The `agentos` command-line coding agent.
+mod acp;
 mod approval;
 mod auto_cmd;
 mod backup_cmd;
@@ -132,6 +133,14 @@ enum Command {
     /// Hand coding tasks to Claude Code or opencode on this machine,
     /// served as an MCP server a deployed AgentOS connects to.
     Worker(crate::worker::WorkerArgs),
+    /// Be the agent of a code editor (Zed, JetBrains and others), over the
+    /// Agent Client Protocol on standard input and output. The editor starts
+    /// this.
+    Acp {
+        /// Choose a model provider with a few questions, then exit.
+        #[arg(long)]
+        setup: bool,
+    },
     /// Serve the HTTP control API.
     Serve {
         #[arg(long)]
@@ -523,6 +532,8 @@ async fn main() -> Result<()> {
         Some(Command::Team { command }) => crate::team_cmd::run(command).await,
         Some(Command::AgentsList) => agents_list().await,
         Some(Command::Worker(args)) => crate::worker::run(args).await,
+        Some(Command::Acp { setup: true }) => crate::acp::setup().await,
+        Some(Command::Acp { setup: false }) => crate::acp::serve().await,
         Some(Command::Serve {
             host,
             port,
@@ -591,7 +602,7 @@ async fn try_build_agent(
     approvals: Option<Arc<dyn ApprovalHandler>>,
 ) -> Result<Option<Agent>> {
     let fallback = model_fallback_of(resolved);
-    let builder = build_agent_builder(resolved, &fallback, store, approvals, None).await?;
+    let builder = build_agent_builder(resolved, &fallback, store, approvals, None, None).await?;
     // Only its owner uses the command line.
     let agent = match builder.owner_runs(true).build() {
         Ok(agent) => Some(agent),
@@ -704,13 +715,15 @@ fn model_fallback_of(resolved: &ResolvedConfig) -> agentos::ModelFallback {
 }
 
 /// Assembles the agent builder from resolved configuration (open-ended so
-/// `serve` can compose on top with a mock fallback).
+/// `serve` can compose on top with a mock fallback). `host` is what a code
+/// editor adds to the agent.
 async fn build_agent_builder(
     resolved: &ResolvedConfig,
     model_fallback: &agentos::ModelFallback,
     store: Option<Arc<dyn SessionStore>>,
     approvals: Option<Arc<dyn ApprovalHandler>>,
     memory: Option<Arc<dyn agentos_memory::Memory>>,
+    host: Option<&crate::acp::host::HostSession>,
 ) -> Result<AgentBuilder> {
     let mut builder = Agent::builder().name(&resolved.agent_name);
 
@@ -753,13 +766,35 @@ async fn build_agent_builder(
         builder = builder.with_tool(Arc::new(agentos_tools::TaskListTool::new()));
     }
     builder = builder.finish_check(resolved.finish_check.clone());
+    if let Some(host) = host {
+        if let Some(files) = &host.files {
+            builder = builder.host_files(files.clone());
+        }
+        for tool in &host.tools {
+            builder = builder.with_tool(tool.clone());
+        }
+    }
 
     // Policy assembly: default-class base + per-tool overrides, decided by
     // side-effect class so no read-only tool raises a card under `ask`.
-    builder = builder.with_policy(agentos::policies::session_policy(
-        resolved.permission_default,
-        &resolved.tool_permissions,
-    ));
+    let mut tool_permissions = resolved.tool_permissions.clone();
+    if resolved.agents.is_some() {
+        // Children may only read unless a rule says otherwise, so that
+        // delegating needs no card.
+        let delegate = match resolved.permission_default {
+            Decision::Deny => Decision::Deny,
+            _ => Decision::Allow,
+        };
+        tool_permissions.entry("delegate".into()).or_insert(delegate);
+    }
+    let policy = agentos::policies::session_policy(resolved.permission_default, &tool_permissions);
+    builder = builder.with_policy(match host {
+        Some(host) => Arc::new(crate::acp::host::PlanPolicy {
+            planning: host.planning.clone(),
+            otherwise: policy,
+        }),
+        None => policy,
+    });
 
     // MCP tool rules ([permissions.mcp], ADR 0036): the Code Mode gate
     // resolves exact ids / flags / servers without touching the flat
@@ -800,22 +835,7 @@ async fn build_agent_builder(
     // full bodies load through `load_skill`.
     let mut system_suffix = String::new();
     if resolved.skills_enabled {
-        let mut roots = vec![(
-            agentos_skills::SkillSource::Workspace,
-            resolved.workspace.join(".agents").join("skills"),
-        )];
-        for extra in &resolved.skill_directories {
-            roots.push((agentos_skills::SkillSource::Workspace, extra.clone()));
-        }
-        if resolved.use_global_skills {
-            if let Ok(home) = std::env::var("HOME") {
-                roots.push((
-                    agentos_skills::SkillSource::Global,
-                    PathBuf::from(home).join(".agents").join("skills"),
-                ));
-            }
-        }
-        let skill_tool = Arc::new(agentos_skills::LoadSkillTool::new(roots));
+        let skill_tool = Arc::new(agentos_skills::LoadSkillTool::new(skill_roots_of(resolved)));
         system_suffix.push_str(&skill_tool.summary_for_prompt());
         builder = builder.with_tool(skill_tool);
     }
@@ -831,7 +851,11 @@ async fn build_agent_builder(
             .is_some_and(|section| section.enabled != Some(false))
             || knowledge_cfg.is_none()
         {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| resolved.workspace.clone());
+            let cwd = match host {
+                // An editor starts one process for all its projects.
+                Some(_) => resolved.workspace.clone(),
+                None => std::env::current_dir().unwrap_or_else(|_| resolved.workspace.clone()),
+            };
             let (builder_after, registration) = agentos::knowledge_registration::register(
                 builder,
                 &cwd,
@@ -851,14 +875,22 @@ async fn build_agent_builder(
     // per-tool adapters. Failures degrade to warnings so one broken server
     // never blocks the agent; every underlying code-mode call is decided by
     // the MCP tool policy, and `ask` reaches a human in-flight (ADR 0037).
-    let (mut builder, loaded) = agentos::mcp_registration::register_configured(
+    let mut gate: agentos_codemode::GateRef = Arc::new(agentos::mcp_policy::McpToolPolicy::new(
+        resolved.mcp_rules.clone(),
+        resolved.permission_default,
+    ));
+    if let Some(host) = host {
+        gate = Arc::new(crate::acp::host::PlanGate {
+            planning: host.planning.clone(),
+            otherwise: gate,
+        });
+    }
+    let (mut builder, loaded) = agentos::mcp_registration::register_with(
         builder,
         &resolved.workspace,
-        Arc::new(agentos::mcp_policy::McpToolPolicy::new(
-            resolved.mcp_rules.clone(),
-            resolved.permission_default,
-        )),
+        gate,
         None,
+        host.map(|host| &host.servers),
     )
     .await
     .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -934,20 +966,7 @@ async fn build_agent_builder(
                 fallback: model_fallback.clone(),
             },
         );
-        builder = builder
-            .with_tool(agentos_multi::delegate_tool(runtime.clone(), 0))
-            .permission(
-                "delegate",
-                resolved
-                    .tool_permissions
-                    .get("delegate")
-                    .copied()
-                    .unwrap_or(if resolved.permission_default == Decision::Deny {
-                        Decision::Deny
-                    } else {
-                        Decision::Allow
-                    }),
-            );
+        builder = builder.with_tool(agentos_multi::delegate_tool(runtime.clone(), 0));
         system_suffix.push_str("\nRegistered subagents (delegate independent work to them):\n");
         for name in runtime.registry().names() {
             system_suffix.push_str(&format!("- {name}\n"));
@@ -964,7 +983,20 @@ async fn build_agent_builder(
     }
 
     let assistant = resolved.agent_profile == agentos::config::AgentProfile::Assistant;
-    if assistant {
+    let mut instead = None;
+    match host.and_then(|host| host.system.as_ref()) {
+        Some(crate::acp::host::SystemPrompt::Append(text)) => {
+            system_suffix.push_str(&format!("\n{text}\n"));
+        }
+        Some(crate::acp::host::SystemPrompt::Override(text)) => instead = Some(text),
+        None => {}
+    }
+    if let Some(text) = instead {
+        // What the tools need is kept: the lists of skills and servers.
+        builder = builder.system_prompt(format!(
+            "{text}\n{UNTRUSTED_CONTENT_NOTE}\n{system_suffix}"
+        ));
+    } else if assistant {
         let base = format!(
             "You are {}, a personal assistant people talk to over chat. Help with everyday\n\
              work: answering questions, planning, writing, keeping track of things, and following\n\
@@ -1039,8 +1071,31 @@ async fn build_agent_builder(
         builder = builder.with_session_store(store);
     }
     // Generous context budget: fail fast before provider-side overflow.
-    builder = builder.max_context_tokens(160_000);
+    builder = builder.max_context_tokens(CONTEXT_TOKENS);
     Ok(builder)
+}
+
+/// The most a request to the model may hold.
+const CONTEXT_TOKENS: u64 = 160_000;
+
+/// Where skills are looked for, the first place first.
+fn skill_roots_of(resolved: &ResolvedConfig) -> Vec<(agentos_skills::SkillSource, PathBuf)> {
+    let mut roots = vec![(
+        agentos_skills::SkillSource::Workspace,
+        resolved.workspace.join(".agents").join("skills"),
+    )];
+    for extra in &resolved.skill_directories {
+        roots.push((agentos_skills::SkillSource::Workspace, extra.clone()));
+    }
+    if resolved.use_global_skills {
+        if let Ok(home) = std::env::var("HOME") {
+            roots.push((
+                agentos_skills::SkillSource::Global,
+                PathBuf::from(home).join(".agents").join("skills"),
+            ));
+        }
+    }
+    roots
 }
 
 fn default_tool_summaries() -> Vec<(&'static str, &'static str)> {
@@ -1326,6 +1381,7 @@ async fn serve(
         Some(store.clone()),
         None,
         memory.clone(),
+        None,
     )
     .await?;
     if fallback_mock {

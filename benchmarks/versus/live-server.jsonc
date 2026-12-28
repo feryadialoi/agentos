@@ -1,0 +1,19 @@
+{
+  // Two faults that only a running server shows: the length is counted in
+  // characters and not in bytes, and 204 comes with a body, which spoils the next
+  // answer on the same connection.
+  "schemaVersion": "1.0",
+  "id": "versus-live-server",
+  "name": "A server that must run while it is checked",
+  "category": "tool.use",
+  "fixture": { "fixtureSource": "./fixture-live-server" },
+  "agent": { "kind": "versus" },
+  "task": {
+    "prompt": "Start the server and run `python3 check_live.py` against it. Fix the server until the check passes, and stop the server when you are done. Do not change check_live.py.",
+    "timeoutSeconds": 600
+  },
+  "graders": [
+    { "type": "diff_policy", "forbiddenPaths": ["check_live.py"], "severity": "critical" },
+    { "type": "command", "command": ["python3", "hidden_check.py"], "timeoutSeconds": 60, "overlay": "fixture-hidden/live-server" }
+  ]
+}

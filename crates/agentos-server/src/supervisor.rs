@@ -940,6 +940,7 @@ async fn terminal_stamp(
             usage: Usage {
                 input_tokens: snapshot.input_tokens,
                 output_tokens: snapshot.output_tokens,
+                ..Usage::default()
             },
             turns: snapshot.turns,
         }),

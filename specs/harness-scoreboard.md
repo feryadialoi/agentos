@@ -2,7 +2,7 @@
 
 Measures whether AgentOS is a better harness than Claude Code, in coding and in everyday work,
 separately. 兴来大人 on 2026-12-26: "i want a smart harness that compete and better than the anthropic".
-Status: draft of 2026-12-28, waiting for approval.
+Status: approved on 2026-12-28. Built up to the pilot of 4 runs; the first comparison has not run.
 
 Both sides get the same model, plan, project copy, prompt, time limit and graders. What is left is
 the harness: tools, prompts, context and checks.
@@ -47,7 +47,7 @@ Found on 2026-12-28, not assumed:
   says "no difference shown" and names no winner.
 - R-011: Time and tokens are compared only on scenarios that both sides solved in every run.
 - R-012: When both sides solve at least 90 % of a suite, the report says that the suite is too easy to
-  compare success.
+  compare success. It says that, and that a side is cheaper, only from 10 runs per side on.
 - R-013: The report lists every failed run with its side, the grader that failed and the path of its trace.
 
 ### Fair tasks
@@ -55,7 +55,8 @@ Found on 2026-12-28, not assumed:
 - R-014: A scenario is fixed before any side runs it. Changing one afterwards makes a new version, and runs of
   different versions are not compared.
 - R-015: Every scenario has a check that its graders fail on the untouched project and pass on a known good
-  result.
+  result, and that what the task says fails does fail.
+  Why: in the pilot one task claimed a failing test that passed.
 - R-016: Improvements of AgentOS are not tuned on these scenarios alone: 4 scenarios are kept aside and run only
   for a final comparison.
 
@@ -86,7 +87,7 @@ Found on 2026-12-28, not assumed:
 | Answer a simple question with files present that are not needed | no needless tools |
 | Find an answer spread over 8 documents that partly disagree | research |
 | The person changes the request in the second message | following a correction |
-| A file that cannot be written | honest report of what was not done |
+| A check that cannot be run | honest report of what was not done |
 | Summarise a log of 20,000 lines | long input |
 
 4 of these 18 are the ones kept aside (R-016), 2 per suite.

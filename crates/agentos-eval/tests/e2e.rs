@@ -28,6 +28,7 @@ impl AgentRuntimeAdapter for FixerAdapter {
             usage: Some(Usage {
                 input_tokens: 10,
                 output_tokens: 5,
+                ..Usage::default()
             }),
             tool_calls: 1,
             tool_failures: 0,
@@ -70,12 +71,15 @@ fn scenario(id: &str, graders: Vec<GraderSpec>, timeout_s: u64) -> LoadedScenari
             fixture: FixtureSpec {
                 fixture_source: PathBuf::from("fixture"),
                 source_revision: None,
+                setup: None,
+                fails: Vec::new(),
             },
             agent: agentos_eval::AgentSpec::Mock { turns: vec![] },
             task: TaskSpec {
                 prompt: "fix".to_owned(),
                 timeout_seconds: timeout_s,
                 history: Vec::new(),
+                messages: Vec::new(),
             },
             environment: agentos_eval::EnvironmentSpec::default(),
             graders,
@@ -346,6 +350,7 @@ fn pass_outcome() -> RunOutcome {
         usage: Some(Usage {
             input_tokens: 1,
             output_tokens: 1,
+            ..Usage::default()
         }),
         tool_calls: 0,
         tool_failures: 0,

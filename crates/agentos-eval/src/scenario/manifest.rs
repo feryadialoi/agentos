@@ -120,7 +120,13 @@ pub enum GraderSpec {
         expected_exit_code: i32,
         #[serde(default)]
         timeout_seconds: Option<u64>,
+        /// Folder, relative to the manifest, copied over the workspace before
+        /// the command runs: tests the agent never saw.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overlay: Option<PathBuf>,
     },
+    /// The run made at most this many tool calls.
+    ToolCalls { max: u32 },
     /// A path must exist in the trial workspace.
     FileExists { path: String },
     /// A file must (or must not) match a regex.
@@ -188,6 +194,14 @@ pub struct FixtureSpec {
     pub fixture_source: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_revision: Option<String>,
+    /// Python script, relative to the manifest, that writes generated files
+    /// into the copy before the agent sees it (its working directory).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<PathBuf>,
+    /// The command the task says fails. It must fail in the untouched
+    /// project, or the task tells the agent something wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fails: Vec<String>,
 }
 
 /// Agent-under-test specification: offline mock script (Tier-1 CI) or
@@ -211,6 +225,8 @@ pub enum AgentSpec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider: Option<ProviderInstanceSpec>,
     },
+    /// Whole programs against each other (`agentos eval versus`).
+    Versus,
 }
 
 /// An OpenAI-compatible provider instance from a manifest.
@@ -334,6 +350,10 @@ pub struct TaskSpec {
     /// that starts a conversation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<HistoryTurnSpec>,
+    /// Messages of the person that are really sent, one by one, before
+    /// `prompt`. For `agentos eval versus`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<String>,
 }
 
 /// One earlier message of the conversation a scenario continues.
@@ -371,12 +391,23 @@ pub fn load_manifest(path: &Path) -> Result<ScenarioManifest, EvalError> {
         path: path.to_path_buf(),
         problem: format!("unreadable: {e}"),
     })?;
-    let manifest: ScenarioManifest =
+    let mut manifest: ScenarioManifest =
         json5::from_str(&text).map_err(|e| EvalError::InvalidScenario {
             path: path.to_path_buf(),
             problem: format!("parse error: {e}"),
         })?;
     crate::scenario::validation::validate(&manifest, path)?;
+    // Graders run far from the manifest.
+    let folder = path.parent().unwrap_or(Path::new("."));
+    for grader in &mut manifest.graders {
+        if let GraderSpec::Command {
+            overlay: Some(overlay),
+            ..
+        } = grader
+        {
+            *overlay = folder.join(&*overlay);
+        }
+    }
     Ok(manifest)
 }
 

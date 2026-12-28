@@ -56,6 +56,7 @@ impl Provider for Summarizer {
             usage: Usage {
                 input_tokens: 1,
                 output_tokens: 1,
+                ..Usage::default()
             },
         };
         Ok(Box::pin(futures::stream::iter(vec![Ok(

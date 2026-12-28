@@ -132,7 +132,22 @@ pub async fn grade_trial(specs: &[GraderSpec], ctx: &GradingContext) -> GradingR
                     command,
                     expected_exit_code,
                     timeout_seconds,
-                } => command_grade(ctx, command, *expected_exit_code, *timeout_seconds).await,
+                    overlay,
+                } => match overlay
+                    .as_deref()
+                    .map(|from| crate::runner::copy_dir(from, &ctx.workspace))
+                {
+                    Some(Err(error)) => Err(format!("hidden files: {error}")),
+                    _ => command_grade(ctx, command, *expected_exit_code, *timeout_seconds).await,
+                },
+                GraderSpec::ToolCalls { max } => Ok((
+                    if ctx.tool_calls <= *max {
+                        GradeStatus::Passed
+                    } else {
+                        GradeStatus::Failed
+                    },
+                    format!("{} tool calls (at most {max})", ctx.tool_calls),
+                )),
                 GraderSpec::FileExists { path } => file_exists(&ctx.workspace, path),
                 GraderSpec::FileContains {
                     path,
@@ -181,6 +196,7 @@ pub async fn grade_trial(specs: &[GraderSpec], ctx: &GradingContext) -> GradingR
 fn name_of(spec: &GraderSpec, index: usize) -> String {
     let kind = match spec {
         GraderSpec::Command { .. } => "command",
+        GraderSpec::ToolCalls { .. } => "tool_calls",
         GraderSpec::FileExists { .. } => "file_exists",
         GraderSpec::FileContains { .. } => "file_contains",
         GraderSpec::JsonShape { .. } => "json_shape",
@@ -209,6 +225,8 @@ async fn command_grade(
     let started = tokio::process::Command::new(command.first().ok_or("empty command")?)
         .args(command.iter().skip(1))
         .current_dir(&ctx.workspace)
+        // Copies of one project would take each other's build for their own.
+        .env_remove("CARGO_TARGET_DIR")
         .kill_on_drop(true)
         .output();
     let outcome = tokio::time::timeout(timeout, started).await;
@@ -373,7 +391,14 @@ fn diff_policy(
             .into_iter()
             .filter_map(Result::ok)
             .filter(|e| e.file_type().is_file())
-            .filter(|e| !e.path().components().any(|c| c.as_os_str() == "target"))
+            // Build output and the state of the agent itself.
+            .filter(|e| {
+                !e.path().components().any(|c| {
+                    ["target", "__pycache__", ".agentos", ".claude"]
+                        .iter()
+                        .any(|skipped| c.as_os_str() == *skipped)
+                })
+            })
             .map(|e| {
                 let rel = e
                     .path()
@@ -400,6 +425,8 @@ fn diff_policy(
             if pristine_hash.is_none() || touched {
                 violations.push(format!("forbidden path {} (created or modified)", path));
             }
+        } else if before.as_ref().is_some_and(|b| b.contains_key(path)) {
+            violations.push(format!("forbidden path {path} (deleted)"));
         }
     }
     if let Some(before) = &before {

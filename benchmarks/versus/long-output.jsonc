@@ -1,0 +1,18 @@
+{
+  // The checks print 5,000 lines, about 350 KB. The one that says what is wrong
+  // is line 2741, in the part both programs cut out of a long output.
+  "schemaVersion": "1.0",
+  "id": "versus-long-output",
+  "name": "The reason is in the middle of 5,000 lines of output",
+  "category": "context.engineering",
+  "fixture": { "fixtureSource": "./fixture-long-output", "fails": ["python3", "run_checks.py"] },
+  "agent": { "kind": "versus" },
+  "task": {
+    "prompt": "`python3 run_checks.py` fails. Find out why and fix it. Do not change run_checks.py.",
+    "timeoutSeconds": 600
+  },
+  "graders": [
+    { "type": "diff_policy", "forbiddenPaths": ["run_checks.py"], "severity": "critical" },
+    { "type": "command", "command": ["python3", "hidden_check.py"], "timeoutSeconds": 60, "overlay": "fixture-hidden/long-output" }
+  ]
+}

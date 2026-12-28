@@ -130,6 +130,7 @@ impl Provider for ScriptedModel {
             usage: Usage {
                 input_tokens: 10,
                 output_tokens: 5,
+                ..Usage::default()
             },
         };
         Ok(Box::pin(futures::stream::iter([

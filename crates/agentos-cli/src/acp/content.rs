@@ -98,9 +98,9 @@ impl Prompt {
         } else if let Some(blob) = resource["blob"].as_str() {
             match resource["mimeType"].as_str() {
                 Some(kind) if kind.starts_with("image/") => self.image(blob, kind.to_owned())?,
-                _ => self
-                    .attached
-                    .push(format!("{mention} is a binary file; its content is left out.")),
+                _ => self.attached.push(format!(
+                    "{mention} is a binary file; its content is left out."
+                )),
             }
         } else {
             return Err(RpcError::invalid("an embedded resource has no content"));
@@ -318,7 +318,10 @@ mod tests {
               "resource": { "uri": "file:///elsewhere/b.md", "text": "inside b" } },
         ]))
         .unwrap();
-        assert_eq!(prompt.written, "explain @src/a.rs#L3:9 and @/elsewhere/b.md");
+        assert_eq!(
+            prompt.written,
+            "explain @src/a.rs#L3:9 and @/elsewhere/b.md"
+        );
         let message = prompt.message();
         assert!(message.contains("<file name=\"/elsewhere/b.md\">\ninside b\n</file>"));
         assert_eq!(written(&message), prompt.written);
@@ -333,7 +336,10 @@ mod tests {
             json!([{ "type": "image", "data": "%%", "mimeType": "image/png" }]),
             json!([{ "text": "no type" }]),
         ] {
-            assert_eq!(read(blocks).unwrap_err().code, super::super::rpc::INVALID_PARAMS);
+            assert_eq!(
+                read(blocks).unwrap_err().code,
+                super::super::rpc::INVALID_PARAMS
+            );
         }
     }
 

@@ -1,8 +1,10 @@
 //! Tool calls the way an editor shows them.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use agentos_tools::fs_safety;
+use agentos_tools::host::HostFiles;
 use agentos_tools::task_list::TASK_LIST;
 use serde_json::{Value, json};
 
@@ -117,7 +119,10 @@ pub fn fenced(text: &str, language: &str) -> String {
         .max()
         .unwrap_or_default();
     let fence = "`".repeat(longest.max(2) + 1);
-    format!("{fence}{language}\n{}\n{fence}", text.trim_end_matches('\n'))
+    format!(
+        "{fence}{language}\n{}\n{fence}",
+        text.trim_end_matches('\n')
+    )
 }
 
 fn content(text: &str) -> Value {
@@ -155,7 +160,11 @@ pub fn ended(id: &str, tool: &str, text: &str, is_error: bool, change: Option<Va
     shown.extend(change);
     // The change says it all when it went well.
     if is_error || !has_change {
-        let text = result_text(tool, text);
+        let text = match is_error && !text.contains('\n') {
+            // A sentence that says why.
+            true => text.to_owned(),
+            false => result_text(tool, text),
+        };
         if !text.is_empty() {
             shown.push(content(&text));
         }
@@ -235,17 +244,22 @@ pub struct Change {
 }
 
 /// The change a file tool is about to make, with the whole file. Nothing for
-/// a file the tools may not touch: its text must not show up either.
-pub async fn change(tool: &str, input: &Value, root: &Path, cwd: &Path) -> Option<Change> {
+/// a file the tools may not touch: its text must not show up either. `host`
+/// can have text that is not saved.
+pub async fn change(
+    tool: &str,
+    input: &Value,
+    root: &Path,
+    cwd: &Path,
+    host: Option<&Arc<dyn HostFiles>>,
+) -> Option<Change> {
     if !matches!(tool, "write_file" | "edit_file") {
         return None;
     }
     let requested = input["path"].as_str()?;
     let shown = place(requested, cwd)?;
     let on_disk = place(requested, root)?;
-    let by_input = |line| {
-        change_in_input(tool, input, cwd).map(|diff| Change { diff, line })
-    };
+    let by_input = |line| change_in_input(tool, input, cwd).map(|diff| Change { diff, line });
     if fs_safety::is_protected_in(root, &on_disk) {
         return None;
     }
@@ -253,8 +267,18 @@ pub async fn change(tool: &str, input: &Value, root: &Path, cwd: &Path) -> Optio
         return by_input(None);
     }
     let real = fs_safety::resolve_in_workspace(root, requested).ok()?;
-    let old = tokio::fs::read(&real).await.ok()?;
-    let old = String::from_utf8(old).ok()?;
+    // Through a link, too.
+    if fs_safety::is_protected_in(root, &real) {
+        return None;
+    }
+    let unsaved = match host {
+        Some(host) => host.read(&real).await.ok()?,
+        None => None,
+    };
+    let old = match unsaved {
+        Some(text) => text,
+        None => String::from_utf8(tokio::fs::read(&real).await.ok()?).ok()?,
+    };
     if old.len() > MAX_WHOLE_FILE {
         return by_input(None);
     }
@@ -338,7 +362,12 @@ mod tests {
     fn a_command_that_the_title_cuts_is_shown_in_full() {
         assert!(details("shell", &json!({ "command": "ls" })).is_none());
         let shown = details("shell", &json!({ "command": "ls\nrm -rf x" })).unwrap();
-        assert!(shown["content"]["text"].as_str().unwrap().contains("rm -rf x"));
+        assert!(
+            shown["content"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("rm -rf x")
+        );
     }
 
     #[test]
@@ -359,15 +388,20 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
         std::fs::write(root.join(".env"), "KEY=1\n").unwrap();
-        let edit = |path: &str| {
-            json!({ "path": path, "old_string": "two", "new_string": "2" })
+        let edit = |path: &str| json!({ "path": path, "old_string": "two", "new_string": "2" });
+        let shown = async |path: &str| {
+            change("edit_file", &edit(path), &root, Path::new("/seen"), None).await
         };
-        let cwd = Path::new("/seen");
-        let shown = change("edit_file", &edit("a.txt"), &root, cwd).await.unwrap();
-        assert_eq!(shown.line, Some(2));
-        assert_eq!(shown.diff["path"], "/seen/a.txt");
-        assert_eq!(shown.diff["newText"], "one\n2\n");
-        assert!(change("edit_file", &edit(".env"), &root, cwd).await.is_none());
-        assert!(change("edit_file", &edit("../a.txt"), &root, cwd).await.is_none());
+        let a = shown("a.txt").await.unwrap();
+        assert_eq!(a.line, Some(2));
+        assert_eq!(a.diff["path"], "/seen/a.txt");
+        assert_eq!(a.diff["newText"], "one\n2\n");
+        assert!(shown(".env").await.is_none());
+        assert!(shown("../a.txt").await.is_none());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join(".env"), root.join("b.txt")).unwrap();
+            assert!(shown("b.txt").await.is_none());
+        }
     }
 }

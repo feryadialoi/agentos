@@ -1,0 +1,89 @@
+---
+title: AgentOS in a code editor (ACP server)
+last_synthesized: 2026-12-28
+sources: [ADR 0056, specs/acp-server.md]
+---
+
+# AgentOS in a code editor (ACP server)
+
+## Purpose
+
+`agentos acp` lets an editor that speaks the Agent Client Protocol (Zed, JetBrains IDEs) use AgentOS as its
+agent. It is the agent of `agentos run`, with the same rules and tools, shown in the editor. It speaks the stable
+protocol version 1 only.
+
+## How it works
+
+```mermaid
+sequenceDiagram
+    participant Editor
+    participant Server as mod.rs
+    participant Turn as turn.rs
+    participant Runtime
+    Editor->>Server: session/prompt
+    Server->>Turn: turn reserved, then a task
+    Turn->>Runtime: stream_with_options
+    Runtime-->>Turn: events (text, calls)
+    Turn-->>Editor: session/update
+    Runtime->>Turn: approval handler
+    Turn->>Editor: session/request_permission
+    Editor-->>Turn: answer
+    Turn-->>Runtime: approved or not
+    Runtime-->>Turn: journal (result), output view
+    Turn-->>Editor: tool_call_update
+    Turn-->>Editor: stopReason
+```
+
+- **Connection.** One JSON-RPC message per line. The process copies descriptors 0 and 1 for itself, points 1 at
+  standard error and 0 at nothing, so no print and no child process can disturb it.
+- **Order.** Modes, options and the start of a prompt are handled in the order they arrive. Everything else runs
+  in a task of its own. A second prompt during a turn is refused with -32600.
+- **Sessions.** Each has its own folder (`cwd`), configuration, tool servers, mode, model and agent. The agent
+  is built right after `session/new` and again when the model changes.
+- **Records.** `~/.agentos/acp/sessions/<id>.json` (mode 0600) holds folder, conversation id, title, mode and
+  model, from the first prompt on. The conversation itself is in the session store of the folder.
+- **Tool calls.** Shown when the model asks for them, before they run. The journal waits up to 5 s for that, so
+  that the diff has the old text. Results are cut at 48 KB on screen; the model gets the whole one.
+- **Live output.** The last 16 KB of a running command, whole lines only, at most 5 times a second.
+- **Permission.** Plan mode first, then the rules of the configuration, then the mode, the "Always allow" of the
+  session and auto mode, then the person. No answer means not run.
+- **Attached files** come behind a marker at the end of the message. Auto mode and the replay ignore what is
+  behind it.
+- **End.** When the input ends or on SIGTERM: turns are cancelled, up to 4 s to store, exit 0.
+
+## Configuration
+
+- `agentos acp`: started by the editor. `agentos acp --setup`: questions in a terminal, writes the user
+  configuration (mode 0600) when there is none.
+- Everything else comes from `agentos.jsonc` of the session's folder and of the user. The mode Auto is offered only
+  with `permissions.mode: "auto"`.
+- How to add it to an editor: `docs/guides/editors.md`.
+
+## Failure modes
+
+| What breaks | What the person sees |
+|---|---|
+| No provider, no model or no key | Error -32000 at `session/new`; the editor offers the setup |
+| The session store cannot be opened | A notice that the conversation is not saved; it lives in memory |
+| A tool server does not start | A notice, and `/mcp` says why. The agent works without it. |
+| A provider lists no models within 2.5 s | Only the current model at first; the others arrive later |
+| The editor refuses or does not answer a file request (30 s) | The tool fails; the file is not written another way |
+| The process dies during a turn | The conversation up to the last stored step is there at the next load |
+
+## Source pointers
+
+- `crates/agentos-cli/src/acp/mod.rs`: `serve`, the methods, opening and reopening sessions
+- `crates/agentos-cli/src/acp/rpc.rs`: `Client`, `take_stdio`
+- `crates/agentos-cli/src/acp/session.rs`: `Session`, `Settings`, `Mode`
+- `crates/agentos-cli/src/acp/turn.rs`: `run`, `View` (what is shown), `EditorApproval`, `grant_of`
+- `crates/agentos-cli/src/acp/host.rs`: `HostSession`, `EditorFiles`, `PlanPolicy`, `PlanGate`, `AskUser`
+- `crates/agentos-cli/src/acp/content.rs`: `Prompt`, `written`, `replay`
+- `crates/agentos-cli/src/acp/describe.rs`: titles, diffs, results; `records.rs`; `setup.rs`
+- `crates/agentos-cli/src/main.rs`: `build_agent_builder`
+- `crates/agentos-tools/src/host.rs`: `HostFiles`, `show_output`
+- `crates/agentos-cli/tests/acp/`: an editor that checks every message against `schema-v1.json`
+
+## Related
+
+- [Permissions and approval cards](permissions-and-approval-cards.md), [Auto mode](auto-mode.md)
+- [Coding harness](coding-harness.md), [Tool safety](tool-safety.md)

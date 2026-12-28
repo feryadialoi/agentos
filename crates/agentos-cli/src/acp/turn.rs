@@ -145,8 +145,18 @@ async fn undo(session: &Session) -> Result<&'static str, RpcError> {
         .await
         .map_err(|error| RpcError::internal(error.to_string()))?;
     let mut lines = Vec::new();
-    lines.extend(undone.restored.iter().map(|path| format!("- Restored `{path}`")));
-    lines.extend(undone.removed.iter().map(|path| format!("- Deleted `{path}`")));
+    lines.extend(
+        undone
+            .restored
+            .iter()
+            .map(|path| format!("- Restored `{path}`")),
+    );
+    lines.extend(
+        undone
+            .removed
+            .iter()
+            .map(|path| format!("- Deleted `{path}`")),
+    );
     lines.extend(
         undone
             .left
@@ -206,7 +216,9 @@ struct View {
 
 impl std::fmt::Debug for View {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("View").field("session", &self.session.id).finish()
+        f.debug_struct("View")
+            .field("session", &self.session.id)
+            .finish()
     }
 }
 
@@ -245,7 +257,9 @@ impl View {
             let mut update = describe::call(id, tool, input, &session.cwd);
             update["sessionUpdate"] = json!("tool_call");
             update["status"] = json!("pending");
-            if let Some(found) = describe::change(tool, input, &session.root, &session.cwd).await {
+            let (root, cwd) = (&session.root, &session.cwd);
+            let files = session.host.files.as_ref();
+            if let Some(found) = describe::change(tool, input, root, cwd, files).await {
                 update["content"] = json!([found.diff]);
                 if let Some(line) = found.line {
                     update["locations"][0]["line"] = json!(line);
@@ -494,7 +508,8 @@ fn grant_of(request: &PermissionRequest, folder: &std::path::Path) -> Option<Gra
             name: format!("Always allow {} in this session", shown.join(", ")),
         });
     }
-    if request.side_effect == SideEffect::MutatesWorkspace && !grant_covers_whole_tool(&request.tool)
+    if request.side_effect == SideEffect::MutatesWorkspace
+        && !grant_covers_whole_tool(&request.tool)
     {
         let ordinary = matches!(
             auto_rules::judge(&request.tool, &request.input, folder),
@@ -530,11 +545,18 @@ impl EditorApproval {
         let risks = command_risk::assess_tool_call(&request.tool, &request.input)
             .filter(command_risk::Risk::is_risky)
             .map(|risk| format!("Careful: {}.", risk.matches.join(", ")));
-        let again = request.after_interruption.then(|| {
-            "This call may have run already, before it was interrupted.".to_owned()
-        });
-        let why = note.as_ref().map(|note| format!("Why it asks: {}", note.reason));
-        content.extend([risks, again, why].into_iter().flatten().map(|t| describe::note(&t)));
+        let again = request
+            .after_interruption
+            .then(|| "This call may have run already, before it was interrupted.".to_owned());
+        let why = note
+            .as_ref()
+            .map(|note| format!("Why it asks: {}", note.reason));
+        content.extend(
+            [risks, again, why]
+                .into_iter()
+                .flatten()
+                .map(|t| describe::note(&t)),
+        );
         content.extend(describe::details(&request.tool, &request.input));
         content.extend(change);
 
@@ -566,7 +588,8 @@ impl EditorApproval {
             .await;
         let chosen = answer.ok().and_then(|answer| {
             let outcome = &answer["outcome"];
-            (outcome["outcome"] == "selected").then(|| outcome["optionId"].as_str().map(str::to_owned))
+            (outcome["outcome"] == "selected")
+                .then(|| outcome["optionId"].as_str().map(str::to_owned))
         });
         // Only an answer that was offered allows anything.
         let owner = match chosen.flatten().as_deref() {
@@ -610,17 +633,20 @@ impl ApprovalHandler for EditorApproval {
         let grant = grant_of(request, &self.session.root);
         let covered = grant.as_ref().is_some_and(|grant| {
             let given = lock(&self.session.grants);
-            grant.keys.iter().all(|key| {
-                given.contains(key) || (mode == Mode::AcceptEdits && key == EDITS)
-            })
+            grant
+                .keys
+                .iter()
+                .all(|key| given.contains(key) || (mode == Mode::AcceptEdits && key == EDITS))
         });
         let auto = self.auto.as_ref().filter(|_| {
             mode == Mode::Auto || self.session.resolved.auto_mode == auto_mode::Mode::Shadow
         });
         match auto {
             Some(auto) => {
-                auto.resolve(request, covered, |note| self.card(request, grant.as_ref(), note))
-                    .await
+                auto.resolve(request, covered, |note| {
+                    self.card(request, grant.as_ref(), note)
+                })
+                .await
             }
             None if covered => ApprovalOutcome::Approved,
             None => self.card(request, grant.as_ref(), None).await.outcome,
@@ -650,14 +676,23 @@ mod tests {
         let folder = dir.path().canonicalize().unwrap();
         let shell = |command: &str| {
             let input = json!({ "command": command });
-            grant_of(&request("shell", SideEffect::ExternalProcess, input), &folder)
+            grant_of(
+                &request("shell", SideEffect::ExternalProcess, input),
+                &folder,
+            )
         };
         let grant = shell("cargo test | tail -3").unwrap();
-        assert_eq!(grant.name, "Always allow `cargo test`, `tail` in this session");
+        assert_eq!(
+            grant.name,
+            "Always allow `cargo test`, `tail` in this session"
+        );
         assert!(shell("sudo ls").is_none());
         let write = |path: &str| {
             let input = json!({ "path": path, "content": "x" });
-            grant_of(&request("write_file", SideEffect::MutatesWorkspace, input), &folder)
+            grant_of(
+                &request("write_file", SideEffect::MutatesWorkspace, input),
+                &folder,
+            )
         };
         assert_eq!(write("src/a.rs").unwrap().keys, [EDITS]);
         assert!(write("AGENTS.md").is_none());

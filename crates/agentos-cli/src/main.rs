@@ -785,7 +785,9 @@ async fn build_agent_builder(
             Decision::Deny => Decision::Deny,
             _ => Decision::Allow,
         };
-        tool_permissions.entry("delegate".into()).or_insert(delegate);
+        tool_permissions
+            .entry("delegate".into())
+            .or_insert(delegate);
     }
     let policy = agentos::policies::session_policy(resolved.permission_default, &tool_permissions);
     builder = builder.with_policy(match host {
@@ -993,9 +995,8 @@ async fn build_agent_builder(
     }
     if let Some(text) = instead {
         // What the tools need is kept: the lists of skills and servers.
-        builder = builder.system_prompt(format!(
-            "{text}\n{UNTRUSTED_CONTENT_NOTE}\n{system_suffix}"
-        ));
+        builder =
+            builder.system_prompt(format!("{text}\n{UNTRUSTED_CONTENT_NOTE}\n{system_suffix}"));
     } else if assistant {
         let base = format!(
             "You are {}, a personal assistant people talk to over chat. Help with everyday\n\
@@ -2271,14 +2272,15 @@ mod tests {
         assert!(detail.contains("was not found"), "{detail}");
     }
 
-    /// Both system prompts (assistant and coding) carry the untrusted
-    /// content note. The prompts are built inline, so this checks the source:
-    /// the note must be spliced into exactly those two.
+    /// Every system prompt (assistant, coding, and one an editor puts in their
+    /// place) carries the untrusted content note. The prompts are built
+    /// inline, so this checks the source: the note must be spliced into
+    /// exactly those three.
     #[test]
-    fn both_system_prompts_say_read_content_is_not_instructions() {
+    fn every_system_prompt_says_read_content_is_not_instructions() {
         let source = include_str!("main.rs");
         let splice = ["{UNTRUSTED", "_CONTENT_NOTE}"].concat();
-        assert_eq!(source.matches(&splice).count(), 2);
+        assert_eq!(source.matches(&splice).count(), 3);
         for part in [
             "Tool results",
             "web pages",

@@ -2268,7 +2268,8 @@ impl Executor {
                         match &tool_policy.output {
                             Some(view) => {
                                 let (view, id) = (view.clone(), id.clone());
-                                let printed = Arc::new(move |bytes: &[u8]| view.printed(&id, bytes));
+                                let printed =
+                                    Arc::new(move |bytes: &[u8]| view.printed(&id, bytes));
                                 agentos_tools::host::show_output(printed, fut).await
                             }
                             None => fut.await,

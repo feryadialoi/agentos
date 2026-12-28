@@ -13,7 +13,8 @@ use crate::config_resolve::ResolvedConfig;
 /// What `auth/status` says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignIn {
-    Ready,
+    /// With this provider.
+    Ready(String),
     NotNeeded,
     /// Why no model can answer.
     Missing(String),
@@ -25,34 +26,39 @@ impl SignIn {
         if let Some(why) = missing(resolved) {
             return Self::Missing(why);
         }
-        let Some(entry) = provider_of(resolved) else {
-            return Self::Ready;
+        let Some((name, entry)) = provider_of(resolved) else {
+            return Self::Missing("the provider of the chosen model is not set up".into());
         };
+        let ready = Self::Ready(name.clone());
         if entry.kind == Some(ProviderKind::ClaudeCode) {
             return match crate::claude_code_check(entry.claude_command()) {
-                (true, _) => Self::Ready,
+                (true, _) => ready,
                 (false, why) => Self::Missing(format!("Claude Code: {why}")),
             };
         }
         match crate::resolve_provider_credential(entry) {
             Ok(None) if entry.api_key.is_none() => Self::NotNeeded,
-            _ => Self::Ready,
+            _ => ready,
         }
     }
 
-    pub fn state(&self) -> &'static str {
+    /// The answer to `auth/status`.
+    pub fn status(&self) -> Value {
         match self {
-            Self::Ready => "authenticated",
-            Self::NotNeeded => "not_required",
-            Self::Missing(_) => "unauthenticated",
+            Self::Ready(provider) => json!({
+                "state": "authenticated",
+                "accounts": [{ "label": provider, "active": true }],
+            }),
+            Self::NotNeeded => json!({ "state": "not_required" }),
+            Self::Missing(_) => json!({ "state": "unauthenticated" }),
         }
     }
 }
 
-fn provider_of(resolved: &ResolvedConfig) -> Option<&ProviderEntry> {
+fn provider_of(resolved: &ResolvedConfig) -> Option<(&String, &ProviderEntry)> {
     let name = resolved.model.as_deref()?.split('/').next()?;
-    resolved.providers.get(name).or_else(|| {
-        let mut all = resolved.providers.values();
+    resolved.providers.get_key_value(name).or_else(|| {
+        let mut all = resolved.providers.iter();
         all.next().filter(|_| resolved.providers.len() == 1)
     })
 }
@@ -67,7 +73,7 @@ pub fn missing(resolved: &ResolvedConfig) -> Option<String> {
             "no model is chosen; set \"model\": \"<provider>/<model>\" in agentos.jsonc".into(),
         );
     }
-    let entry = provider_of(resolved)?;
+    let (_, entry) = provider_of(resolved)?;
     if entry.api_key.is_some() {
         return None;
     }
@@ -109,8 +115,9 @@ const CHOICES: [Choice; 4] = [
 pub async fn run() -> Result<()> {
     let resolved = ResolvedConfig::resolve(None, None, None, false, false)
         .map_err(|error| anyhow::anyhow!(error))?;
-    let file = agentos::Config::user_file()
-        .context("there is no user configuration: HOME is not set or AGENTOS_USER_CONFIG is empty")?;
+    let file = agentos::Config::user_file().context(
+        "there is no user configuration: HOME is not set or AGENTOS_USER_CONFIG is empty",
+    )?;
     if !resolved.providers.is_empty() || file.exists() {
         // Written by a person, with their comments: not to be rewritten.
         return match SignIn::check(&resolved) {
@@ -227,8 +234,7 @@ async fn choose_model(name: &str, provider: &Value) -> Result<String> {
 
 fn write(file: &PathBuf, name: &str, provider: Value, model: &str) -> Result<()> {
     let folder = file.parent().context("the configuration has no folder")?;
-    std::fs::create_dir_all(folder)
-        .with_context(|| format!("creating {}", folder.display()))?;
+    std::fs::create_dir_all(folder).with_context(|| format!("creating {}", folder.display()))?;
     let mut providers = serde_json::Map::new();
     providers.insert(name.to_owned(), provider);
     let config = json!({ "model": format!("{name}/{model}"), "providers": providers });
@@ -302,13 +308,19 @@ mod tests {
         write(&file, "anthropic", provider.clone(), "m").unwrap();
         let resolved =
             ResolvedConfig::resolve(Some(dir.path().into()), None, None, false, false).unwrap();
-        assert_eq!(resolved.providers["anthropic"].api_key.as_deref(), Some("k"));
+        assert_eq!(
+            resolved.providers["anthropic"].api_key.as_deref(),
+            Some("k")
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             let mode = std::fs::metadata(&file).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-        assert!(write(&file, "anthropic", provider, "m").is_err(), "never replaced");
+        assert!(
+            write(&file, "anthropic", provider, "m").is_err(),
+            "never replaced"
+        );
     }
 }

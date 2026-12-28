@@ -67,10 +67,26 @@ async fn a_prompt_is_answered_in_pieces() {
 
     let errors = [
         ("nothing/here", json!({}), -32601),
-        ("session/new", json!({ "cwd": "relative", "mcpServers": [] }), -32602),
-        ("session/new", json!({ "cwd": "/not/there", "mcpServers": [] }), -32602),
-        ("session/prompt", json!({ "sessionId": "x", "prompt": [] }), -32002),
-        ("session/prompt", json!({ "sessionId": session, "prompt": [] }), -32602),
+        (
+            "session/new",
+            json!({ "cwd": "relative", "mcpServers": [] }),
+            -32602,
+        ),
+        (
+            "session/new",
+            json!({ "cwd": "/not/there", "mcpServers": [] }),
+            -32602,
+        ),
+        (
+            "session/prompt",
+            json!({ "sessionId": "x", "prompt": [] }),
+            -32002,
+        ),
+        (
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": [] }),
+            -32602,
+        ),
     ];
     for (method, params, code) in errors {
         let error = editor.try_request(method, params).await.unwrap_err();
@@ -95,7 +111,11 @@ async fn it_ends_soon_after_the_editor_even_in_the_middle_of_a_turn() {
     let began = Instant::now();
     let status = editor.close().await;
     assert!(status.success());
-    assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
 
     // What happened until then is there for the next process.
     let mut editor = home.editor();
@@ -136,7 +156,10 @@ async fn sessions_are_listed_named_reopened_and_deleted_by_a_later_process() {
     editor.hello(abilities()).await;
     let all = editor.request("session/list", json!({})).await;
     let all = all["sessions"].as_array().unwrap();
-    let ids: Vec<_> = all.iter().map(|s| s["sessionId"].as_str().unwrap()).collect();
+    let ids: Vec<_> = all
+        .iter()
+        .map(|s| s["sessionId"].as_str().unwrap())
+        .collect();
     assert_eq!(ids.len(), 2, "{all:?}");
     assert!(!ids.contains(&unused.as_str()));
     let here = json!({ "cwd": home.project() });
@@ -148,7 +171,11 @@ async fn sessions_are_listed_named_reopened_and_deleted_by_a_later_process() {
     let shown = editor.take();
     assert_eq!(text_of(&shown, "user_message_chunk"), "read it");
     assert_eq!(of(&shown, "tool_call")[0]["title"], "Read a.txt");
-    assert!(json!(of(&shown, "tool_call_update")).to_string().contains("the other a"));
+    assert!(
+        json!(of(&shown, "tool_call_update"))
+            .to_string()
+            .contains("the other a")
+    );
     assert_eq!(text_of(&shown, "agent_message_chunk"), "two");
     assert_eq!(of(&shown, "session_info_update")[0]["title"], "My title");
 
@@ -158,7 +185,10 @@ async fn sessions_are_listed_named_reopened_and_deleted_by_a_later_process() {
     assert_eq!(text_of(&editor.take(), "user_message_chunk"), "");
     editor.prompt(&first, "go on").await;
     let asked = home.model.last_request();
-    assert!(asked.contains("count") && asked.contains("go on"), "{asked}");
+    assert!(
+        asked.contains("count") && asked.contains("go on"),
+        "{asked}"
+    );
 
     let wrong = json!({ "sessionId": first, "cwd": other });
     let wrong = editor.try_request("session/resume", wrong).await;
@@ -185,7 +215,12 @@ async fn without_a_store_it_still_works_and_says_so() {
     let session = editor.new_session(&home.project()).await;
     editor.prompt(&session, "first").await;
     let updates = editor.take();
-    assert!(of(&updates, "notice")[0]["title"].as_str().unwrap().contains("not saved"));
+    assert!(
+        of(&updates, "notice")[0]["title"]
+            .as_str()
+            .unwrap()
+            .contains("not saved")
+    );
     editor.prompt(&session, "second").await;
     assert!(home.model.last_request().contains("first"));
 }
@@ -251,7 +286,10 @@ async fn an_edit_shows_its_change_and_waits_for_the_person() {
         assert_eq!(asked["toolCall"]["locations"][0]["path"], json!(file));
         let updates = editor.take();
         let first = of(&updates, "tool_call")[0];
-        assert_eq!((&first["kind"], &first["title"]), (&json!("edit"), &json!("Edit a.txt")));
+        assert_eq!(
+            (&first["kind"], &first["title"]),
+            (&json!("edit"), &json!("Edit a.txt"))
+        );
         assert_eq!(last_status(&updates), Some(status));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), after);
     }
@@ -273,7 +311,11 @@ async fn a_command_shows_its_output_while_it_runs_and_can_be_allowed_for_the_ses
     editor.hello(abilities()).await;
     editor.answers = Box::new(|_, params| {
         let options = params["options"].to_string();
-        let option = if options.contains("always") { "always" } else { "reject" };
+        let option = if options.contains("always") {
+            "always"
+        } else {
+            "reject"
+        };
         Some(Ok(chosen(option)))
     });
     let session = editor.new_session(&home.project()).await;
@@ -282,7 +324,10 @@ async fn a_command_shows_its_output_while_it_runs_and_can_be_allowed_for_the_ses
     // The second command needs no new permission, the dangerous one does.
     assert_eq!(asked.len(), 2, "{asked:#?}");
     let always = asked[0]["options"][1]["name"].as_str().unwrap();
-    assert!(always.contains("`mkdir`") && always.contains("session"), "{always}");
+    assert!(
+        always.contains("`mkdir`") && always.contains("session"),
+        "{always}"
+    );
     assert!(!asked[1]["options"].to_string().contains("allow_always"));
     let updates = editor.take();
     let live = updates.iter().any(|update| {
@@ -316,7 +361,10 @@ async fn the_task_list_is_the_plan_of_the_editor() {
 #[tokio::test]
 async fn a_turn_can_be_cancelled_and_does_not_overlap_another() {
     let home = Home::new([
-        call("shell", json!({ "command": "echo begun; sleep 60; touch late" })),
+        call(
+            "shell",
+            json!({ "command": "echo begun; sleep 60; touch late" }),
+        ),
         call("shell", json!({ "command": "touch never" })),
         say("still here"),
     ])
@@ -331,7 +379,9 @@ async fn a_turn_can_be_cancelled_and_does_not_overlap_another() {
     let second = json!({ "sessionId": session, "prompt": prompt });
     let second = editor.try_request("session/prompt", second).await;
     assert_eq!(second.unwrap_err()["code"], -32600);
-    editor.notify("session/cancel", json!({ "sessionId": session })).await;
+    editor
+        .notify("session/cancel", json!({ "sessionId": session }))
+        .await;
     let ended = editor.response(running).await.unwrap();
     assert_eq!(ended["stopReason"], "cancelled");
     assert_eq!(last_status(&editor.take()), Some("failed"));
@@ -340,7 +390,9 @@ async fn a_turn_can_be_cancelled_and_does_not_overlap_another() {
     editor.answers = Box::new(|_, _| None);
     let running = editor.start_prompt(&session, "again").await;
     editor.until_asked("session/request_permission").await;
-    editor.notify("session/cancel", json!({ "sessionId": session })).await;
+    editor
+        .notify("session/cancel", json!({ "sessionId": session }))
+        .await;
     let ended = editor.response(running).await.unwrap();
     assert_eq!(ended["stopReason"], "cancelled");
     assert!(editor.took_back("session/request_permission"));
@@ -372,7 +424,10 @@ async fn a_mode_decides_what_needs_the_person() {
     editor.request("session/set_mode", set).await;
     let options = editor.take();
     let options = of(&options, "config_option_update");
-    assert_eq!(options.last().unwrap()["configOptions"][0]["currentValue"], "plan");
+    assert_eq!(
+        options.last().unwrap()["configOptions"][0]["currentValue"],
+        "plan"
+    );
     editor.prompt(&session, "think").await;
     assert!(!home.project().join("plan.txt").exists());
     assert!(!home.project().join("plan2.txt").exists());
@@ -395,6 +450,29 @@ async fn a_mode_decides_what_needs_the_person() {
     assert_eq!(asked[0]["toolCall"]["title"], "Write AGENTS.md");
 }
 
+// spec: acp-server.R-018
+#[tokio::test]
+async fn auto_mode_is_offered_when_it_is_configured() {
+    let write = |path: &str| call("write_file", json!({ "path": path, "content": "x" }));
+    let home = Home::new([write("one.txt"), say("ok"), write("two.txt"), say("ok")]).await;
+    home.configure(json!({ "permissions": { "mode": "auto" } }));
+    let mut editor = home.editor();
+    editor.hello(abilities()).await;
+    editor.answers = Box::new(|_, _| Some(Ok(chosen("reject"))));
+    let params = json!({ "cwd": home.project(), "mcpServers": [] });
+    let made = editor.request("session/new", params).await;
+    assert_eq!(made["modes"]["currentModeId"], "auto");
+    let session = made["sessionId"].as_str().unwrap().to_owned();
+    editor.prompt(&session, "write one.txt").await;
+    assert!(home.project().join("one.txt").exists());
+    assert!(editor.asked("session/request_permission").is_empty());
+    let set = json!({ "sessionId": session, "modeId": "default" });
+    editor.request("session/set_mode", set).await;
+    editor.prompt(&session, "write two.txt").await;
+    assert_eq!(editor.asked("session/request_permission").len(), 1);
+    assert!(!home.project().join("two.txt").exists());
+}
+
 // spec: acp-server.R-020
 #[tokio::test]
 async fn the_model_can_be_changed() {
@@ -410,7 +488,9 @@ async fn the_model_can_be_changed() {
     editor.prompt(&session, "hi").await;
     assert_eq!(home.model.last_model(), "first");
     let mut set = json!({ "sessionId": session, "configId": "model", "value": "test/second" });
-    let now = editor.request("session/set_config_option", set.clone()).await;
+    let now = editor
+        .request("session/set_config_option", set.clone())
+        .await;
     assert_eq!(now["configOptions"][1]["currentValue"], "test/second");
     editor.prompt(&session, "hi").await;
     assert_eq!(home.model.last_model(), "second");
@@ -424,7 +504,10 @@ async fn the_model_can_be_changed() {
 async fn files_go_through_the_editor() {
     let home = Home::new([
         call("read_file", json!({ "path": "a.txt" })),
-        call("write_file", json!({ "path": "a.txt", "content": "new" })),
+        call(
+            "edit_file",
+            json!({ "path": "a.txt", "old_string": "saved", "new_string": "done" }),
+        ),
         call("write_file", json!({ "path": "b.txt", "content": "new" })),
         call("write_file", json!({ "path": ".env", "content": "new" })),
         say("done"),
@@ -451,9 +534,16 @@ async fn files_go_through_the_editor() {
     editor.prompt(&session, "work").await;
     assert!(home.model.all_requests().contains("not saved yet"));
     let written = editor.asked("fs/write_text_file");
-    let paths: Vec<_> = written.iter().map(|w| w["path"].as_str().unwrap()).collect();
+    let paths: Vec<_> = written
+        .iter()
+        .map(|w| w["path"].as_str().unwrap())
+        .collect();
     let (a, b) = (home.project().join("a.txt"), home.project().join("b.txt"));
     assert_eq!(paths, [a.to_str().unwrap(), b.to_str().unwrap()]);
+    assert_eq!(written[0]["content"], "not done yet");
+    // The person is shown the change of the text they see.
+    let shown = &editor.asked("session/request_permission")[0]["toolCall"];
+    assert_eq!(shown["content"][0]["oldText"], "not saved yet");
     // The editor writes it, and a refusal is not worked around.
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "on disk");
     assert!(!b.exists() && !home.project().join(".env").exists());
@@ -478,11 +568,7 @@ done
 #[tokio::test]
 async fn tool_servers_of_the_editor_run_in_the_folder_of_the_session() {
     let code = "return await mcp.call('my-server.where', {});";
-    let home = Home::new([
-        call("mcp_execute", json!({ "code": code })),
-        say("done"),
-    ])
-    .await;
+    let home = Home::new([call("mcp_execute", json!({ "code": code })), say("done")]).await;
     let mut editor = home.editor();
     editor.hello(abilities()).await;
     editor.answers = Box::new(|_, _| Some(Ok(chosen("allow"))));
@@ -514,13 +600,20 @@ async fn a_question_becomes_a_form() {
     let home = Home::new([call("ask_user", question), say("ok")]).await;
     let mut editor = home.editor();
     editor.hello(abilities()).await;
-    editor.answers =
-        Box::new(|_, _| Some(Ok(json!({ "action": "accept", "content": { "answer": "blue" } }))));
+    editor.answers = Box::new(|_, _| {
+        Some(Ok(
+            json!({ "action": "accept", "content": { "answer": "blue" } }),
+        ))
+    });
     let session = editor.new_session(&home.project()).await;
     editor.prompt(&session, "ask me").await;
     let asked = &editor.asked("elicitation/create")[0];
     assert_eq!(asked["message"], "Which one?");
-    assert!(home.model.last_request().contains("The person answered: blue"));
+    assert!(
+        home.model
+            .last_request()
+            .contains("The person answered: blue")
+    );
 }
 
 // spec: acp-server.R-024
@@ -552,7 +645,10 @@ async fn commands_undo_changes_and_use_skills() {
     assert!(said.contains("Deleted `new.txt`"), "{said}");
     editor.prompt(&session, "/tidy the desk").await;
     let asked = home.model.last_request();
-    assert!(asked.contains("/tidy the desk") && asked.contains("load_skill"), "{asked}");
+    assert!(
+        asked.contains("/tidy the desk") && asked.contains("load_skill"),
+        "{asked}"
+    );
 }
 
 // spec: acp-server.R-025
@@ -565,6 +661,7 @@ async fn without_a_provider_the_editor_is_told_to_sign_in() {
         editor.request("auth/status", json!({})).await
     };
     assert_eq!(ready["state"], "authenticated");
+    assert_eq!(ready["accounts"][0]["label"], "test");
     home.write_config(&json!({}));
     let mut editor = home.editor();
     let hello = editor.hello(json!({ "auth": { "terminal": true } })).await;

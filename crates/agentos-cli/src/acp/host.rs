@@ -82,10 +82,12 @@ pub fn servers(value: &Value, folder: &Path) -> Result<HostServers, RpcError> {
         let pairs = |key: &str| {
             let list = entry[key].as_array().ok_or_else(|| invalid(key))?;
             list.iter()
-                .map(|pair| match (pair["name"].as_str(), pair["value"].as_str()) {
-                    (Some(name), Some(value)) => Ok((name.to_owned(), value.to_owned())),
-                    _ => Err(invalid(key)),
-                })
+                .map(
+                    |pair| match (pair["name"].as_str(), pair["value"].as_str()) {
+                        (Some(name), Some(value)) => Ok((name.to_owned(), value.to_owned())),
+                        _ => Err(invalid(key)),
+                    },
+                )
                 .collect::<Result<Vec<_>, _>>()
         };
         let mut made = McpServerEntry {
@@ -139,7 +141,11 @@ fn free_name(name: &str, used: &BTreeMap<String, McpServerEntry>) -> String {
         .chars()
         .map(|c| if allowed(c) { c } else { '-' })
         .collect();
-    let name = if name.is_empty() { "server".into() } else { name };
+    let name = if name.is_empty() {
+        "server".into()
+    } else {
+        name
+    };
     let (mut free, mut number) = (name.clone(), 1);
     while used.contains_key(&free) {
         number += 1;
@@ -311,8 +317,7 @@ impl Tool for AskUser {
 pub fn only_looks(tool: &str, side_effect: SideEffect, input: &Value) -> bool {
     if tool == "shell" {
         let command = input["command"].as_str().unwrap_or_default();
-        return input["background"] != true
-            && agentos_tools::command_risk::is_read_only(command);
+        return input["background"] != true && agentos_tools::command_risk::is_read_only(command);
     }
     // A script reaches nothing but the tools the gate below decides about.
     tool == agentos_codemode::tools::EXECUTE_TOOL_NAME || side_effect == SideEffect::ReadOnly
@@ -392,6 +397,10 @@ mod tests {
         assert!(shell(json!({ "command": "ls -la" })));
         assert!(!shell(json!({ "command": "ls -la", "background": true })));
         assert!(!shell(json!({ "command": "touch a" })));
-        assert!(!only_looks("write_file", SideEffect::MutatesWorkspace, &json!({})));
+        assert!(!only_looks(
+            "write_file",
+            SideEffect::MutatesWorkspace,
+            &json!({})
+        ));
     }
 }

@@ -206,7 +206,10 @@ pub struct Editor {
 impl Editor {
     pub async fn send_line(&mut self, line: &str) {
         let input = self.input.as_mut().unwrap();
-        input.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        input
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
         input.flush().await.unwrap();
     }
 
@@ -223,7 +226,9 @@ impl Editor {
         let message = self.next().await;
         assert_eq!(message["jsonrpc"], "2.0");
         let Some(method) = message["method"].as_str() else {
-            let id = message["id"].as_u64().unwrap_or_else(|| panic!("{message}"));
+            let id = message["id"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{message}"));
             let method = self.methods.remove(&id).expect("an answer to a request");
             let result = match message.get("error") {
                 Some(error) => Err(error.clone()),
@@ -246,7 +251,8 @@ impl Editor {
             return;
         };
         self.schema.check(method, "Request", params);
-        self.asked.push((id.clone(), method.to_owned(), params.clone()));
+        self.asked
+            .push((id.clone(), method.to_owned(), params.clone()));
         let answer = match (self.answers)(method, params) {
             Some(Ok(result)) => {
                 self.schema.check(method, "Response", &result);
@@ -319,7 +325,9 @@ impl Editor {
 
     pub async fn prompt(&mut self, session: &str, text: &str) -> Value {
         let id = self.start_prompt(session, text).await;
-        self.response(id).await.unwrap_or_else(|error| panic!("{error}"))
+        self.response(id)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"))
     }
 
     /// Reads on until an update fits.
@@ -331,14 +339,21 @@ impl Editor {
 
     pub async fn until_asked(&mut self, method: &str) {
         let before = self.asked.len();
-        while !self.asked[before..].iter().any(|(_, asked, _)| asked == method) {
+        while !self.asked[before..]
+            .iter()
+            .any(|(_, asked, _)| asked == method)
+        {
             self.turn().await;
         }
     }
 
     /// Whether the agent cancelled the last request of this method.
     pub fn took_back(&self, method: &str) -> bool {
-        let last = self.asked.iter().rev().find(|(_, asked, _)| asked == method);
+        let last = self
+            .asked
+            .iter()
+            .rev()
+            .find(|(_, asked, _)| asked == method);
         last.is_some_and(|(id, ..)| self.taken_back.contains(id))
     }
 

@@ -201,7 +201,11 @@ mod tests {
                 let page = records.list(cwd, cursor.as_deref()).unwrap();
                 let sessions = page["sessions"].as_array().unwrap();
                 assert!(sessions.len() <= PAGE);
-                seen.extend(sessions.iter().map(|s| s["title"].as_str().unwrap().to_owned()));
+                seen.extend(
+                    sessions
+                        .iter()
+                        .map(|s| s["title"].as_str().unwrap().to_owned()),
+                );
                 match page["nextCursor"].as_str() {
                     Some(next) => cursor = Some(next.to_owned()),
                     None => return seen,
@@ -210,7 +214,10 @@ mod tests {
         };
         let seen = all(None);
         assert_eq!(seen.len(), 120);
-        assert_eq!(seen.iter().collect::<std::collections::HashSet<_>>().len(), 120);
+        assert_eq!(
+            seen.iter().collect::<std::collections::HashSet<_>>().len(),
+            120
+        );
         assert!(["118", "119"].contains(&seen[0].as_str()));
         assert_eq!(all(Some("/a")).len(), 60);
         assert!(records.list(None, Some("nonsense")).is_err());

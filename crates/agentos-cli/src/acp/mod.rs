@@ -30,6 +30,8 @@ use self::session::{Abilities, Conversation, Parts, Session, Settings};
 use self::setup::SignIn;
 use crate::config_resolve::ResolvedConfig;
 
+#[cfg(test)]
+pub use self::content::ATTACHED;
 pub use self::content::written;
 pub use self::setup::run as setup;
 
@@ -102,7 +104,9 @@ impl Server {
                 return self.client.respond(&Value::Null, Err(error));
             }
         };
-        let id = message.get("id").filter(|id| id.is_string() || id.is_number() || id.is_null());
+        let id = message
+            .get("id")
+            .filter(|id| id.is_string() || id.is_number() || id.is_null());
         let Some(method) = message.get("method") else {
             if id.is_some() && (message.get("result").or(message.get("error"))).is_some() {
                 return self.client.answered(&message);
@@ -291,7 +295,7 @@ impl Server {
                     _ => Ok(json!({})),
                 }
             }
-            "auth/status" => Ok(json!({ "state": sign_in().await.state() })),
+            "auth/status" => Ok(sign_in().await.status()),
             _ => Err(RpcError::internal("unhandled method")),
         }
     }
@@ -420,7 +424,11 @@ impl Server {
                 let old = lock(&session.settings).clone();
                 (settings.mode, settings.model) = (old.mode, old.model);
                 let conversation = lock(&session.conversation).clone();
-                (conversation, session.store.clone(), session.records.is_some())
+                (
+                    conversation,
+                    session.store.clone(),
+                    session.records.is_some(),
+                )
             }
             None => {
                 let record = record.ok_or_else(|| RpcError::unknown_session(id))?;
@@ -441,10 +449,9 @@ impl Server {
         };
         first_options(&mut settings, params, &resolved)?;
         let messages = match conversation.id {
-            Some(id) if show => store
-                .load_messages(id)
-                .await
-                .map_err(|error| RpcError::internal(format!("reading the conversation: {error}")))?,
+            Some(id) if show => store.load_messages(id).await.map_err(|error| {
+                RpcError::internal(format!("reading the conversation: {error}"))
+            })?,
             _ => Vec::new(),
         };
         let title = conversation.title.clone();

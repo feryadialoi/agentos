@@ -1,7 +1,7 @@
 # ADR 0055: Runs that go on after a restart
 
 Date: 2026-12-28
-Status: Accepted. Built for API runs and Discord turns. Cards that outlive a restart are not.
+Status: Accepted. Built for API runs, Discord turns and permission cards.
 
 Spec: `specs/durable-execution.md`. Code: `crates/agentos-core/src/run_journal.rs`,
 `resume_in_session` in `crates/agentos-runtime/src/executor.rs`,
@@ -66,6 +66,12 @@ address, or whose bot is no longer configured, does not go on. New and resumed t
 code (`follow_turn` in `gateway.rs`). Which follow-ups the run had read is taken from the conversation, not
 from an extra write. An answer is posted under a nonce made from the run id, so sending it again after a crash
 does not show it twice within the minutes that Discord checks nonces.
+
+**A waiting card stays open.** Its request is saved with the id of the call that asks. At boot the broker
+takes over the requests of the runs that go on, so a click counts before the run asks again. The run then finds
+the request by its call id and raises no second card. An answer counts only for a call that had not started.
+The permission rules run before that, so a rule that denies now wins, and the card is closed. The buttons are
+saved in `gateway_card_tokens` until the run ends. A call made by a script has no id and asks again.
 
 ## Alternatives rejected
 

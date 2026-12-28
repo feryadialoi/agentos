@@ -1506,7 +1506,7 @@
           "minimum": 0
         },
         "resume_after_restart": {
-          "description": "Let a run that a restart cuts off go on from its last saved step\n(default false). This covers runs started through the API and turns in\nDiscord. A permission card that waits is replaced by a new one.",
+          "description": "Let a run that a restart cuts off go on from its last saved step\n(default false). This covers runs started through the API and turns in\nDiscord. A permission card that waits stays open.",
           "type": [
             "boolean",
             "null"

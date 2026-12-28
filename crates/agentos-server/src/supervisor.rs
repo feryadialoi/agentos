@@ -91,7 +91,9 @@ impl Supervisor {
             registry.clone(),
             settings.permissions.clone(),
         );
-        let broker = Arc::new(broker.with_stopping(shutdown.clone()));
+        let broker = Arc::new(
+            broker.with_stopping(shutdown.clone(), settings.execution.resume_after_restart),
+        );
         let permits = Arc::new(Semaphore::new(
             settings.execution.max_concurrent_runs.max(1),
         ));
@@ -315,6 +317,7 @@ impl Supervisor {
         } in runs
         {
             self.store.requeue_run(&run, crashes).await?;
+            self.broker.carry(&run.row.id).await?;
             let steps = self.store.run_steps(&run.row.id).await?;
             let resume = Some(run_record::resumption(&run, steps));
             tracing::info!(execution = %run.row.id, crashes, "this run goes on after the restart");
@@ -932,6 +935,10 @@ async fn run_pump(
                     if let Err(message) = supervisor.store.set_model(&entry.spec.id, to).await {
                         tracing::error!(execution = %entry.spec.id, %message, "recording the fallback model");
                     }
+                }
+                // The calls of before a restart are settled by now.
+                if matches!(translation, ExecutionEvent::ModelRequestStarted { .. }) {
+                    supervisor.broker.drop_carried(&entry.spec.id).await;
                 }
                 publish(&entry, &writer_tx, translation).await;
             }

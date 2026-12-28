@@ -439,8 +439,7 @@ impl GatewayApp {
             identity,
             confirmations,
             settings: config,
-            // Card buttons live in memory, so a restart ends them anyway;
-            // with no request limit they stay usable for 30 days.
+            // With no request limit the buttons stay usable for 30 days.
             permission_card_ttl: state
                 .settings
                 .permissions
@@ -1887,7 +1886,8 @@ async fn send_permission_notices(
     }
     let mut delivered = Vec::new();
     for notice in pending {
-        let mint = |decision: &str| {
+        let mut buttons = Vec::new();
+        let mut mint = |decision: &str| {
             let payload = json!({
                 "execution": execution_id,
                 "permission": notice.id,
@@ -1899,13 +1899,28 @@ async fn send_permission_notices(
                 "access": notice.side_effect,
             })
             .to_string();
-            app.confirmations
-                .mint_with_ttl(payload, APPROVALS_OWNER, app.permission_card_ttl)
-                .token
+            let ttl = app.permission_card_ttl;
+            let held = app
+                .confirmations
+                .mint_with_ttl(payload, APPROVALS_OWNER, ttl);
+            buttons.push(crate::persist::CardButton {
+                token: held.token.clone(),
+                permission_id: notice.id.clone(),
+                payload: held.payload,
+                expires_ms: crate::persist::now_ms() + ttl.as_millis() as u64,
+            });
+            held.token
         };
         let allow = mint("allow_once");
         let allow_session = mint("allow_session");
         let deny = mint("deny");
+        let store = broker.card_store();
+        if let Some(store) = store {
+            let saved = store.save_card_buttons(execution_id, &notice.id, &buttons);
+            if let Err(error) = saved.await {
+                tracing::warn!(%error, "saving the buttons of a card failed");
+            }
+        }
         let conversation = gw::domain::ConversationAddress {
             provider: MessageProvider::Discord,
             installation_id: app.settings.application_id.clone().unwrap_or_default(),
@@ -2065,7 +2080,14 @@ async fn send_permission_notices(
             .enqueue_watched("permission", &message, on_dead)
             .await
         {
-            Ok(_id) => delivered.push(notice.id.clone()),
+            Ok(_id) => {
+                if let Some(store) = store {
+                    if let Err(error) = store.mark_card_posted(&notice.id).await {
+                        tracing::warn!(%error, "saving that a card was posted failed");
+                    }
+                }
+                delivered.push(notice.id.clone());
+            }
             Err(error) => tracing::warn!(%error, "permission notice enqueue failed"),
         }
     }
@@ -4542,6 +4564,7 @@ async fn run_discord_chat(
                 execution_id: entry.spec.id.clone(),
                 generation,
                 progress_message: None,
+                announced: Default::default(),
             };
             follow_turn(&app, &state, turn, &entry).await;
         }
@@ -4667,6 +4690,8 @@ struct ChatTurn {
     generation: u64,
     /// The status message that is in the channel.
     progress_message: Option<String>,
+    /// Permission requests whose card is in the channel already.
+    announced: std::collections::HashSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4877,6 +4902,8 @@ pub struct ResumedTurn {
     turn: OpenTurn,
     /// The answer, when the run had completed before the restart.
     answer: String,
+    /// The buttons of the cards that are in the channel.
+    buttons: Vec<crate::persist::CardButton>,
 }
 
 /// Gives the turns that outlive a restart their follow-ups back, before
@@ -4950,6 +4977,7 @@ pub async fn take_up_turns(
             .rfind(|message| message.role == agentos_core::message::Role::Assistant);
         resumed.push(ResumedTurn {
             answer: last.map(|message| message.text()).unwrap_or_default(),
+            buttons: executions.card_buttons(&turn.execution_id).await?,
             turn,
         });
     }
@@ -4989,11 +5017,27 @@ fn follow_ups_read(messages: &[agentos_core::message::Message], input_text: &str
 
 /// Follows the turns of the previous process to their answers.
 pub fn resume_turns(bots: &Arc<BotRouter>, state: &Arc<ServerState>, turns: Vec<ResumedTurn>) {
-    for ResumedTurn { turn, answer } in turns {
+    for resumed in turns {
+        let ResumedTurn {
+            turn,
+            answer,
+            buttons,
+        } = resumed;
         let key = &turn.delivery.conversation_key;
         let Some(app) = bots.all().find(|app| app.owns_session_key(key)).cloned() else {
             continue;
         };
+        let mut announced = std::collections::HashSet::new();
+        for button in buttons {
+            announced.insert(button.permission_id);
+            app.confirmations.restore(gw::ExpiringConfirmation {
+                token: button.token,
+                payload: button.payload,
+                owner_key: APPROVALS_OWNER.to_owned(),
+                expires_at: std::time::UNIX_EPOCH
+                    + std::time::Duration::from_millis(button.expires_ms),
+            });
+        }
         let (bots, state) = (bots.clone(), state.clone());
         tokio::spawn(async move {
             let reminder = turn.delivery.reminder;
@@ -5004,6 +5048,7 @@ pub fn resume_turns(bots: &Arc<BotRouter>, state: &Arc<ServerState>, turns: Vec<
                 execution_id: turn.execution_id,
                 generation: turn.generation,
                 progress_message: turn.progress_message,
+                announced,
             };
             let end = match entry {
                 Some(entry) => follow_turn(&app, &state, turn, &entry).await,
@@ -5586,7 +5631,7 @@ async fn chat_terminal(
     let mut progress_text = catalog.text("progress.thinking");
     let mut progress_changed = true;
     let mut tool_activity = std::collections::HashMap::<String, String>::new();
-    let mut announced_permissions = std::collections::HashSet::new();
+    let mut announced_permissions = std::mem::take(&mut turn.announced);
     let mut events = entry.subscribe();
     loop {
         let live = entry.status_async().await;
@@ -8558,6 +8603,7 @@ mod tests {
             execution_id: capped.spec.id.clone(),
             generation: 0,
             progress_message: None,
+            announced: Default::default(),
         };
         let told = chat_terminal(&chat.app, &chat.state, &mut turn, &capped)
             .await

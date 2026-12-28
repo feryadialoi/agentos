@@ -1,6 +1,6 @@
 ---
 title: Durable turns and restarts
-last_synthesized: 2026-12-28
+last_synthesized: 2026-12-29
 sources: [ADR 0042, ADR 0038, ADR 0013, ADR 0055]
 ---
 
@@ -71,7 +71,12 @@ a turn in Discord, which still ends as described here
     crash in a row without a new saved step, or gave its last sign of life more than an
     hour ago (not when it waits for a card).
   - A planned stop lets it finish its step, starts no new one, and leaves it `queued`.
-    Queued runs stay queued. A run that waits for a card gets a new card.
+    Queued runs stay queued.
+- **Cards.** With `resume_after_restart` on, a card that waits stays open: the same
+  buttons work, also before the run is back. An answer given just before the restart
+  counts, unless the call had started. A rule that denies now wins and closes the card.
+  A time limit counts from when the card was raised. The buttons are in
+  `gateway_card_tokens`, the asking call in `permission_requests.call_id`.
 - **Saved runs.** Only with `resume_after_restart` on. `run_records` holds how a run
   started: its rights, limits, context and images. `run_steps` holds one row per tool
   call, written before the tool runs and completed with its masked result when it ends.

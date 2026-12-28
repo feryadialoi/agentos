@@ -698,7 +698,7 @@ fn an_uncertain_call_made_again_raises_a_card_whatever_allows_it() {
 
 // spec: durable-execution.R-021
 #[test]
-fn a_run_that_waits_for_a_card_stops_at_once_and_asks_again() {
+fn a_run_that_waits_for_a_card_stops_at_once_and_keeps_the_card() {
     let mut world = World::new(vec![
         Answer::Calls(vec![held("act", "push")]),
         Answer::Calls(vec![held("act", "push")]),
@@ -720,7 +720,7 @@ fn a_run_that_waits_for_a_card_stops_at_once_and_asks_again() {
     let server = world.start();
     server.open.cancel();
     let new = server.card(&id);
-    assert_ne!(old, new);
+    assert_eq!(old, new);
     server.decide(&id, &new, Decision::Deny);
     assert_eq!(server.end(&id).status, RunStatus::Completed);
     assert_eq!(world.ran(), ["push"]);

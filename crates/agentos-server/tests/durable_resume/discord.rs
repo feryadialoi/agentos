@@ -336,9 +336,19 @@ impl Chat {
             .collect()
     }
 
-    /// Waits for a card and returns its button for `kind`.
+    /// Waits for a card and returns its button for `kind`. The outbox knows
+    /// then that it arrived: a server killed before that sends it again.
     fn button(&self, server: &Server, kind: &str) -> String {
-        server.until("a card is posted", async |_| {
+        server.until("a card is posted", async |state| {
+            let pool = state.store.sqlite_pool_handle().expect("pool");
+            let open = "SELECT COUNT(*) FROM gateway_outbox WHERE state != 'delivered'";
+            let open: i64 = sqlx::query_scalar(open)
+                .fetch_one(&pool)
+                .await
+                .expect("outbox");
+            if open > 0 {
+                return None;
+            }
             let card = self.cards().pop()?;
             let prefix = format!("gw:{kind}:");
             card.buttons()
@@ -642,8 +652,17 @@ fn a_turn_that_cannot_go_on_says_what_may_have_run() {
     let server = chat.start();
     chat.say("m1", "go");
     chat.ran(&server, 2);
-    // `act` ended, but nobody saved how.
+    // `act` ended, but nobody saved how. Its result is saved just after it
+    // ran, so wait for that before taking it away.
     let pool = server.state.store.sqlite_pool_handle().expect("pool");
+    server.until("the result of `act` is saved", async |_| {
+        let saved = "SELECT COUNT(*) FROM run_steps WHERE tool = 'act' AND finished_ms IS NOT NULL";
+        let saved: i64 = sqlx::query_scalar(saved)
+            .fetch_one(&pool)
+            .await
+            .expect("steps");
+        (saved == 1).then_some(())
+    });
     server.runtime.block_on(async {
         let forget = "UPDATE run_steps SET finished_ms = NULL, content = NULL WHERE tool = 'act'";
         sqlx::query(forget).execute(&pool).await.expect("forget");
@@ -693,8 +712,8 @@ fn asks(tag: &str) -> Chat {
     chat
 }
 
+// spec: durable-execution.R-017
 #[test]
-#[ignore = "step 4 of the spec, R-017: cards do not survive a restart yet"]
 fn the_buttons_of_a_card_work_after_a_restart() {
     for planned in [true, false] {
         let tag = if planned { "card-stop" } else { "card-kill" };
@@ -725,8 +744,8 @@ fn the_buttons_of_a_card_work_after_a_restart() {
 
 /// One run slot, taken by another run: the click comes before the run that
 /// asked is back.
+// spec: durable-execution.R-017
 #[test]
-#[ignore = "step 4 of the spec, R-017: cards do not survive a restart yet"]
 fn a_click_before_the_run_is_back_counts() {
     let mut chat = asks("early");
     chat.world.settings.execution.max_concurrent_runs = 1;
@@ -765,8 +784,8 @@ fn allowed_just_before(server: &Server) {
     assert_eq!(done.rows_affected(), 1);
 }
 
+// spec: durable-execution.R-018
 #[test]
-#[ignore = "step 4 of the spec, R-018: cards do not survive a restart yet"]
 fn an_answer_given_just_before_the_restart_counts_for_that_call() {
     let chat = asks("answered");
     let server = chat.start();

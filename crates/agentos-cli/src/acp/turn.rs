@@ -106,16 +106,17 @@ async fn answer(
     let mut events = agent
         .stream_with_options(Some(conversation), &message, turn.cancel.clone(), options)
         .map_err(rpc_error)?;
-    let showing = tokio::spawn({
-        let view = view.clone();
-        async move { view.show_output().await }
-    });
-    while let Some(event) = events.next().await {
-        view.event(event).await;
+    tokio::select! {
+        () = async {
+            while let Some(event) = events.next().await {
+                view.event(event).await;
+            }
+        } => {}
+        // Has no end of its own.
+        () = view.show_output() => {}
     }
     let result = events.result().await;
-    showing.abort();
-    view.close_open("Cancelled.");
+    view.close_open("Did not finish.");
     if let Some(auto) = auto {
         auto.settle().await;
     }

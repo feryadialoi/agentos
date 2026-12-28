@@ -93,7 +93,7 @@ impl BudgetSettings {
 }
 
 /// The ledger row an execution's tokens are added to.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct UsageAccount {
     /// The application id of the bot that runs the turn.
     pub bot_id: String,

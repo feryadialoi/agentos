@@ -1505,6 +1505,14 @@
           "default": null,
           "minimum": 0
         },
+        "resume_after_restart": {
+          "description": "Save each run's tool calls so that it can go on after a restart\n(default false). For now this only saves them: a run that a restart\ncuts off still ends as failed.",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
         "shutdown_grace_seconds": {
           "description": "Grace period for active executions on shutdown, seconds (default 30).",
           "type": [

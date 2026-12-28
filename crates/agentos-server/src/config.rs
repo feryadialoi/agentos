@@ -17,6 +17,9 @@ pub struct ExecutionLimits {
     /// How long active executions have to finish when a shutdown signal is
     /// received; the remainder is cancelled.
     pub shutdown_grace: std::time::Duration,
+    /// Saves how each run started and its tool calls, so that it can go on
+    /// after a restart (ADR 0055). Resuming itself is not built yet.
+    pub resume_after_restart: bool,
 }
 
 impl Default for ExecutionLimits {
@@ -25,6 +28,7 @@ impl Default for ExecutionLimits {
             max_concurrent_runs: 4,
             max_queued_runs: 32,
             shutdown_grace: std::time::Duration::from_secs(30),
+            resume_after_restart: false,
         }
     }
 }
@@ -245,6 +249,9 @@ impl ServerSettings {
             }
             if let Some(grace) = exec.shutdown_grace_seconds {
                 settings.execution.shutdown_grace = std::time::Duration::from_secs(grace.max(1));
+            }
+            if let Some(resume) = exec.resume_after_restart {
+                settings.execution.resume_after_restart = resume;
             }
         }
         if let Some(events) = &section.events {

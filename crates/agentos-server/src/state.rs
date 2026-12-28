@@ -280,6 +280,8 @@ impl ServerState {
                 "recovered interrupted executions after restart"
             );
         }
+        // Runs are not resumed yet, so nothing saved for one is needed now.
+        executions.prune_run_records().await?;
 
         let supervisor = Supervisor::start(
             settings.clone(),

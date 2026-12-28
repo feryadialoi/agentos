@@ -60,7 +60,7 @@ pub struct ToolContext {
 }
 
 /// Identity of the person a run acts for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ToolCaller {
     pub installation_id: String,
     pub principal_id: String,

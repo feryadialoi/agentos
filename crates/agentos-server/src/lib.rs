@@ -64,6 +64,7 @@ pub mod quiet_hours;
 pub mod registry;
 pub mod reminders;
 pub mod routes;
+pub mod run_record;
 pub mod runtime_control;
 pub mod skills;
 pub mod sse;

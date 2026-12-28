@@ -251,6 +251,7 @@ pub struct AgentBuilder {
     project_rules: bool,
     finish_check: Option<String>,
     undoable: bool,
+    host_files: Option<Arc<dyn agentos_tools::host::HostFiles>>,
 }
 
 impl Default for AgentBuilder {
@@ -290,6 +291,7 @@ impl Default for AgentBuilder {
             project_rules: false,
             finish_check: None,
             undoable: false,
+            host_files: None,
         }
     }
 }
@@ -407,6 +409,13 @@ impl AgentBuilder {
     /// `agentos_tools::net_guard`; `agentos serve` turns it on.
     pub fn shell_block_internal_hosts(mut self, enabled: bool) -> Self {
         self.shell_block_internal_hosts = enabled;
+        self
+    }
+
+    /// Makes `read_file`, `write_file` and `edit_file` work on the files of
+    /// the program that hosts the agent, such as a code editor.
+    pub fn host_files(mut self, files: Arc<dyn agentos_tools::host::HostFiles>) -> Self {
+        self.host_files = Some(files);
         self
     }
 
@@ -662,13 +671,18 @@ impl AgentBuilder {
                 &mut registry,
                 Arc::new(
                     ReadFileTool::new(&workspace)?
-                        .with_elide_unchanged(self.read_file_elide_unchanged),
+                        .with_elide_unchanged(self.read_file_elide_unchanged)
+                        .with_host(self.host_files.clone()),
                 ),
             )?;
             register_tool(&mut registry, Arc::new(ListFilesTool::new(&workspace)?))?;
-            let write_file = WriteFileTool::new(&workspace)?.undoable(self.undoable);
+            let write_file = WriteFileTool::new(&workspace)?
+                .undoable(self.undoable)
+                .with_host(self.host_files.clone());
             register_tool(&mut registry, Arc::new(write_file))?;
-            let edit_file = EditFileTool::new(&workspace)?.undoable(self.undoable);
+            let edit_file = EditFileTool::new(&workspace)?
+                .undoable(self.undoable)
+                .with_host(self.host_files.clone());
             register_tool(&mut registry, Arc::new(edit_file))?;
             register_tool(&mut registry, Arc::new(GrepTool::new(&workspace)?))?;
             register_tool(&mut registry, Arc::new(GlobTool::new(&workspace)?))?;

@@ -12,8 +12,9 @@ use agentos_core::ids::RunId;
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 
 use crate::fs_safety::{
-    atomic_write, canonical_workspace, effective_workspace, lock_for_change, resolve_in_workspace,
+    canonical_workspace, effective_workspace, lock_for_change, resolve_in_workspace, write_text,
 };
+use crate::host::HostFiles;
 use crate::undo::ChangeLog;
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -41,6 +42,7 @@ pub struct EditFileTool {
     undoable: bool,
     /// The changes of the run this tool serves.
     changes: Option<ChangeLog>,
+    host: Option<Arc<dyn HostFiles>>,
 }
 
 impl EditFileTool {
@@ -52,7 +54,14 @@ impl EditFileTool {
                 .unwrap_or_else(|_| Value::Object(Default::default())),
             undoable: false,
             changes: None,
+            host: None,
         })
+    }
+
+    /// Reads and writes through `host`.
+    pub fn with_host(mut self, host: Option<Arc<dyn HostFiles>>) -> Self {
+        self.host = host;
+        self
     }
 
     /// Records changes, so that [`crate::undo::undo`] can take them back.
@@ -117,6 +126,7 @@ impl Tool for EditFileTool {
                 parsed.path
             )));
         }
+        let bytes = crate::host::current(self.host.as_ref(), &path, bytes).await?;
         let content = String::from_utf8_lossy(&bytes);
 
         let occurrences = content.matches(&parsed.old_string).count();
@@ -143,10 +153,10 @@ impl Tool for EditFileTool {
 
         // Raw byte length may differ from the lossy view for invalid UTF-8,
         // but files are pre-validated as text above, so lossy == original.
-        atomic_write(&root, &parsed.path, updated.as_bytes()).await?;
+        let written = write_text(&root, &parsed.path, &updated, self.host.as_ref()).await?;
         if let Some(changes) = &self.changes {
             changes
-                .record(&root, &parsed.path, Some(bytes.clone()), updated.as_bytes())
+                .record(&root, &parsed.path, Some(bytes.clone()), &written)
                 .await;
         }
 

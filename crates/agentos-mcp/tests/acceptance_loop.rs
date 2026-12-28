@@ -26,6 +26,7 @@ async fn connect(
         command: env!("CARGO_BIN_EXE_fake-mcp-server").into(),
         args: vec![],
         env: Default::default(),
+        folder: None,
     };
     let (client, descriptors) = agentos_mcp::Client::connect(&config)
         .await

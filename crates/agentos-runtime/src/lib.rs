@@ -17,7 +17,7 @@ pub use compaction::{
 };
 pub use error::AgentError;
 pub use executor::{
-    ExecutionConfig, Executor, RunResult, RunToolPolicy, STEERED_PREFIX, SteerQueue,
+    ExecutionConfig, Executor, OutputView, RunResult, RunToolPolicy, STEERED_PREFIX, SteerQueue,
 };
 
 /// Re-export of the session abstraction for embedders of the runtime.

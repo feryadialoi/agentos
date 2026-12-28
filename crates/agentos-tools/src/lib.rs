@@ -21,6 +21,7 @@ pub mod fs_safety;
 pub mod git;
 pub mod glob;
 pub mod grep;
+pub mod host;
 pub mod list_files;
 pub mod net_guard;
 pub mod read_file;

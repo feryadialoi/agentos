@@ -874,6 +874,15 @@ pub struct McpServerEntry {
     /// `permissions.mcp` still come first.
     #[serde(default, alias = "trustReadOnly")]
     pub trust_read_only: bool,
+    /// Where a stdio server starts; `None` is the folder of this process.
+    /// Set by the program that hosts the agent, never by a config file.
+    #[serde(skip)]
+    pub folder: Option<std::path::PathBuf>,
+    /// Take `command`, `env` and `headers` as they are, without `${VAR}`.
+    /// For an entry that came from another program, which must not read this
+    /// process's environment.
+    #[serde(skip)]
+    pub literal: bool,
 }
 
 /// The `[code_mode]` section: sandbox runtime budget (ADR 0027).
@@ -1284,6 +1293,12 @@ impl Config {
         ]
         .into_iter()
         .find(|p| p.is_file())
+    }
+
+    /// The configuration file for every project of this person, which may not
+    /// exist yet. `None` when there is no place for one.
+    pub fn user_file() -> Option<PathBuf> {
+        Self::user_global_path()
     }
 
     /// `~/.config/agentos/agentos.jsonc`, or the file `AGENTOS_USER_CONFIG`

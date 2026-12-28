@@ -110,6 +110,8 @@ fn model_listing_error(status: u16) -> ProviderError {
              consult the provider documentation and reference models explicitly"
                 .into(),
         )
+    } else if matches!(status, 401 | 403) {
+        ProviderError::Auth(format!("listing the models gave status {status}"))
     } else {
         ProviderError::Protocol(format!(
             "model inventory request failed with status {status}"

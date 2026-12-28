@@ -267,12 +267,16 @@ impl Tool for ShellTool {
 
         let captured = [(); 2].map(|()| Capture::new(self.config.max_output_bytes));
         let [out, err] = &captured;
+        let shown_to = crate::host::shown_to();
+        let shown_to = shown_to.as_ref();
         let started = Instant::now();
 
         let run = async move {
-            tokio::join!(out.read_all(stdout), err.read_all(stderr), async {
-                child.wait().await
-            })
+            tokio::join!(
+                out.read_showing(stdout, shown_to),
+                err.read_showing(stderr, shown_to),
+                async { child.wait().await }
+            )
         };
 
         // On cancel or timeout, returning drops `group`, which kills the

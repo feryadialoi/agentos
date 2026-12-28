@@ -40,6 +40,7 @@ Next.js app that talks to the server over HTTP.
 | Knowledge base | Scoped ingestion, indexing and retrieval with citations |
 | Multi-agent | Named subagents, delegation, mailboxes, git worktree isolation |
 | Team workflows | Planned DAGs of tasks run in parallel worktrees, merged, gated, reviewed and approved |
+| Editors | The agent of Zed, the JetBrains IDEs and others, over the Agent Client Protocol |
 | Server | HTTP API with SSE and WebSocket streams, bounded queues, idempotent submits, restart recovery |
 | Operations | Agent Studio web UI, Discord gateway, Prometheus metrics, evaluation engine |
 
@@ -82,6 +83,7 @@ agentos team --help              # team workflows: run|status|events|approve
 agentos run --output-format json "..."   # events as JSON lines, for programs
 agentos eval --help              # evaluation and benchmarks
 agentos serve                    # HTTP server
+agentos acp                      # agent of a code editor, which starts this
 agentos doctor                   # environment checks
 ```
 
@@ -334,6 +336,7 @@ Design properties:
 | Configuration reference | [`docs/guides/configuration.md`](docs/guides/configuration.md) |
 | Providers | [`docs/guides/providers.md`](docs/guides/providers.md) |
 | Server and HTTP API | [`docs/guides/server.md`](docs/guides/server.md), [`docs/api/openapi.json`](docs/api/openapi.json) |
+| In your editor (Zed, JetBrains) | [`docs/guides/editors.md`](docs/guides/editors.md) |
 | Knowledge base | [`docs/guides/knowledge.md`](docs/guides/knowledge.md) |
 | Evaluation | [`docs/guides/evaluation.md`](docs/guides/evaluation.md), [`docs/eval/`](docs/eval/) |
 | Migrating from TOML | [`docs/guides/migration-jsonc.md`](docs/guides/migration-jsonc.md) |

@@ -120,6 +120,8 @@ pub struct McpServerConfig {
     pub args: Vec<String>,
     /// Extra environment variables handed to the server process.
     pub env: std::collections::HashMap<String, String>,
+    /// Where it starts; `None` is the folder of this process.
+    pub folder: Option<std::path::PathBuf>,
 }
 
 /// Streamable HTTP transport configuration.
@@ -237,6 +239,7 @@ impl McpServerConfig {
             command: self.command.clone(),
             args: self.args.clone(),
             env,
+            folder: self.folder.clone(),
         })
     }
 }
@@ -364,6 +367,9 @@ impl Client {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit());
+        if let Some(folder) = &spec.folder {
+            command.current_dir(folder);
+        }
 
         let mut child = command
             .spawn()
@@ -1783,6 +1789,7 @@ mod tests {
             ]
             .into_iter()
             .collect(),
+            folder: None,
         };
         let expanded = expand_with_lookup(&config.env["K"], &vars).expect("all vars present");
         assert_eq!(expanded, "ok");

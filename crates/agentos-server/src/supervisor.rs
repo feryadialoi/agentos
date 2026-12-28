@@ -91,10 +91,9 @@ impl Supervisor {
             registry.clone(),
             settings.permissions.clone(),
         );
-        let broker = Arc::new(broker.with_stopping(
-            shutdown.clone(),
-            settings.execution.resume_after_restart,
-        ));
+        let broker = Arc::new(
+            broker.with_stopping(shutdown.clone(), settings.execution.resume_after_restart),
+        );
         let permits = Arc::new(Semaphore::new(
             settings.execution.max_concurrent_runs.max(1),
         ));

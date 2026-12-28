@@ -1,6 +1,6 @@
 ---
 title: Permissions and approval cards
-last_synthesized: 2026-12-27
+last_synthesized: 2026-12-29
 sources: [ADR 0003, ADR 0042, ADR 0049, ADR 0050]
 ---
 
@@ -67,7 +67,9 @@ crashes and repeated clicks, so they are checked with a TLA+ model (ADR 0050).
   options and an "Answer" button that opens a modal. Only the turn's author or an
   operator may answer; the first answer wins. Timeout 900 s. It fails closed
   outside a chat turn and for `peer`, and never raises a permission card.
-- **Crash.** A restart cancels every `pending` permission row.
+- **Crash.** A restart cancels every `pending` permission row. With
+  `resume_after_restart` on, the cards of runs that go on stay open instead
+  ([Durable turns](durable-turns-and-restarts.md)).
 - **Deferred interactions.** On the socket transport clicks and modal submits are
   acknowledged first (type 6; `/skill` type 5) and the content is sent as an edit.
 

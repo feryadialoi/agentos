@@ -133,6 +133,8 @@ measured after that.
 - Output that a cut-off command had already printed is lost.
 - When the server dies while it posts an answer, the next one posts it again under the same Discord nonce.
   Discord drops the copy only for some minutes, so after a longer outage the answer can show twice.
+- A card that could not be posted before the restart, and then fails for good, no longer ends its run by
+  itself. `/stop` does.
 
 ## Order
 
@@ -140,7 +142,7 @@ measured after that.
 2. Going on, the limits and the planned stop, for runs of the API: R-001, R-007 to R-016, R-020 to R-022,
    R-027. Run SC-001.
 3. Discord, with reminders that run as a turn: R-002 and R-023 to R-026.
-4. Cards: R-017 to R-019. Until then the call that waited raises a new card after the restart.
+4. Cards: R-017 to R-019.
 5. 兴来大人 decides about `resumeAfterRestart`, then SC-002.
 
 The design goes into ADR 0055. It replaces the decision of 2026-11-15 in ADR 0042 that a turn cut off by a

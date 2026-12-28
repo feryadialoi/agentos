@@ -567,12 +567,7 @@ impl PermissionBroker {
         let carried = self.take_carried(execution_id, request, &input_json).await;
         let is_new = carried.is_none();
         let (permission_id, created_ms, grip, rx) = match carried {
-            Some(held) => (
-                held.permission_id,
-                held.created_ms,
-                held.grip,
-                held.answer,
-            ),
+            Some(held) => (held.permission_id, held.created_ms, held.grip, held.answer),
             None => {
                 let permission_id = uuid::Uuid::now_v7().to_string();
                 let note_json = note.as_ref().map(|note| {

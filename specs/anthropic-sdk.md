@@ -6,6 +6,38 @@ subscription does not use this provider: see [claude-subscription](claude-subscr
 Status: parked on 2026-12-26, because AgentOS will not use an API key and should not depend on one
 vendor.
 
+## Diagrams
+
+One model request through the new provider:
+
+```mermaid
+sequenceDiagram
+    participant Runtime
+    participant Provider as anthropic provider
+    participant SDK as anthropic crate
+    participant API as Claude API
+    Runtime->>Provider: request
+    Note over Provider: marks for caching, drops temperature,<br/>keeps thinking of this run
+    Provider->>SDK: request with baseURL and headers
+    loop at most 5 attempts
+        SDK->>API: HTTP request
+    end
+    API-->>SDK: stream of events
+    SDK-->>Provider: typed events
+    Note over Provider: skips types it does not know
+    Provider-->>Runtime: AgentOS events, same order as before
+```
+
+Where a thinking block may go:
+
+```mermaid
+flowchart LR
+    think["Thinking block"] --> same["Next request of the same run,<br/>same provider, unchanged"]
+    think -.-x|never| store["Session store"]
+    think -.-x|never| person["The person"]
+    think -.-x|never| other["Another provider family"]
+```
+
 ## Requirements
 
 ### Same behaviour as today

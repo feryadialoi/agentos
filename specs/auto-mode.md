@@ -6,11 +6,39 @@ single time". Status: approved on 2026-12-27.
 
 A call that raises a card today goes through three layers:
 
+```mermaid
+flowchart LR
+    call["Tool call that<br/>raises a card today"] --> rules{"1. Rules"}
+    rules -->|clearly safe| run["Runs"]
+    rules -->|always-ask list| card["3. Card,<br/>with the reason"]
+    rules -->|unclear| reviewer{"2. Reviewer<br/>model"}
+    reviewer -->|fits what the owner asked| run
+    reviewer -->|"anything else, an error<br/>or 10 s without an answer"| card
+    card -->|owner allows| run
+    card -->|owner refuses| stop["Does not run"]
 ```
-tool call ─> 1. rules ── clearly safe ──────────────> run
-                 │   └── on the always-ask list ────> card
-                 └── unclear ─> 2. reviewer model ─ fits what the owner asked ─> run
-                                       └── anything else ─> 3. card, with the reason
+
+What the reviewer reads, and what never reaches it:
+
+```mermaid
+flowchart LR
+    own["Owner's messages"] --> reviewer["Reviewer model"]
+    exact["The exact call<br/>and its folder"] --> reviewer
+    reviewer --> answer["run or ask,<br/>with one reason"]
+    answer --> log[("Decision log<br/>30 days")]
+    output["Tool output, files,<br/>web text, the working<br/>model's words"] -.-x|never| reviewer
+```
+
+The modes, and who changes them:
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> ask: default
+    ask --> shadow: trial run
+    shadow --> auto: owner, after SC-001 and SC-002
+    auto --> ask: /auto off, for one conversation
+    ask --> auto: /auto on, only when the setting is auto
 ```
 
 Found on 2026-12-27, not assumed:

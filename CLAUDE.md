@@ -37,7 +37,8 @@ The workspace's `target/` grows to many gigabytes, and the test build once fille
 
 - Run `cargo clean` when you finish a piece of work in a worktree, and before you remove the worktree.
 - Run it in any checkout whose `target/` has grown past a few GB (`du -sh target`).
-- Prefer builds that keep `target/` small: `CARGO_PROFILE_DEV_DEBUG=0` (as CI does) and `CARGO_INCREMENTAL=0`.
+- While working, use `make lint` and `make test P=<crate>`: they build incrementally and run tests in parallel.
+- For one-off and release builds keep `target/` small: `CARGO_PROFILE_DEV_DEBUG=0` (as CI does) and `CARGO_INCREMENTAL=0`.
 - `make install` already ends with `cargo clean`.
 
 ## Local environment gotchas

@@ -63,8 +63,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@nextest
+      # `cargo test` runs the test binaries one after the other; nextest runs all tests in
+      # parallel. It does not run the examples in doc comments, so those get a run of their own.
       - name: Test
-        run: cargo test --workspace
+        run: cargo nextest run --workspace --no-fail-fast
+      - name: Doc examples
+        run: cargo test --workspace --doc
       # Offline suite over the mock provider (ADR 0024).
       - name: Eval (offline-core)
         run: cargo run -q -p agentos-cli -- eval run --suite offline-core --trials 1

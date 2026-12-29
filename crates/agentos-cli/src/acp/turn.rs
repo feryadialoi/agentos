@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agentos::auto_mode::{self, AutoRun, CardAnswer, CardNote};
+use agentos::wraps::Wraps;
 use agentos::{AgentError, AgentEvent, OutputView, RunOptions, RunToolPolicy};
 use agentos_core::hooks::HookNote;
 use agentos_core::permission::{ApprovalHandler, ApprovalOutcome, PermissionRequest};
@@ -135,6 +136,7 @@ async fn answer(
             session: session.clone(),
             view: view.clone(),
             auto: auto.clone(),
+            wraps: session.resolved.extensions.wraps(),
         })),
         images: std::mem::take(&mut prompt.images),
         tool_policy: policy,
@@ -544,6 +546,7 @@ struct EditorApproval {
     session: Arc<Session>,
     view: Arc<View>,
     auto: Option<Arc<AutoRun>>,
+    wraps: Wraps,
 }
 
 impl EditorApproval {
@@ -637,7 +640,8 @@ impl ApprovalHandler for EditorApproval {
         {
             return ApprovalOutcome::Denied;
         }
-        let grant = grant_of(request, &self.session.root);
+        let request = &self.wraps.open_request(request);
+        let grant = grant_of(request, &self.session.root, &self.wraps);
         let covered = grant.as_ref().is_some_and(|grant| {
             let given = lock(&self.session.grants);
             grant
@@ -661,6 +665,7 @@ impl ApprovalHandler for EditorApproval {
     }
 
     async fn request_from_person(&self, request: &PermissionRequest, why: &str) -> ApprovalOutcome {
+        let request = &self.wraps.open_request(request);
         self.card(request, None, Some(note_of_hook(why)))
             .await
             .outcome
@@ -694,6 +699,7 @@ mod tests {
             grant_of(
                 &request("shell", SideEffect::ExternalProcess, input),
                 &folder,
+                &Wraps::default(),
             )
         };
         let grant = shell("cargo test | tail -3").unwrap();
@@ -704,14 +710,30 @@ mod tests {
             grant_of(
                 &request("write_file", SideEffect::MutatesWorkspace, input),
                 &folder,
+                &Wraps::default(),
             )
         };
         assert_eq!(write("src/a.rs").unwrap().keys, [EDITS]);
         assert!(write("AGENTS.md").is_none());
         let mut again = request("notes.add", SideEffect::Network, json!({}));
-        assert_eq!(grant_of(&again, &folder).unwrap().keys, ["tool:notes.add"]);
+        let mut wraps = Wraps::default();
+        let grant = grant_of(&again, &folder, &wraps).unwrap();
+        assert_eq!(grant.keys, ["tool:notes.add"]);
+        wraps.each_time.insert("notes.add".into());
+        assert!(grant_of(&again, &folder, &wraps).is_none());
         again.after_interruption = true;
-        assert!(grant_of(&again, &folder).is_none());
+        assert!(grant_of(&again, &folder, &Wraps::default()).is_none());
+    }
+
+    #[test]
+    fn a_tool_behind_a_gateway_is_named_by_its_service() {
+        let shown = crate::approval::shown_tool;
+        let through = shown("gateos.notion__create_page");
+        assert_eq!(through, "notion: create_page (gateos)");
+        assert_eq!(shown("gateos.gateos__run_code"), "gateos: run_code");
+        assert_eq!(shown("codeos.replace_symbol"), "codeos.replace_symbol");
+        assert_eq!(shown("a.__init"), "a.__init");
+        assert_eq!(shown("shell"), "shell");
     }
 
     #[test]

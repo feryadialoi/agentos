@@ -22,6 +22,7 @@ use super::composer::Composer;
 use super::diff::Change;
 use super::dragon::Dragon;
 use super::fleet;
+use super::gate;
 use super::images::{Attachment, Thumb};
 use super::memory::{self, Panel};
 use super::shell::Exit;
@@ -87,6 +88,8 @@ pub enum Effect {
     Fleet(Option<bool>),
     /// Send an agent a message of the person.
     WriteTo(String, String),
+    /// Look at the connections behind the gateway, after doing this with one.
+    Gate(Option<(&'static str, String)>),
     Quit,
 }
 
@@ -331,6 +334,10 @@ pub const COMMANDS: &[Command] = &[
         help: "show or hide the other agents, and write to them",
     },
     Command {
+        name: "/gate",
+        help: "show or hide the connections of the gateway",
+    },
+    Command {
         name: "/theme",
         help: "choose the colors, or let them follow your terminal",
     },
@@ -367,8 +374,8 @@ pub struct Regions {
     pub buttons: Vec<(Rect, Answer)>,
     pub picker_list: Rect,
     pub picker_first: usize,
-    /// The panel of `/memory` or `/fleet`, and where each row of its list
-    /// stands.
+    /// The panel of `/memory`, `/fleet` or `/gate`, and where each row of its
+    /// list stands.
     pub memory: Option<Rect>,
     pub memories: Vec<(Rect, usize)>,
     /// The list of commands over the input, and the first one it shows.
@@ -389,8 +396,10 @@ pub struct App {
     pub theme: String,
     /// The panel of `/memory`, while it shows.
     pub memory: Option<Panel>,
-    /// The panel of `/fleet`; never beside the one of `/memory`.
+    /// The panel of `/fleet`; one panel shows at a time.
     pub fleet: Option<fleet::Panel>,
+    /// The panel of `/gate`.
+    pub gate: Option<gate::Panel>,
     /// Who wrote something that no turn has read, and whether it waits for
     /// the person.
     mail: Vec<String>,
@@ -493,6 +502,7 @@ impl App {
             theme: AUTO.to_owned(),
             memory: None,
             fleet: None,
+            gate: None,
             mail: Vec::new(),
             mail_held: false,
             model,
@@ -1029,16 +1039,31 @@ impl App {
                         ..Panel::default()
                     }),
                 };
+                self.gate = None;
                 self.close_fleet()
             }
             "/fleet" if self.fleet.is_some() => self.close_fleet(),
             "/fleet" => {
-                self.memory = None;
+                (self.memory, self.gate) = (None, None);
                 self.fleet = Some(fleet::Panel {
                     focused: true,
                     ..fleet::Panel::default()
                 });
                 vec![Effect::Fleet(Some(true))]
+            }
+            "/gate" if self.gate.is_some() => {
+                self.gate = None;
+                Vec::new()
+            }
+            "/gate" => {
+                self.memory = None;
+                self.gate = Some(gate::Panel {
+                    focused: true,
+                    ..gate::Panel::default()
+                });
+                let mut effects = self.close_fleet();
+                effects.push(Effect::Gate(None));
+                effects
             }
             "/theme" => self.open_picker(PickerKind::Theme),
             "/config" => self.open_picker(PickerKind::Config),
@@ -1158,6 +1183,11 @@ impl App {
         };
         self.overlay = Some(Overlay::Picker(picker));
         vec![effect]
+    }
+
+    /// Whether a panel stands beside the conversation.
+    pub fn has_panel(&self) -> bool {
+        self.memory.is_some() || self.fleet.is_some() || self.gate.is_some()
     }
 
     /// Whether what is typed goes to the panel of `/memory`.
@@ -1324,6 +1354,71 @@ impl App {
                 if panel.open.is_none() {
                     panel.selected = 0;
                 }
+            }
+            _ => return None,
+        }
+        Some(Vec::new())
+    }
+
+    /// Whether keys go to the panel of `/gate`.
+    pub fn in_gate(&self) -> bool {
+        let focused = self.gate.as_ref().is_some_and(|panel| panel.focused);
+        focused && self.overlay.is_none() && self.approvals.is_empty()
+    }
+
+    /// The connections behind the gateway as they are now.
+    pub fn set_gate(&mut self, seen: Result<gate::Seen, String>) {
+        let why = self.gate.as_mut().and_then(|panel| panel.take(seen));
+        if let Some(why) = why {
+            self.toast(why);
+        }
+    }
+
+    /// Looks again while the panel shows, when something may have changed.
+    pub fn look_at_gate(&mut self) -> Vec<Effect> {
+        match &self.gate {
+            Some(panel) if panel.doing.is_none() => vec![Effect::Gate(None)],
+            _ => Vec::new(),
+        }
+    }
+
+    fn move_in_gate(&mut self, by: isize) {
+        if let Some(panel) = &mut self.gate {
+            let last = panel.listed().len().saturating_sub(1);
+            panel.selected = panel.selected.saturating_add_signed(by).min(last);
+        }
+    }
+
+    /// Does this with the chosen connection, one thing at a time.
+    fn do_at_gate(&mut self, action: fn(&gate::Panel) -> Option<&'static str>) -> Vec<Effect> {
+        let Some(panel) = self.gate.as_mut().filter(|p| p.doing.is_none()) else {
+            return Vec::new();
+        };
+        let slug = panel.chosen().map(|connection| connection.slug.clone());
+        panel.doing = action(panel).zip(slug);
+        let doing = panel.doing.clone();
+        doing
+            .map(|doing| Effect::Gate(Some(doing)))
+            .into_iter()
+            .collect()
+    }
+
+    /// A key while the panel has the keys. `None`: it is not for it.
+    fn gate_key(&mut self, key: KeyEvent) -> Option<Vec<Effect>> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.gate = None,
+            KeyCode::Tab => self.gate.as_mut()?.focused = false,
+            KeyCode::Enter => return Some(self.do_at_gate(gate::Panel::enter)),
+            KeyCode::Char(' ') => return Some(self.do_at_gate(gate::Panel::space)),
+            KeyCode::Up => self.move_in_gate(-1),
+            KeyCode::Down => self.move_in_gate(1),
+            KeyCode::PageUp => self.move_in_gate(-10),
+            KeyCode::PageDown => self.move_in_gate(10),
+            // Nothing is typed here, so this is for the message.
+            KeyCode::Char(_) if !ctrl => {
+                self.gate.as_mut()?.focused = false;
+                return None;
             }
             _ => return None,
         }
@@ -2069,11 +2164,16 @@ impl App {
         for q in &mut self.queue {
             q.now = false;
         }
-        if !self.queue.is_empty() {
-            let next = self.queue.remove(0);
-            return self.start_run(next);
-        }
-        self.read_mail(false)
+        // It may have called tools of the gateway.
+        let mut effects = self.look_at_gate();
+        effects.extend(match self.queue.is_empty() {
+            true => self.read_mail(false),
+            false => {
+                let next = self.queue.remove(0);
+                self.start_run(next)
+            }
+        });
+        effects
     }
 
     /// A running command printed this.
@@ -2404,6 +2504,11 @@ impl App {
                 return effects;
             }
         }
+        if self.in_gate() {
+            if let Some(effects) = self.gate_key(key) {
+                return effects;
+            }
+        }
 
         let slash = self.slash_matches();
         let slash: Vec<String> = slash.into_iter().map(|c| c.name.to_owned()).collect();
@@ -2432,7 +2537,10 @@ impl App {
                     .set(&slash[self.slash_selected.min(slash.len() - 1)]);
                 self.slash_selected = 0;
             }
-            KeyCode::Tab if self.memory.is_some() || self.fleet.is_some() => {
+            KeyCode::Tab if self.has_panel() => {
+                if let Some(panel) = &mut self.gate {
+                    panel.focused = true;
+                }
                 if let Some(panel) = &mut self.memory {
                     panel.focused = true;
                 }
@@ -2613,6 +2721,7 @@ impl App {
                 } else if self.regions.memory.is_some_and(hit) {
                     self.move_in_memory(if up { -1 } else { 1 });
                     self.move_in_fleet(if up { -1 } else { 1 });
+                    self.move_in_gate(if up { -1 } else { 1 });
                 } else if self.regions.commands.is_some_and(|(r, _)| hit(r)) {
                     let last = self.slash_matches().len().saturating_sub(1);
                     self.slash_selected = match up {
@@ -2662,6 +2771,9 @@ impl App {
                     press(&mut p.focused, &mut p.selected, &mut p.pressed);
                 }
                 if let Some(p) = &mut self.fleet {
+                    press(&mut p.focused, &mut p.selected, &mut p.pressed);
+                }
+                if let Some(p) = &mut self.gate {
                     press(&mut p.focused, &mut p.selected, &mut p.pressed);
                 }
                 if let Some((_, first)) = self.regions.commands.filter(|(r, _)| hit(*r)) {
@@ -2767,8 +2879,12 @@ impl App {
                 // A click on the chosen memory opens it; a drag copies.
                 let memory = self.memory.as_mut().map(|p| std::mem::take(&mut p.pressed));
                 let agent = self.fleet.as_mut().map(|p| std::mem::take(&mut p.pressed));
+                let gate = self.gate.as_mut().map(|p| std::mem::take(&mut p.pressed));
                 if !some {
                     self.screen_selection = None;
+                    if gate == Some(true) {
+                        return (self.do_at_gate(gate::Panel::enter), false);
+                    }
                     if memory == Some(true) {
                         self.open_memory();
                     }

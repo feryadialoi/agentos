@@ -142,6 +142,59 @@ sequenceDiagram
   Why: two agents that answer each other never stop.
 - R-019: A conversation that is opened again keeps its name among the agents, unless another one has it.
 
+### Tools that run another tool
+
+A gateway such as GateOS can have one tool that takes the name of the real one. Without more, "always allow" on it
+would allow every tool of every service behind the gateway. Approved on 2026-12-29.
+
+```jsonc
+{
+  "name": "gateos",
+  "mcpServers": { "gateos": { "type": "http", "url": "https://gateos.example/mcp" } },
+  // This tool has the real tool in `name` and its input in `arguments`.
+  "wraps": { "gateos.gateos__call_tool": { "tool": "name", "input": "arguments" } },
+  // A script can do anything, so it is asked about each time.
+  "asksEachTime": ["gateos.gateos__run_code"]
+}
+```
+
+```mermaid
+flowchart LR
+    call["gateos__call_tool<br/>name: notion__create_page"] --> open["AgentOS opens it"]
+    open --> real["gateos.notion__create_page"]
+    real --> rules["Rules of the configuration"]
+    rules -->|ask| card["Card: notion: create_page (gateos)"]
+    card -->|always allow| grant["Covers only create_page of notion"]
+    rules -->|deny| no["Not run"]
+```
+
+- R-020: For a tool in `wraps` the card, "always allow" and auto mode are about the real tool, named
+  `<server>.<real tool>`, and its input. A call that does not name it is asked about each time.
+- R-021: The rules in `permissions.mcp` are asked about the tool that is called and about the real one, and the
+  stricter answer counts.
+- R-022: For a tool in `asksEachTime` "always allow" is not offered. A rule of the configuration can still allow it.
+  Why: what a script calls inside the gateway cannot be seen from here, so no rule can hold it back either.
+
+### The connections of a gateway
+
+`gateway` names the server and the program of the gateway, for the panel of `/gate`:
+
+```jsonc
+"gateway": { "server": "gateos", "command": "gateos" }
+```
+
+```mermaid
+flowchart LR
+    panel["/gate"] --> ask["AgentOS"]
+    ask -->|"gateos connections --json"| command["Program of the gateway"]
+    keychain["Sign-in in the keychain"] --> command
+    command --> gateway["Gateway that the agent uses"]
+```
+
+- R-023: The connections, their state and the latest calls come from the program, for the address of `server`.
+  AgentOS never reads the person's sign-in to the gateway, and the model gets nothing of it. Only `test`,
+  `enable`, `disable` and `open` can be asked for.
+
 ### What the person sees
 
 - R-013: Every such call is a row like a tool call, right after the change it is about: what was checked, and
@@ -160,5 +213,5 @@ sequenceDiagram
 
 ## Not included
 
-- The panels of the terminal client (`/memory`, `/fleet`). They belong to the spec of `agentos code`.
+- The panels of the terminal client (`/memory`, `/fleet`, `/gate`). They belong to the spec of `agentos code`.
 - Saving to MemoryOS at the end of a turn: choosing what is worth keeping needs the model, which has the tool.

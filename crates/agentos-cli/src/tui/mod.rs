@@ -25,6 +25,7 @@ mod diacritics;
 mod diff;
 mod dragon;
 mod fleet;
+mod gate;
 mod graphics;
 mod images;
 mod markdown;
@@ -46,6 +47,7 @@ use std::time::{Duration, Instant};
 use agentos::auto_mode::{AutoRun, CardAnswer, CardNote};
 use agentos::session::memory::MemoryStore;
 use agentos::session::{SessionStore, SessionSummary};
+use agentos::wraps::Wraps;
 use agentos::{Agent, OutputView, RunOptions, RunToolPolicy, SessionId};
 use agentos_core::events::AgentEvent;
 use agentos_core::message::Message;
@@ -107,6 +109,8 @@ enum Msg {
     Recalled(String, Result<String, String>),
     /// The name of this session among the agents, and the others.
     Fleet(Option<String>, Result<Vec<fleet::Agent>, String>),
+    /// The connections behind the gateway.
+    Gate(Result<serde_json::Value, String>),
     /// To whom the person wrote what, and whether it went out.
     Written(String, String, Result<(), String>),
     /// An image is ready to attach (or why it is not).
@@ -140,6 +144,7 @@ struct TuiApproval {
     /// Auto-approve is on. A call that only a person can allow still asks.
     auto: std::sync::atomic::AtomicBool,
     folder: std::path::PathBuf,
+    wraps: Wraps,
     /// Those of the open session.
     hooks: Mutex<Option<Arc<Hooked>>>,
 }
@@ -243,7 +248,8 @@ impl ApprovalHandler for TuiApproval {
     }
 
     async fn request_approval_outcome(&self, request: &PermissionRequest) -> ApprovalOutcome {
-        let grant = grant_of(request, &self.folder);
+        let request = &self.wraps.open_request(request);
+        let grant = grant_of(request, &self.folder, &self.wraps);
         if self.covered(grant.as_ref()) {
             return ApprovalOutcome::Approved;
         }
@@ -251,6 +257,7 @@ impl ApprovalHandler for TuiApproval {
     }
 
     async fn request_from_person(&self, request: &PermissionRequest, why: &str) -> ApprovalOutcome {
+        let request = &self.wraps.open_request(request);
         self.card(request, None, Some(note_of_hook(why)))
             .await
             .outcome
@@ -305,7 +312,9 @@ impl ApprovalHandler for AutoTuiApproval {
     }
 
     async fn request_approval_outcome(&self, request: &PermissionRequest) -> ApprovalOutcome {
-        let grant = grant_of(request, &self.cards.folder);
+        let wraps = &self.cards.wraps;
+        let request = &wraps.open_request(request);
+        let grant = grant_of(request, &self.cards.folder, wraps);
         let covered = self.cards.covered(grant.as_ref());
         self.run
             .resolve(request, covered, |note| {
@@ -689,6 +698,7 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
             .workspace
             .canonicalize()
             .unwrap_or_else(|_| resolved.workspace.clone()),
+        wraps: resolved.extensions.wraps(),
         hooks: Mutex::default(),
     });
     let new_id = || uuid::Uuid::new_v4().to_string();
@@ -747,6 +757,8 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
     ) -> Vec<Effect> {
         match ev {
             Event::Key(k) if k.kind != KeyEventKind::Release => app.on_key(k),
+            // Back from the browser, where a sign-in may have ended.
+            Event::FocusGained => app.look_at_gate(),
             Event::Paste(text) => match images::pasted_paths(&text) {
                 // A dropped or pasted image file attaches instead of
                 // pasting its path.
@@ -1051,6 +1063,13 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
                         let why = "start `agentos code` to be among other agents".to_owned();
                         app.set_fleet(None, Err(why));
                     }
+                    Effect::Gate(action) => {
+                        let (resolved, tx) = (resolved.clone(), tx.clone());
+                        tokio::spawn(async move {
+                            let action = action.as_ref().map(|(what, slug)| (*what, &**slug));
+                            let _ = tx.send(Msg::Gate(crate::gate::look(&resolved, action).await));
+                        });
+                    }
                     Effect::Recall(query) => {
                         let (agent, tx) = (st.agent.clone(), tx.clone());
                         let typed_out = memory::typed_out();
@@ -1329,6 +1348,12 @@ fn handle_msg(
         }
         Msg::Fleet(me, agents) => {
             app.set_fleet(me, agents);
+            Vec::new()
+        }
+        Msg::Gate(answer) => {
+            app.set_gate(answer.and_then(|answer| {
+                serde_json::from_value(answer).map_err(|error| error.to_string())
+            }));
             Vec::new()
         }
         Msg::Written(to, text, sent) => {

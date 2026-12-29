@@ -15,8 +15,8 @@ use ratatui::widgets::{Clear, Paragraph};
 use serde_json::Value;
 
 use super::app::{
-    Answer, App, EFFORT, Overlay, Phase, PickerKind, Question, SETTINGS, Selection, short_model,
-    tokens,
+    Answer, App, EFFORT, Overlay, Phase, PickerKind, Question, SETTINGS, Selection, ago, now_ms,
+    short_model, tokens,
 };
 use super::code::{self, Language};
 use super::markdown::picture_rows;
@@ -24,6 +24,8 @@ use super::memory::Memory;
 use super::transcript::{NOBODY, Rendered};
 use super::wrap::{line_text, slice_cols, truncate, width, wrap};
 use super::{dragon, fleet, theme, themes};
+use crate::acp::records::ms_of;
+use crate::approval::shown_tool;
 use crate::settings::Setting;
 
 /// What the event loop needs from the last frame for mouse handling.
@@ -55,8 +57,8 @@ pub fn screen_lines(screen: &Buffer, area: Rect) -> Vec<Line<'static>> {
 
 /// Wide enough for changes side by side.
 const MAX_WIDTH: u16 = 164;
-/// From this width on the panel of `/memory` or `/fleet` stands beside the
-/// conversation, this wide; else over its end, this high.
+/// From this width on the panel of `/memory`, `/fleet` or `/gate` stands
+/// beside the conversation, this wide; else over its end, this high.
 const MEMORY_BESIDE: u16 = 116;
 const MEMORY_COLS: u16 = 30;
 const MEMORY_ROWS: u16 = 18;
@@ -86,10 +88,11 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
     app.regions.memories.clear();
 
     // A panel stands beside the conversation where there is room.
-    let has_side = app.memory.is_some() || app.fleet.is_some();
-    let draw_panel = match app.fleet.is_some() {
-        true => draw_fleet,
-        false => draw_memory,
+    let has_side = app.has_panel();
+    let draw_panel = match (&app.fleet, &app.gate) {
+        (Some(_), _) => draw_fleet,
+        (_, Some(_)) => draw_gate,
+        _ => draw_memory,
     };
     let beside = match has_side && screen.width >= MEMORY_BESIDE {
         true => MEMORY_COLS + MARGIN,
@@ -385,6 +388,93 @@ fn draw_fleet(f: &mut Frame, app: &mut App, r: Rect) {
     if let Some(panel) = &mut app.fleet {
         panel.end = end;
     }
+    draw_side(f, app, r, side);
+}
+
+/// The panel of `/gate`: the connections, and the latest calls.
+fn draw_gate(f: &mut Frame, app: &mut App, r: Rect) {
+    let focused = app.in_gate();
+    let Some(panel) = &app.gate else { return };
+    let Some((cols, room)) = side_room(r) else {
+        return;
+    };
+    let say = |text: &str| {
+        let text = Span::styled(text.to_owned(), theme::dim());
+        wrap(&[text], cols, &[], &[])
+    };
+    let look = |marked: bool| match marked {
+        true => Style::default().fg(theme::WARN),
+        false => theme::dim(),
+    };
+    // The name gives way to what stands at the end of its row.
+    let row = |name: &str, says: String, marked: bool| {
+        let name = truncate(name, cols.saturating_sub(width(&says) + 2));
+        let says = Span::styled(says, look(marked));
+        Line::from(apart(vec![Span::raw(name)], vec![says], cols))
+    };
+    let mut lines: Vec<Line> = Vec::new();
+    let mut places: Vec<(usize, usize)> = Vec::new();
+    for connection in panel.listed() {
+        let first = lines.len();
+        let (says, marked) = panel.says(connection);
+        lines.push(row(&connection.name, says.to_owned(), marked));
+        if let Some(why) = panel.why.get(&connection.slug) {
+            lines.extend(say(why));
+        }
+        places.push((first, lines.len()));
+    }
+    match &panel.seen {
+        None => lines = say("asking the gateway…"),
+        Some(Err(why)) => lines = say(why),
+        Some(Ok(seen)) => {
+            if seen.connections.is_empty() {
+                lines = say("No connections yet.");
+            }
+            if !seen.calls.is_empty() {
+                lines.push(Line::default());
+                lines.push(Line::styled("last calls", theme::dim()));
+            }
+            for call in &seen.calls {
+                let from = call.connection.as_deref().unwrap_or("removed");
+                let when = ms_of(&call.at).map(|at| ago(now_ms(), at));
+                let when = when.unwrap_or_default();
+                let when = when.trim_end_matches(" ago").replace("just now", "now");
+                let when = match call.ok {
+                    true => when,
+                    false => format!("failed {when}"),
+                };
+                // On two rows, so that names of tools show whole.
+                lines.push(Line::raw(truncate(&call.tool, cols)));
+                let mut about = row(from, when, !call.ok);
+                about.spans[0].style = theme::dim();
+                lines.push(about);
+            }
+        }
+    }
+    // The chosen one shows whole. With the last one the calls below it come
+    // into view, which nothing else can reach.
+    let top = match places.get(panel.selected) {
+        Some((first, _)) if panel.selected + 1 == places.len() => {
+            lines.len().saturating_sub(room).min(*first)
+        }
+        Some((_, end)) => end.saturating_sub(room),
+        None => 0,
+    };
+    let side = Side {
+        title: "gate".to_owned(),
+        right: Span::styled("gateos", theme::dim()),
+        typed: None,
+        hint: match (&panel.seen, focused) {
+            (_, false) => "tab to use it",
+            (Some(Ok(_)), true) => panel.hint(),
+            (_, true) => "esc closes it",
+        },
+        lines,
+        places,
+        chosen: panel.selected,
+        top,
+        focused,
+    };
     draw_side(f, app, r, side);
 }
 
@@ -844,10 +934,11 @@ fn approval_lines(
         n => format!(" · {n} more waiting"),
     };
     let about = format!(" wants to run · {}{more}", a.risk);
+    let tool = shown_tool(&a.tool);
     let mut out = vec![Line::from(vec![
-        Span::styled(a.tool.clone(), warn.add_modifier(Modifier::BOLD)),
+        Span::styled(tool.clone(), warn.add_modifier(Modifier::BOLD)),
         Span::styled(
-            truncate(&about, w.saturating_sub(width(&a.tool))),
+            truncate(&about, w.saturating_sub(width(&tool))),
             theme::dim(),
         ),
     ])];
@@ -1194,7 +1285,8 @@ fn draw_composer(
     rows: u16,
 ) {
     app.regions.composer = r;
-    let blocked = app.overlay.is_some() || app.in_memory() || app.in_fleet();
+    let in_panel = app.in_memory() || app.in_fleet() || app.in_gate();
+    let blocked = app.overlay.is_some() || in_panel;
     let (color, edge) = match &app.phase {
         Phase::Running { since } => {
             // There and back in 2.4 s.
@@ -2032,6 +2124,43 @@ mod tests {
         app.fleet.as_mut().unwrap().typed.clear();
         app.written(to.0, to.1, Ok(()));
         assert!(side(&mut app).contains("you wrote"));
+    }
+
+    #[test]
+    fn the_connections_of_the_gateway_are_tested_and_switched() {
+        let mut app = App::new("/w".into(), None, "x/m".into(), None);
+        app.phase = Phase::Ready;
+        assert_eq!(app.command("/gate"), [Effect::Gate(None)]);
+        let seen = json!({
+            "connections": [
+                { "slug": "notion", "name": "Notion", "state": "ok" },
+                { "slug": "linear", "name": "A connection with a very long name", "state": "sign_in" },
+            ],
+            "calls": [{ "connection": "notion", "tool": "search", "ok": false, "at": "2026-01-01T00:00:00Z" }],
+            "tested": null,
+        });
+        app.set_gate(Ok(serde_json::from_value(seen).unwrap()));
+        let shown = screen(&mut app, 140, 30).join("\n");
+        for part in ["sign in", "works", "search", "failed", "enter signs in"] {
+            assert!(shown.contains(part), "{part}: {shown}");
+        }
+        let press = |app: &mut App, code| app.on_key(KeyEvent::from(code));
+        press(&mut app, KeyCode::Down);
+        let test = Effect::Gate(Some(("test", "notion".into())));
+        assert_eq!(press(&mut app, KeyCode::Enter), [test]);
+        assert!(screen(&mut app, 140, 30).join("\n").contains("testing…"));
+        // One thing at a time.
+        assert!(press(&mut app, KeyCode::Char(' ')).is_empty());
+        assert!(app.look_at_gate().is_empty());
+        app.set_gate(Err("gone".into()));
+        assert_eq!(app.look_at_gate(), [Effect::Gate(None)]);
+        let off = Effect::Gate(Some(("disable", "notion".into())));
+        assert_eq!(press(&mut app, KeyCode::Char(' ')), [off]);
+        // Text is for the message, and only one panel shows.
+        press(&mut app, KeyCode::Char('h'));
+        assert!(app.composer.text() == "h" && !app.in_gate());
+        app.command("/memory");
+        assert!(app.gate.is_none());
     }
 
     #[test]

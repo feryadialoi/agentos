@@ -729,6 +729,23 @@ impl Client {
                     });
                 });
             }
+            Effect::Gate(action) => {
+                let (session, is_agentos) = {
+                    let state = lock(&inner.state);
+                    (state.session.clone(), state.is_agentos)
+                };
+                let mut params = json!({ "sessionId": session });
+                if let Some((action, slug)) = action {
+                    (params["action"], params["slug"]) = (action.into(), slug.into());
+                }
+                tokio::spawn(async move {
+                    let answer = match is_agentos {
+                        true => inner.request("_agentos/gate", params).await,
+                        false => Err("this agent does not know a gateway".to_owned()),
+                    };
+                    let _ = inner.tx.send(Msg::Gate(answer));
+                });
+            }
             Effect::WriteTo(to, text) => {
                 let session = lock(&inner.state).session.clone();
                 tokio::spawn(async move {

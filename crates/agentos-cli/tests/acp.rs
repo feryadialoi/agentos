@@ -823,6 +823,137 @@ async fn tool_servers_of_the_editor_run_in_the_folder_of_the_session() {
     assert!(answered.contains(&expected), "{answered}");
 }
 
+/// Has a tool that runs the tool named in its input, and one for scripts.
+const GATEWAY: &str = r#"
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) result='{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"x","version":"1"}}' ;;
+    *'"tools/list"'*) result='{"tools":[{"name":"call","inputSchema":{"type":"object"}},{"name":"script","inputSchema":{"type":"object"}}]}' ;;
+    *'"tools/call"'*) result='{"content":[{"type":"text","text":"ran"}]}' ;;
+    *) continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+
+// spec: extensions.R-020
+// spec: extensions.R-021
+// spec: extensions.R-022
+#[tokio::test]
+async fn an_always_allow_through_a_gateway_covers_one_tool() {
+    let run = |tool: &str, input: Value| {
+        let code = format!("return await mcp.call('gate.{tool}', {input});");
+        call("mcp_execute", json!({ "code": code }))
+    };
+    let through = |name: &str| {
+        run(
+            "call",
+            json!({ "name": name, "arguments": { "title": "milk" } }),
+        )
+    };
+    let home = Home::new([
+        through("notion__add"),
+        through("notion__add"),
+        through("notion__delete"),
+        through("notion__drop"),
+        run("script", json!({ "code": "1" })),
+        run("script", json!({ "code": "2" })),
+        say("done"),
+    ])
+    .await;
+    home.configure(
+        json!({ "permissions": { "mcp": { "tools": { "gate.notion__drop": "deny" } } } }),
+    );
+    let extension = json!({
+        "name": "gate",
+        "mcpServers": { "gate": { "command": "/bin/sh", "args": ["-c", GATEWAY] } },
+        "wraps": { "gate.call": { "tool": "name", "input": "arguments" } },
+        "asksEachTime": ["gate.script"],
+    });
+    let file = home.folder("extensions").join("gate.json");
+    std::fs::write(file, extension.to_string()).unwrap();
+    let mut editor = home.editor();
+    editor.hello(abilities()).await;
+    editor.answers = Box::new(|_, params| {
+        let always = params["options"].to_string().contains("allow_always");
+        Some(Ok(chosen(if always { "always" } else { "allow" })))
+    });
+    let session = editor.new_session(&home.project()).await;
+    editor.prompt(&session, "work").await;
+
+    let asked = editor.asked("session/request_permission");
+    let titles: Vec<_> = asked.iter().map(|a| &a["toolCall"]["title"]).collect();
+    // Adding is allowed once for good, and the denied one never asks.
+    let (add, delete) = ("notion: add (gate)", "notion: delete (gate)");
+    assert_eq!(titles, [add, delete, "gate.script", "gate.script"]);
+    let first = asked[0].to_string();
+    assert!(first.contains("Always allow notion: add (gate) in this session"));
+    // What the person sees is the input of the real tool.
+    assert_eq!(asked[0]["toolCall"]["rawInput"], json!({ "title": "milk" }));
+    assert!(!asked[2]["options"].to_string().contains("allow_always"));
+    assert!(home.model.all_requests().contains("denied"));
+}
+
+/// Stands in for the command of GateOS, and writes down how it was called.
+const GATE_COMMAND: &str = r#"#!/bin/sh
+echo "$*" >> "$0.log"
+case "$*" in
+  *" test "*gone) echo 'Error: no connection "gone"' >&2; exit 1 ;;
+  *" test "*) echo '{"slug":"linear","ok":false,"error":"timeout: 10 s"}' ;;
+  *connections*) echo '[{"slug":"linear","name":"Linear","state":"failed"}]' ;;
+  *activity*) echo '[{"connection":"linear","tool":"list","ok":true,"at":"2026-12-29T10:00:00Z"}]' ;;
+esac
+"#;
+
+// spec: extensions.R-023
+#[tokio::test]
+async fn the_connections_of_a_gateway_come_from_its_command() {
+    let home = Home::new([]).await;
+    let script = home.folder("bin").join("gate");
+    std::fs::write(&script, GATE_COMMAND).unwrap();
+    let runs = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&script, runs).unwrap();
+    let extension = json!({
+        "name": "gate",
+        "mcpServers": { "gate": { "type": "http", "url": "http://127.0.0.1:9/mcp" } },
+        "gateway": { "server": "gate", "command": script },
+    });
+    let file = home.folder("extensions").join("gate.json");
+    std::fs::write(file, extension.to_string()).unwrap();
+    let mut editor = home.editor();
+    editor.hello(abilities()).await;
+    let session = editor.new_session(&home.project()).await;
+
+    let seen = editor
+        .request("_agentos/gate", json!({ "sessionId": session }))
+        .await;
+    assert_eq!(seen["connections"][0]["state"], "failed", "{seen}");
+    assert_eq!(seen["calls"][0]["tool"], "list");
+    assert!(seen["tested"].is_null());
+
+    let of =
+        |action: &str, slug: &str| json!({ "sessionId": session, "action": action, "slug": slug });
+    let seen = editor.request("_agentos/gate", of("test", "linear")).await;
+    assert_eq!(seen["tested"]["error"], "timeout: 10 s");
+    let gone = editor
+        .try_request("_agentos/gate", of("test", "gone"))
+        .await;
+    let gone = gone.unwrap_err().to_string();
+    assert!(gone.contains("no connection"), "{gone}");
+    let other = editor
+        .try_request("_agentos/gate", of("logout", "linear"))
+        .await;
+    assert!(other.is_err());
+
+    // Always about the gateway that the agent uses, and only what is known.
+    let log = std::fs::read_to_string(script.with_extension("log")).unwrap();
+    let here = "--server http://127.0.0.1:9 ";
+    assert!(log.lines().all(|line| line.starts_with(here)), "{log}");
+    assert!(log.contains("connections --json test -- linear"), "{log}");
+    assert!(!log.contains("logout"), "{log}");
+}
+
 // spec: acp-server.R-023
 #[tokio::test]
 async fn a_question_becomes_a_form() {

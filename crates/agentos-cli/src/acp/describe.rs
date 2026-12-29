@@ -9,6 +9,7 @@ use agentos_tools::host::HostFiles;
 use agentos_tools::task_list::TASK_LIST;
 
 use super::plan;
+use crate::approval::shown_tool;
 use serde_json::{Value, json};
 
 use super::content::text_block;
@@ -74,7 +75,7 @@ pub fn title_and_kind(tool: &str, input: &Value) -> (String, &'static str) {
         plan::FINISH => (format!("Check {}", text("task")), "execute"),
         "ask_user" => (format!("Ask: {}", text("question")), "other"),
         // `server.tool` of an MCP server, or a tool without a line above.
-        other => (other.replace('_', " "), "other"),
+        other => (shown_tool(other).replace('_', " "), "other"),
     }
 }
 

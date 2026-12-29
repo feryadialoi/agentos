@@ -8,6 +8,7 @@ mod backup_cmd;
 mod chat_text;
 mod config_resolve;
 mod eval;
+mod gate;
 mod hooked;
 mod install_cmd;
 mod knowledge_cmd;
@@ -893,7 +894,11 @@ async fn build_agent_builder(
             .entry("delegate".into())
             .or_insert(delegate);
     }
-    let policy = agentos::policies::session_policy(resolved.permission_default, &tool_permissions);
+    let wraps = Arc::new(resolved.extensions.wraps());
+    let policy = Arc::new(agentos::wraps::OpenedPolicy {
+        wraps: wraps.clone(),
+        rules: agentos::policies::session_policy(resolved.permission_default, &tool_permissions),
+    });
     builder = builder.with_policy(match host {
         Some(host) => Arc::new(crate::acp::host::PlanPolicy {
             planning: host.planning.clone(),
@@ -991,6 +996,7 @@ async fn build_agent_builder(
         resolved.mcp_rules.clone(),
         resolved.permission_default,
     ));
+    gate = Arc::new(agentos::wraps::OpenedGate { wraps, rules: gate });
     if let Some(host) = host {
         gate = Arc::new(crate::acp::host::PlanGate {
             planning: host.planning.clone(),

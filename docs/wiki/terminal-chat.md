@@ -45,6 +45,9 @@ flowchart LR
   and searches; `/fleet` shows the other agents that FleetOS knows, opens the messages with one and writes to it.
   A session that the person opened shows only as "open": FleetOS does not know whether it works, and says nothing
   when one comes or goes. The list is read again when the panel opens, on mail and on news of a worker.
+- **`/gate`** is a panel of the same kind for the connections behind a gateway: what works, what needs a sign-in, and
+  the latest calls. Enter tests the chosen one or opens its page to sign in; space turns it off or on for every client.
+  It is read again when the panel opens, after each action, when a turn ends and when the terminal gets the focus.
 - **Messages of other agents** show as `⇄ name asks`. See [the editor server](acp-server.md).
 - **Hooks.** `/hooks` lists the commands of the person that run at fixed moments. One that stops something, fails or
   has a message shows in the conversation; one that only works does not.

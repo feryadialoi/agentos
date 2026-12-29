@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use crate::config::{Config, McpServerEntry};
 use crate::mcp_hub::McpHub;
+use crate::wraps::{Wrap, Wraps};
 
 /// So long a call may take when the file does not say it.
 const TIMEOUT_SECONDS: u64 = 20;
@@ -29,6 +30,22 @@ pub struct Extension {
     #[serde(default)]
     pub on: On,
     pub channel: Option<Channel>,
+    pub gateway: Option<Gateway>,
+    /// Tools that run another one, by `server.tool`.
+    #[serde(default)]
+    pub wraps: BTreeMap<String, Wrap>,
+    /// Tools (`server.tool`) that "always allow" is not offered for.
+    #[serde(default)]
+    pub asks_each_time: Vec<String>,
+}
+
+/// A server that has the tools of others behind it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Gateway {
+    pub server: String,
+    /// The program that lists and switches what is behind it.
+    pub command: String,
 }
 
 /// Through which server other agents write to this one.
@@ -128,9 +145,24 @@ impl Extensions {
         }
     }
 
+    /// The tools that run another one, of all of them.
+    pub fn wraps(&self) -> Wraps {
+        let tools = self.found.iter().flat_map(|e| e.wraps.clone());
+        let each_time = self.found.iter().flat_map(|e| e.asks_each_time.clone());
+        Wraps {
+            tools: tools.collect(),
+            each_time: each_time.collect(),
+        }
+    }
+
     /// The channel to other agents; the first one counts.
     pub fn channel(&self) -> Option<&Channel> {
         self.found.iter().find_map(|e| e.channel.as_ref())
+    }
+
+    /// The gateway whose connections can be shown; the first one counts.
+    pub fn gateway(&self) -> Option<&Gateway> {
+        self.found.iter().find_map(|e| e.gateway.as_ref())
     }
 
     /// The part that makes the calls, over the connections in `hub`; `None`
@@ -168,11 +200,16 @@ fn read(path: &Path) -> Result<Extension, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let extension: Extension = json5::from_str(&text).map_err(|e| e.to_string())?;
     let steps = [&extension.on.files_changed, &extension.on.message];
-    for step in steps.into_iter().flatten() {
-        let named = step.tool.split_once('.');
-        if !named.is_some_and(|(server, tool)| !server.is_empty() && !tool.is_empty()) {
-            return Err(format!("{:?} is not `server.tool`", step.tool));
+    let steps = || steps.into_iter().flatten();
+    let named = steps().map(|step| &step.tool);
+    let named = named.chain(extension.wraps.keys());
+    for tool in named.chain(&extension.asks_each_time) {
+        let parts = tool.split_once('.');
+        if !parts.is_some_and(|(server, tool)| !server.is_empty() && !tool.is_empty()) {
+            return Err(format!("{tool:?} is not `server.tool`"));
         }
+    }
+    for step in steps() {
         for pattern in &step.files {
             Pattern::new(pattern).map_err(|e| format!("{pattern:?}: {e}"))?;
         }

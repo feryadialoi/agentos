@@ -40,6 +40,7 @@ pub mod mcp_policy;
 pub mod mcp_registration;
 pub mod policies;
 pub mod providers;
+pub mod wraps;
 
 use std::sync::Arc;
 

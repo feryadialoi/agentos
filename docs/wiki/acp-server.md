@@ -65,6 +65,9 @@ sequenceDiagram
   person the server refuses more until the client sends `goOn`.
 - **`_agentos/fleet`** lists the other agents, follows the workers with `follow: true` (from `fleetos events`, no
   polling), and with `to` and `text` sends a message of the person.
+- **`_agentos/gate`** lists the connections behind the gateway of an extension and the latest calls, after `action`
+  (`test`, `enable`, `disable`, `open`) on `slug` if given. It runs the gateway's own program (`gate.rs`), which has
+  the person's sign-in.
 - **Hooks** of the person (`specs/hooks.md`) run at the fixed moments of a session. SessionStart begins with the
   answer to `session/new`, and the first prompt waits for it. A prompt that a hook stops ends with `refusal` and
   `_meta["agentos.dev/blocked"]`, and nothing of it is stored. A call that a hook stops ends with its reason; other

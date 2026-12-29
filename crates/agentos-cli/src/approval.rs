@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use agentos::auto_mode::{AutoRun, CardAnswer, CardNote};
+use agentos::wraps::Wraps;
 use agentos_core::permission::{ApprovalHandler, ApprovalOutcome, PermissionRequest};
 use agentos_core::tool::SideEffect;
 use agentos_server::broker::{grant_covers_whole_tool, shell_grant_names};
@@ -21,9 +22,30 @@ pub struct Grant {
 /// The key of all ordinary file edits.
 pub const EDITS: &str = "edits";
 
-/// `None` when only a person can allow the call, each time.
-pub fn grant_of(request: &PermissionRequest, folder: &std::path::Path) -> Option<Grant> {
+/// A tool for the person: `gateos.notion__create_page` reached through a
+/// gateway is `notion: create_page (gateos)`.
+pub fn shown_tool(tool: &str) -> String {
+    match tool
+        .split_once('.')
+        .and_then(|(server, rest)| Some((server, rest.split_once("__")?)))
+    {
+        Some((_, (service, name))) if service.is_empty() || name.is_empty() => tool.to_owned(),
+        // One of the gateway itself.
+        Some((server, (service, name))) if service == server => format!("{server}: {name}"),
+        Some((server, (service, name))) => format!("{service}: {name} ({server})"),
+        _ => tool.to_owned(),
+    }
+}
+
+/// `None` when only a person can allow the call, each time. `request` is
+/// one that `wraps` has opened.
+pub fn grant_of(
+    request: &PermissionRequest,
+    folder: &std::path::Path,
+    wraps: &Wraps,
+) -> Option<Grant> {
     if request.after_interruption
+        || wraps.asks_each_time(&request.tool)
         || command_risk::needs_fresh_approval(&request.tool, &request.input)
     {
         return None;
@@ -50,7 +72,7 @@ pub fn grant_of(request: &PermissionRequest, folder: &std::path::Path) -> Option
     }
     Some(Grant {
         keys: vec![format!("tool:{}", request.tool)],
-        covers: request.tool.clone(),
+        covers: shown_tool(&request.tool),
     })
 }
 

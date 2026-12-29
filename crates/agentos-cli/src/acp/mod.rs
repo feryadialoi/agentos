@@ -251,7 +251,7 @@ impl Server {
             "session/new" | "session/load" | "session/resume" | "session/list"
             | "session/close" | "session/delete" | "session/set_title" | "session/options"
             | "authenticate" | "auth/status" | "_agentos/servers" | "_agentos/memory"
-            | "_agentos/fleet" | "_agentos/hooks" | "_agentos/steer" => None,
+            | "_agentos/fleet" | "_agentos/gate" | "_agentos/hooks" | "_agentos/steer" => None,
             _ => {
                 return Done::Now(Err(RpcError::new(
                     METHOD_NOT_FOUND,
@@ -363,6 +363,12 @@ impl Server {
                     session.follow_fleet(on);
                 }
                 session.fleet().await
+            }
+            "_agentos/gate" => {
+                let session = self.live_of(params)?;
+                let action = params["action"].as_str().zip(params["slug"].as_str());
+                let seen = crate::gate::look(&session.resolved, action).await;
+                seen.map_err(RpcError::internal)
             }
             "_agentos/servers" if params["signIn"] == true => {
                 let name = text(params, "name")?;

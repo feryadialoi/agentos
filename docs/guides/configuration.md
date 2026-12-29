@@ -1033,6 +1033,33 @@ it; the variable is left out the first time.
   Enter with nothing typed lets the agents go on.
 - `/fleet` shows the other agents and lets you write to one yourself.
 
+A gateway may have one tool that runs the tool named in its input. `wraps`
+says where the real one stands, so that a card, an "always allow" and the
+rules in `permissions.mcp` are about that one:
+
+```jsonc
+// ~/.config/agentos/extensions/gateos.jsonc
+{
+  "name": "gateos",
+  "mcpServers": { "gateos": { "type": "http", "url": "https://gateos.example/mcp" } },
+  "wraps": { "gateos.gateos__call_tool": { "tool": "name", "input": "arguments" } },
+  // No "always allow" for these: a script can do anything.
+  "asksEachTime": ["gateos.gateos__run_code"],
+  // For the panel of /gate.
+  "gateway": { "server": "gateos", "command": "gateos" }
+}
+```
+
+`/gate` shows which connections of the gateway work and the latest calls.
+Enter tests the chosen one, or opens its page when it needs a sign-in, and
+space turns it off or on, for every client of the gateway. The panel asks the
+`gateos` program, so sign in once with `gateos login`.
+
+- The real tool is `gateos.notion__create_page` in a rule. A rule for
+  `gateos.gateos__call_tool` counts too, and the stricter of the two wins.
+- What a script does inside the gateway cannot be seen from here. To hold
+  it back, deny `gateos.gateos__run_code`.
+
 - Only a tool that its server marks as read-only (`readOnlyHint`) is called by itself.
 - A call that fails or takes longer than `timeoutSeconds` (20 when left out)
   is shown to you and not told to the model. The run goes on.

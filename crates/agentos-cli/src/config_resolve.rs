@@ -89,7 +89,7 @@ impl ResolvedConfig {
             .agent
             .as_ref()
             .and_then(|a| a.name.clone())
-            .unwrap_or_else(|| "agentos-cli".into());
+            .unwrap_or_else(|| "AgentOS".into());
 
         let max_turns = max_turns_flag
             .or_else(|| config.agent.as_ref().and_then(|a| a.max_turns))

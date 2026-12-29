@@ -759,6 +759,22 @@ fn model_fallback_of(resolved: &ResolvedConfig) -> agentos::ModelFallback {
     )
 }
 
+/// Tells the model which one it is: it cannot know by itself, and people ask.
+fn model_note(resolved: &ResolvedConfig) -> String {
+    let Some(model) = &resolved.model else {
+        return String::new();
+    };
+    let mut note = format!("\nYou run on the model {model}. Say so when someone asks.");
+    if !resolved.fallback_models.is_empty() {
+        note.push_str(&format!(
+            " While it is not available, one of these answers instead: {}.",
+            resolved.fallback_models.join(", ")
+        ));
+    }
+    note.push('\n');
+    note
+}
+
 /// Assembles the agent builder from resolved configuration (open-ended so
 /// `serve` can compose on top with a mock fallback). `host` is what a code
 /// editor adds to the agent.
@@ -866,7 +882,7 @@ async fn build_agent_builder(
     // Skills: workspace dir wins over user-global; extra `[skills].directories`
     // roots sit between them. The summary goes into the system prompt and
     // full bodies load through `load_skill`.
-    let mut system_suffix = String::new();
+    let mut system_suffix = model_note(resolved);
     if resolved.skills_enabled {
         let skill_tool = Arc::new(agentos_skills::LoadSkillTool::new(skill_roots_of(resolved)));
         system_suffix.push_str(&skill_tool.summary_for_prompt());

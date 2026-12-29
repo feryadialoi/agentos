@@ -49,6 +49,11 @@ sequenceDiagram
 - **Live output.** The last 16 KB of a running command, whole lines only, at most 5 times a second.
 - **Permission.** Plan mode first, then the rules of the configuration, then the mode, the "Always allow" of the
   session and auto mode, then the person. No answer means not run.
+- **Plan mode** (`specs/plan-mode.md`, `plan.rs`) lets the model write `specs/<name>.md` and nothing else. The tool
+  `hand_in_plan` checks the spec (also with `specos lint`), shows it as a call of the kind `switch_mode` and asks how
+  to go on; only that answer or the person leaves the mode. The tool `finish_task` ticks a task after `specos check`,
+  else after the finish check, else after the person says so. The approved plan and the proofs of its ticks are in
+  `~/.agentos/acp/plans/`, outside the project, and a tick of the model without a proof is taken back.
 - **Attached files** come behind a marker at the end of the message. Auto mode and the replay ignore what is
   behind it.
 - **Messages of other agents** arrive through the `channel` of an extension (FleetOS). Each is written to

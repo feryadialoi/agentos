@@ -18,15 +18,12 @@ use tokio::sync::Notify;
 use super::content::Prompt;
 use super::describe;
 use super::mail::Letter;
+use super::plan;
 use super::records::{now_ms, rfc3339};
 use super::rpc::{AUTH_REQUIRED, RpcError, lock};
 use super::session::{Mode, Reach, Session, Turn};
 use crate::approval::{EDITS, Grant, card_answer, grant_of, note_of_hook, warnings};
 use crate::chat_text::{self, keep_end, whole_lines};
-
-const PLAN_NOTE: &str = "Plan mode is on: only read and search. Do not change files and do not \
-    run commands that change anything; such calls are refused. Answer with a plan. The person \
-    leaves plan mode when they want it carried out.";
 
 /// A hook stopped the message, and has said why.
 const BLOCKED: &str = "blocked";
@@ -126,7 +123,10 @@ async fn answer(
         steer: Some(turn.reach.steer.clone()),
         owner: true,
         effort: session.effort(),
-        ephemeral_context: (session.mode() == Mode::Plan).then(|| PLAN_NOTE.to_owned()),
+        ephemeral_context: match session.mode() {
+            Mode::Plan => Some(plan::NOTE.to_owned()),
+            _ => plan::note(session),
+        },
         hooks: session.hooks.as_ref().map(|hooks| hooks.of_turn()),
         ..RunToolPolicy::default()
     };
@@ -288,6 +288,9 @@ impl View {
                 session.abilities.plan_updates,
             ));
             open = false;
+        } else if tool == plan::HAND_IN {
+            // It shows the spec itself, once that is complete.
+            open = false;
         } else {
             let mut update = describe::call(id, tool, input, &session.cwd);
             update["sessionUpdate"] = json!("tool_call");
@@ -415,6 +418,10 @@ impl View {
             }
             AgentEvent::ToolExecutionFailed { call_id, error } if is_finish_check(&call_id) => {
                 self.end(&call_id, &error, true).await;
+            }
+            // The model may have ticked a task or changed what one stands for.
+            AgentEvent::ToolExecutionCompleted { .. } | AgentEvent::ToolExecutionFailed { .. } => {
+                plan::settle(session);
             }
             AgentEvent::AutomaticCall {
                 call_id,

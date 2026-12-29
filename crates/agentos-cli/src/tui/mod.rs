@@ -221,6 +221,7 @@ impl TuiApproval {
             warnings: warnings(request, note.as_ref()),
             always: grant.map(|grant| grant.covers.clone()),
             change: diff::Change::of_call(&request.tool, &request.input),
+            question: None,
         };
         // A dropped reply (TUI closed, run stopped) is no answer.
         let answer = match self.tx.send(Msg::Approval(pending, reply)) {

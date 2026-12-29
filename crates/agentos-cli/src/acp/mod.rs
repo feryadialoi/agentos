@@ -6,6 +6,7 @@ pub mod describe;
 mod fleet;
 pub mod host;
 pub mod mail;
+pub mod plan;
 pub(crate) mod records;
 pub(crate) mod rpc;
 mod session;
@@ -20,7 +21,6 @@ use std::time::Duration;
 
 use agentos::session::SessionStore;
 use agentos::session::memory::MemoryStore;
-use agentos_core::tool::Tool;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -602,7 +602,8 @@ impl Server {
                 cwd: cwd.to_path_buf(),
             }) as Arc<dyn agentos_tools::host::HostFiles>
         });
-        let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
+        let session = plan::Mine::default();
+        let mut tools = plan::tools(&session);
         if abilities.forms {
             tools.push(Arc::new(AskUser::new(self.client.clone(), id.to_owned())));
         }
@@ -612,6 +613,7 @@ impl Server {
             tools,
             system,
             planning: Arc::new(AtomicBool::new(false)),
+            session,
         })
     }
 

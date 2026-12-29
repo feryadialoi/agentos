@@ -897,6 +897,7 @@ async fn build_agent_builder(
     builder = builder.with_policy(match host {
         Some(host) => Arc::new(crate::acp::host::PlanPolicy {
             planning: host.planning.clone(),
+            root: resolved.workspace.clone(),
             otherwise: policy,
         }),
         None => policy,

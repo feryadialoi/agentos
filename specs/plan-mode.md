@@ -2,10 +2,10 @@
 
 Plan mode in `agentos code` ends in a spec with tasks, and each task counts as done only when it is proven. Asked by
 兴来大人 on 2026-12-29: "plan is like spec-kit, like SpecOS, so having tasks items there to works on, also
-verification perhaps still as skill or else but better action". The approach was approved on 2026-12-29; this text
-is waiting for review.
+verification perhaps still as skill or else but better action". The approach was approved on 2026-12-29 and built the
+same day.
 
-Today plan mode only refuses changes (`acp-server.md`), and what was planned is lost in the conversation.
+Before this, plan mode only refused changes, and what was planned was lost in the conversation.
 
 ## Diagrams
 
@@ -73,8 +73,9 @@ A section of the spec, below the requirements:
 
 ### Review
 
-- R-004: The person sees the requirements, the diagrams and the tasks as one card, and can approve it, ask for
-  changes in their own words, or leave it.
+- R-004: The person sees the requirements, the diagrams and the tasks in the conversation with a card below them,
+  and can approve the plan, ask for changes, or leave it. After "Ask for changes" the next message says what to
+  change.
 - R-005: Approving asks how to go on: Manual, Accept edits, or Auto when it is configured. The session is in that
   mode from then on.
 - R-006: Nothing but the approval of the person leaves plan mode for the work. The model cannot do it.
@@ -84,13 +85,15 @@ A section of the spec, below the requirements:
 - R-007: After the approval the model works on the tasks in their order. The person sees how many are done and which
   one is worked on.
 - R-008: A task is ticked only when a check passes for each of its requirements. The model can ask for the check,
-  but a tick that it writes into the file by itself is taken back.
+  but a tick that it writes into the file by itself is taken back. A tick that the person writes between two turns
+  counts.
 - R-009: With SpecOS the check is `specos check` for the requirements of the task, and a requirement without a test
   does not pass.
 - R-010: Without SpecOS the check is the finish check of the configuration. With neither, the person is asked
   whether the task is done.
 - R-011: A changed requirement unticks its tasks.
-- R-012: The tasks are read from the spec, so a new session goes on where the last one stopped.
+- R-012: The tasks are read from the spec, so a new session goes on where the last one stopped. A folder
+  follows one plan, the one approved last.
 
 ## Success criteria
 

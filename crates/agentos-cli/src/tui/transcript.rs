@@ -19,6 +19,7 @@ use super::markdown::{self, on_surface, picture_rows};
 use super::pictures::{Kind, Pictures, Shown};
 use super::wrap::{truncate, width, wrap};
 use super::{memory, theme};
+use crate::acp::plan::{FINISH, HAND_IN, PLAN};
 use crate::chat_text::whole_lines;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -560,6 +561,8 @@ pub fn tool_summary(name: &str, input: &Value) -> String {
         }),
         "git_commit" => get("message").map(str::to_owned),
         "git_status" => Some(String::new()),
+        FINISH => get("task").map(str::to_owned),
+        HAND_IN => get("spec").map(str::to_owned),
         _ => None,
     };
     let s = s.or_else(|| {
@@ -772,6 +775,14 @@ fn tool_rows(tool: &Tool, cols: usize, pictures: &Pictures) -> Vec<Line<'static>
     head.push(Span::styled(CLOSED, theme::faint()));
     let mut out = vec![Line::from(head)];
     if tool.fold == Fold::Closed {
+        return out;
+    }
+    if tool.name == PLAN {
+        // A document to read, with its diagrams, not the result of a call.
+        let live = String::from_utf8_lossy(&tool.live);
+        let text = tool.output.as_deref().unwrap_or(&live);
+        out.push(Line::default());
+        out.extend(markdown::render(text, cols.min(PROSE), INDENT, pictures));
         return out;
     }
 

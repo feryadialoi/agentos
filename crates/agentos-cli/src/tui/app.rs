@@ -95,6 +95,8 @@ pub enum Answer {
     Allow,
     Always,
     Deny,
+    /// The way to go on with this number, from 0.
+    Choice(usize),
 }
 
 /// A message typed while an answer runs, sent when it ends.
@@ -118,6 +120,16 @@ pub struct PendingApproval {
     pub always: Option<String>,
     /// What the call changes in a file.
     pub change: Option<Change>,
+    /// Set when there are several ways to go on, as after a plan, instead
+    /// of allowing a call.
+    pub question: Option<Question>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Question {
+    pub title: String,
+    pub about: String,
+    pub choices: Vec<String>,
 }
 
 /// The chart of token use, as uploaded to the terminal.
@@ -539,6 +551,9 @@ impl App {
     /// What this chat is doing, for the terminal to show.
     pub fn status(&self) -> Status {
         if let Some(asks) = self.approvals.front() {
+            if let Some(question) = &asks.question {
+                return Status::Asks(question.title.clone());
+            }
             let (what, _) = title_and_kind(&asks.tool, &asks.input);
             return Status::Asks(format!("Allow {what}?"));
         }
@@ -2191,6 +2206,10 @@ impl App {
         }
         match self.approvals.pop_front() {
             Some(a) => {
+                // The plan was read further up; what follows is at the end.
+                if a.question.is_some() {
+                    self.scroll = 0;
+                }
                 if let (Answer::Always, Some(covers)) = (answer, &a.always) {
                     self.toast(format!("always allowed until you quit: {covers}"));
                 }
@@ -2340,7 +2359,29 @@ impl App {
             };
         }
 
-        if !self.approvals.is_empty() {
+        if let Some(asks) = self.approvals.front() {
+            if let Some(question) = &asks.question {
+                let most = question.choices.len();
+                return match key.code {
+                    KeyCode::Esc => self.answer(Answer::Deny),
+                    KeyCode::Char(c @ '1'..='9') if (c as usize - '1' as usize) < most => {
+                        self.answer(Answer::Choice(c as usize - '1' as usize))
+                    }
+                    KeyCode::PageUp | KeyCode::Up => {
+                        self.scroll += if key.code == KeyCode::Up { 1 } else { 10 };
+                        Vec::new()
+                    }
+                    KeyCode::PageDown | KeyCode::Down => {
+                        let rows = if key.code == KeyCode::Down { 1 } else { 10 };
+                        self.scroll = self.scroll.saturating_sub(rows);
+                        Vec::new()
+                    }
+                    _ => {
+                        self.toast(format!("choose with 1 to {most}, or esc to leave it"));
+                        Vec::new()
+                    }
+                };
+            }
             return match key.code {
                 KeyCode::Char('y') | KeyCode::Enter => self.answer(Answer::Allow),
                 KeyCode::Char('a') => self.answer(Answer::Always),
@@ -2943,6 +2984,7 @@ mod tests {
             warnings: Vec::new(),
             always: Some("`ls`".into()),
             change: None,
+            question: None,
         }
     }
 

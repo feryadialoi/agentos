@@ -150,6 +150,11 @@ impl Home {
             // As an editor does: not in the folder of a project.
             .current_dir(self.folder("elsewhere"))
             .env("HOME", self.dir.path())
+            // Not the programs that the developer has installed.
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.folder("bin").display()),
+            )
             .env("AGENTOS_USER_CONFIG", self.dir.path().join("agentos.jsonc"))
             .env("RUST_LOG", "off")
             .env_remove("AGENTOS_DATABASE_URL")

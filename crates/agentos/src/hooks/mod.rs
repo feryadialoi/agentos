@@ -20,6 +20,7 @@ use filter::{Condition, Matcher};
 use run::Speaker;
 
 pub use run::is_allowed as is_terminal_sequence;
+pub use run::{Ran, run as run_program};
 
 const EVENTS: [&str; 8] = [
     "SessionStart",

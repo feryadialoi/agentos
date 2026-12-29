@@ -72,7 +72,8 @@ flowchart LR
 | The terminal is too low for the help | The help scrolls with the arrows and the wheel |
 | No clipboard | "could not reach the clipboard" |
 
-Not there: skills as commands (the model loads them itself), plan mode, and answering while a card waits.
+Not there: skills as commands (the model loads them itself), and answering while a card waits. Plan mode is only in
+`agentos code` (`acp-server.md`).
 
 ## Source pointers
 

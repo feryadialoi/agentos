@@ -61,6 +61,8 @@ pub struct HostSession {
     pub system: Option<SystemPrompt>,
     /// Whether the session is in plan mode, now.
     pub planning: Arc<AtomicBool>,
+    /// The session itself, for the tools of plan mode.
+    pub session: super::plan::Mine,
 }
 
 /// The `mcpServers` of a request as entries of the configuration.
@@ -325,10 +327,12 @@ pub fn only_looks(tool: &str, side_effect: SideEffect, input: &Value) -> bool {
     tool == agentos_codemode::tools::EXECUTE_TOOL_NAME || side_effect == SideEffect::ReadOnly
 }
 
-/// Refuses every change while the session is in plan mode, whatever the
-/// configuration allows.
+/// Refuses every change but that of a spec while the session is in plan mode,
+/// whatever the configuration allows.
 pub struct PlanPolicy {
     pub planning: Arc<AtomicBool>,
+    /// The folder of the session.
+    pub root: PathBuf,
     pub otherwise: Arc<dyn PermissionPolicy>,
 }
 
@@ -338,7 +342,12 @@ impl PermissionPolicy for PlanPolicy {
         if self.planning.load(Ordering::SeqCst)
             && !only_looks(&request.tool, request.side_effect, &request.input)
         {
-            return Decision::Deny;
+            // The person reads the spec before anything follows from it, so
+            // only a rule against it counts.
+            return match super::plan::writes_spec(&request.tool, &request.input, &self.root) {
+                true if self.otherwise.evaluate(request).await != Decision::Deny => Decision::Allow,
+                _ => Decision::Deny,
+            };
         }
         self.otherwise.evaluate(request).await
     }

@@ -15,7 +15,8 @@ use ratatui::widgets::{Clear, Paragraph};
 use serde_json::Value;
 
 use super::app::{
-    Answer, App, EFFORT, Overlay, Phase, PickerKind, SETTINGS, Selection, short_model, tokens,
+    Answer, App, EFFORT, Overlay, Phase, PickerKind, Question, SETTINGS, Selection, short_model,
+    tokens,
 };
 use super::code::{self, Language};
 use super::markdown::picture_rows;
@@ -747,14 +748,48 @@ fn draw_welcome(f: &mut Frame, app: &App, r: Rect) {
     f.render_widget(Paragraph::new(lines), r);
 }
 
-/// What a tool wants to do and the answers to it, with the columns of each
-/// answer in the last row. `height` is that of the whole window.
+/// Where in the card an answer is.
+type Buttons = Vec<(Answer, Rect)>;
+
+/// A question with several ways to go on, one per row.
+fn question_lines(question: &Question, w: usize) -> (Vec<Line<'static>>, Buttons) {
+    let title = Span::styled(question.title.clone(), theme::bold());
+    let mut out = wrap(&[title], w, &[], &[]);
+    if !question.about.is_empty() {
+        let about = Span::styled(question.about.clone(), theme::dim());
+        out.extend(wrap(&[about], w, &[], &[]).into_iter().take(4));
+    }
+    out.push(Line::default());
+    let mut buttons = Vec::new();
+    let choices = question.choices.iter().enumerate();
+    let choices = choices.map(|(at, words)| {
+        let key = (at + 1).to_string();
+        (Answer::Choice(at), key, words.clone(), theme::ACCENT)
+    });
+    let leave = (Answer::Deny, "esc".into(), "leave it".into(), theme::WARN);
+    for (answer, key, words, color) in choices.chain([leave]) {
+        let words = truncate(&words, w.saturating_sub(6));
+        let wide = 3 + key.len() + width(&words);
+        buttons.push((answer, Rect::new(0, out.len() as u16, wide as u16, 1)));
+        out.push(Line::from(vec![
+            Span::styled(format!(" {key} "), theme::button(color)),
+            Span::raw(format!(" {words}")),
+        ]));
+    }
+    (out, buttons)
+}
+
+/// What a tool wants to do and the answers to it. `height` is that of the
+/// whole window.
 fn approval_lines(
     a: &super::app::PendingApproval,
     waiting: usize,
     w: usize,
     height: usize,
-) -> (Vec<Line<'static>>, Vec<(Answer, usize, usize)>) {
+) -> (Vec<Line<'static>>, Buttons) {
+    if let Some(question) = &a.question {
+        return question_lines(question, w);
+    }
     let get = |k: &str| a.input.get(k).and_then(Value::as_str);
     let (text, language) = match (a.tool.as_str(), &a.change) {
         (_, Some(change)) => (change.path.clone(), None),
@@ -843,7 +878,8 @@ fn approval_lines(
     let (mut spans, mut buttons, mut x) = (Vec::new(), Vec::new(), 0);
     for (answer, key, words, color) in answers.into_iter().flatten() {
         let wide = 4 + width(&words);
-        buttons.push((answer, x, wide));
+        let place = Rect::new(x as u16, out.len() as u16, wide as u16, 1);
+        buttons.push((answer, place));
         x += wide + 3;
         spans.push(Span::styled(format!(" {key} "), theme::button(color)));
         spans.push(Span::raw(format!(" {words}   ")));
@@ -858,7 +894,7 @@ fn draw_approval(
     app: &mut App,
     r: Rect,
     lines: Vec<Line<'static>>,
-    buttons: Vec<(Answer, usize, usize)>,
+    buttons: Buttons,
 ) {
     draw_surface(f, r, theme::WARN, Edge::Fade);
     let inner = Rect {
@@ -868,18 +904,13 @@ fn draw_approval(
         height: r.height.saturating_sub(2),
     };
     f.render_widget(Paragraph::new(lines), inner);
-    let row = Rect {
-        y: inner.bottom().saturating_sub(1),
-        height: 1,
-        ..inner
-    };
-    let place = |(answer, x, wide): (Answer, usize, usize)| {
+    let place = |(answer, at): (Answer, Rect)| {
         let button = Rect {
-            x: row.x + x as u16,
-            width: wide as u16,
-            ..row
+            x: inner.x + at.x,
+            y: inner.y + at.y,
+            ..at
         };
-        (button.intersection(row), answer)
+        (button.intersection(inner), answer)
     };
     app.regions.buttons = buttons.into_iter().map(place).collect();
     app.regions.texts.push(inner);
@@ -1724,6 +1755,7 @@ mod tests {
                 risk: "runs a program".into(),
                 warnings: vec!["Careful: this one runs as root on the server.".into()],
                 change: None,
+                question: None,
                 always: Some("`echo`".into()),
             });
         };
@@ -1815,6 +1847,7 @@ mod tests {
             risk: "runs a program".into(),
             warnings: Vec::new(),
             change: None,
+            question: None,
             always: Some("`git commit`".into()),
         });
         let s = screen(&mut app, 90, 24);
@@ -2002,6 +2035,49 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_offers_its_ways_one_per_row() {
+        use crossterm::event::KeyCode;
+        let mut app = sample();
+        app.auto_approve = true;
+        app.approval_requested(crate::tui::app::PendingApproval {
+            id: 1,
+            tool: "plan".into(),
+            input: json!({}),
+            risk: String::new(),
+            warnings: Vec::new(),
+            change: None,
+            always: None,
+            question: Some(Question {
+                title: "Plan: specs/discount.md".into(),
+                about: "2 requirements, 2 tasks".into(),
+                choices: vec!["Approve, ask me before changes".into(), "Change it".into()],
+            }),
+        });
+        // Auto-approve leaves it to the person.
+        assert_eq!(app.approvals.len(), 1);
+        for (w, h) in [(90, 24), (40, 20)] {
+            let s = screen(&mut app, w, h);
+            let row = |text: &str| s.iter().position(|l| l.contains(text)).expect(text);
+            assert!(row("1  Approve") < row("2  Change it"));
+            assert!(row("2  Change it") < row("esc  leave it"));
+            // A click lands on the row that it shows.
+            for (at, text) in [(Answer::Choice(1), "2  Change it"), (Answer::Deny, "esc  ")] {
+                let button = app.regions.buttons.iter().find(|(_, a)| *a == at);
+                assert_eq!(button.unwrap().0.y as usize, row(text));
+            }
+        }
+        // Neither enter nor a number without a choice answers.
+        assert!(app.on_key(KeyCode::Enter.into()).is_empty());
+        assert!(app.on_key(KeyCode::Char('3').into()).is_empty());
+        app.on_key(KeyCode::PageUp.into());
+        assert_eq!(app.scroll, 10);
+        let chosen = app.on_key(KeyCode::Char('2').into());
+        assert_eq!(chosen, [Effect::Answer(1, Answer::Choice(1))]);
+        // What the agent says next is in sight.
+        assert_eq!(app.scroll, 0);
+    }
+
+    #[test]
     fn a_risky_call_says_why_and_offers_no_always() {
         let mut app = sample();
         let command: Vec<String> = (1..=10).map(|n| format!("echo {n}")).collect();
@@ -2011,6 +2087,7 @@ mod tests {
             input: json!({"command": command.join("\n")}),
             risk: "runs a program".into(),
             change: None,
+            question: None,
             warnings: vec!["Careful: runs as root.".into()],
             always: None,
         });

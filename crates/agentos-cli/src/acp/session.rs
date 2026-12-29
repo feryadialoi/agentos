@@ -95,7 +95,10 @@ impl Mode {
                 "Accept edits",
                 "Changes project files freely, asks before commands",
             ),
-            Self::Plan => ("Plan", "Only reads and plans, changes nothing"),
+            Self::Plan => (
+                "Plan",
+                "Writes a spec with tasks for you to approve, changes nothing else",
+            ),
             Self::Auto => (
                 "Auto",
                 "Runs clearly safe calls by itself, asks about the rest",
@@ -103,7 +106,7 @@ impl Mode {
         }
     }
 
-    fn available(resolved: &ResolvedConfig) -> Vec<Self> {
+    pub fn available(resolved: &ResolvedConfig) -> Vec<Self> {
         let mut modes = vec![Self::Default, Self::AcceptEdits, Self::Plan];
         if resolved.auto_mode == auto_mode::Mode::Auto {
             modes.push(Self::Auto);
@@ -118,7 +121,7 @@ impl Mode {
         }
     }
 
-    fn find(id: &str, resolved: &ResolvedConfig) -> Option<Self> {
+    pub fn find(id: &str, resolved: &ResolvedConfig) -> Option<Self> {
         Self::available(resolved)
             .into_iter()
             .find(|mode| mode.id() == id)
@@ -419,6 +422,8 @@ impl Session {
             turn: Mutex::default(),
             ended: Notify::new(),
         });
+        // Its own tools know it from here on; this is the only place.
+        let _ = session.host.session.set(Arc::downgrade(&session));
         // Ends with the session, which holds the other end.
         let weak = Arc::downgrade(&session);
         tokio::spawn(async move {
@@ -612,6 +617,16 @@ impl Session {
         }
         self.save();
         Ok(())
+    }
+
+    /// Tells the client the mode, after a change that it did not make.
+    pub fn tell_mode(&self) {
+        self.update(&json!({
+            "sessionUpdate": "current_mode_update", "currentModeId": self.mode().id(),
+        }));
+        self.update(&json!({
+            "sessionUpdate": "config_option_update", "configOptions": self.options_json(),
+        }));
     }
 
     /// Writes the record, once there is a conversation.

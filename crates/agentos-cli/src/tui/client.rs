@@ -24,11 +24,14 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 
 use super::Msg;
-use super::app::{Answer, App, BLOCKED, Choice, EFFORT, Effect, MODE, PendingApproval, Phase};
+use super::app::{
+    Answer, App, BLOCKED, Choice, EFFORT, Effect, MODE, PendingApproval, Phase, Question,
+};
 use super::diff::Change;
 use super::fleet::Mail;
 use super::images::Attachment;
 use super::transcript::{Entry, Level, Tool, ToolStatus};
+use crate::acp::plan::{PLAN, SWITCH_MODE};
 use crate::acp::rpc::lock;
 
 /// What the agent process has to say.
@@ -467,14 +470,30 @@ impl Inner {
         if let Some(change) = &mut change {
             change.whole |= lock(&self.state).whole.contains(&tool.id);
         }
+        let ways: Vec<Value> = match call["kind"] == SWITCH_MODE {
+            true => params["options"].as_array().cloned().unwrap_or_default(),
+            false => Vec::new(),
+        };
+        let words = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let question = (!ways.is_empty()).then(|| Question {
+            title: words(&call["title"]),
+            about: words(&call["rawInput"]["about"]),
+            choices: ways.iter().map(|way| words(&way["name"])).collect(),
+        });
+        let is_question = question.is_some();
         let pending = PendingApproval {
+            question,
             id: self.next.fetch_add(1, Ordering::Relaxed),
             risk: risk(call["kind"].as_str().unwrap_or_default()).into(),
             warnings: texts(call)
                 .into_iter()
                 .filter(|text| !text.starts_with("```"))
                 .collect(),
-            always: always.as_ref().filter(|_| !risky).map(covers),
+            // Auto-approve takes what has this, and a question is for the person.
+            always: always
+                .as_ref()
+                .filter(|_| !risky && !is_question)
+                .map(covers),
             change,
             tool: tool.name,
             input: tool.input,
@@ -490,11 +509,14 @@ impl Inner {
             let chosen = match answer {
                 Some(Answer::Allow) => once,
                 Some(Answer::Always) => always,
-                Some(Answer::Deny) => reject,
+                Some(Answer::Deny) => reject.filter(|_| !is_question),
+                Some(Answer::Choice(at)) => ways.get(at).cloned(),
                 None => None,
             };
             if let Some(answer) = answer {
-                inner.news(News::Answered(call_id, answer != Answer::Deny));
+                // A plan that was left is not a call that was refused.
+                let allowed = is_question || answer != Answer::Deny;
+                inner.news(News::Answered(call_id, allowed));
             }
             let outcome = match chosen {
                 Some(option) => json!({ "outcome": "selected", "optionId": option["optionId"] }),
@@ -1026,12 +1048,15 @@ fn tool_of(call: &Value) -> Tool {
     let kind = call["kind"].as_str().unwrap_or("tool");
     let name = match call["name"].as_str() {
         Some(name) => name,
+        // The plan of another agent.
+        None if kind == SWITCH_MODE => PLAN,
         None if kind == "execute" && input["command"].is_string() => "shell",
         None => kind,
     };
     let mut tool = Tool::new(id, name.to_owned(), input, ToolStatus::Requested);
-    if call["name"].is_null() {
-        tool.title = call["title"].as_str().map(str::to_owned);
+    if call["name"].is_null() || kind == SWITCH_MODE {
+        let title = call["title"].as_str();
+        tool.title = title.map(|title| title.trim_start_matches("Plan: ").to_owned());
     }
     tool
 }
@@ -1052,7 +1077,7 @@ fn show_call(app: &mut App, call: &Value, cwd: &std::path::Path, with_text: bool
             t.input = Value::Object(fields.clone());
         }
         if let (Some(title), true) = (call["title"].as_str(), t.title.is_some()) {
-            t.title = Some(title.to_owned());
+            t.title = Some(title.trim_start_matches("Plan: ").to_owned());
         }
         // An extension of `agentos acp` made it by itself.
         let automatic = &call["_meta"][crate::acp::describe::AUTOMATIC];

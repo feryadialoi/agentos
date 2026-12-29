@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agentos::auto_mode::{AutoRun, CardAnswer, CardNote};
+use agentos::session::memory::MemoryStore;
 use agentos::session::{SessionStore, SessionSummary};
 use agentos::{Agent, OutputView, RunOptions, RunToolPolicy, SessionId};
 use agentos_core::events::AgentEvent;
@@ -451,6 +452,27 @@ struct LoopState {
     uploaded: Vec<u32>,
 }
 
+/// The session store, or in words for the person why there is none.
+async fn open_store(resolved: &ResolvedConfig) -> Result<Arc<dyn SessionStore>, String> {
+    if !resolved.sessions_enabled {
+        return Err("sessions are off in agentos.jsonc ([sessions] enabled = false)".into());
+    }
+    // A database that is not there would be tried for 30 s, with an empty
+    // screen.
+    let limit = Duration::from_secs(5);
+    let why = match tokio::time::timeout(limit, crate::try_session_store(resolved)).await {
+        Ok(Ok(store)) => return Ok(store),
+        Ok(Err(why)) => why
+            .replace("storage backend error: ", "")
+            .replace("error returned from database: ", ""),
+        Err(_) => "PostgreSQL does not answer".into(),
+    };
+    Err(match resolved.session_database_url {
+        Some(_) => format!("{why}. The address is in AGENTOS_DATABASE_URL"),
+        None => why,
+    })
+}
+
 pub async fn run(resolved: ResolvedConfig) -> Result<()> {
     // From here on logs go to the log file, so the store's own error lands
     // there too.
@@ -462,26 +484,16 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
         cell_h = caps.cell_h,
         "terminal graphics"
     );
-    let store = crate::open_session_store(&resolved).await;
-    let sessions_off = match (
-        &store,
-        resolved.sessions_enabled,
-        &resolved.session_database_url,
-    ) {
-        (Some(_), _, _) => None,
-        (None, false, _) => {
-            Some("sessions are off in agentos.jsonc ([sessions] enabled = false)".to_owned())
+    // Without its store the chat still works, but it is only in memory.
+    let (store, sessions_off) = match open_store(&resolved).await {
+        Ok(store) => (store, None),
+        Err(why) => {
+            tracing::error!("sessions unavailable: {why}");
+            let memory: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+            (memory, Some(why))
         }
-        (None, true, Some(_)) => Some(format!(
-            "sessions unavailable: the PostgreSQL store in AGENTOS_DATABASE_URL did not connect (details in {})",
-            log_path().display()
-        )),
-        (None, true, None) => Some(format!(
-            "sessions unavailable: could not open {} (details in {})",
-            resolved.session_db.display(),
-            log_path().display()
-        )),
     };
+    let store = Some(store);
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let approval = Arc::new(TuiApproval {
         tx: tx.clone(),
@@ -557,11 +569,16 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
                 let (top, rendered) = info.map(|i| (i.top, &i.rendered)).unwrap_or((0, &empty));
                 let (mut effects, copy) = app.on_mouse(m, top, rendered);
                 if copy {
-                    if let Some(sel) = app.selection {
-                        let text = selected_text(&rendered.lines, sel);
-                        if !text.is_empty() {
-                            effects.push(Effect::Copy(text));
+                    let text = match (app.selection, app.screen_selection, info) {
+                        (Some(sel), _, _) => selected_text(&rendered.lines, sel),
+                        (None, Some((area, sel)), Some(info)) => {
+                            selected_text(&view::screen_lines(&info.screen, area), sel)
                         }
+                        _ => String::new(),
+                    };
+                    if !text.is_empty() {
+                        app.selected = text.clone();
+                        effects.push(Effect::Copy(text));
                     }
                 }
                 effects

@@ -201,6 +201,8 @@ pub struct Regions {
     pub composer_text: Rect,
     pub composer_first: usize,
     pub jump: Option<Rect>,
+    /// Text outside the conversation and the input that can be selected.
+    pub texts: Vec<Rect>,
     /// (rect, answer) for the approval card's buttons.
     pub buttons: Vec<(Rect, Answer)>,
     pub picker_list: Rect,
@@ -216,7 +218,7 @@ pub struct App {
     pub branch: Option<String>,
     pub session: Option<SessionSummary>,
     pub sessions: Vec<SessionSummary>,
-    /// Why sessions are unavailable, when they are.
+    /// Why sessions are not saved, when they are only in memory.
     pub sessions_off: Option<String>,
     pub approvals: VecDeque<PendingApproval>,
     pub queue: Vec<Queued>,
@@ -239,6 +241,10 @@ pub struct App {
     /// The last click in the conversation: when, where, how many in a row.
     last_click: Option<(Instant, (usize, usize), u8)>,
     pub selection: Option<Selection>,
+    /// A selection in one of `regions.texts`, in rows and columns of it.
+    pub screen_selection: Option<(Rect, Selection)>,
+    /// The text of the last finished selection.
+    pub selected: String,
     pub toast: Option<(String, Instant)>,
     pub auto_approve: bool,
     pub context_tokens: u64,
@@ -281,6 +287,8 @@ impl App {
             composer_drag: false,
             last_click: None,
             selection: None,
+            screen_selection: None,
+            selected: String::new(),
             toast: None,
             auto_approve: false,
             context_tokens: 0,
@@ -539,12 +547,6 @@ impl App {
     }
 
     fn open_picker(&mut self, kind: PickerKind) -> Vec<Effect> {
-        if kind == PickerKind::Sessions {
-            if let Some(why) = self.sessions_off.clone() {
-                self.toast(why);
-                return Vec::new();
-            }
-        }
         if kind == PickerKind::Models && self.running() {
             self.toast("stop the running answer before switching models");
             return Vec::new();
@@ -1031,8 +1033,24 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         // Any key ends a finished selection's highlight.
-        if self.selection.is_some_and(|s| !s.dragging) {
+        let on_screen = self.screen_selection.map(|(_, s)| s);
+        let marked = self.selection.or(on_screen).is_some_and(|s| !s.dragging);
+        if marked {
             self.selection = None;
+            self.screen_selection = None;
+        }
+        // It is copied already, but the hand does this anyway: it must not
+        // stop a run, deny a call or type a letter.
+        let cmd = key.modifiers.contains(KeyModifiers::SUPER);
+        if marked && (ctrl || cmd) && key.code == KeyCode::Char('c') {
+            return vec![Effect::Copy(self.selected.clone())];
+        }
+        if cmd {
+            // Shortcuts of the terminal and the system are not text.
+            return match (key.code, self.composer.selected_text()) {
+                (KeyCode::Char('c'), Some(text)) => vec![Effect::Copy(text)],
+                _ => Vec::new(),
+            };
         }
         if ctrl && key.code != KeyCode::Char('c') {
             self.quit_armed = None;
@@ -1307,6 +1325,7 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.selection = None;
+                self.screen_selection = None;
                 if let Some(Overlay::Picker(p)) = &mut self.overlay {
                     let l = self.regions.picker_list;
                     if hit(l) {
@@ -1344,6 +1363,16 @@ impl App {
                     self.composer
                         .click(self.composer_cols, row, (m.column - c.x) as usize, shift);
                     self.composer_drag = true;
+                    return (Vec::new(), false);
+                }
+                if let Some(area) = self.regions.texts.iter().copied().find(|r| hit(*r)) {
+                    let at = screen_pos(area, &m);
+                    let sel = Selection {
+                        anchor: at,
+                        head: at,
+                        dragging: true,
+                    };
+                    self.screen_selection = Some((area, sel));
                     return (Vec::new(), false);
                 }
                 if let Some(pos) = self.transcript_pos(m.column, m.row, top, false) {
@@ -1394,6 +1423,21 @@ impl App {
             MouseEventKind::Up(MouseButton::Left) if self.composer_drag => {
                 self.composer_drag = false;
             }
+            MouseEventKind::Drag(MouseButton::Left) if self.screen_selection.is_some() => {
+                if let Some((area, sel)) = &mut self.screen_selection {
+                    sel.head = screen_pos(*area, &m);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.screen_selection.is_some() => {
+                let some = self.screen_selection.as_mut().is_some_and(|(_, sel)| {
+                    sel.dragging = false;
+                    sel.anchor != sel.head
+                });
+                if !some {
+                    self.screen_selection = None;
+                }
+                return (Vec::new(), some);
+            }
             MouseEventKind::Drag(MouseButton::Left) => {
                 let r = self.regions.transcript;
                 if m.row < r.y {
@@ -1441,6 +1485,13 @@ impl App {
         }
         (Vec::new(), false)
     }
+}
+
+/// The row and column in `area` that the mouse is on, or the nearest one.
+fn screen_pos(area: Rect, m: &MouseEvent) -> (usize, usize) {
+    let y = m.row.clamp(area.y, area.bottom().saturating_sub(1));
+    let x = m.column.clamp(area.x, area.right());
+    ((y - area.y) as usize, (x - area.x) as usize)
 }
 
 /// The display columns of the word (letters, digits, `_`, `-`, `.`, `/`,
@@ -1868,6 +1919,36 @@ mod tests {
         assert!(done);
         assert_eq!(app.selection.unwrap().ordered(), ((0, 2), (0, 9)));
         let _ = KeyEventKind::Press;
+    }
+
+    #[test]
+    fn copying_a_marked_text_again_does_nothing_else() {
+        let mut app = ready();
+        app.approval_requested(approval(1));
+        app.regions.texts = vec![Rect::new(1, 5, 30, 4)];
+        let r = app.transcript.render(40);
+        let ev = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let left = MouseButton::Left;
+        app.on_mouse(ev(MouseEventKind::Down(left), 3, 5), 0, &r);
+        app.on_mouse(ev(MouseEventKind::Drag(left), 90, 90), 0, &r);
+        let (_, copy) = app.on_mouse(ev(MouseEventKind::Up(left), 90, 90), 0, &r);
+        assert!(copy);
+        let (_, sel) = app.screen_selection.expect("a selection");
+        assert_eq!(sel.ordered(), ((0, 2), (3, 30)));
+        app.selected = "text".into();
+        // The first Ctrl+C or Cmd+C copies; the card still waits.
+        let copy = vec![Effect::Copy("text".into())];
+        assert_eq!(app.on_key(ctrl('c')), copy);
+        assert_eq!(app.approvals.len(), 1);
+        app.on_key(ctrl('c'));
+        assert!(app.approvals.is_empty());
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::SUPER));
+        assert_eq!(app.composer.text(), "");
     }
 
     #[test]

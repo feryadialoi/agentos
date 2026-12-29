@@ -41,7 +41,9 @@ flowchart LR
 - **Auto mode** (`permissions.mode: "auto"`) works as in `agentos run` and in the editor, with these cards.
 - **`/undo`** takes back the file changes of the last run that made any. **`/mcp`** shows the MCP servers.
 - **Images** are pasted or dropped. A thumbnail needs a terminal with kitty graphics; else a caption shows.
-- **Copying.** Dragging selects and copies on release, a double click copies a word or path, a triple click a line.
+- **Copying.** Dragging selects and copies on release: in the conversation, the start screen, a card and the status
+  row. In the conversation a double click copies a word or path, a triple click a line. Ctrl+C or Cmd+C while text
+  is marked copies it again and does nothing else.
 
 ## Configuration
 
@@ -53,6 +55,7 @@ flowchart LR
 | What breaks | What the person sees |
 |---|---|
 | No provider or key | The status row says why; `/model` still opens |
+| The session store does not open, or a database does not answer within 5 s | The start screen says why. The chat works and remembers, but only until the program ends |
 | A turn fails | A notice in the conversation; the next message goes on in the same session |
 | The program is closed during a turn | The turn is cancelled; `/sessions` opens the conversation up to the last stored step |
 | The terminal is too low for the help | The help scrolls with the arrows and the wheel |

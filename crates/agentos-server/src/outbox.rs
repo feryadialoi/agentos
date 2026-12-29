@@ -582,10 +582,13 @@ pub async fn retry_delivery(
     };
     match state.executions.retry_outbox(id).await {
         Ok(OutboxChange::Done) => {
+            // Read before the worker wakes: the answer shows the revived row,
+            // not one that is being sent already.
+            let row = state.executions.get_outbox(id).await;
             if let Some(app) = state.gateway.get() {
                 app.outbox.wake();
             }
-            match state.executions.get_outbox(id).await {
+            match row {
                 Ok(Some(row)) => Json(row_json(&row)).into_response(),
                 Ok(None) => ApiError::not_found("delivery", id).into_response(),
                 Err(error) => ApiError::internal(error).into_response(),

@@ -81,6 +81,32 @@ pub struct ModelRequest {
     pub max_output_tokens: u32,
     /// Sampling temperature, if configured.
     pub temperature: Option<f32>,
+    /// How hard the model thinks; `None` leaves it to the model.
+    pub effort: Option<Effort>,
+}
+
+/// How much a model thinks before it answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    /// Not every provider has this one and the next.
+    XHigh,
+    Max,
+}
+
+impl Effort {
+    /// The word that the APIs use for it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
 }
 
 /// Which run a model request belongs to, and for whom. Handed to
@@ -140,6 +166,9 @@ impl ModelResponse {
 pub enum ProviderEvent {
     /// A fragment of assistant text.
     TextDelta { text: String },
+    /// A fragment of what the model thinks, or of its summary. Not part of
+    /// the response.
+    ThinkingDelta { text: String },
     /// The model started emitting a tool-use block.
     ToolUseStarted {
         index: usize,

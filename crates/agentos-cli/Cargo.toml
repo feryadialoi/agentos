@@ -70,6 +70,9 @@ tree-sitter-typescript = "0.23"
 tree-sitter-yaml = "0.7"
 jsonc-parser = { version = "0.35.0", features = ["cst"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation-sys = "0.8"
+
 [dev-dependencies]
 jsonschema.workspace = true
 tempfile.workspace = true

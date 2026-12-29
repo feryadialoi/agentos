@@ -27,6 +27,8 @@ pub struct Record {
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
     pub system: Option<SystemPrompt>,
     pub updated_at_ms: u64,
 }
@@ -54,20 +56,16 @@ impl Records {
         let Some(file) = self.file(&record.id) else {
             return Err(std::io::Error::other("there is no home folder"));
         };
-        let folder = file.parent().unwrap_or(Path::new("."));
-        std::fs::create_dir_all(folder)?;
-        let new = file.with_extension(format!("{}.new", uuid::Uuid::new_v4().simple()));
-        std::fs::write(&new, serde_json::to_vec(record)?)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o600))?;
-        }
-        std::fs::rename(&new, &file)
+        write_private(&file, &serde_json::to_vec(record)?)
+    }
+
+    /// Where the messages of other agents to the session wait.
+    pub fn mail(&self, id: &str) -> Option<PathBuf> {
+        Some(self.file(id)?.with_extension("mail"))
     }
 
     pub fn remove(&self, id: &str) {
-        if let Some(file) = self.file(id) {
+        for file in [self.file(id), self.mail(id)].into_iter().flatten() {
             let _ = std::fs::remove_file(file);
         }
     }
@@ -106,6 +104,20 @@ impl Records {
         }
         Ok(out)
     }
+}
+
+/// Writes the whole file or nothing, for its owner only.
+pub fn write_private(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let folder = file.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(folder)?;
+    let new = file.with_extension(format!("{}.new", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&new, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&new, file)
 }
 
 fn read_file(path: &Path) -> Option<Record> {
@@ -189,6 +201,7 @@ mod tests {
                     title_is_theirs: false,
                     mode: "default".into(),
                     model: None,
+                    effort: None,
                     system: None,
                     // Pairs of the same time.
                     updated_at_ms: number / 2,

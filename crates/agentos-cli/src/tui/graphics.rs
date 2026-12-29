@@ -85,6 +85,29 @@ pub fn probe() -> Caps {
     caps
 }
 
+/// Asks the terminal for its background again, after it may have changed
+/// between light and dark. Nothing else may read stdin meanwhile.
+pub fn probe_ground() -> bool {
+    let mut out = io::stdout();
+    let asked = out.write_all(b"\x1b]11;?\x1b\\\x1b[c");
+    if asked.and_then(|()| out.flush()).is_err() {
+        return false;
+    }
+    let reply = read_until_da1(Duration::from_millis(200));
+    parse_ground(&reply).is_some_and(super::theme::set_ground)
+}
+
+/// Makes the background of the terminal that of the theme, so that no edge
+/// of another color stays around the text. `None`: its own again.
+pub fn paint_ground(ground: Option<(u8, u8, u8)>) {
+    let mut out = io::stdout();
+    let _ = match ground {
+        Some((r, g, b)) => write!(out, "\x1b]11;rgb:{r:02x}/{g:02x}/{b:02x}\x1b\\"),
+        None => write!(out, "\x1b]111\x1b\\"),
+    };
+    let _ = out.flush();
+}
+
 /// `AGENTOS_CELL_SIZE=WxH`, for terminals that report no cell size or a wrong one.
 pub fn cell_size_override() -> Option<(u16, u16)> {
     let v = std::env::var("AGENTOS_CELL_SIZE").ok()?;

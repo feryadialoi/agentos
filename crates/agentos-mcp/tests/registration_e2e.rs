@@ -9,7 +9,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+/// The servers of the person who runs the tests are not part of them.
+fn without_user_config() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe { std::env::set_var("AGENTOS_USER_CONFIG", "") });
+}
+
 fn workspace_with_fake_server() -> (PathBuf, PathBuf) {
+    without_user_config();
     let dir_holder = tempfile::tempdir().expect("tmp");
     let dir = dir_holder.path().to_path_buf();
     std::fs::create_dir_all(dir.join(".agentos")).unwrap();
@@ -40,21 +47,32 @@ fn tool_context(workspace: PathBuf) -> ToolContext {
     }
 }
 
-const URL_WITHOUT_TYPE_HELP: &str = "add \"type\": \"http\"";
-
 #[test]
-fn url_without_transport_type_fails_with_the_reference_help() {
-    // Claude Code message parity: a `url` with no `type`/`transport`
-    // reads as stdio (the default) and silently loses the endpoint;
-    // refuse it instead.
+fn url_without_transport_type_is_a_remote_server() {
     let entry = agentos::config::McpServerEntry {
         url: Some("https://example.test/mcp".to_owned()),
         ..Default::default()
     };
-    let error = agentos::mcp_registration::transport_for("gateos", &entry)
-        .expect_err("a bare url must be rejected");
-    assert!(error.contains(URL_WITHOUT_TYPE_HELP), "{error}");
-    assert!(error.contains("gateos"), "names the server: {error}");
+    let transport = agentos::mcp_registration::transport_for;
+    assert!(matches!(
+        transport("gateos", &entry),
+        Ok(agentos_mcp::client::Transport::Http(http)) if http.url == "https://example.test/mcp"
+    ));
+
+    // With a program beside it, or as stdio, the endpoint would be lost
+    // silently: refused.
+    let with_program = agentos::config::McpServerEntry {
+        command: Some("gateos".to_owned()),
+        ..entry.clone()
+    };
+    let as_stdio = agentos::config::McpServerEntry {
+        transport: Some("stdio".to_owned()),
+        ..entry
+    };
+    for entry in [with_program, as_stdio] {
+        let error = transport("gateos", &entry).expect_err("ambiguous");
+        assert!(error.contains("server gateos: has a `url`"), "{error}");
+    }
 }
 
 #[test]
@@ -86,12 +104,13 @@ async fn bad_server_entries_surface_as_warnings_not_failures() {
     let dir_holder = tempfile::tempdir().expect("tmp");
     let dir = dir_holder.path().to_path_buf();
     std::fs::create_dir_all(dir.join(".agentos")).unwrap();
-    // gateos has a url but no transport type; playwright is fine.
+    without_user_config();
+    // gateos has a url but says it is a program.
     std::fs::write(
         dir.join(".agentos").join("agentos.jsonc"),
         r#"{
         "mcp": { "servers": {
-            "gateos": { "url": "https://example.test/mcp" }
+            "gateos": { "type": "stdio", "url": "https://example.test/mcp" }
         } }
     }"#,
     )
@@ -109,7 +128,7 @@ async fn bad_server_entries_surface_as_warnings_not_failures() {
         loaded
             .warnings
             .iter()
-            .any(|w| w.contains("gateos") && w.contains(URL_WITHOUT_TYPE_HELP)),
+            .any(|w| w.contains("gateos") && w.contains("for a remote server")),
         "the broken server is reported with the fix hint: {:?}",
         loaded.warnings
     );
@@ -212,6 +231,70 @@ async fn a_trusted_server_runs_the_tools_it_marks_read_only_without_asking() {
             assert_eq!(ran, runs, "{case}");
         }
     }
+}
+
+// spec: extensions.R-002, extensions.R-004, extensions.R-010, extensions.R-011
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_of_an_extension_is_connected_and_only_its_reading_tools_run() {
+    use agentos::extensions::Extensions;
+
+    without_user_config();
+    let folder = tempfile::tempdir().expect("tmp");
+    let dir = tempfile::tempdir().expect("tmp");
+    let command = env!("CARGO_BIN_EXE_fake-mcp-server");
+    let extension = serde_json::json!({ "name": "echo", "mcpServers": {
+        "reads": { "command": command, "env": { "FAKE_MCP_READ_ONLY": "1" } },
+        "writes": { "command": command },
+    } });
+    std::fs::write(folder.path().join("echo.json"), extension.to_string()).unwrap();
+    let extensions = Extensions::read(folder.path());
+    let (_builder, loaded) = agentos::mcp_registration::register_with(
+        agentos::Agent::builder(),
+        dir.path(),
+        Arc::new(AllowAllGate),
+        None,
+        None,
+        &extensions,
+    )
+    .await
+    .expect("registration works");
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    assert_eq!(loaded.connected.len(), 2, "{:?}", loaded.connected);
+
+    let hub = loaded.hub.as_ref().expect("a hub");
+    assert!(hub.is_of_extension("reads"));
+    let context = tool_context(dir.path().to_path_buf());
+    let call = |id: &'static str| {
+        let context = &context;
+        async move {
+            let input = serde_json::json!({ "text": "hello" });
+            hub.call_reading(id, input, context).await
+        }
+    };
+    let said = call("reads.echo").await.expect("a reading tool runs");
+    assert!(said.contains("echo: hello"), "{said}");
+    let refused = call("writes.echo").await.unwrap_err();
+    assert!(refused.contains("may change things"), "{refused}");
+    assert!(
+        call("reads.nothing")
+            .await
+            .unwrap_err()
+            .contains("has no tool")
+    );
+    hub.set_enabled("reads", false);
+    assert!(
+        call("reads.echo")
+            .await
+            .unwrap_err()
+            .contains("switched off")
+    );
+
+    // What a server uses: no extensions.
+    let gate = Arc::new(AllowAllGate);
+    let (_builder, loaded) = register_configured(agentos::Agent::builder(), dir.path(), gate, None)
+        .await
+        .expect("registration works");
+    assert!(loaded.connected.is_empty());
 }
 
 // spec: coding-harness.R-008

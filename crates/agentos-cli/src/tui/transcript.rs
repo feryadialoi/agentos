@@ -4,7 +4,7 @@
 //! tool (its timer) is rendered fresh each frame.
 
 use std::cell::RefCell;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use agentos_tools::task_list::{self, TASK_LIST};
 use ratatui::style::{Modifier, Style};
@@ -13,11 +13,12 @@ use serde_json::Value;
 
 use super::code::{self, Language};
 use super::diff::Change;
+use super::fleet::Mail;
 use super::images::{Thumb, human_size};
 use super::markdown::{self, on_surface, picture_rows};
 use super::pictures::{Kind, Pictures, Shown};
-use super::theme;
 use super::wrap::{truncate, width, wrap};
+use super::{memory, theme};
 use crate::chat_text::whole_lines;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -55,6 +56,8 @@ pub struct Tool {
     pub duration_ms: Option<u64>,
     pub error: Option<String>,
     pub output: Option<String>,
+    /// It worked, and what it found needs a look.
+    pub problem: bool,
     /// The end of what a running command printed so far.
     pub live: Vec<u8>,
     /// A task list that a newer one replaces: only the newest is open.
@@ -75,6 +78,7 @@ impl Tool {
             duration_ms: None,
             error: None,
             output: None,
+            problem: false,
             live: Vec::new(),
             replaced: false,
             fold: Fold::default(),
@@ -97,6 +101,14 @@ pub enum Entry {
         text: String,
     },
     Tool(Box<Tool>),
+    /// What the model thinks. `took` is set once it goes on with something
+    /// else; then only a click shows the text.
+    Thinking {
+        text: String,
+        since: Instant,
+        took: Option<Duration>,
+        open: bool,
+    },
     Notice {
         level: Level,
         text: String,
@@ -108,6 +120,8 @@ pub enum Entry {
     },
     /// Images sent with the message above.
     Images(Vec<ImageRef>),
+    /// A message of another agent, or of the person to one.
+    Mail(Mail),
 }
 
 /// An image in the conversation. `thumb` is set once its thumbnail is
@@ -123,7 +137,7 @@ pub struct ImageRef {
 }
 
 /// The rows of an entry, with the width and the revisions they are for.
-type Cached = ((usize, u64, u64), Vec<Line<'static>>);
+type Cached = ((usize, u64, (u64, u64)), Vec<Line<'static>>);
 
 struct Item {
     entry: Entry,
@@ -141,6 +155,8 @@ pub struct Transcript {
     pub fold: Fold,
     /// Diagrams and drawings in the answers.
     pub pictures: Pictures,
+    /// When something last came in.
+    changed: Option<Instant>,
 }
 
 /// The owner of a row between the entries.
@@ -175,12 +191,30 @@ impl Transcript {
                 });
             }
         }
+        self.end_thinking();
+        // The model has thought since the last thing that happened: some
+        // send all of it at once, when it is over.
+        if let (Entry::Thinking { since, .. }, Some(changed)) = (&mut entry, self.changed) {
+            *since = changed;
+        }
+        self.changed = Some(Instant::now());
         self.rev += 1;
         self.items.push(Item {
             entry,
             rev: self.rev,
             cache: RefCell::new(None),
         });
+    }
+
+    /// The model goes on with something else, or was stopped.
+    pub fn end_thinking(&mut self) {
+        if matches!(self.last(), Some(Entry::Thinking { took: None, .. })) {
+            self.update_last(|e| {
+                if let Entry::Thinking { since, took, .. } = e {
+                    *took = Some(since.elapsed());
+                }
+            });
+        }
     }
 
     pub fn last(&self) -> Option<&Entry> {
@@ -198,6 +232,7 @@ impl Transcript {
 
     /// Changes an entry in place and invalidates its rendering.
     pub fn update<R>(&mut self, index: usize, f: impl FnOnce(&mut Entry) -> R) -> Option<R> {
+        self.changed = Some(Instant::now());
         self.rev += 1;
         let rev = self.rev;
         self.items.get_mut(index).map(|item| {
@@ -242,11 +277,11 @@ impl Transcript {
         };
         let fold = self.fold;
         for i in 0..self.items.len() {
-            if matches!(self.items[i].entry, Entry::Tool(_)) {
-                self.update(i, |e| {
-                    if let Entry::Tool(t) = e {
-                        t.fold = fold;
-                    }
+            if matches!(self.items[i].entry, Entry::Tool(_) | Entry::Thinking { .. }) {
+                self.update(i, |e| match e {
+                    Entry::Tool(t) => t.fold = fold,
+                    Entry::Thinking { open, .. } => *open = fold == Fold::Full,
+                    _ => {}
                 });
             }
         }
@@ -257,6 +292,14 @@ impl Transcript {
     /// at `cols` columns. Its first row closes and opens it, the others
     /// show more or less of it. `false`: it is not a tool call.
     pub fn click(&mut self, index: usize, row: usize, rows: usize, cols: usize) -> bool {
+        if let Some(Entry::Thinking { .. }) = self.entry(index) {
+            self.update(index, |e| {
+                if let Entry::Thinking { open, .. } = e {
+                    *open = !*open;
+                }
+            });
+            return true;
+        }
         let Some(Entry::Tool(tool)) = self.entry(index) else {
             return false;
         };
@@ -329,6 +372,8 @@ impl Transcript {
                     || matches!(
                         (p, &item.entry),
                         (Entry::Tool(_), Entry::Tool(_))
+                            | (Entry::Tool(_), Entry::Thinking { .. })
+                            | (Entry::Thinking { .. }, Entry::Tool(_))
                             | (Entry::User(_), Entry::Images(_))
                             | (Entry::Tool(_), Entry::Footer { .. })
                             | (Entry::Notice { .. }, Entry::Footer { .. })
@@ -348,7 +393,8 @@ impl Transcript {
                     Entry::Assistant { .. } | Entry::Tool(_) => self.pictures.rev(),
                     _ => 0,
                 };
-                let now = (cols, item.rev, pictures);
+                // Another theme has other tints.
+                let now = (cols, item.rev, (pictures, theme::rev()));
                 match cache.as_ref() {
                     Some((then, rows)) if *then == now => rows.clone(),
                     _ => {
@@ -372,10 +418,50 @@ impl Transcript {
                 markdown::render(text, cols.min(PROSE), INDENT, &self.pictures)
             }
             Entry::Tool(tool) => render_tool(tool, cols, &self.pictures),
+            Entry::Thinking {
+                text, took, open, ..
+            } => self.render_thinking(text, *took, *open, cols),
             entry => render_plain(entry, cols),
         }
     }
+
+    /// One row, and under it the text: its end while the model thinks, all
+    /// of it once it is opened.
+    fn render_thinking(
+        &self,
+        text: &str,
+        took: Option<Duration>,
+        open: bool,
+        cols: usize,
+    ) -> Vec<Line<'static>> {
+        let head = match took {
+            None => "∴ thinking…".to_owned(),
+            Some(took) => {
+                let took = format_ms(took.as_millis() as u64);
+                format!("∴ thought for {took}{}", if open { OPEN } else { CLOSED })
+            }
+        };
+        let mut out = vec![Line::from(Span::styled(head, theme::dim()))];
+        if took.is_none() || open {
+            let room = cols.min(PROSE).saturating_sub(2);
+            let mut rows = markdown::render(text.trim(), room, INDENT, &self.pictures);
+            if !open {
+                rows.drain(..rows.len().saturating_sub(THINKING_ROWS));
+            }
+            for row in rows {
+                let words = row.spans.into_iter().map(|mut span| {
+                    span.style = theme::dim();
+                    span
+                });
+                out.push(Line::from_iter([Span::raw("  ")].into_iter().chain(words)));
+            }
+        }
+        out
+    }
 }
+
+/// So much of the thinking shows while the model thinks.
+const THINKING_ROWS: usize = 4;
 
 /// Message bodies start in the same column as their label.
 const INDENT: usize = 0;
@@ -386,15 +472,32 @@ const PROSE: usize = 110;
 /// An entry that needs nothing but itself.
 fn render_plain(entry: &Entry, cols: usize) -> Vec<Line<'static>> {
     match entry {
-        Entry::Assistant { .. } | Entry::Tool(_) => Vec::new(),
+        Entry::Assistant { .. } | Entry::Tool(_) | Entry::Thinking { .. } => Vec::new(),
         Entry::User(text) => {
-            // The view puts them on a surface with a bar, like the input.
+            // The view puts them on a surface, with a row of it above and
+            // below, like the input.
             let lines = text.trim_end().split('\n');
-            lines
-                .flat_map(|line| wrap(&[Span::raw(line.to_owned())], cols, &[], &[]))
-                .collect()
+            let rows = lines.flat_map(|line| wrap(&[Span::raw(line.to_owned())], cols, &[], &[]));
+            let edge = || std::iter::once(Line::default());
+            edge().chain(rows).chain(edge()).collect()
         }
         Entry::Images(images) => render_images(images, cols),
+        Entry::Mail(mail) => {
+            let (before, after) = mail.head();
+            let head = Line::from(vec![
+                Span::styled("⇄ ", theme::key()),
+                Span::styled(before, theme::dim()),
+                Span::styled(mail.with.clone(), theme::bold()),
+                Span::styled(after, theme::dim()),
+            ]);
+            let edge = [Span::raw("  ")];
+            let lines = mail.text.lines();
+            let rows = lines.flat_map(|line| {
+                let text = [Span::raw(line.to_owned())];
+                wrap(&text, cols.min(PROSE), &edge, &edge)
+            });
+            std::iter::once(head).chain(rows).collect()
+        }
         Entry::Notice { level, text } => {
             let (mark, style) = match level {
                 Level::Info => ("· ", theme::dim()),
@@ -493,16 +596,17 @@ fn format_ms(ms: u64) -> String {
 const SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
 
 /// The tool that runs a script which calls other tools.
-const EXECUTE: &str = agentos_codemode::tools::EXECUTE_TOOL_NAME;
+pub const EXECUTE: &str = agentos_codemode::tools::EXECUTE_TOOL_NAME;
 
 /// Rows of a change, a script and an output that show without a click.
 const CHANGE_ROWS: usize = 16;
 const SCRIPT_ROWS: usize = 10;
 const OUTPUT_ROWS: usize = 5;
 const RESULT_ROWS: usize = 8;
+const FOUND_ROWS: usize = 6;
 
 /// The MCP tools a script calls, each once: `mcp.call("codeos.refs", …)`.
-fn called(script: &str) -> Vec<&str> {
+pub fn called(script: &str) -> Vec<&str> {
     let mut names = Vec::new();
     for call in script.split("mcp.call(").skip(1) {
         let call = call.trim_start();
@@ -602,6 +706,7 @@ fn tool_rows(tool: &Tool, cols: usize, pictures: &Pictures) -> Vec<Line<'static>
         }
         // A script that ran to an error is not one that worked.
         ToolStatus::Done if script_failed(tool) => ("✗", Style::default().fg(theme::ERR)),
+        ToolStatus::Done if tool.problem => ("!", Style::default().fg(theme::WARN)),
         ToolStatus::Done => ("✓", Style::default().fg(theme::OK)),
         ToolStatus::Failed => ("✗", Style::default().fg(theme::ERR)),
         ToolStatus::Denied => ("⊘", Style::default().fg(theme::ERR)),
@@ -754,6 +859,17 @@ fn tool_rows(tool: &Tool, cols: usize, pictures: &Pictures) -> Vec<Line<'static>
             out.push(more(rest, "more "));
         }
     }
+    let found = tool.output.as_deref().filter(|_| tool.problem && !full);
+    if let Some(found) = found {
+        let lines: Vec<&str> = found.trim_end().lines().collect();
+        for line in lines.iter().take(FOUND_ROWS) {
+            let cells = [gutter.clone(), vec![Span::raw((*line).to_owned())]].concat();
+            out.push(cut_row(cells, cols));
+        }
+        if lines.len() > FOUND_ROWS {
+            out.push(more(lines.len() - FOUND_ROWS, "more "));
+        }
+    }
     // The end of what a command printed says how it went.
     let ended = match (tool.name.as_str(), tool.status, full) {
         ("shell", ToolStatus::Done, false) => tool.output.as_deref(),
@@ -843,7 +959,20 @@ fn tool_rows(tool: &Tool, cols: usize, pictures: &Pictures) -> Vec<Line<'static>
     if let Some(err) = &tool.error {
         block(err, None, Style::default().fg(theme::ERR), 40, &mut out);
     }
+    // Memories read better as a list than as JSON.
+    let memories = memory::recalled_by(tool);
+    for memory in memories.iter().flatten() {
+        let when = format!("  {}", memory.when());
+        let text = [
+            Span::raw(memory.statement.clone()),
+            Span::styled(when, theme::dim()),
+        ];
+        let mark = [gutter.clone(), vec![Span::styled("• ", theme::dim())]].concat();
+        let rest = [gutter.clone(), vec![Span::raw("  ")]].concat();
+        out.extend(wrap(&text, cols, &mark, &rest));
+    }
     match &tool.output {
+        _ if memories.is_some() => {}
         Some(output) if !output.trim().is_empty() && Some(output) != tool.error.as_ref() => {
             out.push(Line::from(
                 gutter
@@ -1041,9 +1170,8 @@ mod tests {
         tr.push(Entry::Tool(tool("read_file", json!({"path": "b"})).into()));
         let r = tr.render(40);
         let text: Vec<String> = r.lines.iter().map(line_text).collect();
-        assert_eq!(text.len(), 4);
-        assert_eq!(text[1], "");
-        assert_eq!(r.owner, vec![0, NOBODY, 1, 2]);
+        assert_eq!(text[..4], ["", "hi", "", ""]);
+        assert_eq!(r.owner, vec![0, 0, 0, NOBODY, 1, 2]);
     }
 
     #[test]
@@ -1058,7 +1186,7 @@ mod tests {
             thumb: None,
         }]));
         let text: Vec<String> = tr.render(40).lines.iter().map(line_text).collect();
-        assert_eq!(text, vec!["look", "▣ a.png · 40×20 · 2 KB"]);
+        assert_eq!(text, vec!["", "look", "", "▣ a.png · 40×20 · 2 KB"]);
         tr.set_thumb(
             9,
             Thumb {
@@ -1068,10 +1196,10 @@ mod tests {
             },
         );
         let r = tr.render(40);
-        assert_eq!(r.lines.len(), 4);
-        assert_eq!(width(&line_text(&r.lines[1])), 3);
-        assert_eq!(r.lines[1].spans[1].content, placeholder(0, 0));
-        assert_eq!(r.lines[1].spans[1].style.fg, Some(id_color(5)));
+        assert_eq!(r.lines.len(), 6);
+        assert_eq!(width(&line_text(&r.lines[3])), 3);
+        assert_eq!(r.lines[3].spans[1].content, placeholder(0, 0));
+        assert_eq!(r.lines[3].spans[1].style.fg, Some(id_color(5)));
     }
 
     #[test]

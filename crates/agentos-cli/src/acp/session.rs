@@ -7,14 +7,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agentos::auto_mode;
+use agentos::config::ProviderKind;
+use agentos::extensions::Channel;
+use agentos::mcp_registration::Listener;
 use agentos::policies::ApprovalChoice;
 use agentos::session::SessionStore;
 use agentos::{Agent, SessionId, SteerQueue};
+use agentos_core::model::Effort;
+use agentos_mcp::client::NoticeSender;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use super::fleet;
 use super::host::HostSession;
+use super::mail::{Letter, Mailbox};
 use super::records::{Record, Records, now_ms, rfc3339};
 use super::rpc::{Client, RpcError, lock};
 use crate::config_resolve::ResolvedConfig;
@@ -29,6 +36,8 @@ pub struct Abilities {
     pub notices: bool,
     pub compaction: bool,
     pub terminal_auth: bool,
+    /// It starts a turn when other agents wrote.
+    pub mail: bool,
 }
 
 impl Abilities {
@@ -43,6 +52,7 @@ impl Abilities {
             notices: named("/session/notices"),
             compaction: named("/session/compaction"),
             terminal_auth: on("/auth/terminal"),
+            mail: on("/_meta/agentos/mail"),
         }
     }
 }
@@ -67,10 +77,10 @@ impl Mode {
 
     fn name_and_description(self) -> (&'static str, &'static str) {
         match self {
-            Self::Default => ("Default", "Asks before changes and commands"),
+            Self::Default => ("Manual", "Asks before changes and commands"),
             Self::AcceptEdits => (
                 "Accept edits",
-                "Changes ordinary project files without asking, asks before commands",
+                "Changes project files freely, asks before commands",
             ),
             Self::Plan => ("Plan", "Only reads and plans, changes nothing"),
             Self::Auto => (
@@ -102,10 +112,30 @@ impl Mode {
     }
 }
 
+/// The value that leaves the thinking to the model.
+const AUTOMATIC: &str = "auto";
+
+/// How hard the model can think, for the provider that `model` runs on.
+fn efforts(model: Option<&str>, resolved: &ResolvedConfig) -> Vec<Effort> {
+    let provider = model.and_then(|model| Some(model.split_once('/')?.0));
+    let provider = provider.and_then(|name| resolved.providers.get(name));
+    let mut efforts = vec![Effort::Low, Effort::Medium, Effort::High];
+    let kind = provider.and_then(|provider| provider.kind.as_ref());
+    if matches!(
+        kind,
+        Some(ProviderKind::Anthropic | ProviderKind::ClaudeCode)
+    ) {
+        efforts.extend([Effort::XHigh, Effort::Max]);
+    }
+    efforts
+}
+
 /// The settings a person can change in the editor.
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub mode: Mode,
+    /// `None`: as the model decides.
+    pub effort: Option<Effort>,
     pub model: Option<String>,
     /// Every model known, as `provider/model`.
     pub models: Vec<String>,
@@ -126,6 +156,7 @@ impl Settings {
         });
         Self {
             mode: Mode::first(resolved),
+            effort: None,
             model,
             models,
         }
@@ -141,6 +172,9 @@ impl Settings {
                 self.model = Some(model.clone());
             }
         }
+        self.effort = efforts(self.model.as_deref(), resolved)
+            .into_iter()
+            .find(|effort| Some(effort.as_str()) == record.effort.as_deref());
     }
 
     pub fn modes_json(&self, resolved: &ResolvedConfig) -> Value {
@@ -167,6 +201,28 @@ impl Settings {
                 "currentValue": current, "options": model_choices(&self.models, current),
             }));
         }
+        let mut choices = vec![json!({
+            "value": AUTOMATIC, "name": "Automatic", "description": "As much as the model decides",
+        })];
+        choices.extend(
+            efforts(self.model.as_deref(), resolved)
+                .iter()
+                .map(|effort| {
+                    let (name, description) = match effort {
+                        Effort::Low => ("Low", "Short thinking, fast answers"),
+                        Effort::Medium => ("Medium", "For everyday work"),
+                        Effort::High => ("High", "For hard problems, slower"),
+                        Effort::XHigh => ("Xhigh", "For long work of many steps"),
+                        Effort::Max => ("Max", "As much as it can, slowest and most tokens"),
+                    };
+                    json!({ "value": effort.as_str(), "name": name, "description": description })
+                }),
+        );
+        options.push(json!({
+            "id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+            "description": "How much the model thinks before it answers",
+            "currentValue": self.effort.map_or(AUTOMATIC, Effort::as_str), "options": choices,
+        }));
         json!(options)
     }
 
@@ -184,6 +240,18 @@ impl Settings {
                     return Err(format!("there is no model {value:?}"));
                 }
                 self.model = Some(value.to_owned());
+                if self
+                    .effort
+                    .is_some_and(|now| !efforts(Some(value), resolved).contains(&now))
+                {
+                    self.effort = Some(Effort::High);
+                }
+            }
+            "effort" if value == AUTOMATIC => self.effort = None,
+            "effort" => {
+                let efforts = efforts(self.model.as_deref(), resolved);
+                let effort = efforts.into_iter().find(|effort| effort.as_str() == value);
+                self.effort = Some(effort.ok_or_else(|| format!("there is no effort {value:?}"))?);
             }
             _ => return Err(format!("there is no option {id:?}")),
         }
@@ -263,6 +331,11 @@ pub struct Session {
     agent: tokio::sync::Mutex<Option<(BuiltWith, Agent)>>,
     turn: Mutex<Option<(CancellationToken, Reach)>>,
     ended: Notify,
+    pub mail: Mutex<Mailbox>,
+    /// Takes the notices of the channel of an extension.
+    notices: NoticeSender,
+    /// Follows the other agents for the client, while it shows them.
+    following: Mutex<Option<tokio_util::sync::DropGuard>>,
 }
 
 /// Marks the session as busy until it is dropped.
@@ -307,7 +380,12 @@ impl Session {
     pub fn new(parts: Parts) -> Arc<Self> {
         let planning = parts.settings.mode == Mode::Plan;
         parts.host.planning.store(planning, Ordering::SeqCst);
-        Arc::new(Self {
+        let file = parts.records.as_ref().and_then(|all| all.mail(&parts.id));
+        let (notices, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        let session = Arc::new(Self {
+            mail: Mutex::new(Mailbox::open(file)),
+            notices,
+            following: Mutex::default(),
             skills: skills(&parts.resolved),
             id: parts.id,
             cwd: parts.cwd,
@@ -324,7 +402,125 @@ impl Session {
             agent: tokio::sync::Mutex::default(),
             turn: Mutex::default(),
             ended: Notify::new(),
-        })
+        });
+        // Ends with the session, which holds the other end.
+        let weak = Arc::downgrade(&session);
+        tokio::spawn(async move {
+            while let Some(notice) = heard.recv().await {
+                let letter = Letter::of(&notice);
+                if let Some((session, letter)) = weak.upgrade().zip(letter) {
+                    session.mail_arrived(letter);
+                }
+            }
+        });
+        session
+    }
+
+    /// Another agent wrote: the running turn reads it at its next step, else
+    /// the client starts one for it.
+    fn mail_arrived(&self, letter: Letter) {
+        let letter = match self.channel() {
+            Some(channel) => letter.answered_through(&channel.server),
+            None => letter,
+        };
+        let text = letter.for_model();
+        {
+            let mut mail = lock(&self.mail);
+            // In the file first: the channel does not send it again.
+            mail.arrived(letter);
+            if !mail.is_held() && self.steer(&text) {
+                mail.given(1);
+                return;
+            }
+        }
+        self.tell_mail();
+    }
+
+    /// Tells the client which messages of other agents wait, also that none
+    /// does any more.
+    pub fn tell_mail(&self) {
+        let (from, held) = {
+            let mail = lock(&self.mail);
+            let from = mail.waiting().iter().map(|letter| letter.from.clone());
+            (from.collect::<Vec<_>>(), mail.is_held())
+        };
+        if self.abilities.mail {
+            if self.channel().is_some() {
+                let news = json!({ "sessionId": self.id, "from": from, "held": held });
+                self.client.notify("_agentos/mail", &news);
+            }
+        } else if let Some(first) = from.first() {
+            let title = format!("A message from {first} is waiting");
+            self.tell(
+                "info",
+                &title,
+                "The agent reads it with your next message.",
+                false,
+            );
+        }
+    }
+
+    /// The server through which other agents write to this session.
+    fn channel(&self) -> Option<&Channel> {
+        self.resolved.extensions.channel()
+    }
+
+    /// The other agents, for the person at the client.
+    pub async fn fleet(&self) -> Result<Value, RpcError> {
+        let channel = self
+            .channel()
+            .ok_or_else(|| RpcError::invalid("no extension connects this agent to others"))?;
+        let agent = self.agent().await?;
+        let me = lock(&self.mail).address.clone();
+        let agents = fleet::agents(&agent, &channel.server, me.as_deref()).await;
+        let agents = agents.map_err(RpcError::internal)?;
+        Ok(json!({ "sessionId": self.id, "me": me, "agents": agents }))
+    }
+
+    /// Sends news of the other agents by itself, or stops that.
+    pub fn follow_fleet(self: &Arc<Self>, on: bool) {
+        let mut following = lock(&self.following);
+        if !on {
+            *following = None;
+        }
+        let entry = self
+            .channel()
+            .and_then(|channel| self.resolved.mcp_servers.get(&channel.server));
+        let Some(entry) = entry.filter(|_| on && following.is_none()) else {
+            return;
+        };
+        let stop = CancellationToken::new();
+        *following = Some(stop.clone().drop_guard());
+        let (entry, weak) = (entry.clone(), Arc::downgrade(self));
+        tokio::spawn(stop.run_until_cancelled_owned(async move {
+            let news = Notify::new();
+            let tell = async {
+                loop {
+                    news.notified().await;
+                    tokio::time::sleep(fleet::SETTLED).await;
+                    let Some(session) = weak.upgrade() else {
+                        return;
+                    };
+                    if let Ok(now) = session.fleet().await {
+                        session.client.notify("_agentos/fleet", &now);
+                    }
+                }
+            };
+            tokio::select! {
+                () = fleet::follow(&entry, &news) => {}
+                () = tell => {}
+            }
+        }));
+    }
+
+    /// Sends a message of the person to another agent.
+    pub async fn write_to(&self, to: &str, text: &str) -> Result<Value, RpcError> {
+        let channel = self
+            .channel()
+            .ok_or_else(|| RpcError::invalid("no extension connects this agent to others"))?;
+        let agent = self.agent().await?;
+        let sent = fleet::send(&agent, &channel.server, to, text).await;
+        sent.map(|()| json!({})).map_err(RpcError::internal)
     }
 
     pub fn update(&self, update: &Value) {
@@ -355,6 +551,10 @@ impl Session {
 
     pub fn mode(&self) -> Mode {
         lock(&self.settings).mode
+    }
+
+    pub fn effort(&self) -> Option<Effort> {
+        lock(&self.settings).effort
     }
 
     /// Modes and options for a response.
@@ -402,11 +602,16 @@ impl Session {
             title_is_theirs: conversation.title_is_theirs,
             mode: settings.mode.id().into(),
             model: settings.model,
+            effort: settings.effort.map(|effort| effort.as_str().to_owned()),
             system: self.host.system.clone(),
             updated_at_ms: now_ms(),
         };
         if let Err(error) = records.write(&record) {
             tracing::warn!(%error, "this session will not be listed");
+        }
+        let mail = lock(&self.mail);
+        if mail.address.is_some() {
+            mail.save();
         }
     }
 
@@ -468,6 +673,17 @@ impl Session {
             user_nickname: built_with.user_nickname.clone(),
             ..self.resolved.clone()
         };
+        let mut host = self.host.clone();
+        if self.channel().is_some() {
+            // Its name is free again only when the old connection is gone.
+            if let Some((_, old)) = held.take() {
+                stop_servers(&old).await;
+            }
+            host.servers.listener = Some(Listener {
+                notices: self.notices.clone(),
+                address: lock(&self.mail).address.clone(),
+            });
+        }
         let builder = crate::build_agent_builder(
             &resolved,
             &crate::model_fallback_of(&resolved),
@@ -475,7 +691,7 @@ impl Session {
             // Each turn brings its own.
             Some(Arc::new(ApprovalChoice::DenyAll)),
             None,
-            Some(&self.host),
+            Some(&host),
         )
         .await
         .map_err(|error| RpcError::internal(format!("{error:#}")))?;
@@ -486,6 +702,20 @@ impl Session {
             .map_err(|error| RpcError::internal(format!("building the agent: {error}")))?;
         if let Some((_, old)) = held.replace((built_with, agent.clone())) {
             stop_servers(&old).await;
+        }
+        if let Some(channel) = self.channel() {
+            if let Some(address) = fleet::address(&agent, &channel.server).await {
+                // A connection made again keeps the name.
+                if let Some(hub) = agent.mcp_hub() {
+                    let env = channel.env_for(Some(&address));
+                    hub.listen(&channel.server, env, self.notices.clone());
+                }
+                lock(&self.mail).address = Some(address);
+                self.save();
+            }
+        }
+        for problem in &resolved.extensions.warnings {
+            self.tell("warning", "An extension is not used", problem, false);
         }
         for (name, health) in self.servers(&agent) {
             if let Err(problem) = health {
@@ -502,6 +732,14 @@ impl Session {
         crate::chat_text::servers(agent, own.chain(self.host.servers.servers.keys()))
     }
 
+    /// Searches the memory for the person at the client.
+    pub async fn recall(&self, query: &str) -> Result<Value, RpcError> {
+        let agent = self.agent().await?;
+        let answer = crate::chat_text::recall(&agent, query).await;
+        let answer = answer.map_err(RpcError::internal)?;
+        Ok(json!({ "answer": answer }))
+    }
+
     /// The tool servers for a client that manages them. `change` first
     /// connects one again (`true`) or switches it off.
     pub async fn manage_servers(&self, change: Option<(&str, bool)>) -> Result<Value, RpcError> {
@@ -516,6 +754,30 @@ impl Session {
         let names = self.resolved.mcp_servers.keys().chain(hosted.keys());
         let servers = crate::chat_text::server_list(&agent, names).await;
         Ok(json!({ "servers": servers }))
+    }
+
+    /// Starts a sign-in to a tool server and returns the page for it. How it
+    /// went comes as an `_agentos/servers` notification.
+    pub async fn sign_in(self: &Arc<Self>, name: &str) -> Result<Value, RpcError> {
+        let hosted = &self.host.servers.servers;
+        let entry = hosted.get(name).or(self.resolved.mcp_servers.get(name));
+        let entry = entry
+            .ok_or_else(|| RpcError::invalid(format!("there is no MCP server {name:?}")))?
+            .clone();
+        let agent = self.agent().await?;
+        let begun = crate::mcp_sign_in::start(name, &entry, agent.workspace()).await;
+        let begun = begun.map_err(RpcError::internal)?;
+        let url = begun.url.clone();
+        let (session, name) = (self.clone(), name.to_owned());
+        tokio::spawn(async move {
+            let failed = begun.finish().await.err();
+            let now = session.manage_servers(Some((&name, true))).await;
+            let mut news = now.unwrap_or_default();
+            news["sessionId"] = json!(session.id);
+            news["failed"] = json!(failed.map(|why| format!("could not sign in to {name}: {why}")));
+            session.client.notify("_agentos/servers", &news);
+        });
+        Ok(json!({ "url": url }))
     }
 
     /// Starts a turn; an error while another one runs.
@@ -559,6 +821,7 @@ impl Session {
 
     /// Cancels what runs, waits for its end and lets go of everything.
     pub async fn close(&self) {
+        *lock(&self.following) = None;
         self.cancel();
         loop {
             let ended = self.ended.notified();

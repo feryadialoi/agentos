@@ -24,8 +24,9 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 
 use super::Msg;
-use super::app::{Answer, App, Effect, PendingApproval, Phase};
+use super::app::{Answer, App, Choice, EFFORT, Effect, MODE, PendingApproval, Phase};
 use super::diff::Change;
+use super::fleet::Mail;
 use super::images::Attachment;
 use super::transcript::{Entry, Level, Tool, ToolStatus};
 use crate::acp::rpc::lock;
@@ -38,6 +39,8 @@ pub enum News {
     Gone(String),
     /// A `session/update` of this session.
     Update(Value),
+    /// Messages of these agents wait, for the person when it is `true`.
+    Mail(Vec<String>, bool),
     /// It asks about this call.
     Asked(Value),
     /// The person answered about this call.
@@ -57,6 +60,8 @@ struct State {
     can_load: bool,
     can_list: bool,
     can_see: bool,
+    /// It takes files, and so what a command printed, beside the message.
+    can_attach: bool,
     /// It takes an addition to its system prompt.
     takes_system: bool,
     /// It takes messages while it works, and moves commands to the
@@ -77,8 +82,8 @@ impl State {
         self.options.iter().find(is)
     }
 
-    /// The choices of an option as (value, name), groups taken apart.
-    fn choices(&self, category: &str) -> Vec<(String, String)> {
+    /// The choices of an option, groups taken apart.
+    fn choices(&self, category: &str) -> Vec<Choice> {
         let options = self.option(category).map(|o| &o["options"]);
         let flat = options.and_then(Value::as_array).into_iter().flatten();
         let flat = flat.flat_map(|choice| match choice["options"].as_array() {
@@ -87,8 +92,11 @@ impl State {
         });
         flat.filter_map(|choice| {
             let value = choice["value"].as_str()?;
-            let name = choice["name"].as_str().unwrap_or(value);
-            Some((value.to_owned(), name.to_owned()))
+            Some(Choice {
+                value: value.to_owned(),
+                name: choice["name"].as_str().unwrap_or(value).to_owned(),
+                about: choice["description"].as_str().unwrap_or_default().into(),
+            })
         })
         .collect()
     }
@@ -289,6 +297,7 @@ impl Inner {
                 "fs": { "readTextFile": false, "writeTextFile": false },
                 "terminal": false,
                 "session": { "notices": {} },
+                "_meta": { "agentos": { "mail": true } },
             },
         });
         let answer = self.request("initialize", hello).await?;
@@ -310,6 +319,7 @@ impl Inner {
             state.can_steer = able["_meta"]["agentos"]["steer"] == true;
             state.can_list = able["sessionCapabilities"]["list"].is_object();
             state.can_see = able["promptCapabilities"]["image"] == true;
+            state.can_attach = able["promptCapabilities"]["embeddedContext"] == true;
         }
         self.new_session().await
     }
@@ -408,6 +418,27 @@ impl Inner {
                 }
                 self.news(News::Update(update.clone()));
             }
+            // A sign-in to one of them has ended.
+            ("_agentos/servers", None) => {
+                if let Some(why) = params["failed"].as_str() {
+                    let _ = self.tx.send(Msg::Error(why.to_owned()));
+                }
+                if let Ok(servers) = serde_json::from_value(params["servers"].clone()) {
+                    let _ = self.tx.send(Msg::Servers(servers));
+                }
+            }
+            ("_agentos/mail", None) => {
+                let open = lock(&self.state).session.clone();
+                // At the start the session is known only a moment later.
+                if open.is_none_or(|open| params["sessionId"] == open.as_str()) {
+                    let from = params["from"].as_array().into_iter().flatten();
+                    let from = from.filter_map(|name| name.as_str().map(str::to_owned));
+                    self.news(News::Mail(from.collect(), params["held"] == true));
+                }
+            }
+            ("_agentos/fleet", None) => {
+                let _ = self.tx.send(fleet_of(params.clone()));
+            }
             ("session/request_permission", Some(id)) => self.asked(id.clone(), params),
             (_, Some(id)) => self.send(&json!({
                 "jsonrpc": "2.0", "id": id,
@@ -472,9 +503,44 @@ impl Inner {
         });
     }
 
-    async fn prompt(&self, text: String, images: Vec<Attachment>) {
+    /// Lets the agent read what other agents wrote.
+    async fn read_mail(&self, go_on: bool) {
         let session = lock(&self.state).session.clone();
+        let params = json!({
+            "sessionId": session, "prompt": [],
+            "_meta": { "agentos.dev/mail": { "goOn": go_on } },
+        });
+        let answer = self.request("session/prompt", params).await;
+        let ended = answer.map(|a| a["stopReason"].as_str().unwrap_or("end_turn").to_owned());
+        self.news(News::Ended(ended));
+        if let Err(error) = self.list_sessions().await {
+            tracing::warn!(error, "the sessions are not listed");
+        }
+    }
+
+    /// `notes` are commands that the person ran, and what they printed.
+    async fn prompt(&self, text: String, images: Vec<Attachment>, notes: Vec<(String, String)>) {
+        let (session, can_attach) = {
+            let state = lock(&self.state);
+            (state.session.clone(), state.can_attach)
+        };
         let mut blocks = vec![json!({ "type": "text", "text": text })];
+        let notes: Vec<Value> = notes
+            .into_iter()
+            .map(|(command, printed)| {
+                let text = format!("I ran `{command}` myself. It printed:\n{printed}");
+                match can_attach {
+                    true => json!({ "type": "resource", "resource": {
+                        "uri": "terminal:my-command", "mimeType": "text/plain", "text": text,
+                    } }),
+                    false => json!({ "type": "text", "text": format!("{text}\n\n") }),
+                }
+            })
+            .collect();
+        // Beside the message, never inside it: the words of a program are
+        // not the words of the person.
+        let at = if can_attach { 1 } else { 0 };
+        blocks.splice(at..at, notes);
         let encode = |data: &[u8]| base64::engine::general_purpose::STANDARD.encode(data);
         blocks.extend(images.iter().map(|image| {
             json!({ "type": "image", "mimeType": image.media_type, "data": encode(&image.data) })
@@ -537,7 +603,8 @@ impl Client {
                 if !images.is_empty() && !lock(&inner.state).can_see {
                     app.toast("this agent cannot see images");
                 }
-                tokio::spawn(async move { inner.prompt(text, images).await });
+                let notes = app.take_shell_notes();
+                tokio::spawn(async move { inner.prompt(text, images, notes).await });
             }
             Effect::Cancel => {
                 let session = lock(&inner.state).session.clone();
@@ -600,6 +667,71 @@ impl Client {
                     });
                 });
             }
+            Effect::ReadMail(go_on) => {
+                tokio::spawn(async move { inner.read_mail(go_on).await });
+            }
+            Effect::Fleet(follow) => {
+                let mut params = json!({ "sessionId": lock(&inner.state).session });
+                if let Some(follow) = follow {
+                    params["follow"] = follow.into();
+                }
+                let is_agentos = lock(&inner.state).is_agentos;
+                tokio::spawn(async move {
+                    let answer = match is_agentos {
+                        true => inner.request("_agentos/fleet", params).await,
+                        false => Err("this agent does not know other agents".to_owned()),
+                    };
+                    let _ = inner.tx.send(match answer {
+                        Ok(answer) => fleet_of(answer),
+                        Err(why) => Msg::Fleet(None, Err(why)),
+                    });
+                });
+            }
+            Effect::WriteTo(to, text) => {
+                let session = lock(&inner.state).session.clone();
+                tokio::spawn(async move {
+                    let params = json!({ "sessionId": session, "to": to, "text": text });
+                    let sent = inner.request("_agentos/fleet", params).await.map(|_| ());
+                    let _ = inner.tx.send(Msg::Written(to, text, sent));
+                });
+            }
+            Effect::Recall(query) => {
+                let (session, is_agentos) = {
+                    let state = lock(&inner.state);
+                    (state.session.clone(), state.is_agentos)
+                };
+                let typed_out = super::memory::typed_out();
+                tokio::spawn(async move {
+                    if !typed_out.await {
+                        return;
+                    }
+                    let params = json!({ "sessionId": session, "query": query });
+                    let answer = match is_agentos {
+                        true => inner.request("_agentos/memory", params).await,
+                        false => Err("this agent has no memory to search".to_owned()),
+                    };
+                    let answer = answer.map(|answer| match answer["answer"].as_str() {
+                        Some(answer) => answer.to_owned(),
+                        None => String::new(),
+                    });
+                    let _ = inner.tx.send(Msg::Recalled(query, answer));
+                });
+            }
+            Effect::SignIn(name) => {
+                let params = json!({
+                    "sessionId": lock(&inner.state).session, "name": name, "signIn": true,
+                });
+                tokio::spawn(async move {
+                    let begun = inner.request("_agentos/servers", params).await;
+                    let failed = match begun {
+                        Ok(begun) => super::open_page(begun["url"].as_str().unwrap_or_default()),
+                        Err(why) => Some(Msg::Error(why)),
+                    };
+                    if let Some(failed) = failed {
+                        let _ = inner.tx.send(failed);
+                    }
+                });
+            }
             Effect::NewSession => reopen(app, Reopen::New),
             Effect::OpenSession(id) => {
                 let (known, can_load) = {
@@ -624,27 +756,32 @@ impl Client {
             }
             Effect::LoadModels => {
                 let models = lock(&inner.state).choices("model");
-                app.set_models(models.into_iter().map(|(value, _)| value).collect());
+                app.set_models(models.into_iter().map(|model| model.value).collect());
+            }
+            Effect::LoadChoices(option) => {
+                let state = lock(&inner.state);
+                app.set_choices(state.choices(option), state.current(option));
+            }
+            Effect::Choose(option, value) => {
+                let choices = lock(&inner.state).choices(option);
+                let choice = choices.into_iter().find(|c| c.value == value)?;
+                app.chosen(option, &choice);
+                tokio::spawn(async move {
+                    if let Err(why) = inner.set_option(option, value).await {
+                        let _ = inner.tx.send(Msg::Error(why));
+                    }
+                });
             }
             Effect::SetModel(model) => reopen(app, Reopen::Option("model", model)),
             Effect::NextMode => {
                 let state = lock(&inner.state);
-                let modes = state.choices("mode");
-                let now = state.current("mode");
-                let at = modes
-                    .iter()
-                    .position(|(value, _)| Some(value.as_str()) == now);
+                let modes = state.choices(MODE);
+                let now = state.current(MODE);
+                let at = modes.iter().position(|m| Some(m.value.as_str()) == now);
                 drop(state);
-                if let Some((value, name)) =
-                    modes.get(at.map_or(0, |at| at + 1) % modes.len().max(1))
-                {
-                    app.mode = Some(name.clone());
-                    let value = value.clone();
-                    tokio::spawn(async move {
-                        if let Err(why) = inner.set_option("mode", value).await {
-                            let _ = inner.tx.send(Msg::Error(why));
-                        }
-                    });
+                let next = modes.get(at.map_or(0, |at| at + 1) % modes.len().max(1));
+                if let Some(next) = next {
+                    return self.handle(app, Effect::Choose(MODE, next.value.clone()));
                 }
             }
             // The TUI itself answers the cards.
@@ -658,7 +795,7 @@ impl Client {
     fn command(&self, app: &mut App, command: &str) {
         app.start_command();
         let (inner, command) = (self.inner.clone(), command.to_owned());
-        tokio::spawn(async move { inner.prompt(command, Vec::new()).await });
+        tokio::spawn(async move { inner.prompt(command, Vec::new(), Vec::new()).await });
     }
 
     /// Shows what the agent has to say.
@@ -686,6 +823,7 @@ impl Client {
                 self.settings(app);
                 show_update(app, &update, &self.inner.cwd);
             }
+            News::Mail(from, held) => return app.mail_waits(from, held),
             News::Asked(call) => {
                 let id = show_call(app, &call, &self.inner.cwd, false);
                 app.transcript
@@ -720,12 +858,15 @@ impl Client {
         if app.model != model {
             app.model = model.to_owned();
         }
-        let mode = state.current("mode");
-        let modes = state.choices("mode");
-        app.mode = modes
-            .into_iter()
-            .find(|(value, _)| Some(value.as_str()) == mode)
-            .map(|(_, name)| name);
+        let name = |option: &str| {
+            let now = state.current(option);
+            let mut choices = state.choices(option).into_iter();
+            choices
+                .find(|c| Some(c.value.as_str()) == now)
+                .map(|c| c.name)
+        };
+        app.mode = name(MODE);
+        app.effort = name(EFFORT);
     }
 
     /// Ends the agent: it gets a moment to store what it has.
@@ -778,6 +919,15 @@ fn show_update(app: &mut App, update: &Value, cwd: &std::path::Path) {
             }
             let text = text().to_owned();
             app.on_event(AgentEvent::ModelResponseChunk { text });
+        }
+        "agent_thought_chunk" => {
+            let text = text().to_owned();
+            app.on_event(AgentEvent::ModelThinkingChunk { text });
+        }
+        "user_message_chunk" if update["_meta"]["agentos.dev/mail"].is_object() => {
+            if let Some(mail) = Mail::of(&update["_meta"]["agentos.dev/mail"]) {
+                app.transcript.push(Entry::Mail(mail));
+            }
         }
         // The TUI shows what the person writes by itself; this is an
         // earlier conversation.
@@ -833,10 +983,16 @@ fn show_update(app: &mut App, update: &Value, cwd: &std::path::Path) {
     }
 }
 
+fn fleet_of(mut news: Value) -> Msg {
+    let me = news["me"].as_str().map(str::to_owned);
+    let agents = serde_json::from_value(news["agents"].take());
+    Msg::Fleet(me, agents.map_err(|error| error.to_string()))
+}
+
 fn after_question(app: &App) -> bool {
     matches!(
         app.transcript.last(),
-        None | Some(Entry::User(_) | Entry::Images(_))
+        None | Some(Entry::User(_) | Entry::Images(_) | Entry::Mail(_))
     )
 }
 
@@ -877,6 +1033,12 @@ fn show_call(app: &mut App, call: &Value, cwd: &std::path::Path, with_text: bool
         }
         if let (Some(title), true) = (call["title"].as_str(), t.title.is_some()) {
             t.title = Some(title.to_owned());
+        }
+        // An extension of `agentos acp` made it by itself.
+        let automatic = &call["_meta"][crate::acp::describe::AUTOMATIC];
+        if let Some(about) = automatic["about"].as_str() {
+            t.title = Some(about.to_owned());
+            t.problem = automatic["problem"] == true;
         }
         // Only the first update says at which line the change is.
         if let Some(mut change) = change {
@@ -991,6 +1153,41 @@ mod tests {
             Some(Entry::Tool(tool)) => Tool::clone(tool),
             other => panic!("{other:?}"),
         }
+    }
+
+    // spec: extensions.R-013
+    #[test]
+    fn a_call_of_an_extension_is_a_row_that_says_how_it_ended() {
+        use agentos_core::events::AutomaticOutcome::{Clean, Failed, Said};
+        let mut app = app();
+        let mut ended = |outcome| {
+            let input = json!({ "files": ["/p/a.py"] });
+            for outcome in [None, Some(&outcome)] {
+                let update =
+                    crate::acp::describe::automatic("1", "c.check", "a.py", &input, outcome);
+                show_update(&mut app, &update, cwd());
+            }
+            last_tool(&app)
+        };
+        let title = |tool: &Tool| tool.title.clone().unwrap();
+
+        let row = ended(Clean);
+        assert_eq!(
+            (row.name.as_str(), row.status),
+            ("c.check", ToolStatus::Done)
+        );
+        assert_eq!(title(&row), "a.py · nothing found");
+        let row = ended(Said {
+            text: "line 1".into(),
+            problem: true,
+        });
+        assert_eq!(title(&row), "a.py · problems found");
+        assert!(row.problem && row.output.as_deref() == Some("line 1"));
+        let row = ended(Failed { why: "gone".into() });
+        assert_eq!(
+            (row.status, row.error),
+            (ToolStatus::Failed, Some("gone".into()))
+        );
     }
 
     #[test]

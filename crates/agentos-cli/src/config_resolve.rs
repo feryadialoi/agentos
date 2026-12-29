@@ -17,6 +17,8 @@ pub struct ResolvedConfig {
     /// What the agent calls the person at this machine. A server, which
     /// talks to others, has none.
     pub user_nickname: Option<String>,
+    /// `theme`: the colors of the terminal chat.
+    pub theme: Option<String>,
     /// `agent.profile`: which base system prompt the agent gets.
     pub agent_profile: agentos::config::AgentProfile,
     /// `agent.finish_check`: must pass before a run that changed files ends.
@@ -47,6 +49,8 @@ pub struct ResolvedConfig {
     /// built-in workspace root and before the global root).
     pub skill_directories: Vec<PathBuf>,
     pub mcp_servers: std::collections::BTreeMap<String, agentos::config::McpServerEntry>,
+    /// None until [`ResolvedConfig::with_extensions`].
+    pub extensions: agentos::extensions::Extensions,
     pub compaction: Option<String>,
     pub compaction_soft_tokens: Option<u64>,
     /// v0.7: byte-exact unchanged-read elision for `read_file`.
@@ -70,6 +74,15 @@ pub struct AgentsRuntime {
 }
 
 impl ResolvedConfig {
+    /// With the extensions of the person at this computer. Not for a server,
+    /// where several people talk to the agent.
+    #[must_use]
+    pub fn with_extensions(mut self) -> Self {
+        self.extensions = agentos::extensions::Extensions::load();
+        self.extensions.add_servers(&mut self.mcp_servers);
+        self
+    }
+
     /// Resolves from `workspace` (config source) and CLI overrides.
     pub fn resolve(
         workspace: Option<PathBuf>,
@@ -162,6 +175,7 @@ impl ResolvedConfig {
 
         Ok(Self {
             user_nickname: config.user.as_ref().and_then(|u| u.nickname.clone()),
+            theme: config.theme.clone(),
             agent_name,
             agent_profile: config
                 .agent
@@ -208,6 +222,7 @@ impl ResolvedConfig {
                 .as_ref()
                 .and_then(|m| m.servers.clone())
                 .unwrap_or_default(),
+            extensions: agentos::extensions::Extensions::default(),
             compaction: config.context.as_ref().and_then(|c| c.compaction.clone()),
             compaction_soft_tokens: config.context.as_ref().and_then(|c| c.soft_tokens),
             read_file_elide_unchanged: config

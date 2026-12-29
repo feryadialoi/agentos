@@ -21,6 +21,7 @@ Deterministic rules:
   loading *fails* with a conflict — no file is silently ignored (migrate
   the file, see `migration-jsonc.md`).
 - Layered merge (global + project): ordinary keys are project-wins;
+  `mcpServers` of both are used, by name;
   **security-sensitive settings** (`permissions`, `server.api_key`) that
   differ between layers are a conflict error instead of a silent
   override.
@@ -52,6 +53,16 @@ Deterministic rules:
 ```
 
 A server (`agentos serve`) does not use `user.nickname`: its bots talk with many people.
+
+## Theme
+
+```jsonc
+{
+  "theme": "catppuccin-mocha"   // default: "auto"
+}
+```
+
+`auto` keeps the colors of your terminal and follows it when it goes from light to dark or back. `/theme` in the terminal chat lists the others and shows each one while you move through the list; enter saves it here. They need a terminal with true color. A name that does not exist gives a message and leaves `auto`.
 
 ## Skills
 
@@ -906,7 +917,7 @@ orchestration in one execution.
   // older `mcp.servers` are still read; the same name here wins.
   "mcpServers": {
     "github": {
-      "type": "stdio",            // "stdio" (default) or "http"
+      "type": "stdio",            // or "http"; may be left out: a `url` alone is "http"
       "command": "github-mcp-server",
       "args": ["stdio"],
       "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}" }
@@ -931,6 +942,13 @@ orchestration in one execution.
   }
 }
 ```
+
+Servers in the user-global file are there in every project. A project adds its
+own; for the same name the entry of the project wins.
+
+A remote server that wants a sign-in is shown as such under `/mcp` in
+`agentos code`: open it and choose "Sign in", and the browser does the rest.
+The tokens stay in `.agentos/mcp-auth.json` of the project.
 
 `${VAR}` interpolation happens at spawn/request time: raw credentials never
 appear in resolved configuration snapshots or execution traces. Missing
@@ -957,6 +975,69 @@ servers and toggles need a restart.
 Per-tool permission overrides apply to Code Mode ids as `server.name`
 (`"github.search": "deny"`), as exact rules of the MCP tool policy below; an
 exact rule under `permissions.mcp.tools` wins for the same id.
+
+### Extensions
+
+An extension makes a tool a part of the agent: it brings its MCP servers and
+says which of their tools is called without the model asking. It is one file,
+`*.jsonc` or `*.json`, in the folder `extensions` beside your configuration
+file (`~/.config/agentos/extensions/`). A project cannot bring one, and
+`agentos serve` does not load them.
+
+```jsonc
+// ~/.config/agentos/extensions/codeos.jsonc
+{
+  "name": "codeos",
+  "mcpServers": { "codeos": { "command": "codeos", "args": ["mcp"], "trustReadOnly": true } },
+  "on": {
+    // After the model or a command changed files.
+    "filesChanged": {
+      "tool": "codeos.diagnostics",
+      "input": { "files": "${files}" },   // the full paths
+      "match": ["*.rs", "*.py", "*.ts"],  // left out: every file
+      "clean": "nothing found"            // this answer is not told to the model
+    }
+  }
+}
+```
+
+`on.message` calls a tool when you send a message, before the model starts.
+`${message}` is what you wrote:
+
+```jsonc
+"message": { "tool": "memoryos.recall", "input": { "query": "${message}" }, "timeoutSeconds": 5 }
+```
+
+`channel` lets other agents write to a conversation in `agentos code` or an
+editor. The server gets the variables in `env` and sends the messages as they
+come. `${address}` is the name the conversation had before, so that it keeps
+it; the variable is left out the first time.
+
+```jsonc
+// ~/.config/agentos/extensions/fleetos.jsonc
+{
+  "name": "fleetos",
+  "mcpServers": { "fleetos": { "command": "fleetos", "args": ["mcp", "--kind", "claude"] } },
+  "channel": {
+    "server": "fleetos",
+    "env": { "FLEETOS_CHANNEL": "1", "FLEETOS_ENDPOINT": "${address}" }
+  }
+}
+```
+
+- When the agent is idle, a message starts a turn. When it works, it reads the
+  message at its next step.
+- A message of another agent allows nothing: your rules and cards stay as they
+  are, and auto mode does not take it for your words.
+- After 10 messages in a row without one from you the agent stops reading.
+  Enter with nothing typed lets the agents go on.
+- `/fleet` shows the other agents and lets you write to one yourself.
+
+- Only a tool that its server marks as read-only (`readOnlyHint`) is called by itself.
+- A call that fails or takes longer than `timeoutSeconds` (20 when left out)
+  is shown to you and not told to the model. The run goes on.
+- For a server with the same name, your configuration wins.
+- A file with a mistake is named in a warning, and the others still work.
 
 ### Auto mode (`permissions.mode`)
 

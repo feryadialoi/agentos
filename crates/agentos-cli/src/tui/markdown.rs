@@ -38,6 +38,16 @@ pub fn render(md: &str, cols: usize, indent: usize, pictures: &Pictures) -> Vec<
     for (event, range) in Parser::new_ext(md, opts).into_offset_iter() {
         match event {
             Event::End(TagEnd::CodeBlock) => r.end_code(is_closed(&md[range])),
+            Event::Start(Tag::Emphasis) | Event::End(TagEnd::Emphasis)
+                if is_times(md, range.start, "*") =>
+            {
+                r.event(Event::Text("*".into()));
+            }
+            Event::Start(Tag::Strong) | Event::End(TagEnd::Strong)
+                if is_times(md, range.start, "**") =>
+            {
+                r.event(Event::Text("**".into()));
+            }
             event => r.event(event),
         }
     }
@@ -46,6 +56,14 @@ pub fn render(md: &str, cols: usize, indent: usize, pictures: &Pictures) -> Vec<
         r.out.push(Line::from(r.indent.clone()));
     }
     r.out
+}
+
+/// Whether the stars at `at` multiply, as in `17*23 or 19*21`. Markdown makes
+/// the words between them italic, and the numbers read wrong.
+fn is_times(md: &str, at: usize, stars: &str) -> bool {
+    let is_word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    let after = md[at..].strip_prefix(stars);
+    is_word(md[..at].chars().next_back()) && is_word(after.and_then(|s| s.chars().next()))
 }
 
 /// Whether a fenced block has its closing fence: while an answer comes in,
@@ -563,6 +581,16 @@ mod tests {
         let rows = render(&format!("{open}```\n\nend"), 40, 0, &pictures);
         let why = "⚠ not drawn: Unterminated node";
         assert!(rows.iter().any(|row| line_text(row) == why));
+    }
+
+    #[test]
+    fn numbers_that_are_multiplied_keep_their_stars() {
+        let said = "19*21 is more than 17*23, and 2**3 or 3**2 too";
+        assert_eq!(plain(said, 60), vec![said]);
+        assert_eq!(
+            plain("an *old* and **new** one", 60),
+            ["an old and new one"]
+        );
     }
 
     #[test]

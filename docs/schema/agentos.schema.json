@@ -221,6 +221,14 @@
         }
       ]
     },
+    "theme": {
+      "description": "Colors of the terminal chat: `\"auto\"` follows the terminal, light or\ndark (the default); `/theme` in `agentos code` lists the others.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
     "user": {
       "anyOf": [
         {

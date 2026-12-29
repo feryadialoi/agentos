@@ -5,10 +5,15 @@
 //! Tints (selections, changed lines, the input, code) are mixed from the
 //! background the terminal says it has. A terminal that does not say gets
 //! none, and reverse video for a selection.
+//!
+//! A theme chosen with `/theme` (`themes.rs`) replaces the background here,
+//! and the named colors when the frame is drawn.
 
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{LazyLock, PoisonError, RwLock};
 
 use ratatui::style::{Color, Modifier, Style};
+
+use super::themes::{self, Palette};
 
 pub const ACCENT: Color = Color::Blue;
 pub const OK: Color = Color::Green;
@@ -42,31 +47,81 @@ pub fn key() -> Style {
     Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
 }
 
-type Rgb = (u8, u8, u8);
+pub type Rgb = (u8, u8, u8);
 
-static GROUND: OnceLock<Rgb> = OnceLock::new();
-
-/// The background of the terminal, once, before anything is drawn.
-pub fn set_ground(ground: Rgb) {
-    let _ = GROUND.set(ground);
+/// What the colors come from now.
+#[derive(Clone, Copy)]
+struct Look {
+    /// The background the terminal says it has.
+    terminal: Option<Rgb>,
+    chosen: Option<&'static Palette>,
+    /// Counts up with each change, to draw everything again.
+    rev: u64,
 }
 
-/// Whether the terminal has a dark background. One that does not say is
-/// taken for dark, as most are.
+static LOOK: RwLock<Look> = RwLock::new(Look {
+    terminal: None,
+    chosen: None,
+    rev: 0,
+});
+
+fn look() -> Look {
+    *LOOK.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn change(by: impl FnOnce(&mut Look) -> bool) -> bool {
+    let mut look = LOOK.write().unwrap_or_else(PoisonError::into_inner);
+    let changed = by(&mut look);
+    look.rev += u64::from(changed);
+    changed
+}
+
+/// The background of the terminal. Returns whether it is a new one.
+pub fn set_ground(ground: Rgb) -> bool {
+    change(|look| look.terminal.replace(ground) != Some(ground))
+}
+
+/// Takes the theme with this name; any other name is the terminal's own.
+/// Returns whether it is a new one.
+pub fn choose(name: &str) -> bool {
+    let theme = themes::find(name);
+    let name = |theme: Option<&'static Palette>| theme.map(|theme| theme.name);
+    change(|look| name(std::mem::replace(&mut look.chosen, theme)) != name(theme))
+}
+
+pub fn chosen_theme() -> Option<&'static Palette> {
+    look().chosen
+}
+
+pub fn rev() -> u64 {
+    look().rev
+}
+
+fn ground() -> Option<Rgb> {
+    let look = look();
+    look.chosen.map(|theme| theme.ground).or(look.terminal)
+}
+
+/// Whether the background is dark. A terminal that does not say is taken
+/// for dark, as most are.
 pub fn is_dark() -> bool {
-    GROUND
-        .get()
-        .is_none_or(|(r, g, b)| u32::from(*r) * 3 + u32::from(*g) * 6 + u32::from(*b) < 1280)
+    ground().is_none_or(|(r, g, b)| u32::from(r) * 3 + u32::from(g) * 6 + u32::from(b) < 1280)
+}
+
+/// Whether the terminal shows more than its own 16 colors, which a theme
+/// needs.
+pub fn has_true_color() -> bool {
+    static TRUE_COLOR: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit")
+    });
+    *TRUE_COLOR
 }
 
 /// The background with `part` of `color` in it, where the terminal can show
 /// such a color.
 fn tint(color: Rgb, part: f32) -> Option<Color> {
-    static TRUE_COLOR: LazyLock<bool> = LazyLock::new(|| {
-        std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit")
-    });
-    let ground = GROUND.get().filter(|_| *TRUE_COLOR)?;
-    let (r, g, b) = blend(*ground, color, part);
+    let ground = ground().filter(|_| has_true_color())?;
+    let (r, g, b) = blend(ground, color, part);
     Some(Color::Rgb(r, g, b))
 }
 
@@ -85,7 +140,7 @@ pub fn on_surface() -> Style {
 }
 
 /// `part` of the way from `a` to `b`.
-fn blend(a: Rgb, b: Rgb, part: f32) -> Rgb {
+pub fn blend(a: Rgb, b: Rgb, part: f32) -> Rgb {
     let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * part).round() as u8;
     (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
 }
@@ -116,7 +171,9 @@ pub fn dragon(body: bool) -> Color {
 }
 
 fn accent_rgb() -> Rgb {
-    if is_dark() {
+    if let Some(theme) = chosen_theme() {
+        theme.blue
+    } else if is_dark() {
         (96, 165, 250)
     } else {
         (37, 99, 235)
@@ -156,11 +213,19 @@ pub fn button(color: Color) -> Style {
     }
 }
 
-/// The edge of the input: the accent, `part` of it, over the surface.
-pub fn glow(part: f32) -> Option<Color> {
-    let accent = accent_rgb();
+/// The lower edge of a panel: `part` of `color` over the background.
+pub fn glow(color: Color, part: f32) -> Option<Color> {
+    let rgb = match (color, is_dark()) {
+        (OK, true) => (74, 200, 120),
+        (OK, false) => (34, 150, 70),
+        (WARN, true) => (240, 180, 60),
+        (WARN, false) => (215, 140, 10),
+        (ERR, true) => (240, 90, 90),
+        (ERR, false) => (210, 45, 45),
+        _ => accent_rgb(),
+    };
     let least = if is_dark() { 0.12 } else { 0.08 };
-    tint(accent, least + (0.9 - least) * part.clamp(0.0, 1.0))
+    tint(rgb, least + (0.9 - least) * part.clamp(0.0, 1.0))
 }
 
 /// The two sides of a change.

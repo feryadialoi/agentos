@@ -136,6 +136,7 @@ async fn gateway_stream_replaying_live_shape_yields_intact_tool_uses() {
         }],
         max_output_tokens: 256,
         temperature: None,
+        effort: None,
     };
 
     let mut stream = provider.complete_stream(request).await.expect("stream");
@@ -241,6 +242,7 @@ async fn collect_truncated_events(
         }],
         max_output_tokens: 256,
         temperature: None,
+        effort: None,
     };
 
     let mut stream = provider.complete_stream(request).await.expect("stream");

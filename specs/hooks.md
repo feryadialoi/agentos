@@ -1,0 +1,115 @@
+# Hooks
+
+Commands of the person that AgentOS runs at fixed moments of a run, in the format of Claude Code. Asked by
+兴来大人 on 2026-12-29: "aku butuh fitur terpisah seperti hook seperti di claude code juga". The approach was
+approved on 2026-12-29; this text is waiting for review.
+
+Read from https://code.claude.com/docs/en/hooks on 2026-12-29. Claude Code has 35 events; this takes the 8 that a
+hook written for Claude Code most likely uses.
+
+Tools such as CodeOS do not need hooks: they are extensions (`extensions.md`).
+
+## Diagrams
+
+Where the hooks of a turn run:
+
+```mermaid
+flowchart TD
+    start(["Session starts"]) --> ss["SessionStart"]
+    ss --> message["The person writes"]
+    message --> ups{"UserPromptSubmit"}
+    ups -->|blocked| message
+    ups -->|goes on| model["Model"]
+    model --> wants{"Wants a tool?"}
+    wants -->|yes| pre{"PreToolUse"}
+    pre -->|deny| model
+    pre -->|"allow, ask or nothing"| rules{"Permission rules"}
+    rules -->|no| model
+    rules -->|yes| tool["Tool runs"]
+    tool -->|worked| post["PostToolUse"]
+    tool -->|failed| fail["PostToolUseFailure"]
+    post --> model
+    fail --> model
+    wants -->|no| stop{"Stop"}
+    stop -->|"block: go on"| model
+    stop -->|goes on| message
+    message -->|"closes it"| finish(["SessionEnd"])
+```
+
+## The format
+
+In `~/.config/agentos/agentos.jsonc`, the same as `hooks` in a `settings.json` of Claude Code:
+
+```jsonc
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [{ "type": "command", "command": "./format.sh", "timeout": 30 }]
+      }
+    ]
+  }
+}
+```
+
+## Requirements
+
+### Configuration
+
+- R-001: `hooks` has the form of Claude Code: event, matcher, list of commands with `timeout`. The events are
+  SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure, Stop, Notification and SessionEnd.
+- R-002: An event or type of hook that AgentOS does not have is named in a warning and does nothing.
+- R-003: Hooks come only from the user's configuration file. Those in a project's file are named in a warning and
+  do not run.
+  Why: a cloned repository could otherwise run its commands. Claude Code asks whether the folder is trusted, and
+  AgentOS has no such question yet.
+- R-004: `"disableAllHooks": true` switches all of them off.
+- R-005: A matcher that is empty, missing or `*` matches all. One of only letters, digits, `_`, `-`, space, `,`
+  and `|` is a list of whole names. Any other is a regular expression that may match anywhere in the name.
+- R-006: A matcher knows a tool by its name in AgentOS and by the one in Claude Code: `Bash` is `shell`, `Edit` is
+  `edit_file`, `Write` is `write_file`, `Read` is `read_file`, `Glob` is `glob` and `Grep` is `grep`. An MCP tool
+  is `mcp__<server>__<tool>`, also when it is called from Code Mode.
+
+### Running
+
+- R-007: A hook gets one JSON object on standard input with `session_id`, `cwd`, `hook_event_name`,
+  `permission_mode` and the fields of its event, named as in Claude Code. `tool_name` and the fields of
+  `tool_input` are those of Claude Code where R-006 names a pair.
+- R-008: `CLAUDE_PROJECT_DIR` and `AGENTOS_PROJECT_DIR` name the project's folder. Keys and tokens of AgentOS
+  are not in the environment.
+- R-009: All hooks that match run at the same time, and the same command runs once. Each may take 600 s, 30 s for
+  UserPromptSubmit and 1.5 s for SessionEnd, unless `timeout` says otherwise. One that takes longer is stopped
+  with everything it started.
+- R-010: Exit code 0 is success, and a JSON object on standard output is read. Exit code 2 blocks, with standard
+  error as the reason. Any other code is an error that the person sees and that blocks nothing.
+
+### What a hook can do
+
+- R-011: PreToolUse with `deny` stops the call and the model gets the reason. With `ask` the person is asked. With
+  `updatedInput` the call runs with that input, after a new look at the permission rules.
+- R-012: PreToolUse with `allow` skips the question of the person, but not a rule that denies, plan mode, or the
+  card of a dangerous command.
+- R-013: When hooks disagree, `deny` wins over `ask`, and `ask` over `allow`.
+- R-014: UserPromptSubmit can block a message, and the person sees why. What it prints is added to the message for
+  the model. SessionStart adds in the same way.
+- R-015: PostToolUse and PostToolUseFailure can add text to the result that the model gets.
+- R-016: Stop with `block` makes the model go on with the reason. `stop_hook_active` is then true for the next
+  Stop, and after 8 in a row without a tool call the turn ends.
+- R-017: `continue: false` ends the turn, and the person sees `stopReason`.
+- R-018: Text from a hook over 10,000 characters is cut, and the text says so.
+
+### What the person sees
+
+- R-019: A hook that blocks, fails or has a `systemMessage` is shown with its command. One that only succeeds is
+  not.
+- R-020: `/hooks` lists the hooks by event, with where they come from.
+
+## Success criteria
+
+- SC-001: The example hooks of the Claude Code page for the 8 events work with no change.
+
+## Not included
+
+- The types `http`, `mcp_tool`, `prompt` and `agent`, `async` hooks, `if`, and the other 27 events.
+- Hooks in `agentos serve`.

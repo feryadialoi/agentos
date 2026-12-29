@@ -16,6 +16,7 @@ use tokio::sync::Notify;
 
 use super::content::Prompt;
 use super::describe;
+use super::mail::Letter;
 use super::records::{now_ms, rfc3339};
 use super::rpc::{AUTH_REQUIRED, RpcError, lock};
 use super::session::{Mode, Reach, Session, Turn};
@@ -67,7 +68,23 @@ async fn answer(
         agent = session.agent() => agent?,
         () = turn.cancel.cancelled() => return Ok("cancelled"),
     };
-    let conversation = session.conversation(&prompt.written).await?;
+    // What other agents wrote goes beside the words of the person.
+    let letters = {
+        let mut mail = lock(&session.mail);
+        let letters = mail.waiting().to_vec();
+        mail.given(letters.len());
+        letters
+    };
+    let mut read: Vec<String> = letters.iter().map(Letter::for_model).collect();
+    prompt.attached.extend(read.iter().cloned());
+    for letter in &letters {
+        session.update(&letter.update());
+    }
+    let title = match (prompt.written.is_empty(), letters.first()) {
+        (true, Some(letter)) => format!("Message from {}", letter.from),
+        _ => prompt.written.clone(),
+    };
+    let conversation = session.conversation(&title).await?;
     let auto = crate::auto_cmd::for_run(
         &session.resolved,
         Some(&session.store),
@@ -84,6 +101,7 @@ async fn answer(
         output: Some(view.clone()),
         steer: Some(turn.reach.steer.clone()),
         owner: true,
+        effort: session.effort(),
         ephemeral_context: (session.mode() == Mode::Plan).then(|| PLAN_NOTE.to_owned()),
         ..RunToolPolicy::default()
     };
@@ -113,6 +131,10 @@ async fn answer(
     let result = events.result().await;
     // Nothing reads messages any more; the client still has the unread ones.
     turn.reach.steer.close();
+    // Also after an error these are in the conversation.
+    read.extend(turn.reach.steer.read_so_far());
+    lock(&session.mail).read(&read);
+    session.tell_mail();
     view.close_open("Did not finish.");
     if let Some(auto) = auto {
         auto.settle().await;
@@ -204,6 +226,13 @@ impl View {
         let read = self.reach.steer.read_so_far();
         let mut joined = lock(&self.joined);
         for text in read.iter().skip(*joined) {
+            let letters = Letter::all_in(text);
+            if !letters.is_empty() {
+                letters
+                    .iter()
+                    .for_each(|l| self.session.update(&l.update()));
+                continue;
+            }
             self.session.update(&json!({
                 "sessionUpdate": "user_message_chunk",
                 "messageId": uuid::Uuid::new_v4().to_string(),
@@ -320,6 +349,10 @@ impl View {
                     "content": super::content::text_block(&text),
                 }));
             }
+            AgentEvent::ModelThinkingChunk { text } => session.update(&json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": super::content::text_block(&text),
+            })),
             AgentEvent::ToolCallRequested { call } => {
                 self.announce(&call.id, &call.tool, &call.input).await;
             }
@@ -343,6 +376,19 @@ impl View {
             AgentEvent::ToolExecutionFailed { call_id, error } if is_finish_check(&call_id) => {
                 self.end(&call_id, &error, true).await;
             }
+            AgentEvent::AutomaticCall {
+                call_id,
+                tool,
+                about,
+                input,
+                outcome,
+            } => session.update(&describe::automatic(
+                &call_id,
+                &tool,
+                &about,
+                &input,
+                outcome.as_ref(),
+            )),
             AgentEvent::TurnCompleted { usage, .. } => {
                 self.end_open("Not run: the rules or its input did not allow it.")
                     .await;

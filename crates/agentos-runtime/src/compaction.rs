@@ -297,6 +297,7 @@ impl SummarizingCompactor {
             tools: Vec::new(),
             max_output_tokens: 1024,
             temperature: Some(0.0),
+            effort: None,
         };
         let mut stream = self
             .provider

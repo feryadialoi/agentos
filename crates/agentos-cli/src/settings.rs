@@ -19,6 +19,8 @@ pub enum Setting {
     AgentNickname,
     /// The model a new session starts with.
     Model,
+    /// The colors of the terminal chat.
+    Theme,
 }
 
 /// The settings as they count in one folder, the file of the project
@@ -28,6 +30,7 @@ pub struct Settings {
     pub user_nickname: Option<String>,
     pub agent_nickname: Option<String>,
     pub model: Option<String>,
+    pub theme: Option<String>,
     /// The file they are saved in, as it is shown.
     pub file: String,
 }
@@ -41,6 +44,7 @@ impl Settings {
             user_nickname: resolved.user_nickname,
             agent_nickname: Some(resolved.agent_name),
             model: resolved.model,
+            theme: resolved.theme,
             file: Config::user_file().map_or_else(String::new, |f| crate::tui::home_relative(&f)),
         })
     }
@@ -50,6 +54,7 @@ impl Settings {
             Setting::UserNickname => self.user_nickname.as_deref(),
             Setting::AgentNickname => self.agent_nickname.as_deref(),
             Setting::Model => self.model.as_deref(),
+            Setting::Theme => self.theme.as_deref(),
         }
     }
 }
@@ -110,6 +115,7 @@ fn changed(text: &str, setting: Setting, value: Option<&str>) -> Result<String> 
     match setting {
         Setting::UserNickname => put(&section(&top, "user")?, "nickname", value),
         Setting::AgentNickname => put(&section(&top, "agent")?, "nickname", value),
+        Setting::Theme => put(&top, "theme", value),
         // It can be a section of its own too.
         Setting::Model => match top.object_value("model") {
             Some(model) => put(&model, "name", value),

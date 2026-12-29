@@ -1,9 +1,11 @@
 //! `agentos acp`: AgentOS as the agent inside a code editor, over the Agent
 //! Client Protocol (version 1), one JSON-RPC message per line.
 
-mod content;
-mod describe;
+pub mod content;
+pub mod describe;
+mod fleet;
 pub mod host;
+pub mod mail;
 pub(crate) mod records;
 pub(crate) mod rpc;
 mod session;
@@ -191,6 +193,7 @@ impl Server {
             // Not in the protocol: `_meta` of the capabilities names them.
             "_agentos/steer" => {
                 let done = self.live_of(&params).and_then(|session| {
+                    lock(&session.mail).go_on();
                     Ok(json!({ "taken": session.steer(text(&params, "text")?) }))
                 });
                 return Done::Now(done);
@@ -210,10 +213,25 @@ impl Server {
                 // The turn begins now, so that a cancel right behind it
                 // finds it.
                 let begun = self.live_of(&params).and_then(|session| {
+                    // Only for the messages of other agents: the person
+                    // said nothing, or at most that the agents may go on.
+                    let mail = &params["_meta"]["agentos.dev/mail"];
+                    if mail.is_object() {
+                        let mut waits = lock(&session.mail);
+                        if mail["goOn"] == true {
+                            waits.go_on();
+                        }
+                        if waits.waiting().is_empty() || waits.is_held() {
+                            return Err(RpcError::invalid("no message is to be read now"));
+                        }
+                        drop(waits);
+                        return Ok((session.begin()?, session, Prompt::default()));
+                    }
                     let blocks = params["prompt"]
                         .as_array()
                         .ok_or_else(|| RpcError::invalid("prompt is not a list"))?;
                     let prompt = Prompt::read(blocks, &session.cwd)?;
+                    lock(&session.mail).go_on();
                     Ok((session.begin()?, session, prompt))
                 });
                 match begun {
@@ -223,7 +241,8 @@ impl Server {
             }
             "session/new" | "session/load" | "session/resume" | "session/list"
             | "session/close" | "session/delete" | "session/set_title" | "session/options"
-            | "authenticate" | "auth/status" | "_agentos/servers" => None,
+            | "authenticate" | "auth/status" | "_agentos/servers" | "_agentos/memory"
+            | "_agentos/fleet" => None,
             _ => {
                 return Done::Now(Err(RpcError::new(
                     METHOD_NOT_FOUND,
@@ -310,6 +329,25 @@ impl Server {
                 }
             }
             "auth/status" => Ok(sign_in().await.status()),
+            "_agentos/memory" => {
+                let query = text(params, "query")?;
+                self.live_of(params)?.recall(query).await
+            }
+            "_agentos/fleet" if params["to"].is_string() => {
+                let (to, said) = (text(params, "to")?, text(params, "text")?);
+                self.live_of(params)?.write_to(to, said).await
+            }
+            "_agentos/fleet" => {
+                let session = self.live_of(params)?;
+                if let Some(on) = params["follow"].as_bool() {
+                    session.follow_fleet(on);
+                }
+                session.fleet().await
+            }
+            "_agentos/servers" if params["signIn"] == true => {
+                let name = text(params, "name")?;
+                self.live_of(params)?.sign_in(name).await
+            }
             "_agentos/servers" => {
                 let change = params["name"].as_str().zip(params["on"].as_bool());
                 self.live_of(params)?.manage_servers(change).await
@@ -352,7 +390,9 @@ impl Server {
                     "systemPrompt": { "mode": { "override": {} } },
                 },
                 "auth": { "status": {} },
-                "_meta": { "agentos": { "steer": true, "background": true, "servers": true } },
+                "_meta": { "agentos": {
+                    "steer": true, "background": true, "servers": true, "mail": true,
+                } },
             },
             "authMethods": methods,
         }))
@@ -515,6 +555,8 @@ impl Server {
         if let Err(error) = session.agent().await {
             tracing::warn!(%error, "the agent is not ready");
         }
+        // Those that came before the last process ended.
+        session.tell_mail();
     }
 
     fn host(
@@ -748,7 +790,8 @@ fn folder(params: &Value) -> Result<(PathBuf, ResolvedConfig), RpcError> {
         .filter(|root| root.is_dir())
         .ok_or_else(|| RpcError::invalid(format!("{} is not a folder", cwd.display())))?;
     let resolved = ResolvedConfig::resolve(Some(root.clone()), None, None, false, false)
-        .map_err(RpcError::internal)?;
+        .map_err(RpcError::internal)?
+        .with_extensions();
     let resolved = ResolvedConfig {
         workspace: root,
         ..resolved

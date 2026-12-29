@@ -56,6 +56,7 @@ fn sample_request() -> ModelRequest {
         tools: vec![],
         max_output_tokens: 1024,
         temperature: None,
+        effort: None,
     }
 }
 

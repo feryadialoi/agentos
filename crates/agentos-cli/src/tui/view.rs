@@ -15,13 +15,14 @@ use ratatui::widgets::{Clear, Paragraph};
 use serde_json::Value;
 
 use super::app::{
-    Answer, App, Overlay, Phase, PickerKind, SETTINGS, Selection, short_model, tokens,
+    Answer, App, EFFORT, Overlay, Phase, PickerKind, SETTINGS, Selection, short_model, tokens,
 };
 use super::code::{self, Language};
 use super::markdown::picture_rows;
+use super::memory::Memory;
 use super::transcript::{NOBODY, Rendered};
-use super::wrap::{truncate, width, wrap};
-use super::{dragon, theme};
+use super::wrap::{line_text, slice_cols, truncate, width, wrap};
+use super::{dragon, fleet, theme, themes};
 use crate::settings::Setting;
 
 /// What the event loop needs from the last frame for mouse handling.
@@ -53,6 +54,11 @@ pub fn screen_lines(screen: &Buffer, area: Rect) -> Vec<Line<'static>> {
 
 /// Wide enough for changes side by side.
 const MAX_WIDTH: u16 = 164;
+/// From this width on the panel of `/memory` or `/fleet` stands beside the
+/// conversation, this wide; else over its end, this high.
+const MEMORY_BESIDE: u16 = 116;
+const MEMORY_COLS: u16 = 30;
+const MEMORY_ROWS: u16 = 18;
 /// A narrower conversation has no room for the dragon.
 const DRAGON_FROM: u16 = 46;
 const SHIFT_TAB: &str = "next mode, or auto-approve on and off";
@@ -61,6 +67,10 @@ const SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "�
 fn spin(since: Instant) -> &'static str {
     SPINNER[(since.elapsed().as_millis() / 120) as usize % SPINNER.len()]
 }
+
+/// Free columns at both sides, in a window of at least `ROOMY` columns.
+const MARGIN: u16 = 3;
+const ROOMY: u16 = 72;
 
 pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
     let screen = f.area();
@@ -71,15 +81,36 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
     app.regions.chart = None;
     app.regions.dragon = None;
     app.regions.cursor = None;
+    app.regions.memory = None;
+    app.regions.memories.clear();
 
+    // A panel stands beside the conversation where there is room.
+    let has_side = app.memory.is_some() || app.fleet.is_some();
+    let draw_panel = match app.fleet.is_some() {
+        true => draw_fleet,
+        false => draw_memory,
+    };
+    let beside = match has_side && screen.width >= MEMORY_BESIDE {
+        true => MEMORY_COLS + MARGIN,
+        false => 0,
+    };
+    let screen = Rect {
+        width: screen.width - beside,
+        ..screen
+    };
     // A very wide window has everything in a column in its middle.
-    let w = screen.width.min(MAX_WIDTH);
+    // Panels stand free of the border of the window, where there is room.
+    let margin = if screen.width >= ROOMY { MARGIN } else { 0 };
+    let w = (screen.width - 2 * margin).min(MAX_WIDTH);
     let area = Rect {
         x: screen.x + (screen.width - w) / 2,
         width: w,
         ..screen
     };
-    let [main, status] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
+    // A free row above and below the status.
+    let free = Constraint::Length(u16::from(screen.height >= 24));
+    let rows = [Constraint::Min(0), free, Constraint::Length(1), free];
+    let [main, _, status, _] = Layout::vertical(rows).areas(area);
     // Text of the conversation and of the panels starts in the same column.
     let text_w = main.width.saturating_sub(4).max(1) as usize;
     let comp_cols = text_w.max(10);
@@ -127,6 +158,22 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
     }
     draw_status(f, app, status);
     app.regions.texts.push(status);
+    if beside > 0 {
+        let r = Rect {
+            x: area.right() + margin,
+            width: MEMORY_COLS,
+            ..main
+        };
+        draw_panel(f, app, r);
+    } else if has_side && app.overlay.is_none() {
+        let height = talk.height.min(MEMORY_ROWS);
+        let r = Rect {
+            y: talk.bottom() - height,
+            height,
+            ..talk
+        };
+        draw_panel(f, app, r);
+    }
 
     match &mut app.overlay {
         Some(Overlay::Help(scroll)) => *scroll = draw_help(f, main, *scroll),
@@ -144,6 +191,317 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
         rendered,
         screen,
     }
+}
+
+/// The panel of `/memory`: a search, then the memories in groups, or the
+/// whole text of one.
+fn draw_memory(f: &mut Frame, app: &mut App, r: Rect) {
+    let focused = app.in_memory();
+    let Some(panel) = &app.memory else { return };
+    let Some((cols, room)) = side_room(r) else {
+        return;
+    };
+    let groups = panel.groups(&app.transcript);
+    let count: usize = groups.iter().map(|group| group.memories.len()).sum();
+    let query = panel.query.as_str();
+    let hint = match (&panel.open, focused) {
+        (Some(_), true) => "esc goes back",
+        (_, true) => "type to search",
+        (_, false) => "tab to search",
+    };
+    let mut lines: Vec<Line> = Vec::new();
+    // The first row of each memory, and the one after its last.
+    let mut places: Vec<(usize, usize)> = Vec::new();
+    let roomy = room > MEMORY_ROWS as usize;
+    let mut top = 0;
+    if let Some((memory, row)) = &panel.open {
+        lines.extend(wrap(&[Span::raw(memory.statement.clone())], cols, &[], &[]));
+        lines.push(Line::default());
+        let kind = [("kind", memory.kind.to_owned())];
+        for (name, is) in kind.into_iter().chain(memory.origin()) {
+            let name = Span::styled(format!("{name:<7}"), theme::dim());
+            lines.extend(wrap(
+                &[Span::raw(is)],
+                cols,
+                &[name],
+                &[Span::raw("       ")],
+            ));
+        }
+        top = (*row).min(lines.len().saturating_sub(room));
+    } else {
+        for group in groups {
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            let count = group.memories.len().to_string();
+            lines.push(Line::from(apart(
+                vec![Span::styled(group.title, theme::dim())],
+                vec![Span::styled(count, theme::dim())],
+                cols,
+            )));
+            for memory in group.memories {
+                if roomy && !places.is_empty() && lines.len() == places[places.len() - 1].1 {
+                    lines.push(Line::default());
+                }
+                let first = lines.len();
+                lines.extend(memory_rows(&memory, cols, if roomy { 3 } else { 2 }));
+                places.push((first, lines.len()));
+            }
+        }
+        // The chosen one shows whole, the first with the title over it.
+        if let Some((_, end)) = places.get(panel.selected) {
+            top = end.saturating_sub(room);
+        }
+    }
+    let empty = match &panel.found {
+        _ if count > 0 || panel.open.is_some() => None,
+        _ if query.trim().is_empty() => Some(
+            "Nothing yet. What the agent reads for your messages and what it saves shows here.",
+        ),
+        None => Some("searching…"),
+        Some(Ok(_)) => Some("nothing found"),
+        Some(Err(why)) => Some(why.as_str()),
+    };
+    if let Some(empty) = empty {
+        lines = wrap(
+            &[Span::styled(empty.to_owned(), theme::dim())],
+            cols,
+            &[],
+            &[],
+        );
+    }
+    let side = Side {
+        title: "memory".to_owned(),
+        right: Span::styled("memoryos", theme::dim()),
+        typed: panel.open.is_none().then(|| query.to_owned()),
+        hint,
+        lines,
+        places,
+        chosen: panel.selected,
+        top,
+        focused,
+    };
+    if let Some((_, row)) = app.memory.as_mut().and_then(|panel| panel.open.as_mut()) {
+        // As far as it goes, so that the way back starts at once.
+        *row = top;
+    }
+    draw_side(f, app, r, side);
+}
+
+/// The panel of `/fleet`: the other agents, or the messages with one.
+fn draw_fleet(f: &mut Frame, app: &mut App, r: Rect) {
+    let focused = app.in_fleet();
+    let Some(panel) = &app.fleet else { return };
+    let Some((cols, room)) = side_room(r) else {
+        return;
+    };
+    let say = |text: &str| {
+        wrap(
+            &[Span::styled(text.to_owned(), theme::dim())],
+            cols,
+            &[],
+            &[],
+        )
+    };
+    let look = |marked: bool| match marked {
+        true => Style::default().fg(theme::WARN),
+        false => theme::dim(),
+    };
+    let listed = panel.listed(&app.transcript);
+    let mut lines: Vec<Line> = Vec::new();
+    let mut places: Vec<(usize, usize)> = Vec::new();
+    let mut side = Side {
+        title: "fleet".to_owned(),
+        right: Span::styled("fleetos", theme::dim()),
+        typed: Some(panel.typed.clone()),
+        hint: match focused {
+            true => "type to search",
+            false => "tab to search",
+        },
+        lines: Vec::new(),
+        places: Vec::new(),
+        chosen: panel.selected,
+        top: 0,
+        focused,
+    };
+    let mut end = 0;
+    if let Some((name, row)) = &panel.open {
+        let agent = listed.iter().find(|agent| agent.name == *name);
+        let (does, marked) = agent.map_or(("gone", false), |a| a.does(&app.transcript));
+        side.right = Span::styled(does.to_owned(), look(marked));
+        // Without room for both, the name shows.
+        side.title = truncate(name, cols);
+        side.hint = match focused {
+            true => "write to it, esc goes back",
+            false => "tab to write to it",
+        };
+        for (from_it, text) in fleet::letters(&app.transcript, name) {
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            let who = if from_it { "it wrote" } else { "you wrote" };
+            lines.push(Line::styled(who, theme::dim()));
+            for line in text.lines() {
+                lines.extend(wrap(&[Span::raw(line.to_owned())], cols, &[], &[]));
+            }
+        }
+        if lines.is_empty() {
+            lines = say("No messages in this conversation yet.");
+        }
+        end = lines.len().saturating_sub(room);
+        side.top = row.unwrap_or(end).min(end);
+    } else {
+        for agent in &listed {
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            let first = lines.len();
+            let (does, marked) = agent.does(&app.transcript);
+            lines.push(Line::raw(truncate(&agent.name, cols)));
+            let mut about = agent.about();
+            if !about.is_empty() {
+                about = format!(" · {about}");
+            }
+            lines.push(Line::from(vec![
+                Span::styled(does.to_owned(), look(marked)),
+                Span::styled(truncate(&about, cols - width(does)), theme::dim()),
+            ]));
+            places.push((first, lines.len()));
+        }
+        if let Some((_, end)) = places.get(panel.selected) {
+            side.top = end.saturating_sub(room);
+        }
+        if listed.is_empty() {
+            lines = match &panel.agents {
+                None => say("looking for agents…"),
+                Some(Err(why)) => say(why),
+                Some(Ok(all)) if all.is_empty() => say("No other agent is open."),
+                Some(Ok(_)) => say("nothing found"),
+            };
+        }
+    }
+    (side.lines, side.places) = (lines, places);
+    if let Some(panel) = &mut app.fleet {
+        panel.end = end;
+    }
+    draw_side(f, app, r, side);
+}
+
+/// What a panel beside the conversation shows.
+struct Side {
+    title: String,
+    right: Span<'static>,
+    /// `None`: nothing can be typed now.
+    typed: Option<String>,
+    /// Instead of the text while there is none.
+    hint: &'static str,
+    lines: Vec<Line<'static>>,
+    /// The first row of each thing in the list, and the one after its last.
+    places: Vec<(usize, usize)>,
+    chosen: usize,
+    /// The first row that shows.
+    top: usize,
+    focused: bool,
+}
+
+/// The columns and rows for the lines of a panel; `None`: it is too small.
+fn side_room(r: Rect) -> Option<(usize, usize)> {
+    let fits = r.height >= 8 && r.width >= 24;
+    fits.then(|| (r.width as usize - 4, r.height as usize - 5))
+}
+
+fn draw_side(f: &mut Frame, app: &mut App, r: Rect, side: Side) {
+    let Side {
+        lines,
+        places,
+        chosen,
+        top,
+        focused,
+        ..
+    } = side;
+    let edge = if focused { theme::ACCENT } else { theme::DIM };
+    draw_surface(f, r, edge, Edge::Fade);
+    app.regions.memory = Some(r);
+    let inner = Rect {
+        x: r.x + 2,
+        y: r.y + 1,
+        width: r.width - 4,
+        height: r.height - 2,
+    };
+    let cols = inner.width as usize;
+    let text = side.typed.as_deref().unwrap_or_default();
+    // The end of a long text is what is being typed.
+    let from = width(text).saturating_sub(cols - 1);
+    let shown = slice_cols(text, from, width(text));
+    let cursor = inner.x + width(&shown) as u16;
+    let typed = match text.is_empty() {
+        true => Span::styled(side.hint, theme::faint().add_modifier(Modifier::ITALIC)),
+        false => Span::raw(shown),
+    };
+    let title = apart(
+        vec![Span::styled(side.title, theme::key())],
+        vec![side.right],
+        cols,
+    );
+    let head = vec![Line::from(title), Line::from(typed)];
+    f.render_widget(Paragraph::new(head), Rect { height: 2, ..inner });
+
+    let body = Rect {
+        y: inner.y + 3,
+        height: inner.height - 3,
+        ..inner
+    };
+    let room = body.height as usize;
+    for (place, (first, end)) in places.into_iter().enumerate() {
+        let (from, to) = (first.max(top), end.min(top + room));
+        if from >= to {
+            continue;
+        }
+        let rows = Rect {
+            y: body.y + (from - top) as u16,
+            height: (to - from) as u16,
+            x: r.x,
+            width: end_of(f.buffer_mut(), r) - r.x,
+        };
+        if place == chosen && focused {
+            f.buffer_mut().set_style(rows, theme::chosen());
+        }
+        app.regions.memories.push((rows, place));
+    }
+    let hidden = lines.len().saturating_sub(top + room);
+    let shown: Vec<Line> = lines.into_iter().skip(top).take(room).collect();
+    f.render_widget(Paragraph::new(shown), body);
+    if hidden > 0 {
+        // Between the search and the list, out of the way of both.
+        let text = Line::styled(format!("↓ {hidden} more"), theme::faint());
+        let head = Rect {
+            y: body.y - 1,
+            height: 1,
+            ..body
+        };
+        f.render_widget(Paragraph::new(text.right_aligned()), head);
+    }
+    app.regions.texts.push(body);
+    if focused && side.typed.is_some() {
+        draw_cursor(f, app, cursor, inner.y + 1);
+    }
+}
+
+/// A memory in a list: its start, at most `most` rows, and since when.
+fn memory_rows(memory: &Memory, cols: usize, most: usize) -> Vec<Line<'static>> {
+    let when = memory.when();
+    // It stands at the end of the last row, so that the text has the width.
+    let room = cols.saturating_sub(width(&when) + 2).max(10);
+    let rows = wrap(&[Span::raw(memory.statement.clone())], cols, &[], &[]);
+    let mut rows: Vec<String> = rows.iter().map(line_text).collect();
+    if rows.len() < most && rows.last().is_some_and(|last| width(last) > room) {
+        rows.push(String::new());
+    }
+    let last = rows.split_off(rows.len().min(most) - 1).join(" ");
+    let last = vec![Span::raw(truncate(&last, room))];
+    let last = apart(last, vec![Span::styled(when, theme::dim())], cols);
+    let rows = rows.into_iter().map(Line::from);
+    rows.chain([Line::from(last)]).collect()
 }
 
 /// The messages that wait for the running turn, and the images that go with
@@ -502,7 +860,7 @@ fn draw_approval(
     lines: Vec<Line<'static>>,
     buttons: Vec<(Answer, usize, usize)>,
 ) {
-    draw_surface(f, r, theme::WARN, Edge::Plain);
+    draw_surface(f, r, theme::WARN, Edge::Fade);
     let inner = Rect {
         x: r.x + 2,
         y: r.y + 1,
@@ -530,29 +888,40 @@ fn draw_approval(
 /// The lower edge of a panel.
 #[derive(Clone, Copy, PartialEq)]
 enum Edge {
-    Plain,
-    /// The accent, which fades out to the right.
+    /// The color, which fades out to the right.
     Fade,
     /// A light at this part of the width.
     Light(f32),
 }
 
-/// One row of a panel: the bar at its left and the surface.
+/// One row of a panel.
 fn draw_row(buf: &mut Buffer, r: Rect, y: u16, color: Color) {
     if r.width < 2 {
         return;
     }
-    buf[(r.x, y)]
-        .set_symbol("┃")
-        .set_style(Style::default().fg(color));
-    // Terminals run the color of the last column on to their border.
-    let row = Rect::new(r.x + 1, y, r.width - 2, 1);
+    let row = Rect::new(r.x, y, end_of(buf, r) - r.x, 1);
     buf.set_style(row, theme::on_surface());
+    draw_bar(buf, r.x, y, color);
 }
 
+/// Where the surface of a panel ends: before the last column of the window,
+/// because terminals run its color on to their border.
+fn end_of(buf: &Buffer, r: Rect) -> u16 {
+    r.right().min(buf.area.right() - 1)
+}
+
+/// Only in a terminal that cannot show the surface: there a bar at the left
+/// is all that tells a panel from the conversation.
+fn draw_bar(buf: &mut Buffer, x: u16, y: u16, color: Color) {
+    if theme::surface().is_none() {
+        buf[(x, y)].set_symbol(BAR).set_fg(color);
+    }
+}
+
+const BAR: &str = "▎";
+
 /// A panel, the one shape everything on the screen has: a surface with half
-/// a row of it above and below, and a bar at its left in the color of what
-/// goes on.
+/// a row of it above, and a lower edge in the color of what goes on.
 fn draw_surface(f: &mut Frame, r: Rect, color: Color, edge: Edge) {
     if r.width < 2 || r.height < 2 {
         return;
@@ -563,20 +932,20 @@ fn draw_surface(f: &mut Frame, r: Rect, color: Color, edge: Edge) {
     for y in r.top() + 1..last {
         draw_row(buf, r, y, color);
     }
-    let bar = Style::default().fg(color);
-    buf[(r.x, r.y)].set_symbol("╻").set_style(bar);
-    buf[(r.x, last)].set_symbol("╹").set_style(bar);
-    for x in r.left() + 1..r.right() - 1 {
+    for x in r.left()..end_of(buf, r) {
         let at = f32::from(x - r.x) / f32::from(r.width);
         let below = match edge {
-            Edge::Plain => theme::surface(),
-            Edge::Fade => theme::glow(1.0 - at * 1.6),
-            Edge::Light(light) => theme::glow(1.0 - (at - light).abs() * 4.0),
+            Edge::Fade => theme::glow(color, 1.0 - at * 1.6),
+            Edge::Light(light) => theme::glow(color, 1.0 - (at - light).abs() * 4.0),
         };
-        for (y, symbol, color) in [(r.y, "▄", theme::surface()), (last, "▀", below)] {
-            if let Some(color) = color {
-                buf[(x, y)].set_symbol(symbol).set_fg(color);
-            }
+        if let Some(color) = theme::surface() {
+            buf[(x, r.y)].set_symbol("▄").set_fg(color);
+        }
+        // Half a row of the surface, so that the text does not stand on it.
+        if let Some(color) = below {
+            buf[(x, last)]
+                .set_symbol("▄")
+                .set_style(theme::on_surface().fg(color));
         }
     }
 }
@@ -635,9 +1004,9 @@ fn draw_list(
         ..list
     };
     // The upper edge of the input becomes a rule between the two.
-    let bar = theme::accent();
     let buf = f.buffer_mut();
-    for x in panel.left() + 1..panel.right() - 1 {
+    let end = end_of(buf, panel);
+    for x in panel.left()..end {
         buf[(x, panel.y)].reset();
         if let Some(color) = theme::surface() {
             buf[(x, panel.y)].set_symbol("▄").set_fg(color);
@@ -645,9 +1014,10 @@ fn draw_list(
         let rule = theme::on_surface().patch(theme::faint());
         buf[(x, input.y)].set_symbol("─").set_style(rule);
     }
-    buf[(panel.right() - 1, panel.y)].reset();
-    buf[(panel.x, panel.y)].set_symbol("╻").set_style(bar);
-    buf[(panel.x, input.y)].set_symbol("┃").set_style(bar);
+    if end < panel.right() {
+        buf[(end, panel.y)].reset();
+    }
+    draw_bar(buf, panel.x, input.y, theme::ACCENT);
 
     f.render_widget(Clear, list);
     let cols = list.width as usize - 4;
@@ -655,7 +1025,7 @@ fn draw_list(
         let buf = f.buffer_mut();
         draw_row(buf, list, y, theme::ACCENT);
         if i == chosen {
-            buf.set_style(Rect::new(list.x + 1, y, list.width - 2, 1), theme::chosen());
+            buf.set_style(Rect::new(list.x, y, end - list.x, 1), theme::chosen());
         }
         let text = Rect::new(list.x + 2, y, cols as u16, 1);
         f.render_widget(Paragraph::new(Line::from(row(i, cols))), text);
@@ -720,6 +1090,12 @@ fn draw_commands(f: &mut Frame, app: &App, input: Rect) -> Option<(Rect, usize)>
 
 /// The line under the input: mode and model, and how full the context is.
 fn info_line(app: &App, cols: usize) -> Line<'static> {
+    if app.typed_shell() {
+        let shell = Span::styled("Shell", Style::new().fg(theme::OK).bold());
+        let says = " · you run it, and the agent reads what it prints";
+        let says = truncate(says, cols.saturating_sub(5));
+        return Line::from(vec![shell, Span::styled(says, theme::dim())]);
+    }
     let mut left = Vec::new();
     if let Some(mode) = &app.mode {
         left.push(Span::styled(mode.clone(), theme::key()));
@@ -732,6 +1108,14 @@ fn info_line(app: &App, cols: usize) -> Line<'static> {
         format!(" {}", provider.trim_end_matches('/')),
         theme::dim(),
     ));
+    // The model decides by itself unless the person chose.
+    if let Some(effort) = app.effort.as_ref().filter(|t| *t != "Automatic") {
+        left.push(Span::styled(" · ", theme::faint()));
+        left.push(Span::styled(
+            format!("{} effort", effort.to_lowercase()),
+            theme::dim(),
+        ));
+    }
     let mut right = Vec::new();
     if app.context_tokens > 0 {
         let used = tokens(app.context_tokens);
@@ -779,17 +1163,18 @@ fn draw_composer(
     rows: u16,
 ) {
     app.regions.composer = r;
-    let blocked = app.overlay.is_some();
+    let blocked = app.overlay.is_some() || app.in_memory() || app.in_fleet();
     let (color, edge) = match &app.phase {
         Phase::Running { since } => {
             // There and back in 2.4 s.
             let at = since.elapsed().as_secs_f32() / 1.2 % 2.0;
             (
-                theme::WARN,
+                theme::ACCENT,
                 Edge::Light(if at > 1.0 { 2.0 - at } else { at }),
             )
         }
-        Phase::Unavailable(_) => (theme::ERR, Edge::Plain),
+        Phase::Unavailable(_) => (theme::ERR, Edge::Fade),
+        _ if app.typed_shell() => (theme::OK, Edge::Fade),
         _ => (theme::ACCENT, Edge::Fade),
     };
     draw_surface(f, r, color, edge);
@@ -818,10 +1203,12 @@ fn draw_composer(
             Phase::Starting => "starting… you can type already",
             Phase::Unavailable(_) if app.transcript.is_empty() => "no agent: the reason is above",
             Phase::Unavailable(why) => why.lines().next().unwrap_or_default(),
+            Phase::Running { .. } if app.runs_shell() => "your command runs… esc stops it",
             Phase::Running { .. } if app.runs_command() => {
                 "working… esc stops it, ctrl+b moves the command to the background"
             }
             Phase::Running { .. } => "working… esc stops it, or type to queue a message",
+            _ if app.has_shell => "Ask anything   (/ for commands, ! for the shell)",
             _ => "Ask anything   (/ for commands)",
         };
         f.render_widget(
@@ -939,8 +1326,9 @@ fn short_place(folder: &str, branch: Option<&str>, room: usize) -> String {
 /// Draws the help from row `scroll` on, or the last row that makes sense,
 /// and returns that row.
 fn draw_help(f: &mut Frame, area: Rect, scroll: usize) -> usize {
-    const KEYS: [(&str, &str); 20] = [
+    const KEYS: [(&str, &str); 21] = [
         ("/", "all commands"),
+        ("!", "run a command yourself, in agentos code"),
         ("enter", "send, or queue while an answer runs"),
         (
             "ctrl+enter",
@@ -1083,6 +1471,12 @@ fn draw_picker(f: &mut Frame, app: &mut App, input: Rect, room: u16) {
         ),
         PickerKind::Sessions => ("open a session", "type to filter"),
         PickerKind::Models => ("switch the model", "type to filter, or type provider/model"),
+        PickerKind::Choice(EFFORT) => ("effort", "how much the model thinks, type to filter"),
+        PickerKind::Choice(_) => ("mode", "what the agent may do without asking"),
+        PickerKind::Theme if !theme::has_true_color() => {
+            ("theme", "this terminal has 16 colors, so only auto works")
+        }
+        PickerKind::Theme => ("theme", "type to filter, enter keeps it, esc takes it back"),
         PickerKind::Config => ("config", saved_in.as_str()),
         PickerKind::Setting => {
             let row = SETTINGS
@@ -1146,10 +1540,22 @@ fn draw_picker(f: &mut Frame, app: &mut App, input: Rect, room: u16) {
         } else {
             Style::new()
         };
+        if p.kind == PickerKind::Theme {
+            let name = format!("{:<names$}  ", it.label);
+            let mut row = vec![
+                Span::styled(truncate(&name, cols), bold),
+                Span::styled(format!("{:<7}", it.detail), theme::dim()),
+            ];
+            let sample = themes::find(&it.value).map(|theme| theme.sample());
+            for color in sample.into_iter().flatten() {
+                row.push(Span::styled("● ", Style::new().fg(color)));
+            }
+            return row;
+        }
         // What a tool does stands behind its name, as far as it fits.
         if matches!(
             p.kind,
-            PickerKind::Server | PickerKind::Skills | PickerKind::Config
+            PickerKind::Server | PickerKind::Skills | PickerKind::Config | PickerKind::Choice(_)
         ) {
             let name = truncate(&it.label, names.min(cols));
             let about = truncate(&it.detail, cols.saturating_sub(names + 2));
@@ -1183,8 +1589,11 @@ fn draw_picker(f: &mut Frame, app: &mut App, input: Rect, room: u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::app::{COMMANDS, now_ms};
+    use crate::tui::app::{COMMANDS, Effect, now_ms};
     use crate::tui::transcript::{Entry, Tool, ToolStatus};
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use serde_json::json;
@@ -1250,15 +1659,20 @@ mod tests {
         if std::env::var("SHOW").is_ok() {
             println!("{}", s.join("\n"));
         }
-        assert!(s.iter().any(|l| l.starts_with("┃ glm-5.3 opencode")));
-        assert!(s.iter().any(|l| l == "┃ fix the failing test in parser.rs"));
+        // Three free columns, the bar of a terminal without tints, the text.
+        assert!(s.iter().any(|l| l.starts_with("   ▎ glm-5.3 opencode")));
+        assert!(
+            s.iter()
+                .any(|l| l == "   ▎ fix the failing test in parser.rs")
+        );
         assert!(
             s.iter()
                 .any(|l| l.contains("✓ read_file  src/parser.rs") && l.ends_with("12ms ▸"))
         );
-        let last = s.last().expect("status line");
+        // The last row stays free.
+        let last = &s[22];
         assert!(
-            last.starts_with("  ● ready  Fix the parser newline bug"),
+            last.starts_with("     ● ready  Fix the parser newline bug"),
             "{last}"
         );
         assert!(last.ends_with("~/Project/app · main"), "{last}");
@@ -1279,7 +1693,7 @@ mod tests {
         assert!(s[1].contains('█'), "the dragon: {}", s[1]);
         assert!(s[2].contains("opencode/glm-5.3"), "{}", s[2]);
         assert!(s[3].contains("~/Project/app · main"), "{}", s[3]);
-        assert!(s[6].contains("fix the failing test"), "{}", s[6]);
+        assert!(s[7].contains("fix the failing test"), "{}", s[7]);
 
         // A new chat: the same header above the key list. A narrow window
         // keeps the words.
@@ -1446,8 +1860,8 @@ mod tests {
         let mut app = sample();
         app.composer.insert("/");
         let s = screen(&mut app, 90, 30);
-        let row = s.iter().position(|l| l.starts_with("┃ /usage")).unwrap();
-        let model = s.iter().find(|l| l.starts_with("┃ /model")).unwrap();
+        let row = s.iter().position(|l| l.starts_with("   ▎ /usage")).unwrap();
+        let model = s.iter().find(|l| l.starts_with("   ▎ /model")).unwrap();
         assert!(model.ends_with("glm-5.3"), "{model}");
         let click = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -1464,7 +1878,118 @@ mod tests {
         app.composer.insert("/");
         app.slash_selected = COMMANDS.len() - 1;
         let s = screen(&mut app, 60, 14);
-        assert!(s.iter().any(|l| l.starts_with("┃ /quit")), "{s:?}");
+        assert!(s.iter().any(|l| l.starts_with("▎ /quit")), "{s:?}");
+    }
+
+    #[test]
+    fn the_memory_stands_beside_a_wide_conversation_and_over_a_narrow_one() {
+        let mut app = App::new("/w".into(), None, "x/m".into(), None);
+        app.phase = Phase::Ready;
+        app.transcript.push(Entry::User("what do I drink?".into()));
+        let name = "memoryos.recall".to_owned();
+        let mut tool = Tool::new("1".into(), name, json!({}), ToolStatus::Done);
+        let fact = json!({ "fact": { "id": "1", "statement": "likes tea" } });
+        tool.output = Some(json!({ "facts": [fact] }).to_string());
+        app.transcript.push(Entry::Tool(tool.into()));
+        app.memory = Some(super::super::memory::Panel::default());
+
+        let wide = screen(&mut app, 140, 30).join("\n");
+        let row = wide.lines().find(|row| row.contains("likes tea")).unwrap();
+        assert!(width(row.split("likes").next().unwrap()) > 90, "{row}");
+        assert!(wide.contains("what do I drink?"));
+        assert_eq!(app.regions.memories.len(), 1);
+
+        // A drag selects text, a click on the chosen one opens it.
+        app.memory.as_mut().unwrap().focused = true;
+        let at = app.regions.memories[0].0;
+        let none = Rendered {
+            lines: Vec::new(),
+            owner: Vec::new(),
+        };
+        let mut mouse = |kind, column| {
+            let event = MouseEvent {
+                kind,
+                column,
+                row: at.y,
+                modifiers: KeyModifiers::NONE,
+            };
+            let copies = app.on_mouse(event, 0, &none).1;
+            (copies, app.memory.as_ref().unwrap().open.is_some())
+        };
+        let left = MouseButton::Left;
+        mouse(MouseEventKind::Down(left), at.x + 2);
+        mouse(MouseEventKind::Drag(left), at.x + 7);
+        assert_eq!(mouse(MouseEventKind::Up(left), at.x + 7), (true, false));
+        mouse(MouseEventKind::Down(left), at.x + 2);
+        assert_eq!(mouse(MouseEventKind::Up(left), at.x + 2), (false, true));
+        app.memory.as_mut().unwrap().open = None;
+
+        let narrow = screen(&mut app, 70, 30);
+        let row = narrow.iter().position(|row| row.contains("likes tea"));
+        let input = narrow.iter().position(|row| row.contains("Ask anything"));
+        assert!(row.unwrap() < input.unwrap());
+        // Too low for it: the conversation stays.
+        screen(&mut app, 70, 12);
+        assert!(app.regions.memory.is_none());
+    }
+
+    #[test]
+    fn the_other_agents_show_what_they_do_and_take_messages() {
+        let mut app = App::new("/w".into(), None, "x/m".into(), None);
+        app.phase = Phase::Ready;
+        let mail = |text: String| fleet::Mail {
+            with: "codex.a.1".into(),
+            kind: "ask".into(),
+            id: "m1".into(),
+            text,
+        };
+        app.transcript.push(Entry::Mail(mail("safe?".into())));
+        assert!(
+            screen(&mut app, 140, 30)
+                .join("\n")
+                .contains("codex.a.1 asks")
+        );
+        let long = (1..=40).map(|n| format!("row {n}\n")).collect::<String>();
+        app.transcript.push(Entry::Mail(mail(long)));
+        assert!(app.command("/fleet").contains(&Effect::Fleet(Some(true))));
+        let agent = |name: &str, state: Option<&str>| fleet::Agent {
+            name: name.into(),
+            state: state.map(str::to_owned),
+            project: Some("shop".into()),
+            ..Default::default()
+        };
+        let agents = vec![agent("codex.a.1", None), agent("pi.b.1", Some("busy"))];
+        app.set_fleet(None, Ok(agents));
+        let shown = screen(&mut app, 140, 30).join("\n");
+        for part in ["codex.a.1", "waits for you", "working", "shop"] {
+            assert!(shown.contains(part), "{part}: {shown}");
+        }
+
+        let press = |app: &mut App, code| app.on_key(KeyEvent::from(code));
+        press(&mut app, KeyCode::Enter);
+        // The end shows first; one key goes one row back.
+        let side = |app: &mut App| {
+            let rows = screen(app, 140, 30);
+            let rows = rows.iter().map(|row| slice_cols(row, 108, 140));
+            rows.collect::<Vec<_>>().join("\n")
+        };
+        assert!(side(&mut app).contains("row 40"));
+        press(&mut app, KeyCode::Up);
+        let up = side(&mut app);
+        assert!(up.contains("row 39") && !up.contains("row 40"), "{up}");
+
+        "yes".chars().for_each(|c| {
+            press(&mut app, KeyCode::Char(c));
+        });
+        let sent = press(&mut app, KeyCode::Enter);
+        let to = ("codex.a.1".to_owned(), "yes".to_owned());
+        assert_eq!(sent, [Effect::WriteTo(to.0.clone(), to.1.clone())]);
+        // It did not go out: the text is back.
+        app.written(to.0.clone(), to.1.clone(), Err("gone".into()));
+        assert_eq!(app.fleet.as_ref().unwrap().typed, "yes");
+        app.fleet.as_mut().unwrap().typed.clear();
+        app.written(to.0, to.1, Ok(()));
+        assert!(side(&mut app).contains("you wrote"));
     }
 
     #[test]

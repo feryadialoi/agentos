@@ -51,6 +51,15 @@ sequenceDiagram
   session and auto mode, then the person. No answer means not run.
 - **Attached files** come behind a marker at the end of the message. Auto mode and the replay ignore what is
   behind it.
+- **Messages of other agents** arrive through the `channel` of an extension (FleetOS). Each is written to
+  `~/.agentos/acp/sessions/<id>.mail` (0600) first, because the channel sends it once, and leaves the file when the
+  conversation has it. A running turn reads it at its next step. Else a client that says
+  `clientCapabilities._meta.agentos.mail` gets `_agentos/mail` and starts a turn with an empty prompt and
+  `_meta["agentos.dev/mail"]`; other clients get a notice, and the message goes with the next prompt. They stand
+  behind the marker of attached files, so they never count as the person's words. After 10 without a prompt of the
+  person the server refuses more until the client sends `goOn`.
+- **`_agentos/fleet`** lists the other agents, follows the workers with `follow: true` (from `fleetos events`, no
+  polling), and with `to` and `text` sends a message of the person.
 - **End.** When the input ends or on SIGTERM: turns are cancelled, up to 4 s to store, exit 0.
 
 ## Configuration
@@ -83,6 +92,7 @@ sequenceDiagram
 - `crates/agentos-cli/src/acp/host.rs`: `HostSession`, `EditorFiles`, `PlanPolicy`, `PlanGate`, `AskUser`
 - `crates/agentos-cli/src/acp/content.rs`: `Prompt`, `written`, `replay`
 - `crates/agentos-cli/src/acp/describe.rs`: titles, diffs, results; `records.rs`; `setup.rs`
+- `crates/agentos-cli/src/acp/mail.rs` (`Letter`, `Mailbox`) and `fleet.rs`; `crates/agentos/src/mcp_hub.rs`: `listen`
 - `crates/agentos-cli/src/main.rs`: `build_agent_builder`
 - `crates/agentos-tools/src/host.rs`: `HostFiles`, `show_output`
 - `crates/agentos-cli/tests/acp.rs`, `tests/acp/editor.rs`: an editor that checks every message against

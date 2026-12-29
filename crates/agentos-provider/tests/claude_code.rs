@@ -295,6 +295,7 @@ fn request(messages: Vec<Message>) -> ModelRequest {
         tools: vec![read_file()],
         max_output_tokens: 1024,
         temperature: None,
+        effort: Some(agentos_core::model::Effort::High),
     }
 }
 
@@ -427,6 +428,7 @@ async fn the_program_starts_with_nothing_of_its_own() {
         .collect();
     let pair = |flag: &str, value: &str| args.windows(2).any(|pair| pair == [flag, value]);
     assert!(pair("--model", "opus"));
+    assert!(pair("--effort", "high"));
     assert!(pair("--tools", ""), "no built-in tools: {args:?}");
     assert!(pair("--setting-sources", ""), "no user settings: {args:?}");
     for flag in [

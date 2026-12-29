@@ -80,6 +80,9 @@ pub struct Config {
     pub json_schema: Option<String>,
     pub user: Option<UserSection>,
     pub agent: Option<AgentSection>,
+    /// Colors of the terminal chat: `"auto"` follows the terminal, light or
+    /// dark (the default); `/theme` in `agentos code` lists the others.
+    pub theme: Option<String>,
     /// A bare model spec (`..."openai/gpt-5"`) or a `[model]` section
     /// (`name = "..."`).
     #[serde(deserialize_with = "deserialize_model_spec")]
@@ -899,6 +902,9 @@ pub struct McpServerEntry {
     /// process's environment.
     #[serde(skip)]
     pub literal: bool,
+    /// An extension brought this entry (`crate::extensions`).
+    #[serde(skip)]
+    pub of_extension: bool,
 }
 
 /// The `[code_mode]` section: sandbox runtime budget (ADR 0027).
@@ -1017,6 +1023,7 @@ fn merge_layered(
             }
             (project, global) => project.or(global),
         },
+        theme: project.theme.clone().or_else(|| global.theme.clone()),
         model: project.model.clone().or_else(|| global.model.clone()),
         fallback_models: project
             .fallback_models
@@ -1052,7 +1059,18 @@ fn merge_layered(
             .or_else(|| global.knowledge.clone()),
         // Both files have theirs in `mcp` by now.
         mcp_servers: None,
-        mcp: project.mcp.clone().or_else(|| global.mcp.clone()),
+        mcp: match (project.mcp.clone(), global.mcp.clone()) {
+            // The servers a person has everywhere, and those of the project;
+            // for one with the same name the project says how it runs.
+            (Some(mut mcp), Some(everywhere)) => {
+                let mut servers = everywhere.servers.unwrap_or_default();
+                servers.extend(mcp.servers.take().unwrap_or_default());
+                mcp.servers = Some(servers);
+                mcp.execution_mode = mcp.execution_mode.or(everywhere.execution_mode);
+                Some(mcp)
+            }
+            (project, global) => project.or(global),
+        },
         code_mode: project
             .code_mode
             .clone()
@@ -1359,8 +1377,11 @@ impl Config {
     /// `load` reports that error.
     pub fn secret_values(root: &Path) -> Vec<String> {
         let files = [Self::project_config_path(root), Self::user_global_path()];
+        let extensions = Self::user_folder().map(|folder| folder.join("extensions"));
+        let extensions = extensions.map(|folder| crate::extensions::files(&folder));
+        let files = files.into_iter().flatten().filter(|path| path.is_file());
         let mut found = Vec::new();
-        for path in files.into_iter().flatten().filter(|path| path.is_file()) {
+        for path in files.chain(extensions.into_iter().flatten()) {
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
@@ -1390,6 +1411,11 @@ impl Config {
             .flatten()
             .filter(|path| path.is_file())
             .collect()
+    }
+
+    /// The folder of the user's configuration file.
+    pub fn user_folder() -> Option<PathBuf> {
+        Some(Self::user_global_path()?.parent()?.to_path_buf())
     }
 
     fn read_jsonc(path: &Path) -> Result<Config, ConfigError> {

@@ -53,6 +53,7 @@ impl SystemPrompt {
 }
 
 /// Everything `build_agent_builder` takes from the editor.
+#[derive(Clone)]
 pub struct HostSession {
     pub servers: HostServers,
     pub files: Option<Arc<dyn HostFiles>>,
@@ -131,6 +132,7 @@ pub fn servers(value: &Value, folder: &Path) -> Result<HostServers, RpcError> {
     Ok(HostServers {
         servers,
         folder: folder.to_path_buf(),
+        listener: None,
     })
 }
 

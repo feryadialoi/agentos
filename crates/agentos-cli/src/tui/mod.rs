@@ -16,6 +16,7 @@
 //!   and MCP server output never draw over the screen.
 
 mod app;
+mod appearance;
 mod charts;
 mod client;
 mod code;
@@ -23,11 +24,15 @@ mod composer;
 mod diacritics;
 mod diff;
 mod dragon;
+mod fleet;
 mod graphics;
 mod images;
 mod markdown;
+mod memory;
 mod pictures;
+mod shell;
 mod theme;
+mod themes;
 mod transcript;
 mod view;
 mod wrap;
@@ -48,9 +53,9 @@ use agentos_core::run_journal::{RunJournal, RunProgress};
 use agentos_core::tool::SideEffect;
 use anyhow::Result;
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, Event, EventStream, KeyEventKind,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{
     BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
@@ -64,6 +69,7 @@ use tokio_util::sync::CancellationToken;
 use crate::approval::{Grant, card_answer, grant_of, warnings};
 use crate::chat_text;
 use crate::config_resolve::ResolvedConfig;
+use crate::mcp_sign_in;
 use crate::settings::{self, Setting, Settings};
 use app::{Answer, App, Effect, PendingApproval};
 
@@ -84,11 +90,21 @@ enum Msg {
     Approval(PendingApproval, oneshot::Sender<Answer>),
     /// A command printed this while it runs.
     Printed(String, Vec<u8>),
+    /// The command of the person ended: its row, what it printed and how.
+    ShellEnded(String, Vec<u8>, shell::Exit),
     /// The result of a tool call.
     ToolResult(String, String),
     /// Something agentos itself has to say, as Markdown.
     Say(String),
     Error(String),
+    /// The system went from light to dark or back.
+    Appearance,
+    /// What the memory has for a search.
+    Recalled(String, Result<String, String>),
+    /// The name of this session among the agents, and the others.
+    Fleet(Option<String>, Result<Vec<fleet::Agent>, String>),
+    /// To whom the person wrote what, and whether it went out.
+    Written(String, String, Result<(), String>),
     /// An image is ready to attach (or why it is not).
     Attach(Result<(String, images::Prepared), String>),
     /// A thumbnail is ready to upload: key, RGBA, pixel and cell size.
@@ -265,7 +281,8 @@ impl TerminalGuard {
             out,
             EnterAlternateScreen,
             EnableMouseCapture,
-            EnableBracketedPaste
+            EnableBracketedPaste,
+            EnableFocusChange
         )?;
         if crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false) {
             // Tells Shift+Enter apart from Enter where the terminal can.
@@ -301,10 +318,23 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// Draws with this theme from now on. Returns whether anything changes.
+fn use_theme(name: &str) -> bool {
+    let changed = theme::has_true_color() && theme::choose(name);
+    if changed {
+        graphics::paint_ground(theme::chosen_theme().map(|theme| theme.ground));
+    }
+    changed
+}
+
 fn restore_terminal() {
+    if theme::chosen_theme().is_some() {
+        graphics::paint_ground(None);
+    }
     let mut out = std::io::stdout();
     let _ = crossterm::execute!(
         out,
+        DisableFocusChange,
         PopKeyboardEnhancementFlags,
         DisableBracketedPaste,
         DisableMouseCapture,
@@ -482,6 +512,8 @@ struct Run {
 struct LoopState {
     agent: Option<Arc<Agent>>,
     run: Option<Run>,
+    /// Stops the command that the person runs.
+    shell: Option<CancellationToken>,
     /// Waiting approvals: the reply channel of each.
     replies: HashMap<u64, oneshot::Sender<Answer>>,
     /// Kitty image ids uploaded, freed when the TUI ends.
@@ -562,6 +594,13 @@ async fn open_store(resolved: &ResolvedConfig) -> Result<Arc<dyn SessionStore>, 
 }
 
 pub async fn run(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::block_in_place(|| {
+        appearance::beside(|| runtime.block_on(run_here(resolved, behind)))
+    })
+}
+
+async fn run_here(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
     // From here on logs go to the log file, so the store's own error lands
     // there too.
     let guard = TerminalGuard::enter()?;
@@ -611,6 +650,7 @@ pub async fn run(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
     let client = match behind {
         Behind::Acp { agent, model } => {
             app.model = model.clone().unwrap_or_else(|| "connecting…".into());
+            app.has_shell = true;
             let folder = approval.folder.clone();
             let (agent, tx) = (agent.as_deref(), tx.clone());
             Some(client::start(agent, model, folder, caps.kitty, tx))
@@ -663,10 +703,7 @@ pub async fn run(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
                     }
                     Vec::new()
                 }
-                _ => {
-                    app.on_paste(&text);
-                    Vec::new()
-                }
+                _ => app.on_paste(&text),
             },
             Event::Mouse(m) => {
                 let empty = transcript::Rendered {
@@ -703,7 +740,12 @@ pub async fn run(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
         let mut out = std::io::stdout();
         crossterm::queue!(out, BeginSynchronizedUpdate)?;
         let drawn = terminal
-            .draw(|f| *info = Some(view::draw(f, app)))
+            .draw(|f| {
+                *info = Some(view::draw(f, app));
+                if let Some(theme) = theme::chosen_theme() {
+                    theme.dress(f.buffer_mut());
+                }
+            })
             .map(drop);
         // The hidden cursor of the terminal waits where text is typed: the
         // window of an input method opens there.
@@ -720,14 +762,35 @@ pub async fn run(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
     let mut st = LoopState::default();
     let mut input = EventStream::new();
     let mut info = None::<view::FrameInfo>;
+    if let Some(name) = &resolved.theme {
+        match themes::find(name) {
+            Some(theme) => app.theme = theme.name.to_owned(),
+            None if name == themes::AUTO => {}
+            None => app.toast(format!("there is no theme {name:?}; /theme lists them")),
+        }
+        use_theme(&app.theme);
+    }
+    // The terminal takes a moment to follow the system.
+    let (told, handle) = (tx.clone(), tokio::runtime::Handle::current());
+    appearance::watch(move || {
+        let told = told.clone();
+        handle.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = told.send(Msg::Appearance);
+        });
+    });
     paint(&mut terminal, &mut app, &mut info)?;
+    let mut drawn_with = theme::rev();
 
     loop {
+        // Whether the terminal may have another background now.
+        let mut ask_ground = false;
         let tick = app.moves_in().map(tokio::time::sleep);
         let mut effects: Vec<Effect> = Vec::new();
         tokio::select! {
             ev = input.next() => {
                 let Some(Ok(ev)) = ev else { break };
+                ask_ground = ev == Event::FocusGained;
                 effects = on_input(&mut app, ev, info.as_ref(), &tx);
                 // Take the input already waiting before drawing, so a burst
                 // of trackpad scroll events does not keep scrolling after
@@ -747,6 +810,7 @@ pub async fn run(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
             }
             msg = rx.recv() => {
                 if let Some(msg) = msg {
+                    ask_ground = matches!(msg, Msg::Appearance);
                     let mut handle = |app: &mut App, msg| match (msg, &client) {
                         (Msg::Acp(news), Some(client)) => client.show(app, news),
                         (msg, _) => handle_msg(app, msg, &mut st, &store, &tx),
@@ -754,6 +818,7 @@ pub async fn run(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
                     effects = handle(&mut app, msg);
                     // Take everything else already waiting, then draw once.
                     while let Ok(msg) = rx.try_recv() {
+                        ask_ground |= matches!(msg, Msg::Appearance);
                         effects.extend(handle(&mut app, msg));
                     }
                 }
@@ -774,8 +839,22 @@ pub async fn run(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
                 let Some(effect) = effect else { continue };
                 match effect {
                     Effect::Quit => quit = true,
+                    Effect::Theme(name) => {
+                        // What the terminal looked like may be long ago.
+                        ask_ground = use_theme(&name) && name == themes::AUTO;
+                    }
                     // Only an agent behind ACP has modes.
-                    Effect::NextMode => {}
+                    Effect::NextMode | Effect::Choose(..) => {}
+                    Effect::LoadChoices(_) => app.set_choices(Vec::new(), None),
+                    Effect::Shell(id, command) => {
+                        let folder = resolved.workspace.clone();
+                        st.shell = Some(shell::run(id, &command, folder, tx.clone()));
+                    }
+                    Effect::StopShell => {
+                        if let Some(stop) = &st.shell {
+                            stop.cancel();
+                        }
+                    }
                     Effect::Send(prompt, attachments) => match st.agent.clone() {
                         Some(a) => {
                             st.run = Some(start_run(
@@ -900,6 +979,51 @@ pub async fn run(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
                             app.toast("the agent is not ready yet");
                         }
                     },
+                    // Only an agent behind ACP takes messages of others.
+                    Effect::ReadMail(_) | Effect::WriteTo(..) | Effect::Fleet(Some(false)) => {}
+                    Effect::Fleet(_) => {
+                        let why = "start `agentos code` to be among other agents".to_owned();
+                        app.set_fleet(None, Err(why));
+                    }
+                    Effect::Recall(query) => {
+                        let (agent, tx) = (st.agent.clone(), tx.clone());
+                        let typed_out = memory::typed_out();
+                        tokio::spawn(async move {
+                            if !typed_out.await {
+                                return;
+                            }
+                            let answer = match agent {
+                                Some(agent) => chat_text::recall(&agent, &query).await,
+                                None => Err("the agent is not ready yet".to_owned()),
+                            };
+                            let _ = tx.send(Msg::Recalled(query, answer));
+                        });
+                    }
+                    Effect::SignIn(name) => {
+                        let entry = resolved.mcp_servers.get(&name).cloned();
+                        if let (Some(agent), Some(entry)) = (st.agent.clone(), entry) {
+                            let known = resolved.mcp_servers.clone();
+                            let tx = tx.clone();
+                            tokio::spawn(async move {
+                                let folder = agent.workspace();
+                                let failed = match mcp_sign_in::start(&name, &entry, folder).await {
+                                    Ok(begun) => {
+                                        if let Some(failed) = open_page(&begun.url) {
+                                            let _ = tx.send(failed);
+                                        }
+                                        begun.finish().await.err()
+                                    }
+                                    Err(why) => Some(why),
+                                };
+                                if let Some(why) = failed {
+                                    let _ = tx.send(Msg::Error(why));
+                                }
+                                chat_text::switch_server(&agent, &name, &entry, true).await;
+                                let servers = chat_text::server_list(&agent, known.keys()).await;
+                                let _ = tx.send(Msg::Servers(servers));
+                            });
+                        }
+                    }
                     Effect::Settings => match Settings::read(&resolved.workspace) {
                         Ok(settings) => app.set_settings(settings),
                         Err(error) => app.toast(format!("{error:#}")),
@@ -916,11 +1040,16 @@ pub async fn run(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
                                     (false, _) => {
                                         "saved, but this project or the environment sets another one"
                                     }
+                                    (true, Setting::Theme) => "saved",
                                     (true, Setting::Model) => "saved, for new sessions",
                                     (true, _) => "saved, from your next message on",
                                 });
                                 // An agent behind ACP reads them by itself.
-                                if client.is_none() && setting != Setting::Model {
+                                let is_name = matches!(
+                                    setting,
+                                    Setting::UserNickname | Setting::AgentNickname
+                                );
+                                if client.is_none() && is_name {
                                     resolved.user_nickname = now.user_nickname.clone();
                                     resolved.agent_name =
                                         now.agent_nickname.clone().unwrap_or_default();
@@ -949,6 +1078,19 @@ pub async fn run(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
         }
         if quit {
             break;
+        }
+        if ask_ground && theme::chosen_theme().is_none() {
+            // The answer comes as input, so nothing else may wait for some:
+            // the next poll sees the thread of the old stream end.
+            drop(input);
+            let _ = crossterm::event::poll(Duration::from_millis(20));
+            graphics::probe_ground();
+            input = EventStream::new();
+        }
+        if theme::rev() != drawn_with {
+            drawn_with = theme::rev();
+            app.transcript.pictures.redraw();
+            st.replaced.extend(app.chart.take().map(|old| old.thumb.id));
         }
         // Another font size, or a pane that had no size yet at the start.
         if caps.kitty && caps.update_cell() {
@@ -1004,6 +1146,15 @@ fn selected_text(lines: &[ratatui::text::Line<'static>], sel: app::Selection) ->
         out.push(piece.trim_end().to_owned());
     }
     out.join("\n").trim_matches('\n').to_owned()
+}
+
+/// Opens `url` in the browser. Returns what to tell the person when that
+/// did not work.
+fn open_page(url: &str) -> Option<Msg> {
+    let failed = mcp_sign_in::open(url).err()?;
+    Some(Msg::Say(format!(
+        "Could not open your browser ({failed}). Sign in here:\n\n{url}"
+    )))
 }
 
 fn handle_msg(
@@ -1091,6 +1242,10 @@ fn handle_msg(
             app.tool_printed(&id, &bytes);
             Vec::new()
         }
+        Msg::ShellEnded(id, output, exit) => {
+            st.shell = None;
+            app.shell_ended(&id, &output, exit)
+        }
         Msg::ToolResult(id, content) => {
             app.tool_result(&id, content);
             Vec::new()
@@ -1099,6 +1254,20 @@ fn handle_msg(
             app.say(text);
             Vec::new()
         }
+        Msg::Fleet(me, agents) => {
+            app.set_fleet(me, agents);
+            Vec::new()
+        }
+        Msg::Written(to, text, sent) => {
+            app.written(to, text, sent);
+            Vec::new()
+        }
+        Msg::Recalled(query, answer) => {
+            app.recalled(&query, answer);
+            Vec::new()
+        }
+        // The loop asks the terminal.
+        Msg::Appearance => Vec::new(),
         Msg::Error(e) => {
             app.toast(e);
             Vec::new()

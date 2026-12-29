@@ -63,6 +63,8 @@ fn config_rejects_unknown_permission_names() {
 
 #[test]
 fn mcp_servers_are_read_in_the_common_form_and_the_older_one() {
+    // The servers of the person who runs the tests are not part of them.
+    unsafe { std::env::set_var("AGENTOS_USER_CONFIG", "") };
     let dir = tempfile::tempdir().expect("tempdir");
     let config = r#"{
         "mcpServers": {

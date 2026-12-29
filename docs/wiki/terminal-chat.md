@@ -40,6 +40,12 @@ flowchart LR
 - **Auto-approve** (Shift+Tab or `/auto`) allows what "always" could allow. Risky calls still ask.
 - **Auto mode** (`permissions.mode: "auto"`) works as in `agentos run` and in the editor, with these cards.
 - **`/undo`** takes back the file changes of the last run that made any. **`/mcp`** shows the MCP servers.
+- **`/memory` and `/fleet`** (`agentos code`) open a panel beside the conversation, 30 columns wide, or over its end
+  in a narrow window. Tab moves the keys between panel and input. `/memory` shows what the agent recalled and saved
+  and searches; `/fleet` shows the other agents that FleetOS knows, opens the messages with one and writes to it.
+  A session that the person opened shows only as "open": FleetOS does not know whether it works, and says nothing
+  when one comes or goes. The list is read again when the panel opens, on mail and on news of a worker.
+- **Messages of other agents** show as `⇄ name asks`. See [the editor server](acp-server.md).
 - **Images** are pasted or dropped. A thumbnail needs a terminal with kitty graphics; else a caption shows.
 - **Copying.** Dragging selects and copies on release: in the conversation, the start screen, a card and the status
   row. In the conversation a double click copies a word or path, a triple click a line. Ctrl+C or Cmd+C while text
@@ -69,6 +75,7 @@ Not there: skills as commands (the model loads them itself), plan mode, and answ
 - `crates/agentos-cli/src/tui/app.rs`: `App`, `Effect`, `COMMANDS`, `PendingApproval`
 - `crates/agentos-cli/src/tui/view.rs`: `draw`, `approval_lines`, `draw_help`
 - `crates/agentos-cli/src/tui/transcript.rs`: `Transcript`, `render_tool`; `markdown.rs`, `wrap.rs`, `composer.rs`
+- `crates/agentos-cli/src/tui/memory.rs`, `fleet.rs`: the panels; drawn by `draw_side` in `view.rs`
 - `crates/agentos-cli/src/approval.rs`: `grant_of`, `warnings`, shared with the editor server
 - `crates/agentos-cli/src/chat_text.rs`: live output, `/undo` and `/mcp`, shared with the editor server
 

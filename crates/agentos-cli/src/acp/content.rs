@@ -8,11 +8,10 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use super::describe;
+use super::mail::Letter;
 use super::rpc::RpcError;
 
-/// Begins the part of a user message that the person did not write: attached
-/// files, and what a command asks of the model. Always at the end.
-pub const ATTACHED: &str = "\n\n<attached-by-the-editor>\n";
+pub use agentos::extensions::ATTACHED;
 const ATTACHED_END: &str = "\n</attached-by-the-editor>";
 
 /// The part of a stored user message that the person wrote.
@@ -222,6 +221,7 @@ pub fn replay(messages: &[Message], cwd: &Path, plan_updates: bool) -> Vec<Value
                     }
                 }
                 ContentBlock::Text { text } => {
+                    out.extend(letters(text).iter().map(Letter::update));
                     let Some(text) = persons_text(text, has_results) else {
                         continue;
                     };
@@ -287,10 +287,19 @@ pub fn replay(messages: &[Message], cwd: &Path, plan_updates: bool) -> Vec<Value
     out
 }
 
+/// What other agents said in this text, never read from the words of the
+/// person.
+pub fn letters(text: &str) -> Vec<Letter> {
+    let beside = text.split_once(ATTACHED).map(|(_, beside)| beside);
+    let beside = beside.or_else(|| text.strip_prefix(agentos::STEERED_PREFIX));
+    beside.map(Letter::all_in).unwrap_or_default()
+}
+
 /// What the person said in this text; `None` when the runtime wrote it.
-fn persons_text(text: &str, beside_results: bool) -> Option<&str> {
+pub fn persons_text(text: &str, beside_results: bool) -> Option<&str> {
     if let Some(steered) = text.strip_prefix(agentos::STEERED_PREFIX) {
-        return Some(steered.trim_end_matches("\n</message-while-working>"));
+        let steered = steered.trim_end_matches("\n</message-while-working>");
+        return Some(steered).filter(|_| letters(text).is_empty());
     }
     if beside_results || text.starts_with("<finish-check>") {
         return None;

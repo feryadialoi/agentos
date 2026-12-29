@@ -894,6 +894,7 @@ pub async fn propose_plan(
         tools: vec![],
         max_output_tokens: 4096,
         temperature: Some(0.2),
+        effort: None,
     };
     let origin = state.request_origin();
     let raw = match collect_completion(provider.as_ref(), request, origin).await {
@@ -1147,6 +1148,7 @@ pub async fn propose_mission(
         tools: vec![],
         max_output_tokens: 4096,
         temperature: Some(0.3),
+        effort: None,
     };
     let origin = state.request_origin();
     let raw = match collect_completion(provider.as_ref(), request, origin).await {

@@ -8,6 +8,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use agentos_core::model::Effort;
 use agentos_core::provider::ProviderError;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader, Lines};
@@ -138,6 +139,7 @@ pub(super) struct Process {
 pub(super) struct Launch<'a> {
     pub(super) command: &'a str,
     pub(super) model: &'a str,
+    pub(super) effort: Option<Effort>,
     pub(super) system: Option<&'a str>,
     pub(super) bridge: Option<&'a McpBridge>,
     /// Content blocks of the user message.
@@ -184,7 +186,12 @@ impl Process {
             .args(["--disable-slash-commands", "--no-session-persistence"])
             .args(["--input-format", "stream-json"])
             .args(["--output-format", "stream-json"])
-            .args(["--include-partial-messages", "--verbose"]);
+            .args(["--include-partial-messages", "--verbose"])
+            // Else the thinking comes without its text.
+            .args(["--settings", r#"{"showThinkingSummaries":true}"#]);
+        if let Some(effort) = launch.effort {
+            command.args(["--effort", effort.as_str()]);
+        }
         let system = files.path().join("system.txt");
         private_file(&system, launch.system.unwrap_or_default()).map_err(setup)?;
         command.arg("--system-prompt-file").arg(&system);

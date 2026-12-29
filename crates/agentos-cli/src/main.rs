@@ -11,6 +11,7 @@ mod eval;
 mod install_cmd;
 mod knowledge_cmd;
 mod mcp_cmd;
+mod mcp_sign_in;
 mod protect;
 mod settings;
 mod skills_cmd;
@@ -452,7 +453,8 @@ async fn main() -> Result<()> {
         }) => {
             let resolved =
                 ResolvedConfig::resolve(workspace, model, max_turns, auto_approve, remember)
-                    .map_err(|e| anyhow::anyhow!(e))?;
+                    .map_err(|e| anyhow::anyhow!(e))?
+                    .with_extensions();
             let store = open_session_store(&resolved).await;
             let session_id = match session.as_deref() {
                 Some(text) => Some(parse_session_id(text)?),
@@ -562,7 +564,11 @@ async fn main() -> Result<()> {
         Some(Command::Mcp { command }) => {
             let resolved =
                 crate::config_resolve::ResolvedConfig::resolve(None, None, None, false, false)
-                    .map_err(|e| anyhow::anyhow!(e))?;
+                    .map_err(|e| anyhow::anyhow!(e))?
+                    .with_extensions();
+            for warning in &resolved.extensions.warnings {
+                eprintln!("{warning}");
+            }
             crate::mcp_cmd::run(&resolved, command).await
         }
         Some(Command::Skill { command }) => {
@@ -627,7 +633,8 @@ async fn main() -> Result<()> {
 
 async fn open_chat(workspace: Option<PathBuf>, model: Option<String>) -> Result<()> {
     let resolved = ResolvedConfig::resolve(workspace, model, None, false, false)
-        .map_err(|e| anyhow::anyhow!(e))?;
+        .map_err(|e| anyhow::anyhow!(e))?
+        .with_extensions();
     tui::run(resolved, tui::Behind::Here).await
 }
 
@@ -998,6 +1005,7 @@ async fn build_agent_builder(
         gate,
         None,
         host.map(|host| &host.servers),
+        &resolved.extensions,
     )
     .await
     .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1358,6 +1366,16 @@ async fn print_event_stream(mut stream: EventStream) -> Result<()> {
             }
             AgentEvent::ToolExecutionFailed { error, .. } => {
                 writeln!(out, "✗ {error}")?;
+                let _ = out.flush();
+            }
+            AgentEvent::AutomaticCall {
+                tool,
+                about,
+                outcome: Some(outcome),
+                ..
+            } => {
+                let about = chat_text::automatic(&about, Some(&outcome));
+                writeln!(out, "\n· {tool} {about}")?;
                 let _ = out.flush();
             }
             AgentEvent::RunCompleted { usage, turns, .. } => {
@@ -2310,6 +2328,7 @@ async fn provider_test(name: String, model_flag: Option<String>) -> Result<()> {
         tools: vec![],
         max_output_tokens: 16,
         temperature: None,
+        effort: None,
     };
     println!(
         "testing {name}; endpoint {} model {model}",

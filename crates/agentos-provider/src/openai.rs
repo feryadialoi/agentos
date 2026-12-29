@@ -411,6 +411,16 @@ fn handle_event(
     // of such events.
     let mut events = VecDeque::new();
 
+    // Two names are in use for it; it comes before the text it leads to.
+    let thinking = ["reasoning_content", "reasoning"]
+        .iter()
+        .find_map(|name| delta.get(*name).and_then(Value::as_str));
+    if let Some(text) = thinking.filter(|text| !text.is_empty()) {
+        events.push_back(ProviderEvent::ThinkingDelta {
+            text: text.to_owned(),
+        });
+    }
+
     if let Some(text) = delta.get("content").and_then(Value::as_str) {
         if !text.is_empty() {
             if !matches!(acc.blocks.last(), Some(BlockBuilder::Text(_))) {
@@ -678,6 +688,9 @@ fn build_request_body(request: &ModelRequest) -> Value {
         obj.insert("max_tokens".into(), json!(tokens));
     }
     obj.insert("stream".into(), Value::Bool(true));
+    if let Some(effort) = request.effort {
+        obj.insert("reasoning_effort".into(), json!(effort.as_str()));
+    }
     let mut messages: Vec<Value> = Vec::with_capacity(request.messages.len() + 1);
     if let Some(system) = request.system.as_deref().filter(|s| !s.is_empty()) {
         messages.push(json!({"role": "system", "content": system}));

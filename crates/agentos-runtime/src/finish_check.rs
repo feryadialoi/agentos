@@ -75,6 +75,33 @@ pub(crate) fn changed_since(folder: &Path, since: SystemTime) -> bool {
         .any(|folder| newer(folder) || changed_since(folder, since))
 }
 
+/// The files in the workspace that were written or added since `since`,
+/// named from it. Symlinks do not count.
+pub(crate) fn changed_files(workspace: &Path, since: SystemTime) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut folders = vec![workspace.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            if SKIPPED_DIRS.iter().any(|skipped| name == *skipped) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let path = entry.path();
+            if meta.is_dir() {
+                folders.push(path);
+            } else if meta.is_file() && meta.modified().is_ok_and(|at| at >= since) {
+                let name = path.strip_prefix(workspace).unwrap_or(&path);
+                found.push(name.to_string_lossy().into_owned());
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -6,7 +6,9 @@ use agentos::Agent;
 use agentos::config::McpServerEntry;
 use agentos::mcp_hub::{HubSource, ServerHealth};
 use agentos_codemode::McpCapabilitySource;
+use agentos_core::events::AutomaticOutcome;
 use agentos_core::secrets::{redact, redact_owned};
+use agentos_core::tool::ToolContext;
 
 use crate::config_resolve::ResolvedConfig;
 
@@ -97,13 +99,26 @@ pub fn servers<'a>(
         .filter_map(|name| {
             let health = match hub.health(name)? {
                 ServerHealth::Connected { tools } => Ok(tools),
-                ServerHealth::NeedsAuth(why) => Err(format!("needs a sign-in: {why}")),
+                ServerHealth::NeedsAuth(_) => {
+                    Err("needs a sign-in, which `agentos code` offers under /mcp".into())
+                }
                 ServerHealth::Disconnected(why) => Err(why),
                 ServerHealth::Disabled => Err("switched off".into()),
             };
             Some((name.clone(), health))
         })
         .collect()
+}
+
+/// What a call that an extension made by itself was about, and how it ended.
+pub fn automatic(about: &str, outcome: Option<&AutomaticOutcome>) -> String {
+    let ended = match outcome {
+        None | Some(AutomaticOutcome::Said { problem: false, .. }) => return about.to_owned(),
+        Some(AutomaticOutcome::Clean) => "nothing found",
+        Some(AutomaticOutcome::Said { .. }) => "problems found",
+        Some(AutomaticOutcome::Failed { .. }) => "no answer",
+    };
+    format!("{about} · {ended}")
 }
 
 /// An MCP server as the chat lists it.
@@ -115,8 +130,32 @@ pub struct Server {
     pub connected: bool,
     /// `false`: a person switched it off.
     pub on: bool,
+    /// It answers only to a person who has signed in.
+    #[serde(default)]
+    pub needs_sign_in: bool,
+    /// An extension brought it.
+    #[serde(default)]
+    pub of_extension: bool,
     /// Name and description of each tool.
     pub tools: Vec<(String, String)>,
+}
+
+/// Searches the memory for the person, who looks at it beside the
+/// conversation: the model gets none of it.
+pub async fn recall(agent: &Agent, query: &str) -> Result<String, String> {
+    let hub = agent.mcp_hub().ok_or("MemoryOS is not set up here")?;
+    let context = ToolContext {
+        workspace: agent.workspace().to_path_buf(),
+        cancellation: Default::default(),
+        approval: None,
+        caller: None,
+        owner: true,
+    };
+    let input = serde_json::json!({ "query": query, "limit": 20 });
+    let call = hub.call_reading("memoryos.recall", input, &context);
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), call).await;
+    let answer = answer.map_err(|_| "no answer after 10 s".to_owned())?;
+    answer.map(redact_owned).map_err(redact_owned)
 }
 
 /// The MCP servers in `names` with their tools.
@@ -137,6 +176,8 @@ pub async fn server_list<'a>(
     servers(agent, names)
         .into_iter()
         .map(|(name, health)| Server {
+            needs_sign_in: matches!(hub.health(&name), Some(ServerHealth::NeedsAuth(_))),
+            of_extension: hub.is_of_extension(&name),
             connected: health.is_ok(),
             on: hub.is_enabled(&name),
             tools: tools_of(&name),

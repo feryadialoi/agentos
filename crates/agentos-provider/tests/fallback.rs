@@ -155,6 +155,7 @@ fn request() -> ModelRequest {
         tools: vec![],
         max_output_tokens: 64,
         temperature: None,
+        effort: None,
     }
 }
 

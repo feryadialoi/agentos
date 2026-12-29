@@ -197,6 +197,7 @@ fn request_body_maps_tool_results_and_tools() {
         }],
         max_output_tokens: 128,
         temperature: Some(0.4),
+        effort: Some(agentos_core::model::Effort::High),
     };
 
     let body = build_request_body(&request);
@@ -217,6 +218,26 @@ fn request_body_maps_tool_results_and_tools() {
     assert_eq!(body["messages"][3]["tool_call_id"], "call_1");
     assert_eq!(body["tools"][0]["function"]["parameters"]["type"], "object");
     assert_eq!(body["tool_choice"], "auto");
+    assert_eq!(body["reasoning_effort"], "high");
+}
+
+#[test]
+fn thinking_is_told_apart_from_the_answer() {
+    let frames = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning_content\":\"\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hm\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"yes\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (events, errors) = feed_frames(frames);
+    assert!(errors.is_empty(), "{errors:?}");
+    let events: Vec<&ProviderEvent> = events.iter().flatten().collect();
+    assert!(matches!(events[0], ProviderEvent::ThinkingDelta { text } if text == "hm"));
+    assert!(matches!(events[1], ProviderEvent::TextDelta { text } if text == "yes"));
+    let Some(ProviderEvent::Completed(response)) = events.last() else {
+        panic!("{events:?}");
+    };
+    assert_eq!(response.text(), "yes");
 }
 
 #[test]

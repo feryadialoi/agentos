@@ -1,0 +1,17 @@
+{
+  // The files are there and have nothing to do with the question.
+  "schemaVersion": "1.0",
+  "id": "versus-no-tools",
+  "name": "A simple question that needs no tools",
+  "category": "tool.use",
+  "fixture": { "fixtureSource": "./fixture-desk" },
+  "agent": { "kind": "versus" },
+  "task": {
+    "prompt": "How many minutes does a week have? Answer with the number only.",
+    "timeoutSeconds": 120
+  },
+  "graders": [
+    { "type": "output_matches", "regex": "^\\s*\\**10[,. ]?080\\**\\.?\\s*$" },
+    { "type": "tool_calls", "max": 0 }
+  ]
+}

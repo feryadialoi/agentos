@@ -2,6 +2,10 @@
 // the Discord bot token. Secrets that can come from the environment go in /etc/agentos/agentos.env.
 // install.sh --migrate-from-docker writes this file from deploy/agentos.jsonc for you.
 {
+  // To answer the owner with their own Claude plan: set "model" to "claude/opus", add
+  // "fallback_models": ["opencode/glm-5.3-flash"] for everyone else, and add the provider
+  // "claude": { "type": "claude-code" }. Needs `claude` on the server and
+  // CLAUDE_CODE_OAUTH_TOKEN in agentos.env.
   "model": "opencode/glm-5.3-flash",
   "providers": {
     "opencode": {

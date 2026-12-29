@@ -350,6 +350,10 @@ impl Tool for LoadSkillTool {
         SideEffect::ReadOnly
     }
 
+    fn repeatable(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, input: &Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let parsed: LoadSkillInput = serde_json::from_value(input.clone())
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
@@ -439,6 +443,7 @@ mod tests {
             cancellation: CancellationToken::new(),
             approval: None,
             caller: None,
+            owner: false,
         }
     }
 

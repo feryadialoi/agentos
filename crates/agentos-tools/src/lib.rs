@@ -11,19 +11,26 @@
 //! execute with the runtime's OS privileges. True isolation requires an
 //! OS-level sandbox backend (planned).
 
+pub mod auto_rules;
+#[cfg(unix)]
+mod background;
+mod capture;
 pub mod command_risk;
 pub mod edit_file;
 pub mod fs_safety;
 pub mod git;
 pub mod glob;
 pub mod grep;
+pub mod host;
 pub mod list_files;
 pub mod net_guard;
 pub mod read_file;
 pub mod registry;
 pub mod sandbox;
 pub mod shell;
+pub mod task_list;
 pub mod trunc;
+pub mod undo;
 pub mod write_file;
 
 pub use edit_file::EditFileTool;
@@ -36,4 +43,5 @@ pub use registry::{ToolRegistry, validate_arguments};
 pub use sandbox::SandboxPreference;
 #[cfg(unix)]
 pub use shell::{ShellConfig, ShellTool};
+pub use task_list::TaskListTool;
 pub use write_file::WriteFileTool;

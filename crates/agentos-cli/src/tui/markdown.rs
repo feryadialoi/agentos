@@ -176,10 +176,8 @@ impl Renderer {
 
     fn start(&mut self, tag: Tag<'_>) {
         match tag {
-            Tag::Paragraph => {
-                if self.marker.is_none() {
-                    self.blank();
-                }
+            Tag::Paragraph if self.marker.is_none() => {
+                self.blank();
             }
             Tag::Heading { level, .. } => {
                 self.flush();

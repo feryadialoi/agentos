@@ -189,6 +189,10 @@ impl Tool for MemoryRecallTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::ReadOnly
     }
+
+    fn repeatable(&self) -> bool {
+        true
+    }
     async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let parsed: RecallInput = serde_json::from_value(input.clone())
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;

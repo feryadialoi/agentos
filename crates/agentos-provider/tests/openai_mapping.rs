@@ -15,7 +15,7 @@ fn assembles_tool_use_and_text_from_chunks() {
         "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
         "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"x.txt\\\"}\"}}]}}]}\n\n",
         "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
-        "data: {\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\n\n",
+        "data: {\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n",
         "data: [DONE]\n\n",
     );
 
@@ -33,6 +33,7 @@ fn assembles_tool_use_and_text_from_chunks() {
 
     assert_eq!(completed.stop_reason, StopReason::ToolUse);
     assert_eq!(completed.usage.input_tokens, 11);
+    assert_eq!(completed.usage.cached_input_tokens, 4);
     assert_eq!(completed.usage.output_tokens, 7);
     assert_eq!(completed.text(), "Hello");
     let uses = completed.tool_uses();

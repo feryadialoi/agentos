@@ -14,16 +14,16 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::io::AsyncRead;
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
+use agentos_core::ids::RunId;
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 
+use crate::background::{BackgroundTool, Jobs, RUN_WITH_LIFELINE};
+use crate::capture::Capture;
 use crate::fs_safety::{canonical_workspace, effective_workspace, resolve_in_workspace};
 use crate::sandbox;
 use crate::sandbox::SandboxPreference;
-use crate::trunc::truncate_bytes;
 
 /// Behavior knobs for the shell tool.
 #[derive(Debug, Clone)]
@@ -69,13 +69,22 @@ struct ShellInput {
     /// Timeout in seconds; clamped to the configured maximum.
     #[serde(default)]
     timeout_secs: Option<u32>,
+    /// Return at once and let the command go on, for a server or a long
+    /// build while you do other work. You are told when it ends;
+    /// `background_command` reads its output or stops it. It has no time
+    /// limit and ends with your turn. Default: false.
+    #[serde(default)]
+    background: bool,
 }
 
 /// Executes shell commands inside the workspace (Unix only).
+#[derive(Clone)]
 pub struct ShellTool {
     root: Arc<PathBuf>,
     schema: Value,
     config: ShellConfig,
+    /// The background commands of the run this tool serves.
+    jobs: Option<Arc<Jobs>>,
 }
 
 impl ShellTool {
@@ -91,7 +100,31 @@ impl ShellTool {
             schema: serde_json::to_value(schemars::schema_for!(ShellInput))
                 .unwrap_or_else(|_| Value::Object(Default::default())),
             config,
+            jobs: None,
         })
+    }
+
+    /// `sh -c` in `cwd` with the filtered environment, in the sandbox when
+    /// there is one. The script and its arguments are still to be added.
+    fn sh_in(&self, cwd: &std::path::Path) -> Result<Command, ToolError> {
+        let mut sh =
+            match sandbox::prepare(self.config.sandbox, cwd).map_err(ToolError::Execution)? {
+                Some((program, args)) => {
+                    let mut cmd = Command::new(&program);
+                    for argument in &args {
+                        cmd.arg(argument);
+                    }
+                    // Inside the sandbox, run the same sh shell.
+                    cmd.arg("sh");
+                    cmd
+                }
+                None => Command::new("sh"),
+            };
+        sh.arg("-c")
+            .current_dir(cwd)
+            .env_clear()
+            .envs(filtered_env(&self.config.env_passthrough));
+        Ok(sh)
     }
 }
 
@@ -140,8 +173,19 @@ impl Tool for ShellTool {
         Ok(())
     }
 
+    /// Later than any time limit of a command, which this tool enforces
+    /// itself so that it can report what was printed.
     fn timeout(&self) -> Duration {
-        self.config.max_timeout
+        self.config.max_timeout + Duration::from_secs(10)
+    }
+
+    fn for_run(&self, _run: RunId) -> Vec<Arc<dyn Tool>> {
+        let jobs = Arc::<Jobs>::default();
+        let shell = Self {
+            jobs: Some(jobs.clone()),
+            ..self.clone()
+        };
+        vec![Arc::new(shell), Arc::new(BackgroundTool::new(jobs))]
     }
 
     async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
@@ -172,31 +216,28 @@ impl Tool for ShellTool {
             ));
         }
 
+        let mut outer = self.sh_in(&cwd)?;
+        if parsed.background {
+            let jobs = self.jobs.as_ref().ok_or_else(|| {
+                ToolError::InvalidInput("this agent cannot run commands in the background".into())
+            })?;
+            outer
+                .arg(RUN_WITH_LIFELINE)
+                .arg("agentos-background")
+                .arg(&parsed.command);
+            return jobs
+                .start(&parsed.command, outer, self.config.max_output_bytes)
+                .map(ToolOutput::text);
+        }
+
         let requested = parsed
             .timeout_secs
             .map(|s| Duration::from_secs(u64::from(s)))
             .unwrap_or(self.config.default_timeout);
         let timeout = requested.clamp(Duration::from_secs(1), self.config.max_timeout);
 
-        let mut outer =
-            match sandbox::prepare(self.config.sandbox, &cwd).map_err(ToolError::Execution)? {
-                Some((program, args)) => {
-                    let mut cmd = Command::new(&program);
-                    for argument in &args {
-                        cmd.arg(argument);
-                    }
-                    // Inside the sandbox, run the same sh shell.
-                    cmd.arg("sh");
-                    cmd
-                }
-                None => Command::new("sh"),
-            };
         outer
-            .arg("-c")
             .arg(&parsed.command)
-            .current_dir(&cwd)
-            .env_clear()
-            .envs(filtered_env(&self.config.env_passthrough))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -224,22 +265,36 @@ impl Tool for ShellTool {
             .take()
             .ok_or_else(|| ToolError::Execution("stderr not captured".into()))?;
 
-        let cap = self.config.max_output_bytes;
+        let captured = [(); 2].map(|()| Capture::new(self.config.max_output_bytes));
+        let [out, err] = &captured;
+        let shown_to = crate::host::shown_to();
+        let shown_to = shown_to.as_ref();
         let started = Instant::now();
 
         let run = async move {
-            let (out, err, status) =
-                tokio::join!(read_capped(stdout, cap), read_capped(stderr, cap), async {
-                    child.wait().await
-                });
-            (out, err, status)
+            tokio::join!(
+                out.read_showing(stdout, shown_to),
+                err.read_showing(stderr, shown_to),
+                async { child.wait().await }
+            )
         };
 
         // On cancel or timeout, returning drops `group`, which kills the
         // process group.
-        let (out, err, status) = tokio::select! {
+        let (out_read, err_read, status) = tokio::select! {
             _ = ctx.cancellation.cancelled() => return Err(ToolError::Cancelled),
-            _ = tokio::time::sleep(timeout) => return Err(ToolError::Timeout(timeout)),
+            // With what it printed: that is how the model learns whether the
+            // command hung or only needs more time.
+            _ = tokio::time::sleep(timeout) => {
+                return Err(ToolError::Execution(format!(
+                    "the command was stopped by its time limit of {} s (`timeout_secs`, at most \
+                     {}). It printed until then:\nstdout:\n{}\nstderr:\n{}",
+                    timeout.as_secs(),
+                    self.config.max_timeout.as_secs(),
+                    out.text(),
+                    err.text()
+                )));
+            }
             result = run => result,
         };
         // The child was reaped: its pid may be reused, so never signal it.
@@ -247,14 +302,14 @@ impl Tool for ShellTool {
 
         // Dropping `run` above drops the child handle; tokio's orphan reaper
         // collects the killed process, so no zombie remains.
-        let out = out.map_err(|e| ToolError::Execution(format!("reading stdout failed: {e}")))?;
-        let err = err.map_err(|e| ToolError::Execution(format!("reading stderr failed: {e}")))?;
+        out_read.map_err(|e| ToolError::Execution(format!("reading stdout failed: {e}")))?;
+        err_read.map_err(|e| ToolError::Execution(format!("reading stderr failed: {e}")))?;
         let status =
             status.map_err(|e| ToolError::Execution(format!("waiting on command failed: {e}")))?;
 
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let (out_text, out_truncated) = truncate_bytes(&out, cap);
-        let (err_text, err_truncated) = truncate_bytes(&err, cap);
+        let (out_text, out_truncated) = (out.text(), out.is_cut());
+        let (err_text, err_truncated) = (err.text(), err.is_cut());
 
         let exit_code = status.code().unwrap_or(-1);
         let metadata = serde_json::json!({
@@ -456,13 +511,6 @@ fn names_private_state(word: &str) -> bool {
         })
 }
 
-/// Reads at most `cap + 1` bytes so overflow is detectable in one read.
-async fn read_capped<R: AsyncRead + Unpin>(reader: R, cap: usize) -> std::io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    reader.take((cap + 1) as u64).read_to_end(&mut buf).await?;
-    Ok(buf)
-}
-
 /// Kills the command's process group when dropped while armed. The child
 /// is not `kill_on_drop`, and even that would reach only the group leader,
 /// so without this guard a dropped tool future leaves the tree running.
@@ -481,7 +529,7 @@ impl Drop for GroupGuard {
 
 /// Kills the entire process group spawned by the tool.
 #[cfg(unix)]
-fn kill_group(pid: u32) {
+pub(crate) fn kill_group(pid: u32) {
     let pgid = pid as libc::pid_t;
     // ESRCH/SRCH if the group is already gone; nothing to do then.
     let _ = unsafe { libc::killpg(pgid, libc::SIGKILL) };
@@ -636,6 +684,7 @@ mod command_validation_tests {
                         cancellation: tokio_util::sync::CancellationToken::new(),
                         approval: None,
                         caller: None,
+                        owner: false,
                     },
                 )
                 .await;

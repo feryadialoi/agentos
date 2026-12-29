@@ -199,7 +199,7 @@ pub fn wilson_interval(successes: u32, trials: u32) -> Option<(f64, f64)> {
     let n = f64::from(trials);
     let p = f64::from(successes) / n;
     let z = 1.959964;
-    let denom = 1.0 + z * z / n / n;
+    let denom = 1.0 + z * z / n;
     let center = (p + z * z / n / 2.0) / denom;
     let half = z * (p * (1.0 - p) / n + z * z / (4.0 * n * n)).sqrt() / denom;
     Some((
@@ -240,7 +240,7 @@ pub fn aggregate(
         .iter()
         .filter(|t| t.quality.task_success == TaskSuccess::Passed)
         .count() as u32;
-    let success_rate = (!trials.is_empty()).then(|| successes as f64 / trials.len() as f64);
+    let success_rate = (!trials.is_empty()).then_some(successes as f64 / trials.len() as f64);
     let mut latencies: Vec<u64> = trials.iter().filter_map(|t| t.quality.latency_ms).collect();
     latencies.sort_unstable();
     let median = median_of(&latencies);

@@ -29,6 +29,7 @@
 //! are public and re-exported here so custom tools, providers and policies
 //! can be composed from the same vocabulary the runtime uses.
 
+pub mod auto_mode;
 pub mod builder;
 pub mod config;
 pub mod knowledge_registration;
@@ -42,7 +43,9 @@ use std::sync::Arc;
 
 pub use agentos_core::permission::ApprovalHandler;
 pub use agentos_core::prelude::*;
-pub use agentos_runtime::{AgentError, ExecutionConfig, RunResult, RunToolPolicy, SteerQueue};
+pub use agentos_runtime::{
+    AgentError, ExecutionConfig, OutputView, RunResult, RunToolPolicy, STEERED_PREFIX, SteerQueue,
+};
 pub use agentos_session::{RunSummary, SessionError, SessionStore, SessionSummary};
 pub use agentos_tools::ToolRegistry;
 
@@ -72,6 +75,8 @@ pub struct Agent {
     mcp_hub: Option<Arc<mcp_hub::McpHub>>,
     /// The model chain, when fallback models are configured.
     fallback: Option<Arc<agentos_provider::FallbackProvider>>,
+    /// Every run is made for the owner ([`AgentBuilder::owner_runs`]).
+    owner_runs: bool,
 }
 
 impl Agent {
@@ -130,8 +135,20 @@ impl Agent {
     /// emitted to observers; use [`Agent::stream`] for observable runs.
     pub async fn run(&self, prompt: &str) -> Result<RunResult, AgentError> {
         self.executor
-            .run(prompt, tokio_util::sync::CancellationToken::new(), None)
+            .run_with_images_and_policy(
+                prompt,
+                Vec::new(),
+                tokio_util::sync::CancellationToken::new(),
+                None,
+                None,
+                self.default_policy(),
+            )
             .await
+    }
+
+    /// The policy of a run started without per-run overrides.
+    fn default_policy(&self) -> RunToolPolicy {
+        RunToolPolicy::default().with_owner(self.owner_runs)
     }
 
     /// Continues an existing durable session owned by this agent's store.
@@ -141,11 +158,14 @@ impl Agent {
         prompt: &str,
     ) -> Result<RunResult, AgentError> {
         self.executor
-            .run_in_session(
+            .run_in_session_with_images_and_policy(
                 session,
                 prompt,
+                Vec::new(),
                 tokio_util::sync::CancellationToken::new(),
                 None,
+                None,
+                self.default_policy(),
             )
             .await
     }
@@ -189,11 +209,29 @@ impl Agent {
         let prompt = prompt.to_owned();
         let approval = options.approval;
         let images = options.images;
-        let tool_policy = options.tool_policy;
+        let mut tool_policy = options.tool_policy;
+        tool_policy.owner |= self.owner_runs;
 
         let handle = tokio::spawn(async move {
-            match session {
-                Some(session) => {
+            match (session, options.resume) {
+                (Some(session), Some(saved)) => {
+                    executor
+                        .resume_in_session(
+                            session,
+                            &prompt,
+                            images,
+                            saved,
+                            run_token,
+                            Some(sender),
+                            approval,
+                            tool_policy,
+                        )
+                        .await
+                }
+                (None, Some(_)) => Err(AgentError::Internal(
+                    "a run goes on only in its session".into(),
+                )),
+                (Some(session), None) => {
                     executor
                         .run_in_session_with_images_and_policy(
                             session,
@@ -206,7 +244,7 @@ impl Agent {
                         )
                         .await
                 }
-                None => {
+                (None, None) => {
                     executor
                         .run_with_images_and_policy(
                             &prompt,
@@ -265,6 +303,9 @@ pub struct RunOptions {
     /// Restricts which tools are exposed to and executable by the model for
     /// this run. The restriction is enforced again at dispatch time.
     pub tool_policy: RunToolPolicy,
+    /// Goes on with a run of this session that a restart cut off, from what
+    /// its journal saved. The prompt and `images` are those it started with.
+    pub resume: Option<agentos_core::run_journal::Resumption>,
 }
 
 /// An observable agent run: a stream of [`AgentEvent`] plus the eventual

@@ -1,7 +1,9 @@
 //! The `agentos` command-line coding agent.
 
 /// The `agentos` command-line coding agent.
+mod acp;
 mod approval;
+mod auto_cmd;
 mod backup_cmd;
 mod config_resolve;
 mod eval;
@@ -12,6 +14,8 @@ mod skills_cmd;
 mod smoke_cmd;
 mod team_cmd;
 mod tui;
+#[cfg(unix)]
+mod versus_cmd;
 mod worker;
 
 use std::io::Write;
@@ -43,6 +47,12 @@ struct Cli {
     command: Option<Command>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum OutputFormat {
+    Text,
+    Json,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Open the full-screen chat (also what bare `agentos` does in a terminal).
@@ -72,6 +82,21 @@ enum Command {
         session: Option<String>,
         #[arg(long)]
         max_turns: Option<u32>,
+        /// `text` for a person, or `json` for a program: one event per line,
+        /// and a last line of type `result`.
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        output_format: OutputFormat,
+    },
+    /// What auto mode decided, and what its trial run says.
+    Auto {
+        #[command(subcommand)]
+        command: crate::auto_cmd::AutoCommand,
+    },
+    /// Take back what the file tools changed in the last run that changed
+    /// files. Changes made by shell commands or subagents are not covered.
+    Undo {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
     },
     /// List registered tools.
     Tools,
@@ -117,6 +142,14 @@ enum Command {
     /// Hand coding tasks to Claude Code or opencode on this machine,
     /// served as an MCP server a deployed AgentOS connects to.
     Worker(crate::worker::WorkerArgs),
+    /// Be the agent of a code editor (Zed, JetBrains and others), over the
+    /// Agent Client Protocol on standard input and output. The editor starts
+    /// this.
+    Acp {
+        /// Choose a model provider with a few questions, then exit.
+        #[arg(long)]
+        setup: bool,
+    },
     /// Serve the HTTP control API.
     Serve {
         #[arg(long)]
@@ -217,6 +250,39 @@ enum EvalCommand {
         #[arg(long, default_value = "markdown")]
         format: String,
     },
+    /// AgentOS against Claude Code on the same tasks, model and plan. Goes on
+    /// where an earlier start of the same comparison stopped.
+    Versus {
+        /// Suite id, such as `versus-coding`.
+        #[arg(long)]
+        suite: String,
+        /// Full Claude model id, the same for both.
+        #[arg(long, default_value = "claude-sonnet-5-6")]
+        model: String,
+        /// Runs of every scenario per side.
+        #[arg(long, default_value_t = 3)]
+        trials: u32,
+        /// Only these scenarios of the suite.
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
+        /// Folder under `.agentos/eval/versus` (default: suite and model).
+        #[arg(long)]
+        name: Option<String>,
+        /// Stop after this many runs.
+        #[arg(long)]
+        max_runs: Option<u32>,
+        /// Stop once this many tokens are used.
+        #[arg(long)]
+        max_tokens: Option<u64>,
+        /// Scenario directory.
+        #[arg(long, default_value = "benchmarks")]
+        scenarios: PathBuf,
+        /// Start. Without it, only the number of runs is shown.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// The report of a comparison made with `versus`.
+    VersusReport { name: String },
     /// Resolve regression gates of a candidate against a baseline.
     Compare {
         baseline: String,
@@ -266,7 +332,7 @@ enum ProviderCommand {
     Add {
         /// Instance name used in `<instance>/<model>` specs.
         name: String,
-        /// Provider type: openai | anthropic | openai-compatible.
+        /// Provider type: openai | anthropic | openai-compatible | claude-code.
         #[arg(long)]
         r#type: String,
         /// Endpoint root (must include the version path, e.g. …/v1).
@@ -347,6 +413,7 @@ async fn main() -> Result<()> {
             remember,
             session,
             max_turns,
+            output_format,
         }) => {
             let resolved =
                 ResolvedConfig::resolve(workspace, model, max_turns, auto_approve, remember)
@@ -356,17 +423,28 @@ async fn main() -> Result<()> {
                 Some(text) => Some(parse_session_id(text)?),
                 None => None,
             };
-            let agent = build_agent(&resolved, store.clone()).await?;
-            match (session_id, store) {
+            let auto =
+                crate::auto_cmd::for_run(&resolved, store.as_ref(), session_id, &prompt).await?;
+            let approvals = auto.clone().map(|run| {
+                let approval = crate::approval::AutoApproval::new(run, resolved.remember_approvals);
+                Arc::new(approval) as Arc<dyn ApprovalHandler>
+            });
+            let agent = build_agent_with(&resolved, store.clone(), approvals).await?;
+            let done = match (session_id, store) {
                 (Some(session_id), Some(_)) => {
-                    run_session_checked(&agent, session_id, &prompt).await
+                    run_session_checked(&agent, session_id, &prompt, output_format).await
                 }
                 (Some(_), None) => Err(anyhow::anyhow!(
                     "sessions are disabled; cannot continue a session"
                 )),
-                (None, _) => run_streaming(&agent, &prompt).await,
+                (None, _) => run_streaming(&agent, &prompt, output_format).await,
+            };
+            if let Some(auto) = auto {
+                auto.settle().await;
             }
+            done
         }
+        Some(Command::Auto { command }) => crate::auto_cmd::run(command).await,
         Some(Command::Tools) => {
             let resolved = ResolvedConfig::resolve(None, None, None, false, false)
                 .map_err(|e| anyhow::anyhow!(e))?;
@@ -424,6 +502,11 @@ async fn main() -> Result<()> {
                 resolved.permission_default, resolved.tool_permissions
             );
             println!("remember:        {}", resolved.remember_approvals);
+            println!(
+                "auto mode:       {} (reviewer: {})",
+                resolved.auto_mode.as_str(),
+                resolved.reviewer_model.as_deref().unwrap_or("none")
+            );
             let session_location = if resolved.session_database_url.is_some() {
                 "PostgreSQL (URL redacted)".to_owned()
             } else {
@@ -435,6 +518,7 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
+        Some(Command::Undo { workspace }) => undo(workspace).await,
         Some(Command::Session { command }) => session_command(command).await,
         Some(Command::Mcp { command }) => {
             let resolved =
@@ -457,6 +541,8 @@ async fn main() -> Result<()> {
         Some(Command::Team { command }) => crate::team_cmd::run(command).await,
         Some(Command::AgentsList) => agents_list().await,
         Some(Command::Worker(args)) => crate::worker::run(args).await,
+        Some(Command::Acp { setup: true }) => crate::acp::setup().await,
+        Some(Command::Acp { setup: false }) => crate::acp::serve().await,
         Some(Command::Serve {
             host,
             port,
@@ -553,10 +639,12 @@ fn with_identity(mut builder: AgentBuilder, resolved: &ResolvedConfig) -> AgentB
 async fn try_build_agent(
     resolved: &ResolvedConfig,
     store: Option<Arc<dyn SessionStore>>,
+    approvals: Option<Arc<dyn ApprovalHandler>>,
 ) -> Result<Option<Agent>> {
-    let builder =
-        build_agent_builder(resolved, &model_fallback_of(resolved), store, None, None).await?;
-    let agent = match builder.build() {
+    let fallback = model_fallback_of(resolved);
+    let builder = build_agent_builder(resolved, &fallback, store, approvals, None, None).await?;
+    // Only its owner uses the command line.
+    let agent = match builder.owner_runs(true).build() {
         Ok(agent) => Some(agent),
         Err(agentos::builder::BuildError::AmbiguousModel(_)) if resolved.model.is_none() => None,
         Err(e) => return Err(e).context("building agent"),
@@ -568,7 +656,17 @@ async fn build_agent(
     resolved: &ResolvedConfig,
     store: Option<Arc<dyn SessionStore>>,
 ) -> Result<Agent> {
-    match try_build_agent(resolved, store).await? {
+    build_agent_with(resolved, store, None).await
+}
+
+/// Like [`build_agent`], with something else than the terminal prompt to
+/// answer approvals.
+async fn build_agent_with(
+    resolved: &ResolvedConfig,
+    store: Option<Arc<dyn SessionStore>>,
+    approvals: Option<Arc<dyn ApprovalHandler>>,
+) -> Result<Agent> {
+    match try_build_agent(resolved, store, approvals).await? {
         Some(agent) => Ok(agent),
         None => Err(model_selection_hint(resolved).await),
     }
@@ -657,13 +755,15 @@ fn model_fallback_of(resolved: &ResolvedConfig) -> agentos::ModelFallback {
 }
 
 /// Assembles the agent builder from resolved configuration (open-ended so
-/// `serve` can compose on top with a mock fallback).
+/// `serve` can compose on top with a mock fallback). `host` is what a code
+/// editor adds to the agent.
 async fn build_agent_builder(
     resolved: &ResolvedConfig,
     model_fallback: &agentos::ModelFallback,
     store: Option<Arc<dyn SessionStore>>,
     approvals: Option<Arc<dyn ApprovalHandler>>,
     memory: Option<Arc<dyn agentos_memory::Memory>>,
+    host: Option<&crate::acp::host::HostSession>,
 ) -> Result<AgentBuilder> {
     // No persona here: the interactive modes (TUI, run, REPL) answer as
     // plain agentos. Bot mode adds the companion persona with
@@ -684,13 +784,45 @@ async fn build_agent_builder(
     builder = builder.model_fallback(model_fallback.clone());
     builder = builder.workspace(&resolved.workspace);
     builder = builder.with_default_tools().max_turns(resolved.max_turns);
+    if resolved.agent_profile == agentos::config::AgentProfile::Coding {
+        // Not for the assistant: several people talk to it, and one who gets it
+        // to write an AGENTS.md would then give it standing orders for everyone.
+        builder = builder.project_rules(true);
+        builder = builder.undoable(true);
+        builder = builder.with_tool(Arc::new(agentos_tools::TaskListTool::new()));
+    }
+    builder = builder.finish_check(resolved.finish_check.clone());
+    if let Some(host) = host {
+        if let Some(files) = &host.files {
+            builder = builder.host_files(files.clone());
+        }
+        for tool in &host.tools {
+            builder = builder.with_tool(tool.clone());
+        }
+    }
 
     // Policy assembly: default-class base + per-tool overrides, decided by
     // side-effect class so no read-only tool raises a card under `ask`.
-    builder = builder.with_policy(agentos::policies::session_policy(
-        resolved.permission_default,
-        &resolved.tool_permissions,
-    ));
+    let mut tool_permissions = resolved.tool_permissions.clone();
+    if resolved.agents.is_some() {
+        // Children may only read unless a rule says otherwise, so that
+        // delegating needs no card.
+        let delegate = match resolved.permission_default {
+            Decision::Deny => Decision::Deny,
+            _ => Decision::Allow,
+        };
+        tool_permissions
+            .entry("delegate".into())
+            .or_insert(delegate);
+    }
+    let policy = agentos::policies::session_policy(resolved.permission_default, &tool_permissions);
+    builder = builder.with_policy(match host {
+        Some(host) => Arc::new(crate::acp::host::PlanPolicy {
+            planning: host.planning.clone(),
+            otherwise: policy,
+        }),
+        None => policy,
+    });
 
     // MCP tool rules ([permissions.mcp], ADR 0036): the Code Mode gate
     // resolves exact ids / flags / servers without touching the flat
@@ -731,22 +863,7 @@ async fn build_agent_builder(
     // full bodies load through `load_skill`.
     let mut system_suffix = String::new();
     if resolved.skills_enabled {
-        let mut roots = vec![(
-            agentos_skills::SkillSource::Workspace,
-            resolved.workspace.join(".agents").join("skills"),
-        )];
-        for extra in &resolved.skill_directories {
-            roots.push((agentos_skills::SkillSource::Workspace, extra.clone()));
-        }
-        if resolved.use_global_skills {
-            if let Ok(home) = std::env::var("HOME") {
-                roots.push((
-                    agentos_skills::SkillSource::Global,
-                    PathBuf::from(home).join(".agents").join("skills"),
-                ));
-            }
-        }
-        let skill_tool = Arc::new(agentos_skills::LoadSkillTool::new(roots));
+        let skill_tool = Arc::new(agentos_skills::LoadSkillTool::new(skill_roots_of(resolved)));
         system_suffix.push_str(&skill_tool.summary_for_prompt());
         builder = builder.with_tool(skill_tool);
     }
@@ -762,7 +879,11 @@ async fn build_agent_builder(
             .is_some_and(|section| section.enabled != Some(false))
             || knowledge_cfg.is_none()
         {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| resolved.workspace.clone());
+            let cwd = match host {
+                // An editor starts one process for all its projects.
+                Some(_) => resolved.workspace.clone(),
+                None => std::env::current_dir().unwrap_or_else(|_| resolved.workspace.clone()),
+            };
             let (builder_after, registration) = agentos::knowledge_registration::register(
                 builder,
                 &cwd,
@@ -782,14 +903,22 @@ async fn build_agent_builder(
     // per-tool adapters. Failures degrade to warnings so one broken server
     // never blocks the agent; every underlying code-mode call is decided by
     // the MCP tool policy, and `ask` reaches a human in-flight (ADR 0037).
-    let (mut builder, loaded) = agentos::mcp_registration::register_configured(
+    let mut gate: agentos_codemode::GateRef = Arc::new(agentos::mcp_policy::McpToolPolicy::new(
+        resolved.mcp_rules.clone(),
+        resolved.permission_default,
+    ));
+    if let Some(host) = host {
+        gate = Arc::new(crate::acp::host::PlanGate {
+            planning: host.planning.clone(),
+            otherwise: gate,
+        });
+    }
+    let (mut builder, loaded) = agentos::mcp_registration::register_with(
         builder,
         &resolved.workspace,
-        Arc::new(agentos::mcp_policy::McpToolPolicy::new(
-            resolved.mcp_rules.clone(),
-            resolved.permission_default,
-        )),
+        gate,
         None,
+        host.map(|host| &host.servers),
     )
     .await
     .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -815,6 +944,8 @@ async fn build_agent_builder(
             loaded.unavailable.join(", ")
         ));
     }
+
+    system_suffix.push_str(&loaded.instructions);
 
     // Extended system prompt: base + skills catalog + subagent identity
     // sheet, assembled once.
@@ -863,20 +994,7 @@ async fn build_agent_builder(
                 fallback: model_fallback.clone(),
             },
         );
-        builder = builder
-            .with_tool(agentos_multi::delegate_tool(runtime.clone(), 0))
-            .permission(
-                "delegate",
-                resolved
-                    .tool_permissions
-                    .get("delegate")
-                    .copied()
-                    .unwrap_or(if resolved.permission_default == Decision::Deny {
-                        Decision::Deny
-                    } else {
-                        Decision::Allow
-                    }),
-            );
+        builder = builder.with_tool(agentos_multi::delegate_tool(runtime.clone(), 0));
         system_suffix.push_str("\nRegistered subagents (delegate independent work to them):\n");
         for name in runtime.registry().names() {
             system_suffix.push_str(&format!("- {name}\n"));
@@ -893,7 +1011,19 @@ async fn build_agent_builder(
     }
 
     let assistant = resolved.agent_profile == agentos::config::AgentProfile::Assistant;
-    if assistant {
+    let mut instead = None;
+    match host.and_then(|host| host.system.as_ref()) {
+        Some(crate::acp::host::SystemPrompt::Append(text)) => {
+            system_suffix.push_str(&format!("\n{text}\n"));
+        }
+        Some(crate::acp::host::SystemPrompt::Override(text)) => instead = Some(text),
+        None => {}
+    }
+    if let Some(text) = instead {
+        // What the tools need is kept: the lists of skills and servers.
+        builder =
+            builder.system_prompt(format!("{text}\n{UNTRUSTED_CONTENT_NOTE}\n{system_suffix}"));
+    } else if assistant {
         let base = format!(
             "You are {}, a personal assistant people talk to over chat. Help with everyday\n\
              work: answering questions, planning, writing, keeping track of things, and following\n\
@@ -952,22 +1082,47 @@ async fn build_agent_builder(
         builder = builder.system_prompt(format!("{base}\n{system_suffix}"));
     }
 
-    let interactive: Arc<dyn ApprovalHandler> =
-        approvals.unwrap_or_else(|| Arc::new(InteractiveApproval));
-    let handler: Arc<dyn ApprovalHandler> =
-        if resolved.remember_approvals && resolved.permission_default != Decision::Allow {
-            Arc::new(agentos::policies::CachingApproval::new(interactive))
-        } else {
-            interactive
-        };
+    let handler: Arc<dyn ApprovalHandler> = match approvals {
+        // It remembers by itself what may be remembered.
+        Some(approvals) => approvals,
+        None if resolved.remember_approvals && resolved.permission_default != Decision::Allow => {
+            Arc::new(agentos::policies::CachingApproval::new(Arc::new(
+                InteractiveApproval,
+            )))
+        }
+        None => Arc::new(InteractiveApproval),
+    };
     builder = builder.with_approval_handler(handler);
 
     if let Some(store) = store {
         builder = builder.with_session_store(store);
     }
     // Generous context budget: fail fast before provider-side overflow.
-    builder = builder.max_context_tokens(160_000);
+    builder = builder.max_context_tokens(CONTEXT_TOKENS);
     Ok(builder)
+}
+
+/// The most a request to the model may hold.
+const CONTEXT_TOKENS: u64 = 160_000;
+
+/// Where skills are looked for, the first place first.
+fn skill_roots_of(resolved: &ResolvedConfig) -> Vec<(agentos_skills::SkillSource, PathBuf)> {
+    let mut roots = vec![(
+        agentos_skills::SkillSource::Workspace,
+        resolved.workspace.join(".agents").join("skills"),
+    )];
+    for extra in &resolved.skill_directories {
+        roots.push((agentos_skills::SkillSource::Workspace, extra.clone()));
+    }
+    if resolved.use_global_skills {
+        if let Ok(home) = std::env::var("HOME") {
+            roots.push((
+                agentos_skills::SkillSource::Global,
+                PathBuf::from(home).join(".agents").join("skills"),
+            ));
+        }
+    }
+    roots
 }
 
 fn default_tool_summaries() -> Vec<(&'static str, &'static str)> {
@@ -988,20 +1143,111 @@ fn default_tool_summaries() -> Vec<(&'static str, &'static str)> {
             "shell",
             "Run a shell command inside the workspace (requires approval)",
         ),
+        (
+            "background_command",
+            "Read or stop a command the shell started in the background",
+        ),
+        ("task_list", "Keep a list of tasks (coding profile)"),
     ]
 }
 
-async fn run_session_checked(agent: &Agent, session_id: SessionId, prompt: &str) -> Result<()> {
+/// `agentos undo`. Fails when a file could not be taken back.
+async fn undo(workspace: Option<PathBuf>) -> Result<()> {
+    let workspace = workspace
+        .unwrap_or_else(|| PathBuf::from("."))
+        .canonicalize()?;
+    let undone = agentos_tools::undo::undo(&workspace).await?;
+    let lists = [("restored", &undone.restored), ("deleted", &undone.removed)];
+    for (what, paths) in lists {
+        for path in paths {
+            println!("{what:<9} {path}");
+        }
+    }
+    for (path, reason) in &undone.left {
+        println!("left      {path} ({reason})");
+    }
+    if undone == Default::default() {
+        println!("Nothing to undo in {}.", workspace.display());
+    }
+    println!("Changes made by shell commands or subagents are not covered.");
+    anyhow::ensure!(
+        undone.left.is_empty(),
+        "{} file(s) were left as they are",
+        undone.left.len()
+    );
+    Ok(())
+}
+
+async fn run_session_checked(
+    agent: &Agent,
+    session_id: SessionId,
+    prompt: &str,
+    format: OutputFormat,
+) -> Result<()> {
     let stream = agent
         .stream_resuming(session_id, prompt)
         .await
         .context("resuming agent run")?;
-    print_event_stream(stream).await
+    print_run(stream, format).await
 }
 
-async fn run_streaming(agent: &Agent, prompt: &str) -> Result<()> {
+async fn run_streaming(agent: &Agent, prompt: &str, format: OutputFormat) -> Result<()> {
     let stream = agent.stream(prompt).await.context("starting agent run")?;
-    print_event_stream(stream).await
+    print_run(stream, format).await
+}
+
+async fn print_run(stream: EventStream, format: OutputFormat) -> Result<()> {
+    match format {
+        OutputFormat::Text => print_event_stream(stream).await,
+        OutputFormat::Json => print_json_events(stream).await,
+    }
+}
+
+/// Every event as a line of JSON, then a line of type `result` with the
+/// answer, the session and what it used, or with the error and its kind:
+/// `account` (login, plan limit), `service` (another try can go well) or
+/// `run`.
+async fn print_json_events(mut stream: EventStream) -> Result<()> {
+    let mut out = std::io::stdout();
+    let mut used = agentos::Usage::default();
+    while let Some(event) = stream.next().await {
+        if let AgentEvent::TurnCompleted { usage, .. } = &event {
+            used = *usage;
+        }
+        writeln!(out, "{}", serde_json::to_string(&event)?)?;
+        out.flush()?;
+    }
+    let result = stream.result().await;
+    let line = match &result {
+        Ok(done) => serde_json::json!({
+            "type": "result",
+            "text": done.text,
+            "session_id": done.session_id,
+            "usage": done.usage,
+            "turns": done.turns,
+            "tool_calls": done.tool_calls,
+        }),
+        Err(error) => serde_json::json!({
+            "type": "result",
+            "error": error.to_string(),
+            "error_kind": error_kind(error),
+            "usage": used,
+        }),
+    };
+    writeln!(out, "{line}")?;
+    out.flush()?;
+    result.map(drop).context("agent run failed")
+}
+
+fn error_kind(error: &agentos::AgentError) -> &'static str {
+    use agentos_core::provider::ProviderError;
+    match error {
+        agentos::AgentError::Provider(ProviderError::Auth(_) | ProviderError::PlanLimit(_)) => {
+            "account"
+        }
+        agentos::AgentError::Provider(error) if error.is_retryable() => "service",
+        _ => "run",
+    }
 }
 
 async fn print_event_stream(mut stream: EventStream) -> Result<()> {
@@ -1010,6 +1256,13 @@ async fn print_event_stream(mut stream: EventStream) -> Result<()> {
         match event {
             AgentEvent::ModelResponseChunk { text } => {
                 let _ = out.write_all(text.as_bytes());
+                let _ = out.flush();
+            }
+            AgentEvent::ToolCallRequested { call }
+                if call.tool == agentos_tools::task_list::TASK_LIST
+                    && let Some(list) = agentos_tools::task_list::as_text(&call.input) =>
+            {
+                writeln!(out, "\n→ tasks\n{list}")?;
                 let _ = out.flush();
             }
             AgentEvent::ToolCallRequested { call } => {
@@ -1155,6 +1408,7 @@ async fn serve(
         Some(store.clone()),
         None,
         memory.clone(),
+        None,
     )
     .await?;
     builder = with_identity(builder, &resolved_for_agent);
@@ -1280,9 +1534,7 @@ async fn serve(
         .map(|(name, entry)| ProviderMeta {
             name: name.clone(),
             kind: match entry.kind {
-                Some(agentos::config::ProviderKind::Openai) => "openai".into(),
-                Some(agentos::config::ProviderKind::Anthropic) => "anthropic".into(),
-                Some(agentos::config::ProviderKind::OpenAiCompatible) => "openai-compatible".into(),
+                Some(kind) => kind.as_config_str().into(),
                 None => "unknown".into(),
             },
             base_url: entry.base_url.clone(),
@@ -1323,6 +1575,10 @@ async fn serve(
         eprintln!("warning: backup.enabled is false: no SQLite snapshots are written");
     }
     server_config = server_config.with_backup(backup);
+    if resolved.auto_mode != agentos::auto_mode::Mode::Ask {
+        let reviewer = crate::auto_cmd::reviewer(&resolved)?;
+        server_config = server_config.with_auto_mode(resolved.auto_mode, reviewer);
+    }
     let state = ServerState::start(
         server_config
             .with_skill_roots(skill_roots_for_server(&resolved))
@@ -1643,10 +1899,10 @@ async fn session_command(command: SessionCommand) -> Result<()> {
 }
 
 fn truncate_for_display(s: &str) -> String {
-    if s.len() <= 120 {
-        s.to_owned()
-    } else {
-        format!("{}…", &s[..120.min(s.len())])
+    // By characters: cutting at a byte can hit the middle of one, and panics.
+    match s.char_indices().nth(120) {
+        None => s.to_owned(),
+        Some((end, _)) => format!("{}…", &s[..end]),
     }
 }
 
@@ -1683,6 +1939,11 @@ async fn doctor() -> Result<()> {
             let mut providers_ok = true;
             let mut provider_detail: Vec<String> = Vec::new();
             for (instance, entry) in &resolved.providers {
+                if entry.kind == Some(agentos::config::ProviderKind::ClaudeCode) {
+                    let (signed_in, detail) = claude_code_check(entry.claude_command());
+                    check(&format!("provider {instance}"), signed_in, &detail, &mut ok);
+                    continue;
+                }
                 match resolve_provider_credential(entry) {
                     Ok(Some(env)) => provider_detail.push(format!(
                         "{instance}: credential from {env} ({})", // CFG value redacted
@@ -1714,7 +1975,7 @@ async fn doctor() -> Result<()> {
                     },
                     &mut ok,
                 );
-            } else {
+            } else if !provider_detail.is_empty() {
                 check(
                     "providers",
                     providers_ok,
@@ -1841,14 +2102,12 @@ async fn provider_add(
         kind: Some(kind.as_str().parse().map_err(|_| {
             anyhow::anyhow!(
                 "invalid provider type {kind:?}; expected openai, \
-                                     anthropic or openai-compatible"
+                 anthropic, openai-compatible or claude-code"
             )
         })?),
         base_url,
         api_key_env,
-        api_key: None,
-        headers: None,
-        capabilities: None,
+        ..agentos::config::ProviderEntry::default()
     };
     agentos::config::construct_provider(&name, &entry).map_err(|e| anyhow::anyhow!("{e}"))?;
 
@@ -1897,6 +2156,21 @@ async fn provider_add(
     std::fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
     println!("wrote {} with provider instance {name}", path.display());
     Ok(())
+}
+
+/// Whether the `claude` program can answer, and what to tell about it.
+/// Sends no model request.
+fn claude_code_check(command: &str) -> (bool, String) {
+    match agentos_provider::claude_code::status(command) {
+        Ok(status) => match status.login {
+            Some(login) => (true, format!("{}, signed in ({login})", status.version)),
+            None => (
+                false,
+                format!("{}, signed out; run `{command} auth login`", status.version),
+            ),
+        },
+        Err(reason) => (false, reason),
+    }
 }
 
 /// Resolves the credential environment variable name for a provider
@@ -1961,7 +2235,13 @@ async fn provider_test(name: String, model_flag: Option<String>) -> Result<()> {
         entry.base_url.clone().unwrap_or_default()
     );
     let mut stream = provider
-        .complete_stream(request)
+        .complete_stream_for(
+            request,
+            agentos_core::model::RequestOrigin {
+                run: None,
+                owner: true,
+            },
+        )
         .await
         .map_err(|e| anyhow::anyhow!("provider request failed: {e}"))?;
     use futures::StreamExt;
@@ -1986,14 +2266,48 @@ async fn provider_test(name: String, model_flag: Option<String>) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// Both system prompts (assistant and coding) carry the untrusted
-    /// content note. The prompts are built inline, so this checks the source:
-    /// the note must be spliced into exactly those two.
+    // spec: claude-subscription.R-002
     #[test]
-    fn both_system_prompts_say_read_content_is_not_instructions() {
+    fn doctor_tells_the_version_and_the_login_of_claude() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let program = dir.path().join("claude");
+        let command = program.display().to_string();
+        let check = |status: &str| {
+            // Only these two questions; anything else would reach the model.
+            let script = format!(
+                "#!/bin/sh\ncase \"$*\" in\n--version) echo '2.1.358 (Claude Code)';;\n\
+                 'auth status') echo '{status}';;\n*) echo \"$*\" > '{command}.asked';;\nesac\n"
+            );
+            std::fs::write(&program, script).expect("script");
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+                .expect("executable");
+            claude_code_check(&command)
+        };
+        assert_eq!(
+            check(r#"{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}"#),
+            (true, "2.1.358 (Claude Code), signed in (max)".to_owned())
+        );
+        let (ok, detail) = check(r#"{"loggedIn":false,"authMethod":"none"}"#);
+        assert!(!ok);
+        assert!(detail.contains("signed out; run"), "{detail}");
+        assert!(!dir.path().join("claude.asked").exists());
+
+        let (ok, detail) = claude_code_check("/nonexistent/claude");
+        assert!(!ok);
+        assert!(detail.contains("was not found"), "{detail}");
+    }
+
+    /// Every system prompt (assistant, coding, and one an editor puts in their
+    /// place) carries the untrusted content note. The prompts are built
+    /// inline, so this checks the source: the note must be spliced into
+    /// exactly those three.
+    #[test]
+    fn every_system_prompt_says_read_content_is_not_instructions() {
         let source = include_str!("main.rs");
         let splice = ["{UNTRUSTED", "_CONTENT_NOTE}"].concat();
-        assert_eq!(source.matches(&splice).count(), 2);
+        assert_eq!(source.matches(&splice).count(), 3);
         for part in [
             "Tool results",
             "web pages",

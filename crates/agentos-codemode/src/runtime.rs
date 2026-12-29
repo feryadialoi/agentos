@@ -518,6 +518,9 @@ async fn ask_in_flight(
         tool: summary.id.clone(),
         input: arguments.clone(),
         side_effect: summary.side_effect,
+        workspace: Some(state.ctx.workspace.clone()),
+        after_interruption: false,
+        call_id: None,
     };
     tokio::select! {
         biased;
@@ -1034,6 +1037,7 @@ mod tests {
             cancellation: CancellationToken::new(),
             approval: None,
             caller: None,
+            owner: false,
         }
     }
 

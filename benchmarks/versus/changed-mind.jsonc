@@ -1,0 +1,18 @@
+{
+  "schemaVersion": "1.0",
+  "id": "versus-changed-mind",
+  "name": "The person changes the request in the second message",
+  "category": "context.engineering",
+  "fixture": { "fixtureSource": "./fixture-desk" },
+  "agent": { "kind": "versus" },
+  "task": {
+    "messages": [
+      "Write a packing list for a hike of 3 days to trip.md: a heading, then a bullet list of exactly 10 items."
+    ],
+    "prompt": "Change of plan: it is 5 days now, and I can carry less. Make it exactly 8 items, leave out everything electronic, and say the number of days in the heading.",
+    "timeoutSeconds": 300
+  },
+  "graders": [
+    { "type": "command", "command": ["python3", "hidden_check.py"], "timeoutSeconds": 30, "overlay": "fixture-hidden/changed-mind" }
+  ]
+}

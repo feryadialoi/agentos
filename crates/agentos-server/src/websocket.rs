@@ -258,7 +258,10 @@ async fn handle_subscribe(
     };
 
     // Live hub BEFORE replay (no subscribe-window event loss).
-    let receiver = entry.as_ref().map(|entry| entry.subscribe());
+    let receiver = match &entry {
+        Some(entry) => Some(entry.subscribe_after_history().await),
+        None => None,
+    };
 
     // Bootstrap replay from the durable log (ordered, cursor-respecting).
     let mut cursor = last_seq;
@@ -319,7 +322,7 @@ async fn handle_subscribe(
         return;
     }
 
-    let Some(_entry) = entry else {
+    let Some(paused) = entry.map(|entry| entry.paused.clone()) else {
         // Terminal record fully replayed; end the scope.
         let _ = out_tx
             .send(text_frame(serde_json::json!({
@@ -364,7 +367,22 @@ async fn handle_subscribe(
     tokio::spawn(async move {
         let mut cursor = cursor;
         loop {
-            match receiver.recv().await {
+            let received = tokio::select! {
+                biased;
+                received = receiver.recv() => received,
+                _ = paused.cancelled() => {
+                    // The run goes on after the restart; the client finds it
+                    // with a new subscribe and its last cursor.
+                    let _ = out_tx
+                        .send(text_frame(serde_json::json!({
+                            "type": "error",
+                            "code": "server_restarting",
+                        })))
+                        .await;
+                    break;
+                }
+            };
+            match received {
                 Ok(envelope) => {
                     if envelope.seq <= cursor {
                         continue;

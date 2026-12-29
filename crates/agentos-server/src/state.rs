@@ -8,9 +8,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio_util::sync::CancellationToken;
 
 use agentos::Agent;
+use agentos::auto_mode::{Mode, Reviewer};
 use agentos::session::SessionStore;
 
 use crate::ServerSettings;
+use crate::auto_log::AutoLog;
 use crate::broker::PermissionBroker;
 use crate::persist::ExecutionStore;
 use crate::providers::ProviderCatalog;
@@ -69,6 +71,8 @@ pub struct ServerConfig {
     /// Scheduled SQLite snapshots and the databases they cover. `None` or
     /// `enabled: false` = the server writes no backups.
     pub backup: Option<crate::backup::BackupSettings>,
+    /// `permissions.mode`, and the model that reviews unclear calls.
+    pub auto_mode: (Mode, Option<Reviewer>),
 }
 
 impl ServerConfig {
@@ -96,7 +100,15 @@ impl ServerConfig {
             coding: None,
             questions: None,
             backup: None,
+            auto_mode: (Mode::Ask, None),
         }
+    }
+
+    /// Sets which calls of the owner need a card (see
+    /// [`agentos::auto_mode`]).
+    pub fn with_auto_mode(mut self, mode: Mode, reviewer: Option<Reviewer>) -> Self {
+        self.auto_mode = (mode, reviewer);
+        self
     }
 
     /// Sets the snapshot schedule and the SQLite files it covers (CLI
@@ -178,6 +190,9 @@ pub struct ServerState {
     pub executions: Arc<ExecutionStore>,
     /// Token budgets over the usage ledger in `executions`.
     pub budgets: Arc<crate::budgets::Budgets>,
+    /// The mode of the configuration, and what auto mode decided.
+    pub auto_mode: Mode,
+    pub auto_log: Arc<AutoLog>,
     pub supervisor: Arc<Supervisor>,
     /// Provider-neutral runtime control boundary used by gateways.
     pub runtime: Arc<dyn crate::runtime_control::ConversationRuntime>,
@@ -221,6 +236,16 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    /// Origin of a model request an HTTP handler makes outside a run. With
+    /// an API key configured, the middleware let only its holder, the
+    /// owner, get this far.
+    pub(crate) fn request_origin(&self) -> agentos_core::model::RequestOrigin {
+        agentos_core::model::RequestOrigin {
+            run: None,
+            owner: self.settings.api_key.is_some(),
+        }
+    }
+
     /// Whether the process has begun its shutdown.
     pub fn is_shutting_down(&self) -> bool {
         self.shutdown.is_cancelled()
@@ -246,15 +271,54 @@ impl ServerState {
             None => Arc::new(ExecutionStore::open(&config.db_path).await?),
         };
 
-        // Restart semantics (brief §14): in-flight executions become
-        // explicit failures; nothing side-effecting silently restarts.
-        let recovered = executions.recover_interrupted().await?;
+        // Runs that were cut off go on where that is switched on and safe
+        // (ADR 0055); the others become explicit failures.
+        let mut going_on = Vec::new();
+        let mut uncertain = Vec::new();
+        if settings.execution.resume_after_restart {
+            let discord = settings.gateway.discord.as_ref();
+            for run in executions.unfinished_runs().await? {
+                let id = run.row.id.clone();
+                let decision =
+                    crate::run_record::goes_on(&run, crate::persist::now_ms(), |conversation| {
+                        crate::gateway::serves_conversation(discord, conversation)
+                    });
+                match decision {
+                    Ok(run) => going_on.push(run),
+                    Err(why) => {
+                        tracing::warn!(execution = %id, %why, "this run does not go on");
+                        if crate::run_record::is_chat(&run.principal) {
+                            let calls = crate::run_record::uncertain_calls(
+                                &run,
+                                &executions,
+                                config.store.as_ref(),
+                                |tool| {
+                                    let tool = config.agent.registry_tool(tool);
+                                    tool.is_some_and(|tool| tool.repeatable())
+                                },
+                            );
+                            uncertain.push((id, calls.await?));
+                        }
+                    }
+                }
+            }
+        }
+        // Before the runs that end are closed, so that a crash in between
+        // finds the same runs again.
+        let chats: Vec<_> = going_on
+            .iter()
+            .filter_map(|on| Some((on.run.row.id.clone(), on.saved.delivery.clone()?)))
+            .collect();
+        let turns = executions.recover_gateway(&chats, &uncertain).await?;
+        let ids: Vec<&str> = going_on.iter().map(|on| on.run.row.id.as_str()).collect();
+        let recovered = executions.recover_interrupted(&ids).await?;
         if !recovered.is_empty() {
             tracing::warn!(
                 count = recovered.len(),
                 "recovered interrupted executions after restart"
             );
         }
+        executions.prune_run_records().await?;
 
         let supervisor = Supervisor::start(
             settings.clone(),
@@ -264,6 +328,19 @@ impl ServerState {
             shutdown.clone(),
         )
         .await;
+        let auto_log = Arc::new(match config.store.sqlite_pool_handle() {
+            Some(pool) => AutoLog::with_pool(pool).await?,
+            None => AutoLog::open(&config.db_path).await?,
+        });
+        let (auto_mode, reviewer) = config.auto_mode;
+        if auto_mode != Mode::Ask {
+            let auto = agentos::auto_mode::AutoMode {
+                mode: auto_mode,
+                reviewer,
+                journal: auto_log.clone(),
+            };
+            let _ = supervisor.auto.set((Arc::new(auto), auto_log.clone()));
+        }
 
         // Workflows bind a durable store on the same pool when the
         // sessions store is SQLite (one writer serialization point),
@@ -313,6 +390,7 @@ impl ServerState {
             providers: providers_catalog.clone(),
             mcp_control: Some(mcp_manager.control()),
             model_fallback: config.model_fallback.clone(),
+            owner: settings.api_key.is_some(),
         });
 
         // Identity loads at startup and never fails the deployment: a
@@ -351,6 +429,8 @@ impl ServerState {
                 executions.clone(),
             )),
             executions,
+            auto_mode,
+            auto_log,
             supervisor: supervisor.clone(),
             runtime: supervisor.clone(),
             broker: supervisor.broker.clone(),
@@ -459,19 +539,6 @@ impl ServerState {
                     },
                 ));
             }
-            crate::gateway::spawn_discord_socket(app, state.clone(), state.shutdown.clone());
-            // Extra persona bots: their own sockets and conversations.
-            for extra in &bots.extras {
-                tracing::info!(
-                    application_id = extra.settings.application_id.as_deref().unwrap_or("-"),
-                    "starting extra discord bot"
-                );
-                crate::gateway::spawn_discord_socket(
-                    extra.clone(),
-                    state.clone(),
-                    state.shutdown.clone(),
-                );
-            }
         }
 
         // SQLite snapshots: a set per interval, off the request path.
@@ -488,6 +555,32 @@ impl ServerState {
                 state_for_sweep.run_retention_sweep().await;
             }
         });
+
+        // When everything a run uses is there, and before a bot hears
+        // anything: a new message finds the turns of its conversation.
+        let turns = crate::gateway::take_up_turns(
+            &state.settings,
+            state.store.as_ref(),
+            &state.executions,
+            turns,
+            &mut going_on,
+        )
+        .await?;
+        state.supervisor.go_on(going_on).await?;
+        if let Some(bots) = state.gateway_bots.get() {
+            crate::gateway::resume_turns(bots, &state, turns);
+            for app in bots.all() {
+                tracing::info!(
+                    application_id = app.settings.application_id.as_deref().unwrap_or("-"),
+                    "starting discord bot"
+                );
+                crate::gateway::spawn_discord_socket(
+                    app.clone(),
+                    state.clone(),
+                    state.shutdown.clone(),
+                );
+            }
+        }
 
         Ok(state)
     }
@@ -520,6 +613,10 @@ impl ServerState {
             }
             Ok(_) => {}
             Err(message) => tracing::error!(%message, "permission retention sweep failed"),
+        }
+        // What auto mode decided is kept longer: the trial run needs it.
+        if let Err(message) = self.auto_log.prune().await {
+            tracing::error!(%message, "auto mode retention sweep failed");
         }
         // Delivered and digested gateway outbox rows age out on the same
         // window; dead rows stay until an operator retries or deletes

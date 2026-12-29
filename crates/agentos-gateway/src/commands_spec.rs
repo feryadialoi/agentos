@@ -152,6 +152,23 @@ pub fn command_set(catalog: &Catalog) -> Vec<TopCommandSpec> {
             subcommands: vec![],
         },
         TopCommandSpec {
+            name: "auto",
+            description: text("command.auto.description"),
+            options: vec![],
+            subcommands: [
+                ("on", "command.auto.on.description"),
+                ("off", "command.auto.off.description"),
+                ("log", "command.auto.log.description"),
+                ("report", "command.auto.report.description"),
+            ]
+            .map(|(name, description)| SubCommandSpec {
+                name,
+                description: text(description),
+                options: vec![],
+            })
+            .into(),
+        },
+        TopCommandSpec {
             name: "help",
             description: text("command.help.description"),
             options: vec![],
@@ -233,6 +250,7 @@ mod tests {
                 "mcp",
                 "skills",
                 "skill",
+                "auto",
                 "help"
             ]
         );

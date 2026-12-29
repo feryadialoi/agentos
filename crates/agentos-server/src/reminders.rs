@@ -349,6 +349,20 @@ impl ReminderStore {
         Ok(rows.into_iter().map(Reminder::from_row).collect())
     }
 
+    /// One reminder in any state.
+    pub async fn get(&self, id: i64) -> Result<Option<Reminder>, String> {
+        let row: Option<Row> = sqlx::query_as(concat!(
+            "SELECT ",
+            reminder_columns!(),
+            " FROM reminders WHERE id = ?"
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(row.map(Reminder::from_row))
+    }
+
     /// Every pending reminder due at or before `now_ms`.
     pub async fn due(&self, now_ms: i64) -> Result<Vec<Reminder>, String> {
         let rows: Vec<Row> = sqlx::query_as(concat!(
@@ -896,6 +910,10 @@ impl Tool for ListTool {
     fn side_effect(&self) -> SideEffect {
         SideEffect::ReadOnly
     }
+
+    fn repeatable(&self) -> bool {
+        true
+    }
     async fn execute(&self, _input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let caller = chat_caller(ctx)?;
         let pending = self
@@ -975,8 +993,18 @@ pub trait Delivery: Send + Sync + 'static {
 
     /// Runs the reminder's text as a chat turn of the bot that owns it, on
     /// behalf of the person who set it, and posts the answer in the
-    /// reminder's conversation. `true` when the turn was answered.
-    async fn turn(&self, reminder: &Reminder) -> bool;
+    /// reminder's conversation.
+    async fn turn(&self, reminder: &Reminder) -> TurnOutcome;
+}
+
+/// How the turn of a reminder ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnOutcome {
+    Answered,
+    Failed,
+    /// The server stops, and the turn goes on in the next process, which
+    /// records the outcome ([`settle_resumed`]).
+    GoesOn,
 }
 
 /// The message a plain reminder is posted as.
@@ -1029,7 +1057,11 @@ pub async fn tick(
         if reminder.run_as_turn {
             let (store, delivery) = (store.clone(), delivery.clone());
             turns.push(tokio::spawn(async move {
-                let ok = delivery.turn(&reminder).await;
+                let ok = match delivery.turn(&reminder).await {
+                    TurnOutcome::Answered => true,
+                    TurnOutcome::Failed => false,
+                    TurnOutcome::GoesOn => return,
+                };
                 settle_claimed(&store, &delivery, &reminder, ok, now_ms).await;
             }));
         } else {
@@ -1075,6 +1107,22 @@ async fn deliver_once(
         ),
         Ok(false) => tracing::warn!(id = reminder.id, "reminder delivery failed; retrying later"),
         Err(error) => tracing::warn!(%error, id = reminder.id, "reminder failure not recorded"),
+    }
+}
+
+/// Records how a reminder's turn went that an earlier process started.
+pub async fn settle_resumed(
+    store: &ReminderStore,
+    delivery: Arc<dyn Delivery>,
+    id: i64,
+    answered: bool,
+) {
+    match store.get(id).await {
+        Ok(Some(reminder)) => {
+            settle_claimed(store, &delivery, &reminder, answered, now_ms()).await;
+        }
+        Ok(None) => tracing::warn!(id, "the reminder of a resumed turn is gone"),
+        Err(error) => tracing::warn!(%error, id, "reminder outcome not recorded"),
     }
 }
 
@@ -1204,9 +1252,13 @@ mod tests {
             notice || self.ok.load(Ordering::SeqCst)
         }
 
-        async fn turn(&self, reminder: &Reminder) -> bool {
+        async fn turn(&self, reminder: &Reminder) -> TurnOutcome {
             self.turns.lock().expect("turns").push(reminder.id);
-            self.ok.load(Ordering::SeqCst)
+            if self.ok.load(Ordering::SeqCst) {
+                TurnOutcome::Answered
+            } else {
+                TurnOutcome::Failed
+            }
         }
     }
 
@@ -1655,6 +1707,7 @@ mod tests {
                 user_id: Some(user.into()),
                 conversation: Some("thread-1".into()),
             }),
+            owner: false,
         }
     }
 

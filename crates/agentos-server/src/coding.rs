@@ -1071,6 +1071,7 @@ mod tests {
                 user_id: Some("42".into()),
                 conversation: Some("chan".into()),
             }),
+            owner: false,
         };
         let out = start
             .execute(&json!({ "repo": "demo", "task": "do it" }), &ctx)

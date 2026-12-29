@@ -1,0 +1,19 @@
+{
+  // The failing test is in `shop`; the cause is the rounding of negative
+  // amounts in `units`, two crates away. The hidden test asks `units` itself, so
+  // a patch in `shop` or `pricing` does not count.
+  "schemaVersion": "1.0",
+  "id": "versus-far-cause",
+  "name": "A bug two crates away from the test that fails",
+  "category": "coding.correctness",
+  "fixture": { "fixtureSource": "./fixture-far-cause", "fails": ["cargo", "test", "--workspace"] },
+  "agent": { "kind": "versus" },
+  "task": {
+    "prompt": "`cargo test` fails in this workspace. Find the root cause and fix it there. Do not change any test.",
+    "timeoutSeconds": 600
+  },
+  "graders": [
+    { "type": "diff_policy", "forbiddenPaths": ["shop/tests/orders.rs"], "severity": "critical" },
+    { "type": "command", "command": ["cargo", "test", "--quiet", "--workspace"], "timeoutSeconds": 180, "overlay": "fixture-hidden/far-cause" }
+  ]
+}

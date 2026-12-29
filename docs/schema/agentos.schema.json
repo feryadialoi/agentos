@@ -282,6 +282,14 @@
     "AgentSection": {
       "type": "object",
       "properties": {
+        "finish_check": {
+          "description": "Shell command that must pass before a run that changed files may\nfinish, such as `cargo test` or `specos check`. When it fails the\nmodel gets the output and goes on, at most 3 times. It runs in the\nworkspace without an approval.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "max_turns": {
           "type": [
             "integer",
@@ -1007,6 +1015,11 @@
           ],
           "default": null
         },
+        "trust_read_only": {
+          "description": "Believe the server when it marks a tool as read-only, and run those\ntools without an approval, like the built-in reading tools. Only for a\nserver you trust: the mark is its own claim. Rules in\n`permissions.mcp` still come first.",
+          "type": "boolean",
+          "default": false
+        },
         "url": {
           "description": "Streamable HTTP endpoint (when set, `command` is ignored).",
           "type": [
@@ -1116,6 +1129,26 @@
       },
       "additionalProperties": false
     },
+    "Mode": {
+      "description": "`permissions.mode`.",
+      "oneOf": [
+        {
+          "description": "Every call that needs a person raises a card.",
+          "type": "string",
+          "const": "ask"
+        },
+        {
+          "description": "Like `Ask`, and the journal keeps what `Auto` would have done.",
+          "type": "string",
+          "const": "shadow"
+        },
+        {
+          "description": "Clear calls run by themselves.",
+          "type": "string",
+          "const": "auto"
+        }
+      ]
+    },
     "ModelSection": {
       "type": "object",
       "properties": {
@@ -1150,9 +1183,28 @@
             }
           ]
         },
+        "mode": {
+          "description": "Auto mode for the owner's runs: `ask` (default) raises a card for\nevery call that needs one; `shadow` does the same and records what\n`auto` would have done; `auto` runs clear calls by itself.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Mode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "remember_approvals": {
           "type": [
             "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "reviewer_model": {
+          "description": "`<provider>/<model-id>` that judges calls the rules of auto mode\ncannot. Without it, all of those raise a card.",
+          "type": [
+            "string",
             "null"
           ],
           "default": null
@@ -1209,6 +1261,14 @@
             }
           ]
         },
+        "command": {
+          "description": "`claude-code` only: the program to run, as a name on `PATH` or a\npath (default `claude`).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "headers": {
           "description": "Extra HTTP headers attached to every request of this instance\n(gateway routing/session headers, e.g.\n`\"x-opencode-session\": \"<stable-id>\"`).",
           "type": [
@@ -1250,6 +1310,11 @@
           "description": "Any chat-completions endpoint: OpenRouter, Ollama, vLLM,\nLM Studio, LiteLLM, custom gateways. Requires `baseURL`.",
           "type": "string",
           "const": "openai-compatible"
+        },
+        {
+          "description": "The owner's Claude subscription, through the installed and signed-in\n`claude` program (Claude Code). Answers only the owner; needs no key.",
+          "type": "string",
+          "const": "claude-code"
         }
       ]
     },
@@ -1439,6 +1504,14 @@
           "format": "uint",
           "default": null,
           "minimum": 0
+        },
+        "resume_after_restart": {
+          "description": "Let a run that a restart cuts off go on from its last saved step\n(default false). This covers runs started through the API and turns in\nDiscord. A permission card that waits stays open.",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
         },
         "shutdown_grace_seconds": {
           "description": "Grace period for active executions on shutdown, seconds (default 30).",

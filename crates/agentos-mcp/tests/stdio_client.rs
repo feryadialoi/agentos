@@ -15,6 +15,7 @@ async fn connect_prefix(prefix: &str) -> (Arc<Client>, Vec<McpToolAdapter>) {
         command: env!("CARGO_BIN_EXE_fake-mcp-server").into(),
         args: vec![],
         env: Default::default(),
+        folder: None,
     };
     let (client, descriptors) = Client::connect(&config)
         .await
@@ -32,6 +33,7 @@ fn ctx() -> ToolContext {
         cancellation: CancellationToken::new(),
         approval: None,
         caller: None,
+        owner: false,
     }
 }
 
@@ -282,6 +284,7 @@ async fn cancellation_maps_to_cancelled_error() {
         workspace: std::path::PathBuf::default(),
         approval: None,
         caller: None,
+        owner: false,
         cancellation: {
             let token = CancellationToken::new();
             let trigger = token.clone();
@@ -318,6 +321,7 @@ async fn cancelled_call_sends_cancelled_notification() {
         env: [("FAKE_MCP_CANCEL_LOG".to_owned(), log.display().to_string())]
             .into_iter()
             .collect(),
+        folder: None,
     };
     let (client, _) = Client::connect(&config).await.expect("connect");
     let hang = agentos_mcp::tool::McpToolAdapter::from_descriptor(
@@ -330,6 +334,7 @@ async fn cancelled_call_sends_cancelled_notification() {
         workspace: std::path::PathBuf::default(),
         approval: None,
         caller: None,
+        owner: false,
         cancellation: token.clone(),
     };
     let trigger = token.clone();

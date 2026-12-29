@@ -73,7 +73,7 @@ impl ScenarioRunner {
         trials: u32,
     ) -> Result<ScenarioRunData, EvalError> {
         let adapter: Arc<dyn AgentRuntimeAdapter> =
-            Arc::new(AgentAdapter::from_spec(&scenario.manifest.agent));
+            Arc::new(AgentAdapter::from_spec(&scenario.manifest.agent)?);
         self.run_with_adapter(scenario, trials, adapter).await
     }
 

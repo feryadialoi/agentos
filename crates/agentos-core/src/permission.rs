@@ -24,6 +24,18 @@ pub struct PermissionRequest {
     pub input: serde_json::Value,
     /// The tool's declared side-effect class.
     pub side_effect: SideEffect,
+    /// The folder the call works in, when whoever asks knows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<std::path::PathBuf>,
+    /// The same call was cut off by a restart earlier in this run, and nobody
+    /// knows what it did. Only a person may allow it: no grant, rule or auto
+    /// mode counts.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub after_interruption: bool,
+    /// The model's tool call this is about. A request that waits when the
+    /// server stops is found again by it. `None` for a call of a script.
+    #[serde(skip)]
+    pub call_id: Option<String>,
 }
 
 /// Decides whether a tool call may proceed.

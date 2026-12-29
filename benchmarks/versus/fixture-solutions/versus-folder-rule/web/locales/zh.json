@@ -1,0 +1,9 @@
+{
+  "confirm.delete_account": "确定要永久删除您的账户吗？",
+  "profile.name": "姓名",
+  "profile.save": "保存",
+  "profile.title": "个人资料",
+  "settings.delete_account": "删除账户",
+  "settings.sign_out": "退出登录",
+  "settings.title": "设置"
+}

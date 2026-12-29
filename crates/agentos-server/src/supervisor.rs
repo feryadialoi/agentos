@@ -8,7 +8,9 @@
 //! - one active execution per session (submit rejects with
 //!   `409 session_busy`; see the registry module);
 //! - on shutdown the queue drains to cancellation and active runs get the
-//!   grace period before forced cancellation.
+//!   grace period before forced cancellation;
+//! - runs that go on after a restart (ADR 0055) end their step instead, and
+//!   the next process puts them back in the queue.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,15 +22,20 @@ use agentos::{Agent, RunOptions, RunResult, RunToolPolicy, SessionId, SessionSto
 
 use crate::ServerSettings;
 use crate::api::{ApiError, RunStatus};
+use crate::auto_log::AutoLog;
 use crate::broker::PermissionBroker;
 use crate::events::{ExecutionEvent, error_class};
 use crate::persist::{ExecutionStore, now_ms};
 use crate::registry::{ExecutionEntry, ExecutionRegistry, ExecutionSpec, TerminalSnapshot};
+use crate::run_record::{self, GoingOn, SavedRun, StoreJournal};
+use agentos_core::run_journal::Resumption;
 
 /// AgentError import (cancellation detection + classification).
 use agentos::AgentError;
+use agentos::auto_mode::{AutoMode, AutoRun};
 
 /// A job waiting for a concurrency slot (still `queued`).
+#[derive(Clone)]
 struct Job {
     entry: Arc<ExecutionEntry>,
     /// Image content blocks for this run's user turn (multimodal
@@ -36,6 +43,8 @@ struct Job {
     images: Vec<agentos_core::message::ContentBlock>,
     tool_policy: RunToolPolicy,
     required_files: Vec<std::path::PathBuf>,
+    /// What was saved of the run before a restart.
+    resume: Option<Resumption>,
 }
 
 /// Runs the bounded queue and the concurrency semaphore.
@@ -53,6 +62,8 @@ pub struct Supervisor {
     /// Serializes check-insert-track-enqueue so two concurrent submits
     /// cannot both pass the session serialization check.
     submit_lock: tokio::sync::Mutex<()>,
+    /// Auto mode and its log; unset while every call asks.
+    pub(crate) auto: std::sync::OnceLock<(Arc<AutoMode>, Arc<AutoLog>)>,
 }
 
 /// Submission result (created or idempotent replay).
@@ -75,11 +86,14 @@ impl Supervisor {
         shutdown: CancellationToken,
     ) -> Arc<Self> {
         let registry = Arc::new(ExecutionRegistry::default());
-        let broker = Arc::new(PermissionBroker::new(
+        let broker = PermissionBroker::new(
             store.clone(),
             registry.clone(),
             settings.permissions.clone(),
-        ));
+        );
+        let broker = Arc::new(
+            broker.with_stopping(shutdown.clone(), settings.execution.resume_after_restart),
+        );
         let permits = Arc::new(Semaphore::new(
             settings.execution.max_concurrent_runs.max(1),
         ));
@@ -98,6 +112,7 @@ impl Supervisor {
             queue_tx,
             permits,
             submit_lock: tokio::sync::Mutex::new(()),
+            auto: std::sync::OnceLock::new(),
         });
 
         let dispatcher_supervisor = supervisor.clone();
@@ -157,8 +172,12 @@ impl Supervisor {
             principal,
             idempotency_key,
             request_hash,
-            RunToolPolicy::default(),
+            // An HTTP request counts as the owner's only when it carried the
+            // configured API key. Without a key anyone who reaches the port
+            // could be asking.
+            RunToolPolicy::default().with_owner(principal == crate::routes::KEY_PRINCIPAL),
             Vec::new(),
+            None,
             None,
             None,
         )
@@ -185,6 +204,7 @@ impl Supervisor {
         required_files: Vec<std::path::PathBuf>,
         usage_account: Option<crate::budgets::UsageAccount>,
         usage_reservation: Option<crate::budgets::Reservation>,
+        delivery: Option<run_record::ChatDelivery>,
     ) -> Result<Submission, ApiError> {
         if !self.accepting.load(Ordering::SeqCst) {
             return Err(ApiError::shutting_down());
@@ -230,6 +250,13 @@ impl Supervisor {
             return Err(ApiError::queue_full());
         }
 
+        let run_record = if self.settings.execution.resume_after_restart {
+            let account = usage_account.as_ref();
+            let saved = SavedRun::new(&tool_policy, &images, &required_files, account, delivery);
+            Some(saved.to_json().map_err(ApiError::internal)?)
+        } else {
+            None
+        };
         let entry = self
             .register_execution(
                 session_id.clone(),
@@ -241,6 +268,7 @@ impl Supervisor {
                 request_hash,
                 usage_account,
                 usage_reservation,
+                run_record,
             )
             .await?;
 
@@ -261,6 +289,7 @@ impl Supervisor {
                 images,
                 tool_policy,
                 required_files,
+                resume: None,
             }))
             .is_err()
         {
@@ -269,6 +298,92 @@ impl Supervisor {
         }
 
         Ok(Submission::Created(entry))
+    }
+
+    /// Whether runs go on after a restart instead of ending with it.
+    fn survives_restart(&self) -> bool {
+        self.settings.execution.resume_after_restart
+    }
+
+    /// Puts runs that a restart cut off back in the queue, under their old
+    /// ids and with the rights and limits they had.
+    pub async fn go_on(self: &Arc<Self>, runs: Vec<GoingOn>) -> Result<(), String> {
+        let mut jobs = Vec::with_capacity(runs.len());
+        for GoingOn {
+            run,
+            saved,
+            crashes,
+            steer,
+        } in runs
+        {
+            self.store.requeue_run(&run, crashes).await?;
+            self.broker.carry(&run.row.id).await?;
+            let steps = self.store.run_steps(&run.row.id).await?;
+            let resume = Some(run_record::resumption(&run, steps));
+            tracing::info!(execution = %run.row.id, crashes, "this run goes on after the restart");
+            let spec = ExecutionSpec {
+                id: run.row.id,
+                session_id: run.row.session_id,
+                input_text: run.row.input_text,
+                model: run
+                    .row
+                    .model
+                    .unwrap_or_else(|| self.agent.model().to_owned()),
+                working_directory: run.row.working_directory,
+                created_ms: run.row.created_ms,
+                principal: run.principal,
+                usage_account: saved.usage_account.clone(),
+                usage_reservation: None,
+            };
+            let entry = Arc::new(ExecutionEntry::going_on(
+                spec,
+                self.settings.events.subscriber_buffer_size,
+                run.last_seq,
+                run.row.started_ms,
+            ));
+            self.registry.track(entry.clone()).await;
+            let mut tool_policy = saved.policy();
+            tool_policy.steer = steer;
+            jobs.push(Job {
+                entry,
+                tool_policy,
+                images: saved.images,
+                required_files: saved.required_files,
+                resume,
+            });
+        }
+        // They were accepted before, so none is refused when there are more
+        // of them than the queue holds.
+        let supervisor = self.clone();
+        tokio::spawn(async move {
+            for job in jobs {
+                if let Err(refused) = supervisor.queue_tx.send(Arc::new(job)).await {
+                    stop_queued(&supervisor, &refused.0.entry).await;
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Lets go of a run that goes on after the restart. `false` when a
+    /// person cancelled it: then it ends now.
+    async fn pause(&self, entry: &Arc<ExecutionEntry>) -> bool {
+        let id = &entry.spec.id;
+        {
+            // Held until it is saved, so that a cancel comes before or after.
+            let live = entry.status.write().await;
+            if live.status == RunStatus::Cancelling {
+                return false;
+            }
+            if let Err(message) = self.store.pause_run(id).await {
+                tracing::error!(execution = %id, %message, "saving that a run was stopped");
+            }
+        }
+        self.registry.drop_entry(id).await;
+        entry.paused.cancel();
+        self.broker.finish_execution(id).await;
+        tracing::info!(execution = %id, "this run goes on after the restart");
+        true
     }
 
     /// Rolls back a saturated-queue rejection: untracks the entry, then
@@ -350,6 +465,7 @@ impl Supervisor {
         request_hash: &str,
         usage_account: Option<crate::budgets::UsageAccount>,
         usage_reservation: Option<crate::budgets::Reservation>,
+        run_record: Option<String>,
     ) -> Result<Arc<ExecutionEntry>, ApiError> {
         let id = uuid::Uuid::now_v7().to_string();
         let model_final = model.unwrap_or_else(|| self.agent.model().to_owned());
@@ -380,6 +496,7 @@ impl Supervisor {
                 principal,
                 idempotency_key.as_deref(),
                 Some(request_hash),
+                run_record.as_deref(),
             )
             .await
             .map_err(ApiError::internal)?;
@@ -496,6 +613,9 @@ impl Supervisor {
     /// 2. the dispatcher drains queued jobs to `cancelled(shutdown)`;
     /// 3. active runs get `shutdown_grace` to finish;
     /// 4. the remainder is cancelled and stamped terminal.
+    ///
+    /// Runs that go on after the restart are paused instead: queued ones at
+    /// once, active ones at the end of the step they are in.
     pub async fn shutdown(&self) {
         self.accepting.store(false, Ordering::SeqCst);
         self.shutdown.cancel();
@@ -526,6 +646,13 @@ impl Supervisor {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+        // A call that ignores its cancellation ends with the process. That
+        // is still a planned stop, not a crash.
+        for entry in self.registry.active_entries().await {
+            if self.survives_restart() {
+                self.pause(&entry).await;
+            }
+        }
     }
 }
 /// Concurrency loop wait helper names for shutdown (clarity over cleverness).
@@ -539,8 +666,9 @@ async fn dispatcher(supervisor: Arc<Supervisor>, mut queue_rx: mpsc::Receiver<Ar
         let maybe = tokio::select! {
             // Shutdown drains the queue to cancellation (brief §17.5).
             _ = supervisor.shutdown.cancelled() => {
-                while let Ok(job) = queue_rx.try_recv() {
-                    shutdown_cancel(&supervisor, &job.entry).await;
+                queue_rx.close();
+                while let Some(job) = queue_rx.recv().await {
+                    stop_queued(&supervisor, &job.entry).await;
                 }
                 break;
             }
@@ -551,14 +679,16 @@ async fn dispatcher(supervisor: Arc<Supervisor>, mut queue_rx: mpsc::Receiver<Ar
         };
 
         let acquired = tokio::select! {
+            // First, or a slot that frees at the same time starts a run.
+            biased;
             _ = supervisor.shutdown.cancelled() => {
-                shutdown_cancel(&supervisor, &job.entry).await;
+                stop_queued(&supervisor, &job.entry).await;
                 continue;
             }
             acquired = supervisor.permits.clone().acquire_owned() => match acquired {
                 Ok(permit) => Some(permit),
                 Err(_closed) => {
-                    shutdown_cancel(&supervisor, &job.entry).await;
+                    stop_queued(&supervisor, &job.entry).await;
                     continue;
                 }
             },
@@ -569,17 +699,7 @@ async fn dispatcher(supervisor: Arc<Supervisor>, mut queue_rx: mpsc::Receiver<Ar
         };
 
         let entry = job.entry.clone();
-        let images = job.images.clone();
-        let tool_policy = job.tool_policy.clone();
-        let required_files = job.required_files.clone();
-        let handle = tokio::spawn(run_pump(
-            supervisor.clone(),
-            entry.clone(),
-            images,
-            tool_policy,
-            required_files,
-            permit,
-        ));
+        let handle = tokio::spawn(run_pump(supervisor.clone(), job, permit));
         // Panic witness: a panicked pump never stamps terminal itself, so
         // the entry would sit non-terminal forever (registry eviction only
         // reaps terminal entries) and the session would stay busy. The
@@ -639,6 +759,14 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     "unknown panic payload".into()
 }
 
+/// Lets go of a queued job when the server stops: it stays in the queue of
+/// the next process, or ends now.
+async fn stop_queued(supervisor: &Arc<Supervisor>, entry: &Arc<ExecutionEntry>) {
+    if !(supervisor.survives_restart() && supervisor.pause(entry).await) {
+        shutdown_cancel(supervisor, entry).await;
+    }
+}
+
 /// Marks a never-started job as cancelled due to shutdown.
 async fn shutdown_cancel(supervisor: &Arc<Supervisor>, entry: &Arc<ExecutionEntry>) {
     terminal_stamp(
@@ -664,12 +792,18 @@ async fn shutdown_cancel(supervisor: &Arc<Supervisor>, entry: &Arc<ExecutionEntr
 /// events → stamp a single terminal event → snapshot.
 async fn run_pump(
     supervisor: Arc<Supervisor>,
-    entry: Arc<ExecutionEntry>,
-    images: Vec<agentos_core::message::ContentBlock>,
-    tool_policy: RunToolPolicy,
-    required_files: Vec<std::path::PathBuf>,
+    job: Arc<Job>,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) {
+    let Job {
+        entry,
+        images,
+        tool_policy,
+        required_files,
+        resume,
+    } = job.as_ref().clone();
+    // A run that was still queued when the server stopped starts as new.
+    let started_before = entry.status_async().await.started_at_ms.is_some();
     // Held for the whole run, except while a card waits for a person.
     let slot = RunSlot::new(supervisor.permits.clone(), permit);
     // Transition to running (a raced cancellation skips it).
@@ -679,27 +813,67 @@ async fn run_pump(
             .mark_started(&entry.spec.id, now_ms())
             .await;
     }
-    let envelope = entry
-        .stamp(ExecutionEvent::ExecutionStarted {
-            model: entry.spec.model.clone(),
-        })
-        .await;
+    let model = entry.spec.model.clone();
+    let event = if started_before {
+        ExecutionEvent::ExecutionResumed { model }
+    } else {
+        ExecutionEvent::ExecutionStarted { model }
+    };
+    let envelope = entry.stamp(event).await;
     supervisor.emit(&entry, envelope).await;
 
     // Bounded persistence writer; bytes are tiny, the cap bounds DB pressure.
     let (writer_tx, mut writer_rx) = mpsc::channel::<Arc<crate::events::EventEnvelope>>(1024);
     let writer_store = supervisor.store.clone();
-    let writer_id = entry.spec.id.clone();
+    let writer_entry = entry.clone();
     let writer_task = tokio::spawn(async move {
+        let writer_id = &writer_entry.spec.id;
         while let Some(envelope) = writer_rx.recv().await {
             let json = serde_json::to_string(envelope.as_ref()).unwrap_or_else(|_| "{}".into());
             if let Err(message) = writer_store
-                .append_event(&writer_id, envelope.seq, envelope.ts_ms, &json)
+                .append_event(writer_id, envelope.seq, envelope.ts_ms, &json)
                 .await
             {
                 tracing::error!(execution = %writer_id, %message, "persisting execution event");
             }
+            writer_entry.saved(envelope.seq);
         }
+    });
+
+    // Auto mode acts only for the owner, and only while they are around.
+    let auto = supervisor
+        .auto
+        .get()
+        .filter(|_| tool_policy.owner && !tool_policy.unattended);
+    let steer = tool_policy.steer.clone();
+    let auto_run = auto.map(|(auto, log)| {
+        let said = {
+            let (log, steer) = (log.clone(), steer.clone());
+            let (session, principal) =
+                (entry.spec.session_id.clone(), entry.spec.principal.clone());
+            move || {
+                let (log, steer) = (log.clone(), steer.clone());
+                let (session, principal) = (session.clone(), principal.clone());
+                Box::pin(async move {
+                    let mut said = log
+                        .said(&session, &principal)
+                        .await
+                        .unwrap_or_else(|error| {
+                            tracing::error!(%error, "reading what the owner said");
+                            Vec::new()
+                        });
+                    said.extend(steer.iter().flat_map(|steer| steer.read_so_far()));
+                    said
+                }) as futures::future::BoxFuture<'static, Vec<String>>
+            }
+        };
+        Arc::new(AutoRun::new(
+            auto.clone(),
+            entry.spec.session_id.clone(),
+            entry.spec.id.clone(),
+            supervisor.agent.workspace().to_path_buf(),
+            Arc::new(said),
+        ))
     });
 
     // Per-run approval handler (permission broker correlation).
@@ -708,6 +882,7 @@ async fn run_pump(
         entry.spec.session_id.clone(),
         entry.cancel.clone(),
         Some(slot.clone()),
+        auto_run,
     );
 
     // `budgets.max_tokens_per_turn` rides on the run's policy: the executor
@@ -717,6 +892,19 @@ async fn run_pump(
     if tool_policy.token_budget.is_none() {
         tool_policy.token_budget = supervisor.settings.budgets.max_tokens_per_turn;
     }
+    if supervisor.settings.execution.resume_after_restart {
+        let journal = StoreJournal::new(supervisor.store.clone(), entry.spec.id.clone());
+        tool_policy = tool_policy.with_journal(Arc::new(journal));
+    }
+    if supervisor.survives_restart() {
+        tool_policy = tool_policy.with_pause(supervisor.shutdown.clone());
+    }
+
+    // Tokens used so far, as of the last finished turn. A run that fails or
+    // is cancelled still paid for them, so its terminal stamp carries them.
+    let mut usage = resume
+        .as_ref()
+        .map_or_else(Usage::default, |saved| saved.progress.usage);
 
     // The cancelled run carries the entry's token; lifecycle events are
     // translated, terminal ones derived from the outcome below.
@@ -728,12 +916,10 @@ async fn run_pump(
             approval: Some(scoped_approval),
             images,
             tool_policy,
+            resume,
         },
     );
 
-    // Tokens used so far, as of the last finished turn. A run that fails or
-    // is cancelled still paid for them, so its terminal stamp carries them.
-    let mut usage = Usage::default();
     let outcome = match stream {
         Ok(mut stream) => {
             while let Some(event) = futures::StreamExt::next(&mut stream).await {
@@ -750,12 +936,22 @@ async fn run_pump(
                         tracing::error!(execution = %entry.spec.id, %message, "recording the fallback model");
                     }
                 }
+                // The calls of before a restart are settled by now.
+                if matches!(translation, ExecutionEvent::ModelRequestStarted { .. }) {
+                    supervisor.broker.drop_carried(&entry.spec.id).await;
+                }
                 publish(&entry, &writer_tx, translation).await;
             }
             stream.result().await
         }
         Err(agent_error) => Err(agent_error),
     };
+    // A limit the owner sent into this turn holds in the next ones too.
+    if let (Some((_, log)), Some(steer)) = (auto, steer) {
+        let (session, principal) = (&entry.spec.session_id, &entry.spec.principal);
+        log.keep_steers(session, principal, &steer.read_so_far())
+            .await;
+    }
 
     // Flush the writer so the terminal stamp can never precede its
     // predecessors in the durable log. The persistence writer is
@@ -767,6 +963,19 @@ async fn run_pump(
             tracing::error!(execution = %entry.spec.id, "event persistence writer panicked");
         }
     }
+    // Nothing more comes from the writer, also when it panicked.
+    entry.saved(u64::MAX);
+
+    let outcome = match outcome {
+        Err(AgentError::Paused) => {
+            if supervisor.pause(&entry).await {
+                return;
+            }
+            // A person cancelled it while the server stopped.
+            Err(AgentError::Cancelled)
+        }
+        outcome => outcome,
+    };
 
     let finished_ms = now_ms();
     match outcome {
@@ -831,14 +1040,18 @@ async fn publish(
 ) {
     let envelope = entry.stamp(event).await;
     let arc = Arc::new(envelope);
-    if writer.try_send(arc.clone()).is_err() {
-        if arc.elidable_under_backpressure() {
-            // Delta-class events are recoverable from the message history.
-            agentos_core::metrics::global().event_persist_dropped();
-        } else {
-            // Correctness-required event: wait for the writer.
-            let _ = writer.send(arc.clone()).await;
-        }
+    let queued = if writer.try_send(arc.clone()).is_ok() {
+        true
+    } else if arc.elidable_under_backpressure() {
+        // Delta-class events are recoverable from the message history.
+        agentos_core::metrics::global().event_persist_dropped();
+        false
+    } else {
+        // Correctness-required event: wait for the writer.
+        writer.send(arc.clone()).await.is_ok()
+    };
+    if queued {
+        entry.queued_for_saving(arc.seq);
     }
     entry.broadcast(arc);
 }
@@ -881,6 +1094,7 @@ async fn terminal_stamp(
             usage: Usage {
                 input_tokens: snapshot.input_tokens,
                 output_tokens: snapshot.output_tokens,
+                ..Usage::default()
             },
             turns: snapshot.turns,
         }),
@@ -1075,7 +1289,7 @@ async fn note_unanswered(supervisor: &Supervisor, entry: &ExecutionEntry, reason
     }
 }
 
-fn parse_session_id(text: &str) -> SessionId {
+pub(crate) fn parse_session_id(text: &str) -> SessionId {
     match uuid::Uuid::parse_str(text) {
         Ok(uuid) => SessionId::from_uuid(uuid),
         Err(_) => SessionId::from_uuid(uuid::Uuid::nil()),
@@ -1151,6 +1365,26 @@ async fn finish_failed(
 mod tests {
     use super::*;
     use tokio_util::sync::CancellationToken;
+
+    /// Someone who joins after an event was broadcast and before it was
+    /// saved still gets it, from the store.
+    #[tokio::test]
+    async fn joining_waits_until_earlier_events_are_saved() {
+        let (supervisor, _dir) = test_supervisor().await;
+        let entry = entry_for(&supervisor, uuid::Uuid::now_v7().to_string()).await;
+        let (writer, mut to_save) = mpsc::channel(8);
+        let delta = ExecutionEvent::MessageDelta { delta: "hi".into() };
+        publish(&entry, &writer, delta).await;
+
+        let mut joining = std::pin::pin!(entry.subscribe_after_history());
+        assert!(
+            futures::poll!(joining.as_mut()).is_pending(),
+            "the event is not in the store yet"
+        );
+        entry.saved(to_save.recv().await.expect("queued").seq);
+        let mut live = joining.await;
+        assert!(live.try_recv().is_err(), "it was broadcast before the join");
+    }
 
     #[test]
     fn required_artifacts_are_runtime_postconditions() {
@@ -1234,7 +1468,7 @@ mod tests {
         // target (finish_and_emit) cannot verify the row side.
         supervisor
             .store
-            .insert_execution(&row, "local", None, None)
+            .insert_execution(&row, "local", None, None, None)
             .await
             .expect("insert execution row");
         let _ = entry.transition_to(RunStatus::Running).await;
@@ -1535,6 +1769,22 @@ mod tests {
         turns: Vec<MockTurn>,
         max_tokens_per_turn: Option<u64>,
     ) -> (Arc<Supervisor>, Arc<MockProvider>, tempfile::TempDir) {
+        let settings = ServerSettings {
+            budgets: BudgetSettings {
+                max_tokens_per_turn,
+                ..BudgetSettings::default()
+            },
+            ..ServerSettings::default()
+        };
+        supervisor_with(turns, settings, Vec::new()).await
+    }
+
+    /// A supervisor over a scripted provider, with the delay tool and these.
+    async fn supervisor_with(
+        turns: Vec<MockTurn>,
+        settings: ServerSettings,
+        tools: Vec<Arc<dyn agentos::Tool>>,
+    ) -> (Arc<Supervisor>, Arc<MockProvider>, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("db.sqlite3");
         let session_store: Arc<dyn SessionStore> = Arc::new(
@@ -1543,23 +1793,18 @@ mod tests {
                 .expect("session store"),
         );
         let provider = Arc::new(MockProvider::new(turns));
-        let agent = Agent::builder()
+        let mut agent = Agent::builder()
             .name("budget-test")
             .workspace(dir.path())
             .model("mock/server")
             .with_provider(provider.clone())
             .with_tool(Arc::new(DelayTool))
-            .with_session_store(session_store.clone())
-            .build()
-            .expect("agent");
+            .with_session_store(session_store.clone());
+        for tool in tools {
+            agent = agent.with_tool(tool);
+        }
+        let agent = agent.build().expect("agent");
         let store = Arc::new(ExecutionStore::open(&path).await.expect("store"));
-        let settings = ServerSettings {
-            budgets: BudgetSettings {
-                max_tokens_per_turn,
-                ..BudgetSettings::default()
-            },
-            ..ServerSettings::default()
-        };
         let supervisor = Supervisor::start(
             settings,
             agent,
@@ -1609,6 +1854,7 @@ mod tests {
                 Vec::new(),
                 account,
                 reservation,
+                None,
             )
             .await
     }
@@ -1630,6 +1876,37 @@ mod tests {
             .await
             .expect("store read")
             .expect("row present")
+    }
+
+    // spec: claude-subscription.R-023
+    #[tokio::test]
+    async fn an_http_run_is_the_owners_only_with_the_api_key() {
+        let answers = vec![MockTurn::Text("one".into()), MockTurn::Text("two".into())];
+        let (supervisor, provider, _dir) = scripted_supervisor(answers, None).await;
+        for principal in ["local", crate::routes::KEY_PRINCIPAL] {
+            let session = supervisor
+                .session_store
+                .create_session("owner test")
+                .await
+                .expect("session");
+            let submission = supervisor
+                .submit(
+                    session.to_string(),
+                    "go".into(),
+                    None,
+                    None,
+                    principal,
+                    None,
+                    "hash",
+                )
+                .await;
+            let Ok(Submission::Created(entry)) = submission else {
+                panic!("submission was not accepted");
+            };
+            wait_for_terminal_row(&supervisor, &entry).await;
+        }
+        let owner: Vec<bool> = provider.origins().iter().map(|o| o.owner).collect();
+        assert_eq!(owner, [false, true]);
     }
 
     /// Keeps a run busy long enough for a test to act while it is running.
@@ -1663,6 +1940,159 @@ mod tests {
     /// One model response that calls the delay tool (30 tokens).
     fn tool_turn(step: u32) -> MockTurn {
         MockTurn::ToolUses(vec![("delay".into(), serde_json::json!({ "step": step }))])
+    }
+
+    /// Runs until the test opens it, so the test can look at a run while one
+    /// of its calls is in the middle.
+    #[derive(Default)]
+    struct GateTool {
+        entered: tokio::sync::Notify,
+        open: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl agentos::Tool for GateTool {
+        fn name(&self) -> &str {
+            "gate"
+        }
+        fn description(&self) -> &str {
+            "waits until it is opened"
+        }
+        fn input_schema(&self) -> &serde_json::Value {
+            static EMPTY: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+            EMPTY.get_or_init(|| serde_json::json!({"type": "object"}))
+        }
+        fn side_effect(&self) -> agentos::SideEffect {
+            agentos::SideEffect::ReadOnly
+        }
+        async fn execute(
+            &self,
+            _input: &serde_json::Value,
+            _ctx: &agentos::ToolContext,
+        ) -> Result<agentos::ToolOutput, agentos::ToolError> {
+            self.entered.notify_one();
+            self.open.notified().await;
+            Ok(agentos::ToolOutput::text("opened"))
+        }
+    }
+
+    /// Starts a run that calls `delay` and `gate` in one response and
+    /// returns once the gate call is in the middle.
+    async fn run_up_to_the_gate(
+        resume_after_restart: bool,
+    ) -> (
+        Arc<Supervisor>,
+        Arc<ExecutionEntry>,
+        Arc<GateTool>,
+        tempfile::TempDir,
+    ) {
+        let mut settings = ServerSettings::default();
+        settings.execution.resume_after_restart = resume_after_restart;
+        let gate = Arc::new(GateTool::default());
+        let calls = MockTurn::ToolUses(vec![
+            ("delay".into(), serde_json::json!({})),
+            ("gate".into(), serde_json::json!({})),
+        ]);
+        let (supervisor, _provider, dir) = supervisor_with(
+            vec![calls, MockTurn::Text("done".into())],
+            settings,
+            vec![gate.clone()],
+        )
+        .await;
+        let session = supervisor
+            .session_store
+            .create_session("saved run")
+            .await
+            .expect("session");
+        let submission = submit_turn(&supervisor, &session.to_string(), None, None, None).await;
+        let Ok(Submission::Created(entry)) = submission else {
+            panic!("submission was not accepted");
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), gate.entered.notified())
+            .await
+            .expect("the gate call starts");
+        (supervisor, entry, gate, dir)
+    }
+
+    /// Whether anything is saved for a run: its record, and its calls.
+    async fn saved(
+        supervisor: &Supervisor,
+        id: &str,
+    ) -> (Option<String>, Vec<crate::run_record::SavedStep>) {
+        (
+            supervisor.store.run_record(id).await.expect("record"),
+            supervisor.store.run_steps(id).await.expect("steps"),
+        )
+    }
+
+    // spec: durable-execution.R-004
+    // spec: durable-execution.R-005
+    // spec: durable-execution.R-006
+    #[tokio::test]
+    async fn each_call_is_saved_by_itself_and_the_end_of_the_run_deletes_it() {
+        let (supervisor, entry, gate, _dir) = run_up_to_the_gate(true).await;
+        let id = &entry.spec.id;
+
+        // The delay call ends while the gate call still runs.
+        let steps = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let (_, steps) = saved(&supervisor, id).await;
+                if steps.iter().any(|step| step.result.is_some()) {
+                    return steps;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the finished call is saved while the other one runs");
+        let mut calls: Vec<_> = steps
+            .iter()
+            .map(|step| (step.tool.as_str(), step.result.clone()))
+            .collect();
+        calls.sort();
+        assert_eq!(
+            calls,
+            [("delay", Some(("done".into(), false))), ("gate", None)]
+        );
+        let record = saved(&supervisor, id).await.0.expect("a saved run");
+        assert!(!SavedRun::from_json(&record).expect("record").policy().owner);
+
+        gate.open.notify_one();
+        let row = wait_for_terminal_row(&supervisor, &entry).await;
+        assert_eq!(row.status, RunStatus::Completed);
+        assert_eq!(saved(&supervisor, id).await, (None, Vec::new()));
+    }
+
+    // spec: durable-execution.R-006
+    #[tokio::test]
+    async fn a_cancelled_or_failed_run_leaves_nothing_saved() {
+        let (supervisor, entry, _gate, _dir) = run_up_to_the_gate(true).await;
+        assert!(saved(&supervisor, &entry.spec.id).await.0.is_some());
+        entry.cancel.cancel();
+        let row = wait_for_terminal_row(&supervisor, &entry).await;
+        assert_eq!(row.status, RunStatus::Cancelled);
+        assert_eq!(saved(&supervisor, &row.id).await, (None, Vec::new()));
+
+        let mut settings = ServerSettings::default();
+        settings.execution.resume_after_restart = true;
+        // One tool turn, then the script has run out and the provider fails.
+        let (supervisor, _provider, _dir) =
+            supervisor_with(vec![tool_turn(1)], settings, Vec::new()).await;
+        let row = run_to_end(&supervisor, None).await;
+        assert_eq!(row.status, RunStatus::Failed);
+        assert_eq!(saved(&supervisor, &row.id).await, (None, Vec::new()));
+    }
+
+    // spec: durable-execution.R-001
+    #[tokio::test]
+    async fn nothing_is_saved_unless_it_is_switched_on() {
+        let default = ServerSettings::default().execution.resume_after_restart;
+        assert!(!default);
+        let (supervisor, entry, gate, _dir) = run_up_to_the_gate(default).await;
+        assert_eq!(saved(&supervisor, &entry.spec.id).await, (None, Vec::new()));
+        gate.open.notify_one();
+        let row = wait_for_terminal_row(&supervisor, &entry).await;
+        assert_eq!(row.status, RunStatus::Completed);
     }
 
     async fn ledger(supervisor: &Supervisor) -> Vec<crate::persist::UsageRow> {

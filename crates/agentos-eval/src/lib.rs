@@ -20,6 +20,8 @@ pub mod scenario_api {
 }
 mod storage;
 mod trace;
+#[cfg(unix)]
+pub mod versus;
 
 pub use comparison::{GateState, RegressionPolicy, ScenarioComparison, compare_runs};
 pub use error::EvalError;

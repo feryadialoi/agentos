@@ -16,6 +16,8 @@ pub struct ResolvedConfig {
     pub agent_name: String,
     /// `agent.profile`: which base system prompt the agent gets.
     pub agent_profile: agentos::config::AgentProfile,
+    /// `agent.finish_check`: must pass before a run that changed files ends.
+    pub finish_check: Option<String>,
     pub model: Option<String>,
     /// `fallback_models`: tried in order when `model` fails.
     pub fallback_models: Vec<String>,
@@ -29,6 +31,9 @@ pub struct ResolvedConfig {
     /// (ADR 0036): exact ids, flag patterns, server rules.
     pub mcp_rules: agentos::mcp_policy::McpToolRules,
     pub remember_approvals: bool,
+    /// `permissions.mode` and `permissions.reviewer_model`.
+    pub auto_mode: agentos::auto_mode::Mode,
+    pub reviewer_model: Option<String>,
     pub sessions_enabled: bool,
     pub session_db: PathBuf,
     /// Production PostgreSQL URL. `None` keeps the SQLite local default.
@@ -156,6 +161,7 @@ impl ResolvedConfig {
                 .as_ref()
                 .and_then(|a| a.profile)
                 .unwrap_or_default(),
+            finish_check: config.agent.as_ref().and_then(|a| a.finish_check.clone()),
             model,
             fallback_models: config.fallback_models.clone().unwrap_or_default(),
             fallback_cooldown: config
@@ -167,6 +173,15 @@ impl ResolvedConfig {
             tool_permissions,
             mcp_rules,
             remember_approvals,
+            auto_mode: config
+                .permissions
+                .as_ref()
+                .and_then(|p| p.mode)
+                .unwrap_or_default(),
+            reviewer_model: config
+                .permissions
+                .as_ref()
+                .and_then(|p| p.reviewer_model.clone()),
             sessions_enabled,
             session_db,
             session_database_url,

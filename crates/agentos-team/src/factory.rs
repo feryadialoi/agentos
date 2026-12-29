@@ -152,7 +152,8 @@ impl agentos_multi::AgentFactory for WorkflowAgentFactory {
         let mut builder = Agent::builder()
             .name(&def.name)
             .workspace(&ctx.workspace)
-            .with_default_tools();
+            .with_default_tools()
+            .project_rules(true);
 
         if let Some(turns) = scripted {
             builder = builder.with_mock_provider(turns).model("mock/scripted");

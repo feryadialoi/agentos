@@ -24,6 +24,8 @@ tempfile = { workspace = true }
 walkdir = { workspace = true }
 regex = { workspace = true }
 uuid = { workspace = true }
+sha2 = { workspace = true }
+libc = { workspace = true }
 async-trait = { workspace = true }
 tracing = { workspace = true }
 

@@ -1,6 +1,6 @@
 ---
 title: Release, deploy and rollback
-last_synthesized: 2026-12-07
+last_synthesized: 2026-12-27
 sources: [ADR 0048, ADR 0041, ADR 0045, ADR 0043, ADR 0050]
 ---
 
@@ -13,6 +13,12 @@ but does not work must be put back automatically, and a good release must not be
 rolled back by a bad check. A merge whose CI fails is neither released nor deployed.
 
 ## How it works
+
+A release is published and deployed as soon as the Linux build is ready. The macOS archive
+is built beside it and added afterwards (`build-macos`, `release-macos`), because GitHub is
+sometimes out of macOS runners and cancels the job after 15 minutes. The run then shows as
+failed although the VPS is up to date; `gh run rerun <run> --failed` adds the archive.
+Until 2026-12-27 this blocked the deploy. The next release waits until the run has ended.
 
 The `deploy` job of `.github/workflows/release.yml` (job timeout 25 minutes) picks the
 path by the VPS's state: when `agentos.service` is enabled (the VPS was switched to

@@ -9,8 +9,9 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use tokio::sync::{Mutex, RwLock, broadcast};
+use tokio::sync::{Mutex, RwLock, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::api::RunStatus;
@@ -45,9 +46,21 @@ pub struct ExecutionEntry {
     pub(crate) status: RwLock<LiveStatus>,
     /// Highest sequence number handed out so far.
     last_seq: Mutex<u64>,
+    /// Highest sequence number given to the persistence writer.
+    queued_seq: AtomicU64,
+    /// Highest sequence number the persistence writer is done with.
+    saved_seq: watch::Sender<u64>,
     /// Stamped exactly once when the run reaches a terminal state.
     pub terminal_snapshot: Mutex<Option<TerminalSnapshot>>,
+    /// Cancelled when the server stops and the run goes on after the
+    /// restart: no end follows here, so nobody may wait for one.
+    pub(crate) paused: CancellationToken,
 }
+
+/// Events of a run that goes on are numbered from this far after the last
+/// saved one. A client may have seen events that were never saved, and
+/// would skip new ones with the same numbers.
+const RESUMED_SEQ_GAP: u64 = 100_000;
 
 /// Live status: the state machine plus the started timestamp.
 #[derive(Debug, Clone)]
@@ -91,7 +104,27 @@ impl ExecutionEntry {
             hub,
             status: RwLock::new(LiveStatus::initial(initial_status)),
             last_seq: Mutex::new(0),
+            queued_seq: AtomicU64::new(0),
+            saved_seq: watch::Sender::new(0),
             terminal_snapshot: Mutex::new(None),
+            paused: CancellationToken::new(),
+        }
+    }
+
+    /// Builds the queued entry of a run that goes on after a restart.
+    pub(crate) fn going_on(
+        spec: ExecutionSpec,
+        hub_capacity: usize,
+        last_seq: u64,
+        started_at_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            status: RwLock::new(LiveStatus {
+                status: RunStatus::Queued,
+                started_at_ms,
+            }),
+            last_seq: Mutex::new(last_seq + RESUMED_SEQ_GAP),
+            ..Self::new(spec, RunStatus::Queued, hub_capacity)
         }
     }
 
@@ -119,8 +152,34 @@ impl ExecutionEntry {
         Ok(next)
     }
 
-    /// Subscribes to live events; subscribers bootstrap through the store
-    /// first and use this channel for live delivery (sequence dedupe).
+    /// Records that the persistence writer has event `seq` to save. To be
+    /// called before that event is broadcast.
+    pub(crate) fn queued_for_saving(&self, seq: u64) {
+        self.queued_seq.fetch_max(seq, Ordering::SeqCst);
+    }
+
+    /// Records that the persistence writer is done with events up to `seq`.
+    pub(crate) fn saved(&self, seq: u64) {
+        self.saved_seq.send_modify(|saved| *saved = seq.max(*saved));
+    }
+
+    /// Waits until every event broadcast so far is in the store.
+    pub(crate) async fn all_saved(&self) {
+        let queued = self.queued_seq.load(Ordering::SeqCst);
+        let mut saved = self.saved_seq.subscribe();
+        let _ = saved.wait_for(|saved| *saved >= queued).await;
+    }
+
+    /// Subscribes for someone who reads the earlier events from the store.
+    /// Events are broadcast before they are saved, so this waits for the
+    /// store: an event in between would reach the reader neither way.
+    pub(crate) async fn subscribe_after_history(&self) -> broadcast::Receiver<Arc<EventEnvelope>> {
+        let live = self.subscribe();
+        self.all_saved().await;
+        live
+    }
+
+    /// Subscribes to live events only.
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<EventEnvelope>> {
         self.hub.subscribe()
     }

@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use agentos_core::model::ModelRequest;
+use agentos_core::ids::RunId;
+use agentos_core::model::{ModelRequest, RequestOrigin};
 use agentos_core::permission::{ApprovalHandler, PermissionPolicy};
 use agentos_core::provider::{ModelStream, Provider, ProviderError};
 use agentos_core::tool::Tool;
@@ -130,6 +131,19 @@ impl Provider for ProviderBox {
     async fn complete_stream(&self, request: ModelRequest) -> Result<ModelStream, ProviderError> {
         self.0.complete_stream(request).await
     }
+    async fn complete_stream_for(
+        &self,
+        request: ModelRequest,
+        origin: RequestOrigin,
+    ) -> Result<ModelStream, ProviderError> {
+        self.0.complete_stream_for(request, origin).await
+    }
+    fn serves(&self, origin: &RequestOrigin) -> bool {
+        self.0.serves(origin)
+    }
+    fn run_finished(&self, run: RunId) {
+        self.0.run_finished(run);
+    }
 }
 
 /// Chains held by a [`ModelFallback`], keyed by primary model spec and
@@ -233,6 +247,11 @@ pub struct AgentBuilder {
     read_file_elide_unchanged: bool,
     shell_block_internal_hosts: bool,
     mcp_hub: Option<Arc<crate::mcp_hub::McpHub>>,
+    owner_runs: bool,
+    project_rules: bool,
+    finish_check: Option<String>,
+    undoable: bool,
+    host_files: Option<Arc<dyn agentos_tools::host::HostFiles>>,
 }
 
 impl Default for AgentBuilder {
@@ -268,11 +287,25 @@ impl Default for AgentBuilder {
             read_file_elide_unchanged: false,
             shell_block_internal_hosts: false,
             mcp_hub: None,
+            owner_runs: false,
+            project_rules: false,
+            finish_check: None,
+            undoable: false,
+            host_files: None,
         }
     }
 }
 
 impl AgentBuilder {
+    /// Declares that every run of this agent is made for the owner of the
+    /// deployment. True for a program only its owner uses, such as the CLI.
+    /// A server that answers several people leaves it off (the default) and
+    /// marks each run instead ([`agentos_runtime::RunToolPolicy::owner`]).
+    pub fn owner_runs(mut self, owner: bool) -> Self {
+        self.owner_runs = owner;
+        self
+    }
+
     /// Display name of the agent, used in its default system prompt.
     pub fn name(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
@@ -376,6 +409,13 @@ impl AgentBuilder {
     /// `agentos_tools::net_guard`; `agentos serve` turns it on.
     pub fn shell_block_internal_hosts(mut self, enabled: bool) -> Self {
         self.shell_block_internal_hosts = enabled;
+        self
+    }
+
+    /// Makes `read_file`, `write_file` and `edit_file` work on the files of
+    /// the program that hosts the agent, such as a code editor.
+    pub fn host_files(mut self, files: Arc<dyn agentos_tools::host::HostFiles>) -> Self {
+        self.host_files = Some(files);
         self
     }
 
@@ -487,6 +527,27 @@ impl AgentBuilder {
     /// more stops the run. `0` (the builder default) disables it.
     pub fn stuck_call_threshold(mut self, calls: u32) -> Self {
         self.stuck_call_threshold = calls;
+        self
+    }
+
+    /// Gives the model the rules in the workspace's `AGENTS.md` files (see
+    /// [`ExecutionConfig::project_rules`]). Off by default.
+    pub fn project_rules(mut self, on: bool) -> Self {
+        self.project_rules = on;
+        self
+    }
+
+    /// A shell command that must pass before a run that changed files may
+    /// finish (see [`ExecutionConfig::finish_check`]). Needs the default tools.
+    pub fn finish_check(mut self, command: Option<String>) -> Self {
+        self.finish_check = command.filter(|command| !command.trim().is_empty());
+        self
+    }
+
+    /// Makes the default file tools record what a run changes, so that
+    /// `agentos_tools::undo::undo` can take it back. Off by default.
+    pub fn undoable(mut self, on: bool) -> Self {
+        self.undoable = on;
         self
     }
 
@@ -610,12 +671,19 @@ impl AgentBuilder {
                 &mut registry,
                 Arc::new(
                     ReadFileTool::new(&workspace)?
-                        .with_elide_unchanged(self.read_file_elide_unchanged),
+                        .with_elide_unchanged(self.read_file_elide_unchanged)
+                        .with_host(self.host_files.clone()),
                 ),
             )?;
             register_tool(&mut registry, Arc::new(ListFilesTool::new(&workspace)?))?;
-            register_tool(&mut registry, Arc::new(WriteFileTool::new(&workspace)?))?;
-            register_tool(&mut registry, Arc::new(EditFileTool::new(&workspace)?))?;
+            let write_file = WriteFileTool::new(&workspace)?
+                .undoable(self.undoable)
+                .with_host(self.host_files.clone());
+            register_tool(&mut registry, Arc::new(write_file))?;
+            let edit_file = EditFileTool::new(&workspace)?
+                .undoable(self.undoable)
+                .with_host(self.host_files.clone());
+            register_tool(&mut registry, Arc::new(edit_file))?;
             register_tool(&mut registry, Arc::new(GrepTool::new(&workspace)?))?;
             register_tool(&mut registry, Arc::new(GlobTool::new(&workspace)?))?;
             register_tool(&mut registry, Arc::new(GitStatusTool::new(&workspace)?))?;
@@ -695,6 +763,8 @@ impl AgentBuilder {
                 compact_keep_last: 8,
                 midstream_retry_attempts: self.midstream_retry_attempts,
                 stuck_call_threshold: self.stuck_call_threshold,
+                project_rules: self.project_rules,
+                finish_check: self.finish_check,
             },
             self.session_store,
             compactor,
@@ -708,6 +778,7 @@ impl AgentBuilder {
             tool_registry: registry,
             mcp_hub: self.mcp_hub,
             fallback,
+            owner_runs: self.owner_runs,
         })
     }
 
@@ -766,6 +837,13 @@ impl AgentBuilder {
             ..OpenAiConfig::default()
         })
         .map_err(|e| BuildError::Setup(e.to_string()))
+    }
+
+    /// The provider and the model id that `spec` (`<provider>/<model-id>`)
+    /// names, for a request outside the agent's own runs.
+    pub fn resolve_model(&self, spec: &str) -> Result<(Arc<dyn Provider>, String), BuildError> {
+        let (provider, model) = self.resolve_provider(spec)?;
+        Ok((Arc::from(provider), model))
     }
 
     fn resolve_provider(&self, spec: &str) -> Result<(Box<dyn Provider>, String), BuildError> {

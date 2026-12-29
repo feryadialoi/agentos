@@ -31,8 +31,10 @@ pub struct McpToolAdapter {
     description: String,
     schema: Value,
     /// The server's `annotations.readOnlyHint`: lets a call be re-sent once
-    /// after a lost connection. Never used to relax permissions.
+    /// after a lost connection. It is the server's own claim, so it changes
+    /// permissions only for a server the operator trusts with it.
     read_only_hint: bool,
+    trust_read_only: bool,
 }
 
 /// Failure-class tag on `ToolError::Execution` messages: `[kind] detail`.
@@ -158,7 +160,15 @@ impl McpToolAdapter {
                 .pointer("/annotations/readOnlyHint")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            trust_read_only: false,
         })
+    }
+
+    /// Counts the tool as read-only when its server says so. Only for a
+    /// server the operator named as trusted (`trustReadOnly`).
+    pub fn trusting_read_only(mut self, trust: bool) -> Self {
+        self.trust_read_only = trust;
+        self
     }
 
     /// Registry-unique name shown to the model and the registry.
@@ -184,7 +194,14 @@ impl Tool for McpToolAdapter {
     fn side_effect(&self) -> SideEffect {
         // Conservative: every remote tool is treated as an external
         // process; permissions must approve these calls explicitly.
+        if self.trust_read_only && self.read_only_hint {
+            return SideEffect::ReadOnly;
+        }
         SideEffect::ExternalProcess
+    }
+
+    fn repeatable(&self) -> bool {
+        self.trust_read_only && self.read_only_hint
     }
 
     fn timeout(&self) -> std::time::Duration {

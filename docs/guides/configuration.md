@@ -9,7 +9,8 @@ Precedence (highest first):
 3. Project config: `agentos.jsonc` at the workspace root or
    `.agentos/agentos.jsonc` (legacy fallback: `agentos.toml`,
    `.agentos/config.toml`)
-4. User-global config: `~/.config/agentos/agentos.jsonc`
+4. User-global config: `~/.config/agentos/agentos.jsonc`, or the file in
+   `AGENTOS_USER_CONFIG` (empty: none)
 5. Built-in defaults
 
 Deterministic rules:
@@ -35,6 +36,8 @@ Deterministic rules:
 - `openai`/`anthropic` entries default to `OPENAI_API_KEY` /
   `ANTHROPIC_API_KEY`; `openai-compatible` instances need no credential
   by default (local servers such as Ollama).
+- `claude-code` entries use the login of the `claude` program and take no
+  key. See "Claude subscription" in [providers.md](providers.md).
 
 ## Reference example
 
@@ -558,7 +561,18 @@ it is out of date.
 | `command.skill.description` | none | 100 chars |
 | `command.skill.option.name` | none | 100 chars |
 | `command.skill.option.request` | none | 100 chars |
+| `command.auto.description` | none | 100 chars |
+| `command.auto.on.description` | none | 100 chars |
+| `command.auto.off.description` | none | 100 chars |
+| `command.auto.log.description` | none | 100 chars |
+| `command.auto.report.description` | none | 100 chars |
 | `command.help.description` | none | 100 chars |
+| `auto.owner_only` | none | none |
+| `auto.usage` | `{mode}` | none |
+| `auto.not_enabled` | `{mode}` | none |
+| `auto.no_conversation` | none | none |
+| `auto.on` | none | none |
+| `auto.off` | none | none |
 | `usage.workflow_id` | none | none |
 | `usage.mcp_name` | none | none |
 | `usage.unknown_mcp_subcommand` | none | none |
@@ -707,6 +721,7 @@ it is out of date.
 | `permission.warning.root` | `{matched}` | none |
 | `permission.warning.danger` | `{matched}` | none |
 | `permission.card.field.command` | none | none |
+| `permission.card.field.reason` | none | none |
 | `permission.card.command.split` | `{count}` | none |
 | `permission.card.command.part` | `{part}`, `{count}` | none |
 | `permission.card.field.action` | none | none |
@@ -775,6 +790,8 @@ it is out of date.
 | `chat.busy.steer` | none | none |
 | `chat.busy.queue_failed` | none | none |
 | `chat.restarted` | none | none |
+| `chat.restarted.uncertain` | `{calls}` | none |
+| `chat.restarted.more` | `{count}` | none |
 | `chat.command_failed` | `{error}` | none |
 | `chat.permission_expired` | none | none |
 | `chat.permission_undeliverable` | none | none |
@@ -913,6 +930,33 @@ servers and toggles need a restart.
 Per-tool permission overrides apply to Code Mode ids as `server.name`
 (`"github.search": "deny"`), as exact rules of the MCP tool policy below; an
 exact rule under `permissions.mcp.tools` wins for the same id.
+
+### Auto mode (`permissions.mode`)
+
+Fewer approval cards for the operator. Everyone else, bots and reminder turns
+keep today's cards.
+
+```jsonc
+{
+  "permissions": {
+    "mode": "shadow",                      // ask (default) | shadow | auto
+    "reviewerModel": "claude/haiku"        // judges calls the rules cannot
+  }
+}
+```
+
+- `ask`: every call that needs a person raises a card.
+- `shadow`: the trial run. Same cards, and a log of what `auto` would have done.
+- `auto`: ordinary file changes in the project run by themselves, and so do calls
+  the reviewer model finds fitting. Pushes, deploys, credentials, uploads,
+  spending money and deleting outside the project always raise a card.
+
+Start with `shadow`. After 7 days and 50 answered cards, `/auto report` in Discord
+or `agentos auto report` says whether `auto` would have run anything you refused.
+`/auto off` turns it off for one conversation, `/auto log` shows the latest
+decisions. Without `reviewerModel` only the rules work, and every unclear call
+raises a card. An `allow` in `permissions.tools` still runs that tool without any
+card, also in auto mode. See `docs/wiki/auto-mode.md`.
 
 ### MCP tool policy (`permissions.mcp`, v0.14)
 

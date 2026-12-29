@@ -8,9 +8,14 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
+use agentos_core::ids::RunId;
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 
-use crate::fs_safety::{atomic_write, canonical_workspace, effective_workspace, looks_like_text};
+use crate::fs_safety::{
+    canonical_workspace, effective_workspace, lock_for_change, looks_like_text, write_text,
+};
+use crate::host::HostFiles;
+use crate::undo::ChangeLog;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(
@@ -31,10 +36,15 @@ struct WriteFileInput {
 }
 
 /// Creates or replaces a text file inside the workspace.
+#[derive(Clone)]
 pub struct WriteFileTool {
     root: Arc<PathBuf>,
     schema: Value,
     max_bytes: usize,
+    undoable: bool,
+    /// The changes of the run this tool serves.
+    changes: Option<ChangeLog>,
+    host: Option<Arc<dyn HostFiles>>,
 }
 
 impl WriteFileTool {
@@ -50,7 +60,22 @@ impl WriteFileTool {
             schema: serde_json::to_value(schemars::schema_for!(WriteFileInput))
                 .unwrap_or_else(|_| Value::Object(Default::default())),
             max_bytes,
+            undoable: false,
+            changes: None,
+            host: None,
         })
+    }
+
+    /// Writes through `host`.
+    pub fn with_host(mut self, host: Option<Arc<dyn HostFiles>>) -> Self {
+        self.host = host;
+        self
+    }
+
+    /// Records changes, so that [`crate::undo::undo`] can take them back.
+    pub fn undoable(mut self, enabled: bool) -> Self {
+        self.undoable = enabled;
+        self
     }
 }
 
@@ -70,6 +95,16 @@ impl Tool for WriteFileTool {
 
     fn side_effect(&self) -> SideEffect {
         SideEffect::MutatesWorkspace
+    }
+
+    fn for_run(&self, run: RunId) -> Vec<Arc<dyn Tool>> {
+        if !self.undoable {
+            return Vec::new();
+        }
+        vec![Arc::new(Self {
+            changes: Some(ChangeLog::new(run)),
+            ..self.clone()
+        })]
     }
 
     async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
@@ -99,6 +134,9 @@ impl Tool for WriteFileTool {
         }
         let root = effective_workspace(&self.root, &ctx.workspace)?;
         let target = root.join(normalized);
+        // Not between the read and the write of an edit, which would then
+        // put the old text back.
+        let _changing = lock_for_change(&target).await;
         if !allow_overwrite && tokio::fs::try_exists(&target).await.unwrap_or(false) {
             return Err(ToolError::Execution(format!(
                 "{} already exists and allow_overwrite is false",
@@ -107,7 +145,24 @@ impl Tool for WriteFileTool {
         }
         let _ = parsed.create_directories; // dirs are always created by atomic_write
 
-        atomic_write(&root, &parsed.path, bytes).await?;
+        let before = match &self.changes {
+            Some(_) => Some(tokio::fs::read(&target).await),
+            None => None,
+        };
+        let written = write_text(&root, &parsed.path, &parsed.content, self.host.as_ref()).await?;
+        if let (Some(changes), Some(before)) = (&self.changes, before) {
+            match before {
+                Ok(before) => {
+                    let before = Some(before);
+                    changes.record(&root, &parsed.path, before, &written).await;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    changes.record(&root, &parsed.path, None, &written).await;
+                }
+                // Recorded as new, undo would delete it.
+                Err(error) => tracing::warn!(%error, "this change cannot be undone"),
+            }
+        }
 
         Ok(ToolOutput {
             content: format!("wrote {} bytes to {}", bytes.len(), parsed.path),

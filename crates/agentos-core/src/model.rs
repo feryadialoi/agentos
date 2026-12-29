@@ -5,7 +5,7 @@
 //! them; everything else is normalized so the runtime can treat providers
 //! uniformly.
 
-use crate::ids::ToolCallId;
+use crate::ids::{RunId, ToolCallId};
 use crate::message::{ContentBlock, Message};
 
 /// A tool exposed to the model.
@@ -37,8 +37,17 @@ pub enum StopReason {
 /// billing data and are used for budgeting and context management only.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Usage {
+    /// Everything the model read, also what came from the provider's cache.
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// The part of `input_tokens` that came from the provider's cache. 0 when
+    /// the provider does not say.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cached_input_tokens: u64,
+}
+
+fn is_zero(tokens: &u64) -> bool {
+    *tokens == 0
 }
 
 impl Usage {
@@ -46,6 +55,9 @@ impl Usage {
     pub fn add(&mut self, other: &Usage) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cached_input_tokens = self
+            .cached_input_tokens
+            .saturating_add(other.cached_input_tokens);
     }
 
     /// Total tokens reported for this usage record.
@@ -69,6 +81,17 @@ pub struct ModelRequest {
     pub max_output_tokens: u32,
     /// Sampling temperature, if configured.
     pub temperature: Option<f32>,
+}
+
+/// Which run a model request belongs to, and for whom. Handed to
+/// [`crate::provider::Provider::complete_stream_for`]. The default is a
+/// request of unknown origin, which is never treated as the owner's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestOrigin {
+    /// The run that sends the request; `None` for a request outside a run.
+    pub run: Option<RunId>,
+    /// Whether the request is made for the owner of this deployment.
+    pub owner: bool,
 }
 
 /// A completed model response with assembled content blocks.

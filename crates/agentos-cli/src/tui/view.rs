@@ -442,44 +442,60 @@ fn approval_lines(a: &super::app::PendingApproval, w: usize) -> Vec<Line<'static
             &[Span::raw(" ")],
         ));
     }
-    if a.tool == "write_file" {
-        let content = get("content").unwrap_or("");
-        let n = content.lines().count();
-        for l in content.lines().take(6) {
+    // What is cut off is said, so nobody allows lines they did not see.
+    let more = |out: &mut Vec<Line<'static>>, lines: usize, shown: usize| {
+        if lines > shown {
+            let rest = lines - shown;
+            let s = if rest == 1 { "" } else { "s" };
             out.push(Line::from(Span::styled(
-                truncate(&format!(" + {l}"), inner),
-                Style::default().fg(theme::ADD),
+                format!("   … {rest} more line{s}"),
+                Style::default().fg(theme::WARN),
             )));
         }
-        if n > 6 {
-            out.push(Line::from(Span::styled(
-                format!("   … {} more lines", n - 6),
-                theme::faint(),
-            )));
-        }
-    }
-    if a.tool == "edit_file" {
-        for (k, mark, color) in [
+    };
+    more(&mut out, text.lines().count(), 8);
+    let changes: &[(&str, &str, Color)] = match a.tool.as_str() {
+        "write_file" => &[("content", "+ ", theme::ADD)],
+        "edit_file" => &[
             ("old_string", "- ", theme::DEL),
             ("new_string", "+ ", theme::ADD),
-        ] {
-            for l in get(k).unwrap_or("").lines().take(6) {
-                out.push(Line::from(Span::styled(
-                    truncate(&format!(" {mark}{l}"), inner),
-                    Style::default().fg(color),
-                )));
-            }
+        ],
+        _ => &[],
+    };
+    for (k, mark, color) in changes {
+        let content = get(k).unwrap_or("");
+        for l in content.lines().take(6) {
+            out.push(Line::from(Span::styled(
+                truncate(&format!(" {mark}{l}"), inner),
+                Style::default().fg(*color),
+            )));
         }
+        more(&mut out, content.lines().count(), 6);
+    }
+    for warning in &a.warnings {
+        out.extend(wrap(
+            &[Span::styled(
+                warning.clone(),
+                Style::default().fg(theme::WARN),
+            )],
+            inner,
+            &[Span::raw(" ")],
+            &[Span::raw(" ")],
+        ));
     }
     out.push(Line::default());
-    out.push(Line::from(vec![
+    let mut buttons = vec![
         Span::styled(" y ", theme::key().add_modifier(Modifier::REVERSED)),
         Span::raw(" allow   "),
-        Span::styled(" a ", theme::key().add_modifier(Modifier::REVERSED)),
-        Span::raw(format!(
-            " always allow {}   ",
-            truncate(&a.always_label, 24)
-        )),
+    ];
+    if let Some(always) = always_text(a) {
+        buttons.push(Span::styled(
+            " a ",
+            theme::key().add_modifier(Modifier::REVERSED),
+        ));
+        buttons.push(Span::raw(always));
+    }
+    buttons.extend([
         Span::styled(
             " n ",
             Style::default()
@@ -487,8 +503,15 @@ fn approval_lines(a: &super::app::PendingApproval, w: usize) -> Vec<Line<'static
                 .add_modifier(Modifier::REVERSED | Modifier::BOLD),
         ),
         Span::raw(" deny"),
-    ]));
+    ]);
+    out.push(Line::from(buttons));
     out
+}
+
+/// The words of the "always" button, for a call that may be allowed for good.
+fn always_text(a: &super::app::PendingApproval) -> Option<String> {
+    let covers = a.always.as_ref()?;
+    Some(format!(" always allow {}   ", truncate(covers, 36)))
 }
 
 fn draw_card(f: &mut Frame, app: &mut App, r: Rect, lines: Vec<Line<'static>>) {
@@ -504,11 +527,9 @@ fn draw_card(f: &mut Frame, app: &mut App, r: Rect, lines: Vec<Line<'static>>) {
     // Button hit areas on the last row, matching approval_lines.
     let y = r.y + r.height.saturating_sub(2);
     let x = r.x + 1;
-    let always = 4 + width(&format!(
-        " always allow {}   ",
-        truncate(&a.always_label, 24)
-    )) as u16;
-    app.regions.buttons = vec![
+    // 3 for the key, then the words with the gap after them.
+    let always = always_text(a).map_or(0, |text| 3 + width(&text) as u16);
+    let mut buttons = vec![
         (
             Rect {
                 x,
@@ -520,7 +541,7 @@ fn draw_card(f: &mut Frame, app: &mut App, r: Rect, lines: Vec<Line<'static>>) {
         ),
         (
             Rect {
-                x: x + 11,
+                x: x + 12,
                 y,
                 width: always,
                 height: 1,
@@ -529,7 +550,7 @@ fn draw_card(f: &mut Frame, app: &mut App, r: Rect, lines: Vec<Line<'static>>) {
         ),
         (
             Rect {
-                x: x + 11 + always,
+                x: x + 12 + always,
                 y,
                 width: 8,
                 height: 1,
@@ -537,6 +558,8 @@ fn draw_card(f: &mut Frame, app: &mut App, r: Rect, lines: Vec<Line<'static>>) {
             Answer::Deny,
         ),
     ];
+    buttons.retain(|(area, _)| area.width > 0);
+    app.regions.buttons = buttons;
     f.render_widget(Clear, r);
     f.render_widget(
         Paragraph::new(lines).block(
@@ -663,7 +686,7 @@ fn draw_status(f: &mut Frame, app: &App, r: Rect) {
         ));
     } else if app.auto_approve {
         left.push(Span::styled(
-            "auto-approve is on: tool calls run without asking",
+            "auto-approve is on: only risky calls ask",
             Style::default().fg(theme::WARN),
         ));
     } else {
@@ -975,7 +998,8 @@ mod tests {
             tool: "shell".into(),
             input: json!({"command": "git commit -m 'fix'"}),
             risk: "runs a program".into(),
-            always_label: "shell: git".into(),
+            warnings: Vec::new(),
+            always: Some("`git commit`".into()),
         });
         let s = screen(&mut app, 90, 24);
         if std::env::var("SHOW").is_ok() {
@@ -986,7 +1010,44 @@ mod tests {
                 .any(|l| l.contains("shell wants to run · runs a program"))
         );
         assert!(s.iter().any(|l| l.contains("$ git commit -m 'fix'")));
-        assert!(s.iter().any(|l| l.contains("always allow shell: git")));
-        assert_eq!(app.regions.buttons.len(), 3);
+        let row = s
+            .iter()
+            .find(|l| l.contains("always allow `git commit`"))
+            .expect("the buttons");
+        // A click lands on the button that is drawn there.
+        let under: Vec<String> = app
+            .regions
+            .buttons
+            .iter()
+            .map(|(r, _)| {
+                let (x, w) = (r.x as usize, r.width as usize);
+                row.chars().skip(x).take(w).collect::<String>()
+            })
+            .collect();
+        let under: Vec<&str> = under.iter().map(|text| text.trim()).collect();
+        assert_eq!(
+            under,
+            ["y  allow", "a  always allow `git commit`", "n  deny"]
+        );
+    }
+
+    #[test]
+    fn a_risky_call_says_why_and_offers_no_always() {
+        let mut app = sample();
+        let command: Vec<String> = (1..=10).map(|n| format!("echo {n}")).collect();
+        app.approval_requested(crate::tui::app::PendingApproval {
+            id: 1,
+            tool: "shell".into(),
+            input: json!({"command": command.join("\n")}),
+            risk: "runs a program".into(),
+            warnings: vec!["Careful: runs as root.".into()],
+            always: None,
+        });
+        let s = screen(&mut app, 90, 30).join("\n");
+        assert!(s.contains("Careful: runs as root."), "{s}");
+        assert!(s.contains("… 2 more lines"), "{s}");
+        assert!(!s.contains("always allow"), "{s}");
+        let offered: Vec<Answer> = app.regions.buttons.iter().map(|(_, a)| *a).collect();
+        assert_eq!(offered, [Answer::Allow, Answer::Deny]);
     }
 }

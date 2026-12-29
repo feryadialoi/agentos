@@ -9,6 +9,7 @@
 
 use std::path::Path;
 
+use agentos_core::run_journal::RunProgress;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 use std::str::FromStr as _;
 
@@ -159,6 +160,45 @@ CREATE TABLE IF NOT EXISTS gateway_usage_marks (
     mark TEXT NOT NULL,
     created_ms INTEGER NOT NULL,
     PRIMARY KEY (day, mark)
+);
+-- What an unfinished run needs to go on after a restart (ADR 0055). Rows
+-- are deleted when their execution ends.
+CREATE TABLE IF NOT EXISTS run_records (
+    execution_id TEXT PRIMARY KEY,
+    spec_json TEXT NOT NULL,
+    created_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS run_steps (
+    execution_id TEXT NOT NULL,
+    call_id TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    started_ms INTEGER NOT NULL,
+    finished_ms INTEGER,
+    is_error INTEGER,
+    content TEXT,
+    PRIMARY KEY (execution_id, call_id)
+);
+-- The buttons of permission cards, while their run lasts. `posted`: the card
+-- was handed to the outbox.
+CREATE TABLE IF NOT EXISTS gateway_card_tokens (
+    token TEXT PRIMARY KEY,
+    execution_id TEXT NOT NULL,
+    permission_id TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    expires_ms INTEGER NOT NULL,
+    posted INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS ix_card_tokens_execution ON gateway_card_tokens(execution_id);
+-- `began`: where the run begins in the stored conversation. `crashes`: how
+-- often in a row it was cut off, when `crash_mark` steps were saved.
+-- `seen_ms`: when a server last stopped in good order, or started, with it.
+CREATE TABLE IF NOT EXISTS run_progress (
+    execution_id TEXT PRIMARY KEY,
+    began INTEGER,
+    progress_json TEXT,
+    crashes INTEGER NOT NULL DEFAULT 0,
+    crash_mark INTEGER NOT NULL DEFAULT 0,
+    seen_ms INTEGER NOT NULL DEFAULT 0
 );
 "#;
 
@@ -333,6 +373,22 @@ pub struct InterruptedTurn {
     /// Where the turn was answering. `None` for a turn begun by a release
     /// that did not record it.
     pub channel_id: Option<String>,
+    /// The status message that is still in the channel.
+    pub progress_message: Option<String>,
+    /// Calls that may have run without anybody knowing how they ended.
+    pub uncertain: Vec<crate::run_record::UncertainCall>,
+}
+
+/// A Discord turn that outlives a restart: its run goes on, or had
+/// completed without its answer being sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenTurn {
+    pub generation: u64,
+    pub execution_id: String,
+    pub session_id: String,
+    pub input_text: String,
+    pub delivery: crate::run_record::ChatDelivery,
+    pub progress_message: Option<String>,
 }
 
 /// A durable execution record.
@@ -354,6 +410,33 @@ pub struct ExecutionRow {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub working_directory: Option<String>,
+}
+
+/// A run without an end, as a restart finds it.
+#[derive(Debug, Clone)]
+pub struct UnfinishedRun {
+    pub row: ExecutionRow,
+    pub principal: String,
+    /// How it was started ([`crate::run_record::SavedRun`]), when saved.
+    pub record: Option<String>,
+    pub began: Option<u64>,
+    pub progress: RunProgress,
+    /// Tool calls with a saved result.
+    pub results: u64,
+    /// How often in a row it was cut off by a crash before this restart,
+    /// and how many steps it had then.
+    pub crashes: u32,
+    pub crash_mark: u64,
+    pub last_seq: u64,
+    /// The last sign of life.
+    pub last_ms: u64,
+}
+
+impl UnfinishedRun {
+    /// Saved steps: answers of the model and results of tools.
+    pub fn steps(&self) -> u64 {
+        u64::from(self.progress.turns) + self.results
+    }
 }
 
 /// Terminal outcome fields for the transactional terminal stamp
@@ -432,16 +515,7 @@ impl ExecutionStore {
             .connect_with(options)
             .await
             .map_err(|e| e.to_string())?;
-        sqlx::raw_sql(DEFAULT)
-            .execute(&pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        migrate_inbox(&pool).await?;
-        migrate_turns(&pool).await?;
-        recover_gateway(&pool).await?;
-        migrate_outbox(&pool).await?;
-        recover_outbox(&pool).await?;
-        Ok(Self { pool })
+        Self::with_pool(pool).await
     }
 
     /// Opens the execution tables over an ALREADY-OPEN pool.
@@ -455,11 +529,219 @@ impl ExecutionStore {
             .await
             .map_err(|e| e.to_string())?;
         migrate_inbox(&pool).await?;
-        migrate_turns(&pool).await?;
-        recover_gateway(&pool).await?;
+        migrate_columns(&pool).await?;
         migrate_outbox(&pool).await?;
         recover_outbox(&pool).await?;
         Ok(Self { pool })
+    }
+
+    /// What a restart does to gateway work the dead process still held. To
+    /// be called once at the start, before any bot is connected.
+    ///
+    /// - The turn of a run in `going_on` stays `running`, with the messages
+    ///   that belong to it. So does one whose run had completed and whose
+    ///   answer may not have reached the channel. Both are returned.
+    /// - Another turn that was `starting` or `running` becomes
+    ///   `interrupted`. It is never run again: its tools may already have
+    ///   had side effects. The gateway tells the person at boot
+    ///   (`interrupted_gateway_turns`), with the calls in `uncertain`, which
+    ///   holds execution ids with [`crate::run_record::UncertainCall`]s.
+    /// - A claimed inbox message whose turn had started is `interrupted` too.
+    /// - A claimed inbox message whose turn never started goes back to
+    ///   `queued`: nothing ran, so running it is safe.
+    /// - A `steered` message was handed to a turn that never finished, so it
+    ///   was never answered: it goes back to `queued` as a normal follow-up.
+    /// - `processing` ingress rows are dropped so a redelivery is accepted.
+    pub async fn recover_gateway(
+        &self,
+        going_on: &[(String, crate::run_record::ChatDelivery)],
+        uncertain: &[(String, Vec<crate::run_record::UncertainCall>)],
+    ) -> Result<Vec<OpenTurn>, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut missing = Vec::new();
+        // `resuming` marks the turns to leave alone until the end of this
+        // transaction, so nobody else ever sees it.
+        for (execution, delivery) in going_on {
+            let json = serde_json::to_string(delivery).map_err(|e| e.to_string())?;
+            let found = sqlx::query(
+                "UPDATE gateway_turns \
+                 SET status = 'resuming', execution_id = ?, delivery_json = ? \
+                 WHERE conversation_key = ? AND source_message_id = ? \
+                   AND status IN ('starting', 'running')",
+            )
+            .bind(execution)
+            .bind(&json)
+            .bind(&delivery.conversation_key)
+            .bind(&delivery.message_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            if found.rows_affected() == 0 {
+                missing.push((execution, delivery, json));
+            }
+        }
+        for statement in [
+            "DELETE FROM gateway_ingress WHERE state = 'processing'",
+            "UPDATE gateway_turns SET status = 'resuming' \
+             WHERE status IN ('starting', 'running') AND delivery_json IS NOT NULL \
+               AND execution_id IN (SELECT id FROM executions WHERE status = 'completed')",
+            "INSERT OR IGNORE INTO gateway_interrupted_turns \
+               (conversation_key, generation, source_message_id, channel_id, interrupted_ms, \
+                progress_message_id) \
+             SELECT conversation_key, generation, source_message_id, channel_id, updated_ms, \
+                progress_message_id \
+             FROM gateway_turns WHERE status IN ('starting', 'running')",
+            "UPDATE gateway_turns SET status = 'interrupted' \
+             WHERE status IN ('starting', 'running')",
+        ] {
+            sqlx::query(statement)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        // The process died between accepting the run and beginning its turn.
+        for (execution, delivery, json) in missing {
+            sqlx::query(
+                "INSERT INTO gateway_turns \
+                 (conversation_key, generation, source_message_id, status, updated_ms, \
+                  channel_id, execution_id, delivery_json) \
+                 VALUES (?, 1, ?, 'resuming', ?, ?, ?, ?) \
+                 ON CONFLICT(conversation_key) DO UPDATE SET \
+                 generation = gateway_turns.generation + 1, \
+                 source_message_id = excluded.source_message_id, status = 'resuming', \
+                 updated_ms = excluded.updated_ms, channel_id = excluded.channel_id, \
+                 execution_id = excluded.execution_id, delivery_json = excluded.delivery_json, \
+                 progress_message_id = NULL",
+            )
+            .bind(&delivery.conversation_key)
+            .bind(&delivery.message_id)
+            .bind(now_ms() as i64)
+            .bind(&delivery.surface)
+            .bind(execution)
+            .bind(json)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        for (execution, calls) in uncertain {
+            sqlx::query(
+                "UPDATE gateway_interrupted_turns SET uncertain_json = ? \
+                 WHERE (conversation_key, generation) IN \
+                   (SELECT conversation_key, generation FROM gateway_turns \
+                    WHERE execution_id = ?)",
+            )
+            .bind(serde_json::to_string(calls).map_err(|e| e.to_string())?)
+            .bind(execution)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        for statement in [
+            "UPDATE gateway_inbox SET state = 'interrupted' WHERE state = 'claimed' AND EXISTS ( \
+               SELECT 1 FROM gateway_turns t \
+               WHERE t.conversation_key = gateway_inbox.conversation_key \
+                 AND t.source_message_id = gateway_inbox.message_id \
+                 AND t.status <> 'resuming')",
+            "UPDATE gateway_inbox SET state = 'queued' WHERE state = 'claimed' AND NOT EXISTS ( \
+               SELECT 1 FROM gateway_turns t \
+               WHERE t.conversation_key = gateway_inbox.conversation_key \
+                 AND t.source_message_id = gateway_inbox.message_id \
+                 AND t.status = 'resuming')",
+            "UPDATE gateway_inbox SET state = 'queued' WHERE state = 'steered' \
+               AND conversation_key NOT IN \
+                 (SELECT conversation_key FROM gateway_turns WHERE status = 'resuming')",
+            // Nobody knows whether this answer arrived. It is sent again
+            // with the same nonces, so Discord shows it once.
+            "DELETE FROM gateway_deliveries WHERE state = 'reserved' AND kind = 'answer' \
+               AND (conversation_key, generation) IN \
+                 (SELECT conversation_key, generation FROM gateway_turns \
+                  WHERE status = 'resuming')",
+        ] {
+            sqlx::query(statement)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        type Raw = (String, i64, String, String, String, String, Option<String>);
+        let rows: Vec<Raw> = sqlx::query_as(
+            "SELECT t.conversation_key, t.generation, e.id, e.session_id, e.input_text, \
+                    t.delivery_json, t.progress_message_id \
+             FROM gateway_turns t JOIN executions e ON e.id = t.execution_id \
+             WHERE t.status = 'resuming' ORDER BY e.created_ms, e.id",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE gateway_turns SET status = 'running' WHERE status = 'resuming'")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        let turns = rows
+            .into_iter()
+            .map(|row| {
+                Ok(OpenTurn {
+                    generation: row.1 as u64,
+                    execution_id: row.2,
+                    session_id: row.3,
+                    input_text: row.4,
+                    delivery: serde_json::from_str(&row.5)
+                        .map_err(|e| format!("reading where {} answers: {e}", row.0))?,
+                    progress_message: row.6,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(turns)
+    }
+
+    /// Remembers which status message of a turn is in the channel.
+    pub async fn save_turn_progress(
+        &self,
+        conversation_key: &str,
+        generation: u64,
+        message_id: Option<&str>,
+    ) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        sqlx::query(
+            "UPDATE gateway_turns SET progress_message_id = ? \
+             WHERE conversation_key = ? AND generation = ?",
+        )
+        .bind(message_id)
+        .bind(conversation_key)
+        .bind(generation as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// The messages handed to a conversation's running turn, oldest first.
+    pub async fn steered_gateway_messages(
+        &self,
+        conversation_key: &str,
+    ) -> Result<Vec<GatewayInboxRow>, String> {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT message_id, payload_json, input_text FROM gateway_inbox \
+             WHERE conversation_key = ? AND state = 'steered' ORDER BY seq",
+        )
+        .bind(conversation_key)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|(message_id, payload_json, input_text)| GatewayInboxRow {
+                conversation_key: conversation_key.to_owned(),
+                message_id,
+                payload_json,
+                input_text,
+            })
+            .collect())
     }
 
     /// Queues one outbound gateway message as `pending`, due now.
@@ -985,10 +1267,14 @@ impl ExecutionStore {
         Ok(())
     }
 
-    /// Conversations that still hold queued follow-ups, oldest first.
+    /// Conversations that still hold queued follow-ups, oldest first. One
+    /// with a turn in it is left out: the end of that turn runs the next.
     pub async fn queued_gateway_conversations(&self) -> Result<Vec<String>, String> {
         let rows: Vec<(String,)> = sqlx::query_as(
             "SELECT conversation_key FROM gateway_inbox WHERE state = 'queued' \
+               AND conversation_key NOT IN \
+                 (SELECT conversation_key FROM gateway_turns \
+                  WHERE status IN ('starting', 'running')) \
              GROUP BY conversation_key ORDER BY MIN(seq)",
         )
         .fetch_all(&self.pool)
@@ -1110,6 +1396,7 @@ impl ExecutionStore {
              VALUES (?, 1, ?, 'starting', ?, ?) \
              ON CONFLICT(conversation_key) DO UPDATE SET \
              generation = gateway_turns.generation + 1, execution_id = NULL, \
+             delivery_json = NULL, progress_message_id = NULL, \
              source_message_id = excluded.source_message_id, status = 'starting', \
              updated_ms = excluded.updated_ms, channel_id = excluded.channel_id",
         )
@@ -1131,8 +1418,17 @@ impl ExecutionStore {
 
     /// Turns a restart cut off and nobody has been told about yet.
     pub async fn interrupted_gateway_turns(&self) -> Result<Vec<InterruptedTurn>, String> {
-        let rows: Vec<(String, i64, String, Option<String>)> = sqlx::query_as(
-            "SELECT conversation_key, generation, source_message_id, channel_id \
+        type Raw = (
+            String,
+            i64,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let rows: Vec<Raw> = sqlx::query_as(
+            "SELECT conversation_key, generation, source_message_id, channel_id, \
+                    progress_message_id, uncertain_json \
              FROM gateway_interrupted_turns ORDER BY interrupted_ms, conversation_key",
         )
         .fetch_all(&self.pool)
@@ -1140,29 +1436,38 @@ impl ExecutionStore {
         .map_err(|error| error.to_string())?;
         Ok(rows
             .into_iter()
-            .map(
-                |(conversation_key, generation, source_message_id, channel_id)| InterruptedTurn {
-                    conversation_key,
-                    generation: generation as u64,
-                    source_message_id,
-                    channel_id,
-                },
-            )
+            .map(|row| InterruptedTurn {
+                conversation_key: row.0,
+                generation: row.1 as u64,
+                source_message_id: row.2,
+                channel_id: row.3,
+                progress_message: row.4,
+                uncertain: row
+                    .5
+                    .and_then(|json| serde_json::from_str(&json).ok())
+                    .unwrap_or_default(),
+            })
             .collect())
     }
 
+    /// Ties a turn to its run. `delivery` is the
+    /// [`crate::run_record::ChatDelivery`] of a turn that goes on after a
+    /// restart.
     pub async fn bind_gateway_execution(
         &self,
         conversation_key: &str,
         generation: u64,
         execution_id: &str,
+        delivery: Option<&str>,
     ) -> Result<(), String> {
         let _guard = agentos_session::sqlite::global_write_lock().lock().await;
         sqlx::query(
-            "UPDATE gateway_turns SET execution_id = ?, status = 'running', updated_ms = ? \
+            "UPDATE gateway_turns \
+             SET execution_id = ?, status = 'running', delivery_json = ?, updated_ms = ? \
              WHERE conversation_key = ? AND generation = ?",
         )
         .bind(execution_id)
+        .bind(delivery)
         .bind(now_ms() as i64)
         .bind(conversation_key)
         .bind(generation as i64)
@@ -1268,8 +1573,14 @@ impl ExecutionStore {
         principal: &str,
         idempotency_key: Option<&str>,
         request_hash: Option<&str>,
+        run_record: Option<&str>,
     ) -> Result<bool, String> {
         let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
         let result = sqlx::query(
             "INSERT OR IGNORE INTO executions \
              (id, session_id, status, model, input_text, created_ms, working_directory, \
@@ -1286,10 +1597,249 @@ impl ExecutionStore {
         .bind(principal)
         .bind(idempotency_key)
         .bind(request_hash)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        let inserted = result.rows_affected() > 0;
+        if let Some(record) = run_record.filter(|_| inserted) {
+            sqlx::query(
+                "INSERT INTO run_records (execution_id, spec_json, created_ms) VALUES (?, ?, ?)",
+            )
+            .bind(&row.id)
+            .bind(record)
+            .bind(row.created_ms as i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("saving how a run started: {e}"))?;
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(inserted)
+    }
+
+    /// Saves where a run begins in the stored conversation.
+    pub async fn run_began(&self, execution_id: &str, position: usize) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        sqlx::query(
+            "INSERT INTO run_progress (execution_id, began) VALUES (?, ?) \
+             ON CONFLICT (execution_id) DO UPDATE SET began = excluded.began",
+        )
+        .bind(execution_id)
+        .bind(position as i64)
         .execute(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
-        Ok(result.rows_affected() > 0)
+        Ok(())
+    }
+
+    /// Saves what a run has used, as of the model's latest answer.
+    pub async fn run_answered(
+        &self,
+        execution_id: &str,
+        progress: &RunProgress,
+    ) -> Result<(), String> {
+        let json = serde_json::to_string(progress).map_err(|e| e.to_string())?;
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        sqlx::query(
+            "INSERT INTO run_progress (execution_id, progress_json) VALUES (?, ?) \
+             ON CONFLICT (execution_id) DO UPDATE SET progress_json = excluded.progress_json",
+        )
+        .bind(execution_id)
+        .bind(json)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Every run without an end, oldest first, with what was saved of it.
+    pub async fn unfinished_runs(&self) -> Result<Vec<UnfinishedRun>, String> {
+        sqlx::query_as(
+            "SELECT e.*, r.spec_json, p.began, p.progress_json, \
+                 COALESCE(p.crashes, 0) AS crashes, COALESCE(p.crash_mark, 0) AS crash_mark, \
+                 (SELECT COUNT(*) FROM run_steps s \
+                    WHERE s.execution_id = e.id AND s.finished_ms IS NOT NULL) AS results, \
+                 (SELECT COALESCE(MAX(v.seq), 0) FROM execution_events v \
+                    WHERE v.execution_id = e.id) AS last_seq, \
+                 MAX(e.created_ms, COALESCE(p.seen_ms, 0), \
+                     (SELECT COALESCE(MAX(v.ts_ms), 0) FROM execution_events v \
+                        WHERE v.execution_id = e.id), \
+                     (SELECT COALESCE(MAX(MAX(s.started_ms, COALESCE(s.finished_ms, 0))), 0) \
+                        FROM run_steps s WHERE s.execution_id = e.id)) AS last_ms \
+             FROM executions e \
+             LEFT JOIN run_records r ON r.execution_id = e.id \
+             LEFT JOIN run_progress p ON p.execution_id = e.id \
+             WHERE e.status NOT IN ('completed', 'failed', 'cancelled') \
+             ORDER BY e.created_ms, e.id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("reading unfinished runs: {e}"))
+    }
+
+    /// Puts a run back in the queue after a restart, before anything of it
+    /// runs: a crash from here on is counted from `crashes`.
+    pub async fn requeue_run(&self, run: &UnfinishedRun, crashes: u32) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE executions SET status = 'queued' WHERE id = ?")
+            .bind(&run.row.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query(
+            "INSERT INTO run_progress (execution_id, crashes, crash_mark, seen_ms) \
+             VALUES (?, ?, ?, ?) \
+             ON CONFLICT (execution_id) DO UPDATE SET crashes = excluded.crashes, \
+                 crash_mark = excluded.crash_mark, seen_ms = excluded.seen_ms",
+        )
+        .bind(&run.row.id)
+        .bind(crashes)
+        .bind(run.steps() as i64)
+        .bind(now_ms() as i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())
+    }
+
+    /// Records that a run was stopped in good order and goes on after the
+    /// restart. Only a run that is still `running` then was cut off by a
+    /// crash; one that waits for a card keeps saying so.
+    pub async fn pause_run(&self, execution_id: &str) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE executions SET status = 'queued' WHERE id = ? AND status = 'running'")
+            .bind(execution_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query(
+            "INSERT INTO run_progress (execution_id, seen_ms) VALUES (?, ?) \
+             ON CONFLICT (execution_id) DO UPDATE SET seen_ms = excluded.seen_ms",
+        )
+        .bind(execution_id)
+        .bind(now_ms() as i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())
+    }
+
+    /// Saves that a tool call is about to run. A repeatable call that a
+    /// restart cut off starts a second time.
+    pub async fn start_step(
+        &self,
+        execution_id: &str,
+        call_id: &str,
+        tool: &str,
+    ) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        sqlx::query(
+            "INSERT INTO run_steps (execution_id, call_id, tool, started_ms) VALUES (?, ?, ?, ?) \
+             ON CONFLICT (execution_id, call_id) DO UPDATE SET started_ms = excluded.started_ms",
+        )
+        .bind(execution_id)
+        .bind(call_id)
+        .bind(tool)
+        .bind(now_ms() as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Saves the result of a started tool call.
+    pub async fn finish_step(
+        &self,
+        execution_id: &str,
+        call_id: &str,
+        content: &str,
+        is_error: bool,
+    ) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let result = sqlx::query(
+            "UPDATE run_steps SET finished_ms = ?, is_error = ?, content = ? \
+             WHERE execution_id = ? AND call_id = ?",
+        )
+        .bind(now_ms() as i64)
+        .bind(is_error)
+        .bind(content)
+        .bind(execution_id)
+        .bind(call_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        if result.rows_affected() == 0 {
+            return Err("the start of this call was never saved".into());
+        }
+        Ok(())
+    }
+
+    /// How an unfinished run was started, when that was saved.
+    pub async fn run_record(&self, execution_id: &str) -> Result<Option<String>, String> {
+        sqlx::query_scalar("SELECT spec_json FROM run_records WHERE execution_id = ?")
+            .bind(execution_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// The saved tool calls of an unfinished run, in the order they started.
+    pub async fn run_steps(
+        &self,
+        execution_id: &str,
+    ) -> Result<Vec<crate::run_record::SavedStep>, String> {
+        let rows: Vec<(String, String, Option<String>, Option<bool>)> = sqlx::query_as(
+            "SELECT call_id, tool, content, is_error FROM run_steps \
+             WHERE execution_id = ? ORDER BY rowid",
+        )
+        .bind(execution_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(call_id, tool, content, is_error)| crate::run_record::SavedStep {
+                    call_id,
+                    tool,
+                    result: content.zip(is_error),
+                },
+            )
+            .collect())
+    }
+
+    /// Deletes what was saved for runs that have ended or no longer exist.
+    /// The end of a run deletes its own rows; this catches the others, such
+    /// as runs an older version ended after a rollback.
+    pub async fn prune_run_records(&self) -> Result<u64, String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let mut pruned = 0;
+        for table in [
+            "run_records",
+            "run_steps",
+            "run_progress",
+            "gateway_card_tokens",
+        ] {
+            pruned += sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE execution_id NOT IN \
+                 (SELECT id FROM executions \
+                  WHERE status NOT IN ('completed', 'failed', 'cancelled'))"
+            )))
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?
+            .rows_affected();
+        }
+        Ok(pruned)
     }
 
     /// Looks up an idempotency mapping: `(execution_id, request_hash)`.
@@ -1312,12 +1862,16 @@ impl ExecutionStore {
 
     pub async fn mark_started(&self, id: &str, started_ms: u64) -> Result<(), String> {
         let _guard = agentos_session::sqlite::global_write_lock().lock().await;
-        sqlx::query("UPDATE executions SET status = 'running', started_ms = ? WHERE id = ?")
-            .bind(started_ms as i64)
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
+        // A run that goes on after a restart keeps its first start.
+        sqlx::query(
+            "UPDATE executions SET status = 'running', started_ms = COALESCE(started_ms, ?) \
+             WHERE id = ?",
+        )
+        .bind(started_ms as i64)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1504,6 +2058,19 @@ impl ExecutionStore {
             .execute(&mut *conn)
             .await
             .map_err(|e| format!("appending terminal event: {e}"))?;
+            // An ended run never goes on, so what was saved for that goes.
+            for statement in [
+                "DELETE FROM run_records WHERE execution_id = ?",
+                "DELETE FROM run_steps WHERE execution_id = ?",
+                "DELETE FROM run_progress WHERE execution_id = ?",
+                "DELETE FROM gateway_card_tokens WHERE execution_id = ?",
+            ] {
+                sqlx::query(statement)
+                    .bind(id)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| format!("deleting the saved run: {e}"))?;
+            }
             sqlx::raw_sql("COMMIT")
                 .execute(&mut *conn)
                 .await
@@ -1613,12 +2180,20 @@ impl ExecutionStore {
         Ok(seq.unwrap_or(0).max(0) as u64)
     }
 
-    pub async fn insert_permission_request(&self, row: &PermissionRow) -> Result<(), String> {
+    /// `call_id` is the model's call that asks, `note_json` what the card
+    /// says beside it; both let the request outlive a restart.
+    pub async fn insert_permission_request(
+        &self,
+        row: &PermissionRow,
+        call_id: Option<&str>,
+        note_json: Option<&str>,
+    ) -> Result<(), String> {
         let _guard = agentos_session::sqlite::global_write_lock().lock().await;
         sqlx::query(
             "INSERT INTO permission_requests \
-             (id, execution_id, session_id, tool, input_json, side_effect, state, created_ms) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+             (id, execution_id, session_id, tool, input_json, side_effect, state, created_ms, \
+              call_id, note_json) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&row.id)
         .bind(&row.execution_id)
@@ -1628,10 +2203,108 @@ impl ExecutionStore {
         .bind(&row.side_effect)
         .bind(&row.state)
         .bind(row.created_ms as i64)
+        .bind(call_id)
+        .bind(note_json)
         .execute(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// The open and answered requests of a run for calls that never started:
+    /// the newest per call.
+    pub async fn carried_permissions(
+        &self,
+        execution_id: &str,
+    ) -> Result<Vec<CarriedPermission>, String> {
+        let calls: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, call_id, note_json FROM permission_requests p \
+             WHERE execution_id = ?1 AND call_id IS NOT NULL \
+               AND state IN ('pending', 'allowed_once', 'allowed_session', 'denied') \
+               AND NOT EXISTS (SELECT 1 FROM run_steps s \
+                               WHERE s.execution_id = ?1 AND s.call_id = p.call_id) \
+               AND NOT EXISTS (SELECT 1 FROM permission_requests later \
+                               WHERE later.execution_id = ?1 AND later.call_id = p.call_id \
+                                 AND later.rowid > p.rowid)",
+        )
+        .bind(execution_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        let mut carried = Vec::with_capacity(calls.len());
+        for (id, call_id, note_json) in calls {
+            if let Some(row) = self.get_permission(execution_id, &id).await? {
+                carried.push(CarriedPermission {
+                    row,
+                    call_id,
+                    note_json,
+                });
+            }
+        }
+        Ok(carried)
+    }
+
+    /// Saves the buttons of a card, so that they work after a restart.
+    pub async fn save_card_buttons(
+        &self,
+        execution_id: &str,
+        permission_id: &str,
+        buttons: &[CardButton],
+    ) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        for button in buttons {
+            sqlx::query(
+                "INSERT INTO gateway_card_tokens \
+                 (token, execution_id, permission_id, payload, expires_ms) \
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(&button.token)
+            .bind(execution_id)
+            .bind(permission_id)
+            .bind(&button.payload)
+            .bind(button.expires_ms as i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().await.map_err(|e| e.to_string())
+    }
+
+    /// The card is in the outbox, so the next process posts no second one.
+    pub async fn mark_card_posted(&self, permission_id: &str) -> Result<(), String> {
+        let _guard = agentos_session::sqlite::global_write_lock().lock().await;
+        sqlx::query("UPDATE gateway_card_tokens SET posted = 1 WHERE permission_id = ?")
+            .bind(permission_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// The buttons of a run's cards that were handed to the outbox. A crash
+    /// can come before `posted` is saved, so the outbox itself counts too;
+    /// it forgets old rows, which is what `posted` is for.
+    pub async fn card_buttons(&self, execution_id: &str) -> Result<Vec<CardButton>, String> {
+        let rows: Vec<(String, String, String, i64)> = sqlx::query_as(
+            "SELECT token, permission_id, payload, expires_ms FROM gateway_card_tokens \
+             WHERE execution_id = ? AND (posted = 1 OR EXISTS \
+               (SELECT 1 FROM gateway_outbox \
+                WHERE kind = 'permission' AND instr(payload_json, token) > 0))",
+        )
+        .bind(execution_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|(token, permission_id, payload, expires_ms)| CardButton {
+                token,
+                permission_id,
+                payload,
+                expires_ms: expires_ms.max(0) as u64,
+            })
+            .collect())
     }
 
     /// Records the decision/outcome for a permission request.
@@ -1840,19 +2513,23 @@ impl ExecutionStore {
         })
     }
 
-    /// `failed`/`interrupted_by_restart` — no silent restart of side-effecting
-    /// tools. Returns the number recovered, plus appends an
-    /// `execution.failed` event per row.
-    pub async fn recover_interrupted(&self) -> Result<Vec<String>, String> {
+    /// Marks the runs a restart cut off, except `going_on`, as
+    /// `failed`/`interrupted_by_restart` and appends an `execution.failed`
+    /// event to each. Returns their ids.
+    pub async fn recover_interrupted(&self, going_on: &[&str]) -> Result<Vec<String>, String> {
         let now = now_ms();
-        // A permission request the dead process was waiting on can never be
-        // answered: its run is failed below and its card answers "expired".
+        // A permission request the dead process was waiting on can only be
+        // answered when its run goes on and asks for the same call again.
+        // Otherwise the run is failed below and the card answers "expired".
         // Left `pending`, the row would list as an open approval forever.
+        let kept = serde_json::to_string(going_on).map_err(|e| e.to_string())?;
         sqlx::query(
             "UPDATE permission_requests SET state = 'cancelled', decided_ms = ? \
-             WHERE state = 'pending'",
+             WHERE state = 'pending' AND (call_id IS NULL \
+               OR execution_id NOT IN (SELECT value FROM json_each(?)))",
         )
         .bind(now as i64)
+        .bind(kept)
         .execute(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
@@ -1867,6 +2544,9 @@ impl ExecutionStore {
         .map_err(|e| e.to_string())?;
         let mut recovered = Vec::with_capacity(rows.len());
         for (id, last_seq) in rows {
+            if going_on.contains(&id.as_str()) {
+                continue;
+            }
             sqlx::query(
                 "UPDATE executions SET status = 'failed', error_class = 'interrupted_by_restart', \
                  error_message = 'the process restarted while this execution was \
@@ -1884,9 +2564,7 @@ impl ExecutionStore {
                 now,
                 &crate::events::ExecutionEvent::ExecutionFailed {
                     error_class: "interrupted_by_restart".into(),
-                    error: "interrupted by process restart; not resumed (no durable \
-                            checkpoints in this release)"
-                        .into(),
+                    error: "interrupted by process restart; not resumed".into(),
                 },
             );
             sqlx::query(
@@ -1927,10 +2605,12 @@ impl ExecutionStore {
         Ok(result.rows_affected())
     }
 
-    /// Retention sweep for permission-request rows. Returns rows pruned.
+    /// Retention sweep for permission-request rows, except those that still
+    /// wait for an answer. Returns rows pruned.
     pub async fn prune_permission_requests(&self, older_than_ms: u64) -> Result<u64, String> {
         let _guard = agentos_session::sqlite::global_write_lock().lock().await;
-        let result = sqlx::query("DELETE FROM permission_requests WHERE created_ms < ?")
+        let old = "DELETE FROM permission_requests WHERE created_ms < ? AND state != 'pending'";
+        let result = sqlx::query(old)
             .bind(older_than_ms as i64)
             .execute(&self.pool)
             .await
@@ -2223,6 +2903,43 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for ExecRowRaw {
     }
 }
 
+impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for UnfinishedRun {
+    fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Self, sqlx::Error> {
+        use sqlx::Row;
+        let progress: Option<String> = row.try_get("progress_json")?;
+        let progress = progress.map_or(Ok(RunProgress::default()), |json| {
+            serde_json::from_str(&json)
+        });
+        // Without its limits a run cannot go on, but the server must start.
+        let record = match &progress {
+            Ok(_) => row.try_get("spec_json")?,
+            Err(error) => {
+                tracing::error!(%error, "reading the saved progress of a run");
+                None
+            }
+        };
+        let count = |column: &str| -> Result<u64, sqlx::Error> {
+            Ok(row.try_get::<i64, _>(column)?.max(0) as u64)
+        };
+        Ok(Self {
+            row: ExecRowRaw::from_row(row)?.into(),
+            principal: row
+                .try_get::<Option<String>, _>("principal")?
+                .unwrap_or_default(),
+            record,
+            began: row
+                .try_get::<Option<i64>, _>("began")?
+                .map(|began| began.max(0) as u64),
+            progress: progress.unwrap_or_default(),
+            results: count("results")?,
+            crashes: count("crashes")? as u32,
+            crash_mark: count("crash_mark")?,
+            last_seq: count("last_seq")?,
+            last_ms: count("last_ms")?,
+        })
+    }
+}
+
 impl From<ExecRowRaw> for ExecutionRow {
     fn from(r: ExecRowRaw) -> Self {
         Self {
@@ -2353,53 +3070,54 @@ async fn migrate_outbox(pool: &SqlitePool) -> Result<(), String> {
     Ok(())
 }
 
-/// `gateway_turns.channel_id` (where the turn answers) came after the table.
-async fn migrate_turns(pool: &SqlitePool) -> Result<(), String> {
-    let present: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM pragma_table_info('gateway_turns') WHERE name = 'channel_id'",
-    )
-    .fetch_one(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    if present == 0 {
-        sqlx::query("ALTER TABLE gateway_turns ADD COLUMN channel_id TEXT")
-            .execute(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+/// Columns that came after their table. All may be empty, so an older
+/// version still reads and writes these tables.
+/// A permission request that its run may ask for again after a restart.
+pub struct CarriedPermission {
+    pub row: PermissionRow,
+    pub call_id: String,
+    pub note_json: Option<String>,
 }
 
-/// What a restart does to gateway work the dead process still held.
-///
-/// - A turn that was `starting` or `running` becomes `interrupted`. It is
-///   never run again: its tools may already have had side effects. The
-///   gateway tells the person at boot (`interrupted_gateway_turns`).
-/// - A claimed inbox message whose turn had started is `interrupted` too.
-/// - A claimed inbox message whose turn never started goes back to
-///   `queued`: nothing ran, so running it is safe.
-/// - A `steered` message was handed to a turn that never finished, so it
-///   was never answered: it goes back to `queued` as a normal follow-up.
-/// - `processing` ingress rows are dropped so a redelivery is accepted.
-async fn recover_gateway(pool: &SqlitePool) -> Result<(), String> {
-    for statement in [
-        "DELETE FROM gateway_ingress WHERE state = 'processing'",
-        "INSERT OR IGNORE INTO gateway_interrupted_turns \
-           (conversation_key, generation, source_message_id, channel_id, interrupted_ms) \
-         SELECT conversation_key, generation, source_message_id, channel_id, updated_ms \
-         FROM gateway_turns WHERE status IN ('starting', 'running')",
-        "UPDATE gateway_turns SET status = 'interrupted' WHERE status IN ('starting', 'running')",
-        "UPDATE gateway_inbox SET state = 'interrupted' WHERE state = 'claimed' AND EXISTS ( \
-           SELECT 1 FROM gateway_turns t \
-           WHERE t.conversation_key = gateway_inbox.conversation_key \
-             AND t.source_message_id = gateway_inbox.message_id)",
-        "UPDATE gateway_inbox SET state = 'queued' WHERE state = 'claimed'",
-        "UPDATE gateway_inbox SET state = 'queued' WHERE state = 'steered'",
+/// One button of a permission card.
+pub struct CardButton {
+    pub token: String,
+    pub permission_id: String,
+    pub payload: String,
+    pub expires_ms: u64,
+}
+
+async fn migrate_columns(pool: &SqlitePool) -> Result<(), String> {
+    for (table, column) in [
+        // Where the turn answers.
+        ("gateway_turns", "channel_id"),
+        // `run_record::ChatDelivery`, for a turn that goes on after a restart.
+        ("gateway_turns", "delivery_json"),
+        // The status message ("Thinking") that is still in the channel.
+        ("gateway_turns", "progress_message_id"),
+        ("gateway_interrupted_turns", "progress_message_id"),
+        // `run_record::UncertainCall`s, for the notice.
+        ("gateway_interrupted_turns", "uncertain_json"),
+        // For a request that outlives a restart: the call that asks, and
+        // what its card says beside it.
+        ("permission_requests", "call_id"),
+        ("permission_requests", "note_json"),
     ] {
-        sqlx::query(statement)
+        let present: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?")
+                .bind(table)
+                .bind(column)
+                .fetch_one(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        if present == 0 {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE {table} ADD COLUMN {column} TEXT"
+            )))
             .execute(pool)
             .await
             .map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }
@@ -2516,7 +3234,7 @@ mod tests {
         ];
         for (id, status, class, message, finished) in runs {
             store
-                .insert_execution(&row(id, RunStatus::Queued), "tester", None, None)
+                .insert_execution(&row(id, RunStatus::Queued), "tester", None, None, None)
                 .await
                 .expect("insert");
             sqlx::query(
@@ -2544,6 +3262,70 @@ mod tests {
         assert_eq!(empty, crate::alerts::ProviderWindow::default());
     }
 
+    // spec: durable-execution.R-006
+    #[tokio::test]
+    async fn what_is_saved_for_an_ended_or_missing_run_is_pruned() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExecutionStore::open(&dir.path().join("db.sqlite3"))
+            .await
+            .expect("store");
+        for (id, status) in [
+            ("live", RunStatus::Running),
+            ("ended", RunStatus::Completed),
+        ] {
+            assert!(
+                store
+                    .insert_execution(&row(id, status), "local", None, None, Some("{}"))
+                    .await
+                    .expect("insert")
+            );
+        }
+        for id in ["live", "ended", "missing"] {
+            store.start_step(id, "call", "shell").await.expect("start");
+        }
+
+        assert_eq!(store.prune_run_records().await.expect("prune"), 3);
+
+        assert!(store.run_record("live").await.expect("record").is_some());
+        assert_eq!(store.run_steps("live").await.expect("steps").len(), 1);
+        assert!(store.run_record("ended").await.expect("record").is_none());
+        for id in ["ended", "missing"] {
+            assert!(store.run_steps(id).await.expect("steps").is_empty());
+        }
+    }
+
+    /// SC-003 of specs/durable-execution.md: what saving costs one call.
+    /// Run it with `cargo test --release -p agentos-server --lib -- --ignored
+    /// --nocapture saving_a_call`.
+    #[tokio::test]
+    #[ignore = "a measurement, not a check"]
+    async fn saving_a_call_is_timed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExecutionStore::open(&dir.path().join("db.sqlite3"))
+            .await
+            .expect("store");
+        let result = "x".repeat(8 * 1024);
+        let mut times = Vec::new();
+        for call in 0..1_000 {
+            let call = call.to_string();
+            let begun = std::time::Instant::now();
+            store
+                .start_step("run", &call, "shell")
+                .await
+                .expect("start");
+            store
+                .finish_step("run", &call, &result, false)
+                .await
+                .expect("finish");
+            times.push(begun.elapsed());
+        }
+        times.sort();
+        println!(
+            "start and result of one call, 8 KiB: p50 {:?}, p95 {:?}, max {:?}",
+            times[500], times[950], times[999]
+        );
+    }
+
     /// The transactional terminal stamp writes the row and the terminal
     /// event together: log max seq is terminal and matches row.status.
     #[tokio::test]
@@ -2556,7 +3338,7 @@ mod tests {
         let queued = row("00000000-0000-0000-0000-000000000001", RunStatus::Queued);
         assert!(
             store
-                .insert_execution(&queued, "local", None, None)
+                .insert_execution(&queued, "local", None, None, None)
                 .await
                 .expect("insert")
         );
@@ -2761,15 +3543,15 @@ mod tests {
             decided_ms: None,
         };
         store
-            .insert_permission_request(&request("waiting", "pending"))
+            .insert_permission_request(&request("waiting", "pending"), None, None)
             .await
             .expect("pending row");
         store
-            .insert_permission_request(&request("decided", "allowed_once"))
+            .insert_permission_request(&request("decided", "allowed_once"), None, None)
             .await
             .expect("decided row");
 
-        store.recover_interrupted().await.expect("recover");
+        store.recover_interrupted(&[]).await.expect("recover");
 
         for (id, expected) in [("waiting", "cancelled"), ("decided", "allowed_once")] {
             let row = store
@@ -2806,7 +3588,7 @@ mod tests {
                 .await
                 .expect("begin");
             store
-                .bind_gateway_execution("started", generation, "execution")
+                .bind_gateway_execution("started", generation, "execution", None)
                 .await
                 .expect("bind");
             store
@@ -2825,6 +3607,8 @@ mod tests {
         }
 
         let store = ExecutionStore::open(&path).await.expect("reopen");
+        let open = store.recover_gateway(&[], &[]).await.expect("recover");
+        assert_eq!(open, []);
         let mut interrupted = store
             .interrupted_gateway_turns()
             .await
@@ -2876,6 +3660,7 @@ mod tests {
         }
         store.pool.close().await;
         let store = ExecutionStore::open(&path).await.expect("third open");
+        store.recover_gateway(&[], &[]).await.expect("recover");
         assert!(
             store
                 .interrupted_gateway_turns()
@@ -3020,7 +3805,7 @@ mod tests {
             .expect("begin turn");
         assert_eq!(generation, 1);
         store
-            .bind_gateway_execution("conversation", generation, "execution")
+            .bind_gateway_execution("conversation", generation, "execution", None)
             .await
             .expect("bind execution");
         store
@@ -3054,6 +3839,35 @@ mod tests {
             thread_id: None,
             payload_json: "{}",
         }
+    }
+
+    /// The server can die between handing a card over and saving that.
+    #[tokio::test]
+    async fn a_card_in_the_outbox_counts_as_posted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ExecutionStore::open(&dir.path().join("cards.sqlite3"))
+            .await
+            .expect("store");
+        let button = super::CardButton {
+            token: "abc123".into(),
+            permission_id: "permission".into(),
+            payload: "{}".into(),
+            expires_ms: 1,
+        };
+        store
+            .save_card_buttons("run", "permission", &[button])
+            .await
+            .expect("save");
+        let known = store.card_buttons("run").await.expect("buttons");
+        assert!(known.is_empty(), "nobody has seen this card");
+
+        let card = NewOutboxRow {
+            kind: "permission",
+            payload_json: r#"{"action":"gw:pmallow:abc123"}"#,
+            ..outbox_message("c-1")
+        };
+        store.enqueue_outbox(&card).await.expect("enqueue");
+        assert_eq!(store.card_buttons("run").await.expect("buttons").len(), 1);
     }
 
     #[tokio::test]

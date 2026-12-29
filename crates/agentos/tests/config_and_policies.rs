@@ -259,6 +259,9 @@ async fn caching_approval_reuses_grants_for_identical_requests() {
         tool: "shell".into(),
         input: serde_json::json!({"command": "cargo test"}),
         side_effect: SideEffect::ExternalProcess,
+        workspace: None,
+        after_interruption: false,
+        call_id: None,
     };
 
     // Three identical requests: inner handler consulted once.
@@ -271,6 +274,9 @@ async fn caching_approval_reuses_grants_for_identical_requests() {
         tool: "shell".into(),
         input: serde_json::json!({"command": "rm -rf /"}),
         side_effect: SideEffect::ExternalProcess,
+        workspace: None,
+        after_interruption: false,
+        call_id: None,
     };
     assert!(cache.request_approval(&other).await);
     assert_eq!(counter.calls.load(std::sync::atomic::Ordering::SeqCst), 2);

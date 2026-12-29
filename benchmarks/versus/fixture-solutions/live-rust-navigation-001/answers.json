@@ -1,0 +1,9 @@
+{
+  "q1_entry_point": "main",
+  "q2_config_precedence": "env",
+  "q3_bucket_key_normalizer": "bucket_key",
+  "q4_namespace_literal": "app:metrics:v1:",
+  "q5_export_order_levels": ["metric_name", "label_value"],
+  "q6_pipeline_stage": "before",
+  "q7_wired_pipeline": "pipeline"
+}

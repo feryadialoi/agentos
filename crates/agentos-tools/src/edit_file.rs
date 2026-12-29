@@ -8,11 +8,14 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
+use agentos_core::ids::RunId;
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 
 use crate::fs_safety::{
-    atomic_write, canonical_workspace, effective_workspace, resolve_in_workspace,
+    canonical_workspace, effective_workspace, lock_for_change, resolve_in_workspace, write_text,
 };
+use crate::host::HostFiles;
+use crate::undo::ChangeLog;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(
@@ -32,9 +35,14 @@ struct EditFileInput {
 }
 
 /// Applies an exact string replacement to a text file, atomically.
+#[derive(Clone)]
 pub struct EditFileTool {
     root: Arc<PathBuf>,
     schema: Value,
+    undoable: bool,
+    /// The changes of the run this tool serves.
+    changes: Option<ChangeLog>,
+    host: Option<Arc<dyn HostFiles>>,
 }
 
 impl EditFileTool {
@@ -44,7 +52,22 @@ impl EditFileTool {
             root: Arc::new(canonical_workspace(root)?),
             schema: serde_json::to_value(schemars::schema_for!(EditFileInput))
                 .unwrap_or_else(|_| Value::Object(Default::default())),
+            undoable: false,
+            changes: None,
+            host: None,
         })
+    }
+
+    /// Reads and writes through `host`.
+    pub fn with_host(mut self, host: Option<Arc<dyn HostFiles>>) -> Self {
+        self.host = host;
+        self
+    }
+
+    /// Records changes, so that [`crate::undo::undo`] can take them back.
+    pub fn undoable(mut self, enabled: bool) -> Self {
+        self.undoable = enabled;
+        self
     }
 }
 
@@ -66,6 +89,16 @@ impl Tool for EditFileTool {
         SideEffect::MutatesWorkspace
     }
 
+    fn for_run(&self, run: RunId) -> Vec<Arc<dyn Tool>> {
+        if !self.undoable {
+            return Vec::new();
+        }
+        vec![Arc::new(Self {
+            changes: Some(ChangeLog::new(run)),
+            ..self.clone()
+        })]
+    }
+
     async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let parsed: EditFileInput = serde_json::from_value(input.clone())
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
@@ -83,6 +116,7 @@ impl Tool for EditFileTool {
         // Existence + containment via the read-path resolver.
         let root = effective_workspace(&self.root, &ctx.workspace)?;
         let path = resolve_in_workspace(&root, &parsed.path)?;
+        let _changing = lock_for_change(&path).await;
         let bytes = tokio::fs::read(&path)
             .await
             .map_err(|e| ToolError::Execution(format!("{}: {e}", parsed.path)))?;
@@ -92,6 +126,7 @@ impl Tool for EditFileTool {
                 parsed.path
             )));
         }
+        let bytes = crate::host::current(self.host.as_ref(), &path, bytes).await?;
         let content = String::from_utf8_lossy(&bytes);
 
         let occurrences = content.matches(&parsed.old_string).count();
@@ -118,7 +153,12 @@ impl Tool for EditFileTool {
 
         // Raw byte length may differ from the lossy view for invalid UTF-8,
         // but files are pre-validated as text above, so lossy == original.
-        atomic_write(&root, &parsed.path, updated.as_bytes()).await?;
+        let written = write_text(&root, &parsed.path, &updated, self.host.as_ref()).await?;
+        if let Some(changes) = &self.changes {
+            changes
+                .record(&root, &parsed.path, Some(bytes.clone()), &written)
+                .await;
+        }
 
         Ok(ToolOutput {
             content: format!(

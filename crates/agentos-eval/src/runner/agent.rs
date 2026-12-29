@@ -87,8 +87,8 @@ pub struct MockScript {
 
 impl AgentAdapter {
     /// Builds the adapter implied by a scenario manifest.
-    pub fn from_spec(spec: &AgentSpec) -> Self {
-        match spec {
+    pub fn from_spec(spec: &AgentSpec) -> Result<Self, EvalError> {
+        Ok(match spec {
             AgentSpec::Mock { turns } => Self::Mock(MockScript {
                 turns: turns.clone(),
             }),
@@ -96,7 +96,13 @@ impl AgentAdapter {
                 model: model.clone(),
                 provider: provider.clone(),
             },
-        }
+            AgentSpec::Versus => {
+                return Err(EvalError::Adapter(
+                    "this scenario compares whole programs; run it with `agentos eval versus`"
+                        .into(),
+                ));
+            }
+        })
     }
 
     fn mock_turns(&self) -> Vec<MockTurn> {
@@ -345,8 +351,9 @@ pub async fn run_agent(
                     AgentEvent::ModelResponseChunk { text } => {
                         streamed_text.push_str(&text);
                     }
-                    AgentEvent::TurnCompleted { usage: turn_usage, .. } => {
-                        usage.add(&turn_usage);
+                    // The event carries the usage of the run so far.
+                    AgentEvent::TurnCompleted { usage: so_far, .. } => {
+                        usage = so_far;
                     }
                     AgentEvent::ToolCallRequested { call } => {
                         let _ = tool_calls.fetch_add(1, Ordering::Relaxed);
@@ -534,7 +541,8 @@ fn classify_failure(error: &agentos::AgentError) -> (Reliability, String) {
         AgentError::MaxTurns(_)
         | AgentError::MaxOutputTokens
         | AgentError::TokenBudget { .. }
-        | AgentError::ContextOverflow { .. } => Reliability::Interrupted,
+        | AgentError::ContextOverflow { .. }
+        | AgentError::Paused => Reliability::Interrupted,
         AgentError::Cancelled => Reliability::Cancelled,
         AgentError::Internal(detail) if detail.contains("tool") => Reliability::ToolError,
         AgentError::Internal(_) => Reliability::Interrupted,

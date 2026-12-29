@@ -13,6 +13,7 @@ use serde_json::Value;
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 
 use crate::fs_safety::{canonical_workspace, effective_workspace, resolve_in_workspace};
+use crate::host::HostFiles;
 use crate::trunc::truncate_bytes;
 
 const DEFAULT_MAX_BYTES: usize = 200 * 1024;
@@ -49,6 +50,7 @@ pub struct ReadFileTool {
     elide_unchanged: bool,
     /// Workspace-relative path → exact bytes of the last untruncated read.
     ledger: Mutex<HashMap<PathBuf, Arc<Vec<u8>>>>,
+    host: Option<Arc<dyn HostFiles>>,
 }
 
 impl ReadFileTool {
@@ -66,7 +68,14 @@ impl ReadFileTool {
             max_bytes,
             elide_unchanged: false,
             ledger: Mutex::new(HashMap::new()),
+            host: None,
         })
+    }
+
+    /// Reads through `host` where it has the file.
+    pub fn with_host(mut self, host: Option<Arc<dyn HostFiles>>) -> Self {
+        self.host = host;
+        self
     }
 
     /// Enables unchanged-read elision (default off).
@@ -92,6 +101,10 @@ impl Tool for ReadFileTool {
 
     fn side_effect(&self) -> SideEffect {
         SideEffect::ReadOnly
+    }
+
+    fn repeatable(&self) -> bool {
+        true
     }
 
     async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
@@ -128,6 +141,7 @@ impl Tool for ReadFileTool {
             )));
         }
 
+        let buf = crate::host::current(self.host.as_ref(), &path, buf).await?;
         let (text, truncated) = truncate_bytes(&buf, self.max_bytes);
         if self.elide_unchanged && !truncated {
             let raw = Arc::new(buf);

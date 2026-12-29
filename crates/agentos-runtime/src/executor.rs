@@ -1,6 +1,6 @@
 //! The agent execution loop.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -11,13 +11,16 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use agentos_core::events::{AgentEvent, ToolCallView};
-use agentos_core::ids::{RunId, SessionId, ToolCallId};
-use agentos_core::message::{ContentBlock, Message};
-use agentos_core::model::{ModelRequest, ModelResponse, ProviderEvent, StopReason, Usage};
+use agentos_core::ids::{MessageId, RunId, SessionId, ToolCallId};
+use agentos_core::message::{ContentBlock, Message, Role};
+use agentos_core::model::{
+    ModelRequest, ModelResponse, ProviderEvent, RequestOrigin, StopReason, Usage,
+};
 use agentos_core::permission::{
     ApprovalHandler, ApprovalOutcome, Decision, PermissionPolicy, PermissionRequest,
 };
 use agentos_core::provider::{Provider, ProviderError};
+use agentos_core::run_journal::{Resumption, RunJournal, RunProgress, SavedResult};
 use agentos_core::state::AgentState;
 use agentos_core::tool::{SideEffect, ToolContext, ToolError};
 
@@ -30,6 +33,7 @@ use crate::compaction::{
     retain_loaded_skills, successful_skill_loads,
 };
 use crate::error::AgentError;
+use crate::{finish_check, project_rules};
 
 /// Per-run tool exposure and execution policy. This mirrors the Agent SDK's
 /// `allowed_tools` boundary: tools outside the allowlist are neither shown to
@@ -62,6 +66,29 @@ pub struct RunToolPolicy {
     /// for tools classed `ReadOnly` that a non-operator should not run
     /// unprompted.
     pub card_tools: HashSet<String>,
+    /// Whether the run is made for the owner of this deployment. Model
+    /// requests carry it ([`RequestOrigin::owner`]) and tools see it
+    /// ([`ToolContext::owner`]). Off unless whoever starts the run knows.
+    pub owner: bool,
+    /// Nobody sent this run just now: a reminder or another schedule started
+    /// it. Auto mode leaves such a run alone.
+    pub unattended: bool,
+    /// Saves this run's progress and its tool calls as they start and end
+    /// (ADR 0055). `None` saves nothing.
+    pub journal: Option<Arc<dyn RunJournal>>,
+    /// Asks the run to stop at its next step, to go on later from what it
+    /// saved. It then ends with [`AgentError::Paused`]. Only for a run whose
+    /// owner resumes it.
+    pub pause: Option<CancellationToken>,
+    /// Shows what a shell command prints while it runs.
+    pub output: Option<Arc<dyn OutputView>>,
+}
+
+/// Shows the output of tool calls while they run. Not masked for secrets and
+/// not kept: the result of the call comes separately.
+pub trait OutputView: Send + Sync + std::fmt::Debug {
+    /// `call` printed this. May be cut inside a character. Must not block.
+    fn printed(&self, call: &ToolCallId, bytes: &[u8]);
 }
 
 /// Messages waiting to join a running turn ("steer"). Once the run has
@@ -71,11 +98,26 @@ pub struct RunToolPolicy {
 #[derive(Debug, Default)]
 pub struct SteerQueue {
     inner: std::sync::Mutex<(bool, Vec<String>)>,
+    /// Messages the run has read.
+    read: std::sync::Mutex<Vec<String>>,
     /// Wakes a run waiting on a permission card when a message arrives.
     arrived: tokio::sync::Notify,
 }
 
+/// How a message that joined a running turn starts in the conversation.
+pub const STEERED_PREFIX: &str = "<message-while-working>\n";
+
 impl SteerQueue {
+    /// The queue of a run that goes on after a restart: `read` are the
+    /// messages it had read, `waiting` the ones it had not.
+    pub fn going_on(read: Vec<String>, waiting: Vec<String>) -> Self {
+        Self {
+            inner: std::sync::Mutex::new((false, waiting)),
+            read: std::sync::Mutex::new(read),
+            arrived: tokio::sync::Notify::new(),
+        }
+    }
+
     /// Adds a message; `false` when the run already ended.
     pub fn push(&self, text: impl Into<String>) -> bool {
         {
@@ -113,7 +155,15 @@ impl SteerQueue {
         if inner.0 {
             return Vec::new();
         }
-        std::mem::take(&mut inner.1)
+        let waiting = std::mem::take(&mut inner.1);
+        let mut read = self.read.lock().expect("steer queue");
+        read.extend(waiting.iter().cloned());
+        waiting
+    }
+
+    /// Every message the run has read so far, oldest first.
+    pub fn read_so_far(&self) -> Vec<String> {
+        self.read.lock().expect("steer queue").clone()
     }
 
     /// Closes the queue and returns messages no model request has seen.
@@ -128,13 +178,22 @@ impl RunToolPolicy {
     pub fn allow_only(names: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
             allowed_tools: Some(names.into_iter().map(Into::into).collect()),
-            workspace: None,
-            caller: None,
-            steer: None,
-            ephemeral_context: None,
-            token_budget: None,
-            card_tools: HashSet::new(),
+            ..Self::default()
         }
+    }
+
+    /// Marks the run as made for the owner, or not (see
+    /// [`RunToolPolicy::owner`]).
+    pub fn with_owner(mut self, owner: bool) -> Self {
+        self.owner = owner;
+        self
+    }
+
+    /// Marks the run as started without a person (see
+    /// [`RunToolPolicy::unattended`]).
+    pub fn with_unattended(mut self, unattended: bool) -> Self {
+        self.unattended = unattended;
+        self
     }
 
     /// Makes these tools ask for a permission card in this run (see
@@ -165,6 +224,22 @@ impl RunToolPolicy {
         self
     }
 
+    /// Saves the run's tool calls (see [`RunToolPolicy::journal`]).
+    pub fn with_journal(mut self, journal: Arc<dyn RunJournal>) -> Self {
+        self.journal = Some(journal);
+        self
+    }
+
+    /// Lets `pause` stop the run between steps (see [`RunToolPolicy::pause`]).
+    pub fn with_pause(mut self, pause: CancellationToken) -> Self {
+        self.pause = Some(pause);
+        self
+    }
+
+    fn is_pausing(&self) -> bool {
+        self.pause.as_ref().is_some_and(|p| p.is_cancelled())
+    }
+
     /// Sets the per-run context (see [`RunToolPolicy::ephemeral_context`]);
     /// empty text sets none.
     pub fn with_ephemeral_context(mut self, context: impl Into<String>) -> Self {
@@ -174,6 +249,11 @@ impl RunToolPolicy {
     }
 
     fn allows(&self, name: &str) -> bool {
+        // Reaches only what `shell` started, so it is a part of that tool.
+        let name = match name {
+            "background_command" => "shell",
+            name => name,
+        };
         self.allowed_tools
             .as_ref()
             .is_none_or(|allowed| allowed.contains(name))
@@ -214,6 +294,14 @@ pub struct ExecutionConfig {
     /// note that the call is not making progress; one more identical call
     /// stops the run. `0` disables.
     pub stuck_call_threshold: u32,
+    /// Gives the model the rules in the workspace's `AGENTS.md` files. For
+    /// agents that work on a project; off for one that only chats, because
+    /// whoever can write into its workspace could then instruct it.
+    pub project_rules: bool,
+    /// Shell command that must pass before a run that changed files may
+    /// finish. It runs without an approval, so it may only come from the
+    /// owner's configuration, never from the workspace's rules.
+    pub finish_check: Option<String>,
 }
 
 impl Default for ExecutionConfig {
@@ -228,6 +316,8 @@ impl Default for ExecutionConfig {
             compact_keep_last: 8,
             midstream_retry_attempts: 4,
             stuck_call_threshold: 4,
+            project_rules: false,
+            finish_check: None,
         }
     }
 }
@@ -301,7 +391,21 @@ fn midstream_retryable(err: &ProviderError) -> bool {
         ProviderError::Protocol(message) => {
             message.starts_with("bad SSE data") || message.starts_with("malformed SSE data")
         }
-        ProviderError::Auth(_) | ProviderError::InvalidRequest(_) => false,
+        ProviderError::Auth(_) | ProviderError::InvalidRequest(_) | ProviderError::PlanLimit(_) => {
+            false
+        }
+    }
+}
+
+/// Tells the provider that the run is over when it goes out of scope.
+struct RunFinished<'a> {
+    provider: &'a dyn Provider,
+    run_id: RunId,
+}
+
+impl Drop for RunFinished<'_> {
+    fn drop(&mut self) {
+        self.provider.run_finished(self.run_id);
     }
 }
 
@@ -385,6 +489,8 @@ async fn transition(
 struct SessionHandle {
     store: Arc<dyn SessionStore>,
     id: SessionId,
+    /// How many messages it held when the run was handed to it.
+    stored: usize,
 }
 
 impl SessionHandle {
@@ -441,6 +547,146 @@ impl SessionHandle {
             started_at_ms: run.started_at_ms,
             finished_at_ms: now_ms(),
         }
+    }
+}
+
+/// How a run starts.
+enum Start<'a> {
+    /// With what the person sent.
+    With(&'a str, Vec<ContentBlock>),
+    /// Again after a restart, with its own messages and what it saved.
+    Again(Vec<Message>, Resumption),
+}
+
+/// What the loop knows of its run. Empty for a new run; one that goes on
+/// after a restart gets it from its messages and from what it saved.
+struct RunSoFar {
+    /// Every tool-call id ever requested in this run; duplicates are
+    /// rejected instead of re-executed (double side effects).
+    seen_call_ids: HashSet<ToolCallId>,
+    /// Skill bodies are large, stable for the duration of a run, and
+    /// especially expensive after compaction. Loading the same skill
+    /// twice is never useful work.
+    loaded_skills: HashSet<String>,
+    repeats: RepeatTracker,
+    /// The message the run was started with.
+    anchor: Option<MessageId>,
+    started: std::time::SystemTime,
+    /// An answer that is stored already, whose tool calls have no stored
+    /// results yet or that ended the run.
+    answer: Option<ModelResponse>,
+    /// The saved calls of that answer.
+    calls: HashMap<ToolCallId, Option<SavedResult>>,
+    /// Calls that a restart cut off, by tool and arguments. Nobody knows
+    /// what they did, so only a person may allow the same call again.
+    uncertain: Vec<(String, serde_json::Value)>,
+    /// Told to the model with its next request.
+    note: Option<&'static str>,
+}
+
+const RESTART_NOTE: &str = "<system-note>\nThe server restarted while you worked. You go on from \
+     your last saved step. The background commands and subagents that you had started have ended, \
+     some maybe before they were done.\n</system-note>";
+
+/// The result of a call that started before a restart and has no saved end.
+const INTERRUPTED: &str = "The server restarted while this call ran, so its result is unknown. It \
+     may have partly run, and a command may still be running. Check what it did before you do it \
+     again: the same call needs the person's approval now.";
+
+impl RunSoFar {
+    fn new(anchor: Option<MessageId>) -> Self {
+        Self {
+            seen_call_ids: HashSet::new(),
+            loaded_skills: HashSet::new(),
+            repeats: RepeatTracker::default(),
+            anchor,
+            started: finish_check::run_start(),
+            answer: None,
+            calls: HashMap::new(),
+            uncertain: Vec::new(),
+            note: None,
+        }
+    }
+
+    /// Takes the answer the run was cut off in out of `own`, its messages.
+    fn after_restart(
+        own: &mut Vec<Message>,
+        mut saved: Resumption,
+        registry: &ToolRegistry,
+        stuck_call_threshold: u32,
+    ) -> Self {
+        let mut so_far = Self {
+            started: saved.started_at,
+            note: Some(RESTART_NOTE),
+            ..Self::new(own.first().map(|message| message.id))
+        };
+        let results: HashMap<ToolCallId, ContentBlock> = own
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult { tool_use_id, .. } => {
+                    Some((tool_use_id.clone(), block.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for block in own.iter().flat_map(|message| &message.content) {
+            let ContentBlock::ToolUse { id, name, input } = block else {
+                continue;
+            };
+            let tool = registry.get(name);
+            if let Some(end) = saved.calls.get(id) {
+                // It started, so a person had allowed any earlier one.
+                so_far.uncertain.retain(|(n, i)| (n, i) != (name, input));
+                if end.is_none() && !tool.as_ref().is_some_and(|tool| tool.repeatable()) {
+                    so_far.uncertain.push((name.clone(), input.clone()));
+                }
+            }
+            let Some(result) = results.get(id) else {
+                continue;
+            };
+            so_far.seen_call_ids.insert(id.clone());
+            so_far
+                .repeats
+                .observe(stuck_call_threshold, name, input, result);
+            if matches!(
+                result,
+                ContentBlock::ToolResult {
+                    is_error: false,
+                    ..
+                }
+            ) && let Some(tool) = tool
+            {
+                tool.resumed(input);
+            }
+        }
+        so_far.loaded_skills = successful_skill_loads(own)
+            .into_iter()
+            .filter_map(|(_, _, input)| skill_request_key(input))
+            .collect();
+        if own
+            .last()
+            .is_some_and(|message| message.role == Role::Assistant)
+        {
+            let answer = own.pop().expect("the last message");
+            let answer = ModelResponse {
+                content: answer.content,
+                stop_reason: saved.progress.stop_reason.unwrap_or(StopReason::Other),
+                // Counted in the saved progress.
+                usage: Usage::default(),
+            };
+            for (id, ..) in answer.tool_uses() {
+                if let Some(end) = saved.calls.remove(&id) {
+                    so_far.calls.insert(id, end);
+                }
+            }
+            so_far.answer = Some(answer);
+        }
+        so_far
+    }
+
+    fn is_uncertain(&self, name: &str, input: &serde_json::Value) -> bool {
+        self.uncertain.iter().any(|(n, i)| n == name && i == input)
     }
 }
 
@@ -603,6 +849,7 @@ fn strip_stored_memory_blocks(history: &mut [Message]) {
 }
 
 /// Executes the model-tool-model loop.
+#[derive(Clone)]
 pub struct Executor {
     provider: Arc<dyn Provider>,
     registry: Arc<ToolRegistry>,
@@ -729,14 +976,14 @@ impl Executor {
                 Some(SessionHandle {
                     store: store.clone(),
                     id,
+                    stored: 0,
                 })
             }
         };
         self.drive(
             session,
             Vec::new(),
-            input,
-            images,
+            Start::With(input, images),
             cancel,
             events,
             approval,
@@ -821,6 +1068,7 @@ impl Executor {
         // dangling pair at the tail; providers reject that on resume.
         // Trim to the last intact boundary instead of failing.
         let mut history = history;
+        let stored = history.len();
         let dropped = crate::compaction::resume_safe_tail(&mut history);
         if dropped > 0 {
             tracing::warn!(
@@ -834,10 +1082,72 @@ impl Executor {
             Some(SessionHandle {
                 store,
                 id: session_id,
+                stored,
             }),
             history,
-            input,
-            images,
+            Start::With(input, images),
+            cancel,
+            events,
+            approval,
+            tool_policy,
+        )
+        .await
+    }
+
+    /// Goes on with a run that a restart cut off, from what it saved (ADR
+    /// 0055). `input` and `images` are those the run was started with; they
+    /// are used only when it was cut off before it began.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resume_in_session(
+        &self,
+        session_id: SessionId,
+        input: &str,
+        images: Vec<agentos_core::message::ContentBlock>,
+        saved: Resumption,
+        cancel: CancellationToken,
+        events: EventSink,
+        approval: Option<Arc<dyn ApprovalHandler>>,
+        tool_policy: RunToolPolicy,
+    ) -> Result<RunResult, AgentError> {
+        let store = self
+            .store
+            .clone()
+            .ok_or_else(|| AgentError::Internal("no session store is configured".into()))?;
+        let mut history = store
+            .load_messages(session_id)
+            .await
+            .map_err(|e| AgentError::Internal(format!("loading session: {e}")))?;
+        let stored = history.len();
+        let Some(began) = saved.began.filter(|began| *began < stored) else {
+            // Starting from the beginning would repeat what the run did.
+            if saved.progress.turns > 0 || !saved.calls.is_empty() {
+                return Err(AgentError::Internal(
+                    "this run cannot go on: its messages are not in the stored conversation".into(),
+                ));
+            }
+            return self
+                .run_in_session_with_images_and_policy(
+                    session_id,
+                    input,
+                    images,
+                    cancel,
+                    events,
+                    approval,
+                    tool_policy,
+                )
+                .await;
+        };
+        let own = history.split_off(began);
+        crate::compaction::resume_safe_tail(&mut history);
+        strip_stored_memory_blocks(&mut history);
+        self.drive(
+            Some(SessionHandle {
+                store,
+                id: session_id,
+                stored,
+            }),
+            history,
+            Start::Again(own, saved),
             cancel,
             events,
             approval,
@@ -853,24 +1163,21 @@ impl Executor {
         &self,
         session: Option<SessionHandle>,
         history: Vec<Message>,
-        input: &str,
-        images: Vec<agentos_core::message::ContentBlock>,
+        start: Start<'_>,
         cancel: CancellationToken,
         events: EventSink,
         approval_override: Option<Arc<dyn ApprovalHandler>>,
         tool_policy: RunToolPolicy,
     ) -> Result<RunResult, AgentError> {
         let run_id = RunId::new();
+        // Dropped on every way out, also when this future is dropped.
+        let _finished = RunFinished {
+            provider: self.provider.as_ref(),
+            run_id,
+        };
         let started_at_ms = now_ms();
         let started_instant = Instant::now();
         let mut state = AgentState::Created;
-        // Every tool-call id ever requested in this run; duplicates are
-        // rejected instead of re-executed (double side effects).
-        let mut seen_call_ids = HashSet::new();
-        // Skill bodies are large, stable for the duration of a run, and
-        // especially expensive after compaction. Loading the same skill
-        // twice is never useful work.
-        let mut loaded_skills = HashSet::new();
 
         transition(&mut state, &events, run_id, AgentState::Ready).await?;
         agentos_core::metrics::global().run_started();
@@ -889,18 +1196,53 @@ impl Executor {
         let mut tool_calls_total: u32 = 0;
         let mut final_text = String::new();
 
-        let mut messages = history;
-        let user_message = if images.is_empty() {
-            Message::user_text(input)
-        } else {
-            Message::user_multimodal(input.to_owned(), images)
-        };
-        if let Some(handle) = &session {
-            handle.persist(&user_message).await;
-        }
-        messages.push(user_message);
+        // Tools with state of their own for this run end with it.
+        let of_this_run = self.registry.for_run(run_id).map(|registry| Self {
+            registry: Arc::new(registry),
+            ..self.clone()
+        });
+        let this_run = of_this_run.as_ref().unwrap_or(self);
 
-        let outcome = self
+        let mut messages = history;
+        let mut so_far = match start {
+            Start::With(input, images) => {
+                let user_message = if images.is_empty() {
+                    Message::user_text(input)
+                } else {
+                    Message::user_multimodal(input.to_owned(), images)
+                };
+                if let Some(handle) = &session {
+                    match &tool_policy.journal {
+                        None => handle.persist(&user_message).await,
+                        Some(journal) => {
+                            journal.began(handle.stored).await.map_err(|e| {
+                                AgentError::Internal(format!("saving where the run began: {e}"))
+                            })?;
+                            // Without it the run could not go on later.
+                            handle.persist_required(&user_message).await?;
+                        }
+                    }
+                }
+                let so_far = RunSoFar::new(Some(user_message.id));
+                messages.push(user_message);
+                so_far
+            }
+            Start::Again(mut own, saved) => {
+                turn = saved.progress.turns;
+                usage = saved.progress.usage;
+                let so_far = RunSoFar::after_restart(
+                    &mut own,
+                    saved,
+                    &this_run.registry,
+                    self.config.stuck_call_threshold,
+                );
+                tool_calls_total = so_far.seen_call_ids.len() as u32;
+                messages.append(&mut own);
+                so_far
+            }
+        };
+
+        let outcome = this_run
             .drive_loop(
                 &mut state,
                 cancel,
@@ -912,12 +1254,17 @@ impl Executor {
                 &mut tool_calls_total,
                 &mut final_text,
                 &session,
-                &mut seen_call_ids,
-                &mut loaded_skills,
+                &mut so_far,
                 approval_override,
                 &tool_policy,
             )
             .await;
+        // Not an end of the run, so nothing below records one.
+        if let Err(AgentError::Paused | AgentError::Cancelled) = &outcome
+            && tool_policy.is_pausing()
+        {
+            return Err(AgentError::Paused);
+        }
 
         agentos_core::metrics::global().execution_duration_millis(elapsed_ms(started_instant));
 
@@ -1024,25 +1371,48 @@ impl Executor {
         tool_calls_total: &mut u32,
         final_text: &mut String,
         session: &Option<SessionHandle>,
-        seen_call_ids: &mut HashSet<ToolCallId>,
-        loaded_skills: &mut HashSet<String>,
+        so_far: &mut RunSoFar,
         approval_override: Option<Arc<dyn ApprovalHandler>>,
         tool_policy: &RunToolPolicy,
     ) -> Result<(), AgentError> {
-        let mut repeats = RepeatTracker::default();
-        // This run's user message: the last one when the loop starts.
-        let anchor = messages.last().map(|message| message.id);
+        let origin = RequestOrigin {
+            run: Some(run_id),
+            owner: tool_policy.owner,
+        };
+        let workspace = tool_policy.workspace.as_deref().unwrap_or(&self.workspace);
+        let mut system = self.system.clone();
+        if self.config.project_rules {
+            system = project_rules::with_root_rules(system, workspace);
+        }
+        if let Some(command) = &self.config.finish_check {
+            let system = system.get_or_insert_default();
+            system.push_str("\n\n");
+            system.push_str(&finish_check::announcement(command));
+        }
+        let mut folder_rules = project_rules::FolderRules::default();
+        let mut check_failures = 0;
         loop {
             if cancel.is_cancelled() {
                 return Err(AgentError::Cancelled);
             }
-            *turn += 1;
+            if tool_policy.is_pausing() {
+                return Err(AgentError::Paused);
+            }
+            // Only the first round after a restart has an answer already. It
+            // was counted when it arrived.
+            let answered_before = so_far.answer.is_some();
+            if !answered_before {
+                *turn += 1;
+                if let (Some(note), Some(last)) = (so_far.note.take(), messages.last_mut()) {
+                    last.content.push(ContentBlock::Text { text: note.into() });
+                }
+            }
             if *turn > self.config.max_turns {
                 return Err(AgentError::MaxTurns(self.config.max_turns));
             }
             // Token budget: checked here, ahead of compaction and the
             // request, so a run at its budget sends nothing more.
-            if let Some(limit) = tool_policy.token_budget {
+            if let Some(limit) = tool_policy.token_budget.filter(|_| !answered_before) {
                 let used = usage.total();
                 if used >= limit {
                     return Err(AgentError::TokenBudget { used, limit });
@@ -1053,7 +1423,7 @@ impl Executor {
             // compactor is installed and the soft threshold is exceeded;
             // fail fast before sending a request the provider will reject.
             if let Some(limit) = self.config.max_context_tokens {
-                let estimate = estimate_conversation(messages, self.system.as_deref());
+                let estimate = estimate_conversation(messages, system.as_deref());
                 if let (Some(threshold), Some(compactor)) =
                     (self.config.compaction_threshold, self.compactor.as_ref())
                 {
@@ -1074,7 +1444,7 @@ impl Executor {
                     if estimate > budget && worthwhile {
                         let compacted = tokio::select! {
                             () = cancel.cancelled() => return Err(AgentError::Cancelled),
-                            compacted = compactor.compact(messages, keep_last) => compacted,
+                            compacted = compactor.compact_for(messages, keep_last, origin) => compacted,
                         }
                         .map_err(|e| AgentError::Internal(e.to_string()))?;
                         let compacted = retain_loaded_skills(messages, compacted);
@@ -1086,7 +1456,7 @@ impl Executor {
                                 compacted.len(),
                             )));
                         }
-                        let after = estimate_conversation(&compacted, self.system.as_deref());
+                        let after = estimate_conversation(&compacted, system.as_deref());
                         agentos_core::metrics::global().compaction();
                         tracing::info!(
                             dropped = messages.len().saturating_sub(compacted.len()),
@@ -1114,9 +1484,19 @@ impl Executor {
                             .into_iter()
                             .filter_map(|(_, _, input)| skill_request_key(input))
                             .collect();
-                        loaded_skills.retain(|key| in_context.contains(key));
+                        so_far.loaded_skills.retain(|key| in_context.contains(key));
+                        // Rules of folders may have left the context too.
+                        folder_rules = project_rules::FolderRules::default();
+                        // Into the last message, which is the person's or
+                        // holds tool results: a message of its own would put
+                        // two of the same role in a row.
+                        if let Some(last) = messages.last_mut() {
+                            let state = self.registry.after_compaction().into_iter();
+                            last.content
+                                .extend(state.map(|text| ContentBlock::Text { text }));
+                        }
                         // Re-measure post-compaction for the hard guard.
-                        let estimate = estimate_conversation(messages, self.system.as_deref());
+                        let estimate = estimate_conversation(messages, system.as_deref());
                         if estimate > limit {
                             return Err(AgentError::ContextOverflow { estimate, limit });
                         }
@@ -1135,15 +1515,15 @@ impl Executor {
                 .into_iter()
                 .filter(|definition| tool_policy.allows(&definition.name))
                 .collect();
-            let (system, request_messages) = request_view(
+            let (request_system, request_messages) = request_view(
                 messages,
-                self.system.as_ref(),
-                anchor,
+                system.as_ref(),
+                so_far.anchor,
                 tool_policy.ephemeral_context.as_deref(),
             );
             let request = ModelRequest {
                 model: self.model.clone(),
-                system,
+                system: request_system,
                 messages: request_messages,
                 tools,
                 max_output_tokens: self.config.max_output_tokens,
@@ -1161,6 +1541,9 @@ impl Executor {
             let metrics = agentos_core::metrics::global();
             let mut attempt: u32 = 0;
             let response: ModelResponse = 'request: loop {
+                if let Some(answer) = so_far.answer.take() {
+                    break answer;
+                }
                 attempt += 1;
                 metrics.provider_request();
                 // Raced against cancellation: establishment (including the
@@ -1168,7 +1551,7 @@ impl Executor {
                 // not wait for it.
                 let established = tokio::select! {
                     _ = cancel.cancelled() => return Err(AgentError::Cancelled),
-                    established = self.provider.complete_stream(request.clone()) => established,
+                    established = self.provider.complete_stream_for(request.clone(), origin) => established,
                 };
                 // An establishment error is final here: the provider layer
                 // (`RetryingProvider`) already spent its own retry budget on
@@ -1261,7 +1644,17 @@ impl Executor {
                 _ => None,
             };
             let assistant_message = Message::assistant(response.content);
-            if let Some(handle) = session {
+            if let Some(handle) = session.as_ref().filter(|_| !answered_before) {
+                if let Some(journal) = &tool_policy.journal {
+                    let progress = RunProgress {
+                        turns: *turn,
+                        usage: *usage,
+                        stop_reason: Some(response.stop_reason),
+                    };
+                    journal.answered(&progress).await.map_err(|e| {
+                        AgentError::Internal(format!("saving the progress of the run: {e}"))
+                    })?;
+                }
                 if tool_uses.is_empty() && cut_off_call.is_none() {
                     handle.persist(&assistant_message).await;
                 } else {
@@ -1281,6 +1674,38 @@ impl Executor {
                     return Err(AgentError::MaxOutputTokens);
                 }
                 *final_text = messages.last().map(Message::text).unwrap_or_default();
+                if let Some(command) = &self.config.finish_check {
+                    if tool_policy.is_pausing() {
+                        return Err(AgentError::Paused);
+                    }
+                    let checked = self
+                        .run_finish_check(command, workspace, so_far.started, &cancel, events)
+                        .await?;
+                    let note = match checked {
+                        None => None,
+                        Some(Ok(())) => Some(finish_check::passed_note(command)),
+                        Some(Err(output)) => {
+                            check_failures += 1;
+                            if check_failures < finish_check::MAX_FAILURES {
+                                let message = Message::user_text(finish_check::failed_message(
+                                    command,
+                                    &output,
+                                    check_failures,
+                                ));
+                                if let Some(handle) = session {
+                                    handle.persist(&message).await;
+                                }
+                                messages.push(message);
+                                continue;
+                            }
+                            Some(finish_check::gave_up_note(command))
+                        }
+                    };
+                    if let Some(text) = note {
+                        final_text.push_str(&text);
+                        emit(events, AgentEvent::ModelResponseChunk { text }).await;
+                    }
+                }
                 emit(
                     events,
                     AgentEvent::TurnCompleted {
@@ -1293,12 +1718,14 @@ impl Executor {
             }
 
             // Model requested tool calls: approve, execute, feed results back.
+            if tool_policy.is_pausing() {
+                return Err(AgentError::Paused);
+            }
             transition(state, events, run_id, AgentState::WaitingForTool).await?;
             let mut results = self
                 .process_tool_calls(
                     &tool_uses,
-                    seen_call_ids,
-                    loaded_skills,
+                    so_far,
                     state,
                     &cancel,
                     events,
@@ -1312,7 +1739,7 @@ impl Executor {
             // and every tool use still gets its result in order.
             if let Some((id, name)) = cut_off_call {
                 *tool_calls_total += 1;
-                seen_call_ids.insert(id.clone());
+                so_far.seen_call_ids.insert(id.clone());
                 tracing::warn!(tool = %name, call_id = %id, "tool call cut off by the output token limit was not run");
                 results.push(ContentBlock::ToolResult {
                     tool_use_id: id,
@@ -1330,7 +1757,8 @@ impl Executor {
             let mut stuck_note = None;
             let mut stuck_stop = None;
             for ((_, name, input), result) in tool_uses.iter().zip(&results) {
-                match repeats.observe(self.config.stuck_call_threshold, name, input, result) {
+                let threshold = self.config.stuck_call_threshold;
+                match so_far.repeats.observe(threshold, name, input, result) {
                     Repeat::Fine => {}
                     Repeat::Nudge(count) => {
                         stuck_note = Some(format!(
@@ -1348,8 +1776,26 @@ impl Executor {
                     }
                 }
             }
+            if self.config.project_rules {
+                for ((_, _, input), result) in tool_uses.iter().zip(&mut results) {
+                    let ContentBlock::ToolResult {
+                        content,
+                        is_error: false,
+                        ..
+                    } = result
+                    else {
+                        continue;
+                    };
+                    if let Some(rules) = folder_rules.new_for(workspace, input) {
+                        content.push_str(&rules);
+                    }
+                }
+            }
             let mut results_message = Message::tool_results(results);
             if let Some(text) = stuck_note {
+                results_message.content.push(ContentBlock::Text { text });
+            }
+            for text in self.registry.take_notices() {
                 results_message.content.push(ContentBlock::Text { text });
             }
             // Steer: messages the person sent meanwhile ride along with the
@@ -1357,7 +1803,7 @@ impl Executor {
             if let Some(steer) = &tool_policy.steer {
                 for text in steer.drain() {
                     results_message.content.push(ContentBlock::Text {
-                        text: format!("<message-while-working>\n{text}\n</message-while-working>"),
+                        text: format!("{STEERED_PREFIX}{text}\n</message-while-working>"),
                     });
                 }
             }
@@ -1391,8 +1837,7 @@ impl Executor {
     async fn process_tool_calls(
         &self,
         calls: &[(ToolCallId, String, serde_json::Value)],
-        seen_call_ids: &mut HashSet<ToolCallId>,
-        loaded_skills: &mut HashSet<String>,
+        so_far: &mut RunSoFar,
         state: &mut AgentState,
         cancel: &CancellationToken,
         events: &EventSink,
@@ -1420,9 +1865,35 @@ impl Executor {
             Vec::with_capacity(calls.len());
         let mut requested_skills = HashSet::new();
         for (index, call) in calls.iter().enumerate() {
+            // Calls that a restart cut off: a saved result is used as it is,
+            // and a call that had started runs again only when that does no
+            // harm. The others go the normal way.
+            let tool = self.registry.get(&call.1);
+            let known = match so_far.calls.remove(&call.0) {
+                Some(Some(result)) => {
+                    if let Some(tool) = tool.filter(|_| !result.is_error) {
+                        tool.resumed(&call.2);
+                    }
+                    Some(result)
+                }
+                Some(None) if !tool.is_some_and(|tool| tool.repeatable()) => Some(SavedResult {
+                    content: INTERRUPTED.into(),
+                    is_error: true,
+                }),
+                _ => None,
+            };
+            if let Some(SavedResult { content, is_error }) = known {
+                so_far.seen_call_ids.insert(call.0.clone());
+                results[index] = Some(ContentBlock::ToolResult {
+                    tool_use_id: call.0.clone(),
+                    content,
+                    is_error,
+                });
+                continue;
+            }
             let repeated_skill = call.1 == "load_skill"
                 && skill_request_key(&call.2).is_some_and(|key| {
-                    loaded_skills.contains(&key) || !requested_skills.insert(key)
+                    so_far.loaded_skills.contains(&key) || !requested_skills.insert(key)
                 });
             if repeated_skill {
                 results[index] = Some(ContentBlock::ToolResult {
@@ -1431,7 +1902,7 @@ impl Executor {
                         .into(),
                     is_error: true,
                 });
-            } else if seen_call_ids.insert(call.0.clone()) {
+            } else if so_far.seen_call_ids.insert(call.0.clone()) {
                 fresh.push((index, call));
             } else {
                 results[index] = Some(ContentBlock::ToolResult {
@@ -1486,6 +1957,14 @@ impl Executor {
                     .get(name)
                     .map(|t| t.side_effect())
                     .unwrap_or(SideEffect::ExternalProcess),
+                workspace: Some(
+                    tool_policy
+                        .workspace
+                        .clone()
+                        .unwrap_or_else(|| self.workspace.clone()),
+                ),
+                after_interruption: so_far.is_uncertain(name, input),
+                call_id: Some(id.to_string()),
             };
             let metrics = agentos_core::metrics::global();
             let decision = tokio::select! {
@@ -1495,9 +1974,11 @@ impl Executor {
             };
             let decision = decision.map(|decision| {
                 // A root or dangerous shell command always raises a card,
-                // whatever the policy says about the shell.
+                // whatever the policy says about the shell, and so does a
+                // call that may have run already.
                 if decision == Decision::Allow
-                    && (tool_policy.card_tools.contains(name)
+                    && (request.after_interruption
+                        || tool_policy.card_tools.contains(name)
                         || agentos_tools::command_risk::needs_fresh_approval(name, input))
                 {
                     Decision::Ask
@@ -1555,9 +2036,16 @@ impl Executor {
                             None => std::future::pending().await,
                         }
                     };
+                    let pausing = async {
+                        match &tool_policy.pause {
+                            Some(pause) => pause.cancelled().await,
+                            None => std::future::pending().await,
+                        }
+                    };
                     let resolved = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => None,
+                        _ = pausing => return Err(AgentError::Paused),
                         _ = message_waiting => Some(None),
                         outcome = approval.request_approval_outcome(&request) => Some(Some(outcome)),
                     };
@@ -1570,7 +2058,10 @@ impl Executor {
                     )
                     .await;
                     match resolved {
-                        Some(Some(ApprovalOutcome::Approved)) => Clearance::Run,
+                        Some(Some(ApprovalOutcome::Approved)) => {
+                            so_far.uncertain.retain(|(n, i)| (n, i) != (name, input));
+                            Clearance::Run
+                        }
                         Some(Some(ApprovalOutcome::Denied)) => {
                             metrics.approval_denied();
                             Clearance::Denied("denied by user".into())
@@ -1611,24 +2102,29 @@ impl Executor {
 
         let workspace = tool_policy.workspace.as_deref().unwrap_or(&self.workspace);
         let approval = &approval;
-        let caller = tool_policy.caller.as_ref();
         let mut executed = futures::stream::iter(runnable)
             .map(|(i, call)| async move {
                 (
                     i,
-                    self.execute_one(&call, cancel, events, workspace, approval, caller)
+                    self.execute_one(&call, cancel, events, workspace, approval, tool_policy)
                         .await,
                 )
             })
             .buffer_unordered(self.config.tool_concurrency.max(1));
 
+        let mut paused = false;
         while let Some((index, block)) = executed.next().await {
-            results[index] = Some(block);
+            paused |= block.is_none();
+            results[index] = block;
+        }
+        if paused {
+            // No results are stored: what each call did is in the journal.
+            return Err(AgentError::Paused);
         }
 
-        for (index, call) in &fresh {
+        for (index, call) in calls.iter().enumerate() {
             if call.1 == "load_skill"
-                && results[*index].as_ref().is_some_and(|block| {
+                && results[index].as_ref().is_some_and(|block| {
                     matches!(
                         block,
                         ContentBlock::ToolResult {
@@ -1639,7 +2135,7 @@ impl Executor {
                 })
             {
                 if let Some(key) = skill_request_key(&call.2) {
-                    loaded_skills.insert(key);
+                    so_far.loaded_skills.insert(key);
                 }
             }
         }
@@ -1654,9 +2150,72 @@ impl Executor {
             .collect()
     }
 
+    /// Runs the finish check when the run changed files; `None` when it did
+    /// not, and the output as the error when the check fails. It is shown
+    /// like a shell call of the model, and the shell tool bounds its time,
+    /// output and environment.
+    async fn run_finish_check(
+        &self,
+        command: &str,
+        workspace: &std::path::Path,
+        run_started: std::time::SystemTime,
+        cancel: &CancellationToken,
+        events: &EventSink,
+    ) -> Result<Option<Result<(), String>>, AgentError> {
+        let folder = workspace.to_path_buf();
+        let changed =
+            tokio::task::spawn_blocking(move || finish_check::changed_since(&folder, run_started));
+        if !changed.await.unwrap_or(true) {
+            return Ok(None);
+        }
+        let Some(shell) = self.registry.get("shell") else {
+            warn!("the finish check needs the shell tool, which this agent does not have");
+            return Ok(None);
+        };
+        let call_id = format!("finish-check-{}", RunId::new());
+        let input = serde_json::json!({ "command": command, "timeout_secs": 600 });
+        let started = Instant::now();
+        emit(
+            events,
+            AgentEvent::ToolCallRequested {
+                call: ToolCallView::new(call_id.clone(), "shell", input.clone()),
+            },
+        )
+        .await;
+        let context = ToolContext {
+            workspace: workspace.to_path_buf(),
+            cancellation: cancel.child_token(),
+            approval: None,
+            caller: None,
+            owner: false,
+        };
+        let outcome = tokio::select! {
+            _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+            outcome = shell.execute(&input, &context) => outcome,
+        };
+        let event = match &outcome {
+            Ok(output) => AgentEvent::ToolExecutionCompleted {
+                call_id,
+                duration_ms: elapsed_ms(started),
+                output_bytes: output.content.len(),
+            },
+            Err(error) => AgentEvent::ToolExecutionFailed {
+                call_id,
+                error: error.to_string(),
+            },
+        };
+        emit(events, event).await;
+        match outcome {
+            Ok(_) => Ok(Some(Ok(()))),
+            Err(ToolError::Cancelled) => Err(AgentError::Cancelled),
+            Err(error) => Ok(Some(Err(error.to_string()))),
+        }
+    }
+
     /// Executes a single tool call with schema validation, timeout, and
     /// cancellation. Failures become `is_error` tool results; the model sees
-    /// them and can react.
+    /// them and can react. `None` when the run pauses: the call did not
+    /// start, or was cut off when the time to finish it was over.
     async fn execute_one(
         &self,
         call: &(ToolCallId, String, serde_json::Value),
@@ -1664,10 +2223,13 @@ impl Executor {
         events: &EventSink,
         workspace: &std::path::Path,
         approval: &Arc<dyn ApprovalHandler>,
-        caller: Option<&agentos_core::tool::ToolCaller>,
-    ) -> ContentBlock {
+        tool_policy: &RunToolPolicy,
+    ) -> Option<ContentBlock> {
         let (id, name, input) = call;
         let started = Instant::now();
+        if tool_policy.is_pausing() {
+            return None;
+        }
 
         emit(
             events,
@@ -1678,18 +2240,41 @@ impl Executor {
         )
         .await;
 
+        let journal = tool_policy.journal.as_deref();
+        let mut saved_start = false;
         let outcome = match self.registry.get(name) {
             None => Err(ToolError::Execution(format!("unknown tool {name:?}"))),
             Some(tool) => match self.registry.validate(name, input) {
                 Err(e) => Err(e),
-                Ok(()) => {
+                Ok(()) => 'run: {
+                    if let Some(journal) = journal {
+                        if let Err(error) = journal.started(id, name).await {
+                            tracing::error!(tool = %name, call_id = %id, %error, "saving the start of a tool call");
+                            break 'run Err(ToolError::Execution(
+                                "not run: the start of this call could not be saved".into(),
+                            ));
+                        }
+                        saved_start = true;
+                    }
                     let ctx = ToolContext {
                         workspace: workspace.to_path_buf(),
                         cancellation: cancel.child_token(),
                         approval: Some(approval.clone()),
-                        caller: caller.cloned(),
+                        caller: tool_policy.caller.clone(),
+                        owner: tool_policy.owner,
                     };
                     let fut = tool.execute(input, &ctx);
+                    let fut = async {
+                        match &tool_policy.output {
+                            Some(view) => {
+                                let (view, id) = (view.clone(), id.clone());
+                                let printed =
+                                    Arc::new(move |bytes: &[u8]| view.printed(&id, bytes));
+                                agentos_tools::host::show_output(printed, fut).await
+                            }
+                            None => fut.await,
+                        }
+                    };
                     tokio::select! {
                         _ = cancel.cancelled() => Err(ToolError::Cancelled),
                         _ = tokio::time::sleep(tool.timeout()) => Err(ToolError::Timeout(tool.timeout())),
@@ -1704,7 +2289,13 @@ impl Executor {
         let metrics = agentos_core::metrics::global();
         metrics.tool_duration_millis(duration_ms);
 
-        match outcome {
+        // What a cancelled call did is unknown, so it gets no saved result.
+        let cancelled = matches!(outcome, Err(ToolError::Cancelled));
+        if cancelled && tool_policy.is_pausing() {
+            return None;
+        }
+        let save_result = saved_start && !cancelled;
+        let (content, is_error) = match outcome {
             Ok(output) => {
                 metrics.tool_call(false);
                 emit(
@@ -1719,11 +2310,7 @@ impl Executor {
                 // Known secret values are masked here, the one point every
                 // tool result passes on its way to the model, the session
                 // store and the chat.
-                ContentBlock::ToolResult {
-                    tool_use_id: id.clone(),
-                    content: agentos_core::secrets::redact_owned(output.content),
-                    is_error: false,
-                }
+                (agentos_core::secrets::redact_owned(output.content), false)
             }
             Err(err) => {
                 // A failed command carries its stdout and stderr in the error.
@@ -1738,13 +2325,21 @@ impl Executor {
                     },
                 )
                 .await;
-                ContentBlock::ToolResult {
-                    tool_use_id: id.clone(),
-                    content: error,
-                    is_error: true,
-                }
+                (error, true)
+            }
+        };
+        if let Some(journal) = journal.filter(|_| save_result) {
+            // The run goes on: after a crash the call then counts as one
+            // whose outcome is unknown, never as one that did not run.
+            if let Err(error) = journal.finished(id, &content, is_error).await {
+                tracing::error!(tool = %name, call_id = %id, %error, "saving the result of a tool call");
             }
         }
+        Some(ContentBlock::ToolResult {
+            tool_use_id: id.clone(),
+            content,
+            is_error,
+        })
     }
 }
 

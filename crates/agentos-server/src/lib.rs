@@ -44,6 +44,7 @@
 
 pub mod alerts;
 pub mod api;
+pub mod auto_log;
 pub mod backup;
 pub mod broker;
 pub mod budgets;
@@ -63,6 +64,7 @@ pub mod quiet_hours;
 pub mod registry;
 pub mod reminders;
 pub mod routes;
+pub mod run_record;
 pub mod runtime_control;
 pub mod skills;
 pub mod sse;

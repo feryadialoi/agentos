@@ -1,0 +1,7 @@
+{
+  "q1_verify_caller": "ingest::accept",
+  "q2_error_boundary": "IngestError",
+  "q3_chain_order": ["ingest::accept", "auth::verify", "queue::route", "dlq::park"],
+  "q4_routing_by_field": "priority",
+  "q5_confirmation_caller": "journal::append"
+}

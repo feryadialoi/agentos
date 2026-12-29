@@ -28,11 +28,12 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use agentos::auto_mode::{AutoRun, CardAnswer, CardNote};
 use agentos::session::{SessionStore, SessionSummary};
 use agentos::{Agent, RunOptions, SessionId};
 use agentos_core::events::AgentEvent;
 use agentos_core::message::Message;
-use agentos_core::permission::{ApprovalHandler, PermissionRequest};
+use agentos_core::permission::{ApprovalHandler, ApprovalOutcome, PermissionRequest};
 use agentos_core::tool::SideEffect;
 use anyhow::Result;
 use crossterm::event::{
@@ -47,6 +48,7 @@ use ratatui::backend::CrosstermBackend;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use crate::approval::{Grant, card_answer, grant_of, warnings};
 use crate::config_resolve::ResolvedConfig;
 use app::{Answer, App, Effect, PendingApproval};
 
@@ -63,7 +65,7 @@ enum Msg {
     SessionLoaded(SessionSummary, Vec<Message>),
     ToolOutputs(SessionId, Vec<Message>),
     Models(Vec<String>),
-    Approval(PendingApproval, oneshot::Sender<bool>),
+    Approval(PendingApproval, oneshot::Sender<Answer>),
     Error(String),
     /// An image is ready to attach (or why it is not).
     Attach(Result<(String, images::Prepared), String>),
@@ -75,20 +77,11 @@ enum Msg {
 struct TuiApproval {
     tx: mpsc::UnboundedSender<Msg>,
     next_id: Mutex<u64>,
+    /// Keys of the grants given with "always allow".
     always: Mutex<HashSet<String>>,
+    /// Auto-approve is on. A call that only a person can allow still asks.
     auto: std::sync::atomic::AtomicBool,
-}
-
-/// What "always allow" remembers: a shell command by its program name,
-/// other tools by name.
-fn always_key(request: &PermissionRequest) -> String {
-    if request.tool == "shell" {
-        if let Some(cmd) = request.input.get("command").and_then(|v| v.as_str()) {
-            let program = cmd.split_whitespace().next().unwrap_or("");
-            return format!("shell: {program}");
-        }
-    }
-    request.tool.clone()
+    folder: std::path::PathBuf,
 }
 
 fn risk(side_effect: SideEffect) -> &'static str {
@@ -100,16 +93,23 @@ fn risk(side_effect: SideEffect) -> &'static str {
     }
 }
 
-#[async_trait::async_trait]
-impl ApprovalHandler for TuiApproval {
-    async fn request_approval(&self, request: &PermissionRequest) -> bool {
-        if self.auto.load(std::sync::atomic::Ordering::Relaxed) {
-            return true;
-        }
-        let key = always_key(request);
-        if self.always.lock().expect("always set").contains(&key) {
-            return true;
-        }
+impl TuiApproval {
+    /// Nothing needs to be asked: "always allow" or auto-approve covers it.
+    fn covered(&self, grant: Option<&Grant>) -> bool {
+        grant.is_some_and(|grant| {
+            let always = self.always.lock().expect("always set");
+            self.auto.load(std::sync::atomic::Ordering::Relaxed)
+                || grant.keys.iter().all(|key| always.contains(key))
+        })
+    }
+
+    async fn card(
+        &self,
+        request: &PermissionRequest,
+        grant: Option<&Grant>,
+        note: Option<CardNote>,
+    ) -> CardAnswer {
+        let grant = grant.filter(|_| !note.as_ref().is_some_and(|note| note.once_only));
         let id = {
             let mut n = self.next_id.lock().expect("approval id");
             *n += 1;
@@ -121,13 +121,57 @@ impl ApprovalHandler for TuiApproval {
             tool: request.tool.clone(),
             input: request.input.clone(),
             risk: risk(request.side_effect).to_owned(),
-            always_label: key,
+            warnings: warnings(request, note.as_ref()),
+            always: grant.map(|grant| grant.covers.clone()),
         };
-        if self.tx.send(Msg::Approval(pending, reply)).is_err() {
-            return false;
+        // A dropped reply (TUI closed, run stopped) is no answer.
+        let answer = match self.tx.send(Msg::Approval(pending, reply)) {
+            Ok(()) => answer.await.ok(),
+            Err(_) => None,
+        };
+        if let (Some(Answer::Always), Some(grant)) = (answer, grant) {
+            let mut always = self.always.lock().expect("always set");
+            always.extend(grant.keys.iter().cloned());
         }
-        // A dropped reply (TUI closed, run stopped) is a refusal.
-        answer.await.unwrap_or(false)
+        card_answer(answer.map(|answer| answer != Answer::Deny))
+    }
+}
+
+#[async_trait::async_trait]
+impl ApprovalHandler for TuiApproval {
+    async fn request_approval(&self, request: &PermissionRequest) -> bool {
+        self.request_approval_outcome(request).await == ApprovalOutcome::Approved
+    }
+
+    async fn request_approval_outcome(&self, request: &PermissionRequest) -> ApprovalOutcome {
+        let grant = grant_of(request, &self.folder);
+        if self.covered(grant.as_ref()) {
+            return ApprovalOutcome::Approved;
+        }
+        self.card(request, grant.as_ref(), None).await.outcome
+    }
+}
+
+/// The configured auto mode in front of the cards, for one run.
+struct AutoTuiApproval {
+    run: Arc<AutoRun>,
+    cards: Arc<TuiApproval>,
+}
+
+#[async_trait::async_trait]
+impl ApprovalHandler for AutoTuiApproval {
+    async fn request_approval(&self, request: &PermissionRequest) -> bool {
+        self.request_approval_outcome(request).await == ApprovalOutcome::Approved
+    }
+
+    async fn request_approval_outcome(&self, request: &PermissionRequest) -> ApprovalOutcome {
+        let grant = grant_of(request, &self.cards.folder);
+        let covered = self.cards.covered(grant.as_ref());
+        self.run
+            .resolve(request, covered, |note| {
+                self.cards.card(request, grant.as_ref(), note)
+            })
+            .await
     }
 }
 
@@ -290,7 +334,7 @@ fn spawn_build(
         let fallback = crate::model_fallback_of(&resolved);
         let result = async {
             let builder =
-                crate::build_agent_builder(&resolved, &fallback, store, Some(approval), None)
+                crate::build_agent_builder(&resolved, &fallback, store, Some(approval), None, None)
                     .await
                     .map_err(|e| format!("{e:#}"))?;
             match builder.build() {
@@ -362,8 +406,8 @@ struct Run {
 struct LoopState {
     agent: Option<Arc<Agent>>,
     run: Option<Run>,
-    /// Waiting approvals: the reply channel and the "always" key of each.
-    replies: HashMap<u64, (oneshot::Sender<bool>, String)>,
+    /// Waiting approvals: the reply channel of each.
+    replies: HashMap<u64, oneshot::Sender<Answer>>,
     /// Kitty image ids uploaded, freed when the TUI ends.
     uploaded: Vec<u32>,
 }
@@ -405,6 +449,10 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
         next_id: Mutex::new(0),
         always: Mutex::new(HashSet::new()),
         auto: std::sync::atomic::AtomicBool::new(false),
+        folder: resolved
+            .workspace
+            .canonicalize()
+            .unwrap_or_else(|_| resolved.workspace.clone()),
     });
 
     let mut app = App::new(
@@ -544,7 +592,8 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
                                 attachments,
                                 app.session.as_ref().map(|s| s.id),
                                 store.clone(),
-                                tx.clone(),
+                                resolved.clone(),
+                                approval.clone(),
                             ))
                         }
                         None => next.extend(app.run_ended(Some("the agent is not ready".into()))),
@@ -583,11 +632,8 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
                         st.replies.clear();
                     }
                     Effect::Answer(id, answer) => {
-                        if let Some((reply, key)) = st.replies.remove(&id) {
-                            if answer == Answer::Always {
-                                approval.always.lock().expect("always set").insert(key);
-                            }
-                            let _ = reply.send(answer != Answer::Deny);
+                        if let Some(reply) = st.replies.remove(&id) {
+                            let _ = reply.send(answer);
                         }
                     }
                     Effect::SetAutoApprove(on) => approval
@@ -749,8 +795,7 @@ fn handle_msg(
             Vec::new()
         }
         Msg::Approval(pending, reply) => {
-            st.replies
-                .insert(pending.id, (reply, pending.always_label.clone()));
+            st.replies.insert(pending.id, reply);
             app.approval_requested(pending)
         }
         Msg::Error(e) => {
@@ -766,11 +811,13 @@ fn start_run(
     attachments: Vec<images::Attachment>,
     session: Option<SessionId>,
     store: Option<Arc<dyn SessionStore>>,
-    tx: mpsc::UnboundedSender<Msg>,
+    resolved: ResolvedConfig,
+    cards: Arc<TuiApproval>,
 ) -> Run {
+    let tx = cards.tx.clone();
     let cancel = CancellationToken::new();
     let token = cancel.clone();
-    let options = RunOptions {
+    let mut options = RunOptions {
         images: attachments
             .into_iter()
             .map(|a| agentos_core::message::ContentBlock::Image {
@@ -811,6 +858,20 @@ fn start_run(
             }
             (None, None) => None,
         };
+        let auto = crate::auto_cmd::for_run(&resolved, store.as_ref(), session, &prompt).await;
+        let auto = match auto {
+            Ok(auto) => auto,
+            Err(e) => {
+                let _ = tx.send(Msg::RunEnded {
+                    session,
+                    error: Some(format!("auto mode: {e:#}")),
+                });
+                return;
+            }
+        };
+        if let Some(run) = auto.clone() {
+            options.approval = Some(Arc::new(AutoTuiApproval { run, cards }));
+        }
         let mut stream = match agent.stream_with_options(session, &prompt, token, options) {
             Ok(s) => s,
             Err(e) => {
@@ -827,6 +888,9 @@ fn start_run(
             }
         }
         let error = stream.result().await.err().map(|e| e.to_string());
+        if let Some(auto) = auto {
+            auto.settle().await;
+        }
         let _ = tx.send(Msg::RunEnded { session, error });
     });
     Run { cancel }

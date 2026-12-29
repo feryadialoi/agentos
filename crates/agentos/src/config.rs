@@ -211,6 +211,12 @@ pub struct AgentSection {
     /// that chats, remembers, sets reminders and hands substantial coding
     /// work to a coding agent.
     pub profile: Option<AgentProfile>,
+    /// Shell command that must pass before a run that changed files may
+    /// finish, such as `cargo test` or `specos check`. When it fails the
+    /// model gets the output and goes on, at most 3 times. It runs in the
+    /// workspace without an approval.
+    #[serde(alias = "finishCheck")]
+    pub finish_check: Option<String>,
 }
 
 /// The agent's base role, which picks its system prompt.
@@ -240,6 +246,9 @@ pub enum ProviderKind {
     /// LM Studio, LiteLLM, custom gateways. Requires `baseURL`.
     #[serde(rename = "openai-compatible")]
     OpenAiCompatible,
+    /// The owner's Claude subscription, through the installed and signed-in
+    /// `claude` program (Claude Code). Answers only the owner; needs no key.
+    ClaudeCode,
 }
 
 /// One configured provider instance in `agentos.jsonc`.
@@ -282,7 +291,22 @@ pub struct ProviderEntry {
     /// Capability declarations refine the derived set for this
     /// instance; see [`CapabilitiesOverride`].
     pub capabilities: Option<CapabilitiesOverride>,
+    /// `claude-code` only: the program to run, as a name on `PATH` or a
+    /// path (default `claude`).
+    pub command: Option<String>,
 }
+
+impl ProviderEntry {
+    /// The program of a `claude-code` instance.
+    pub fn claude_command(&self) -> &str {
+        self.command
+            .as_deref()
+            .unwrap_or(agentos_provider::claude_code::DEFAULT_COMMAND)
+    }
+}
+
+/// The provider types, as told in error messages.
+const PROVIDER_KINDS: &str = "openai, anthropic, openai-compatible or claude-code";
 
 impl ProviderKind {
     /// String used in configuration (`"type"` key).
@@ -291,6 +315,7 @@ impl ProviderKind {
             ProviderKind::Openai => "openai",
             ProviderKind::Anthropic => "anthropic",
             ProviderKind::OpenAiCompatible => "openai-compatible",
+            ProviderKind::ClaudeCode => "claude-code",
         }
     }
 }
@@ -302,9 +327,8 @@ impl std::str::FromStr for ProviderKind {
             "openai" => Ok(ProviderKind::Openai),
             "anthropic" => Ok(ProviderKind::Anthropic),
             "openai-compatible" => Ok(ProviderKind::OpenAiCompatible),
-            other => Err(format!(
-                "expected openai, anthropic or openai-compatible; got {other:?}"
-            )),
+            "claude-code" => Ok(ProviderKind::ClaudeCode),
+            other => Err(format!("expected {PROVIDER_KINDS}; got {other:?}")),
         }
     }
 }
@@ -345,6 +369,14 @@ pub struct WorkspaceSection {
 pub struct PermissionsSection {
     pub default: Option<String>,
     pub remember_approvals: Option<bool>,
+    /// Auto mode for the owner's runs: `ask` (default) raises a card for
+    /// every call that needs one; `shadow` does the same and records what
+    /// `auto` would have done; `auto` runs clear calls by itself.
+    pub mode: Option<crate::auto_mode::Mode>,
+    /// `<provider>/<model-id>` that judges calls the rules of auto mode
+    /// cannot. Without it, all of those raise a card.
+    #[serde(alias = "reviewerModel")]
+    pub reviewer_model: Option<String>,
     pub tools: Option<std::collections::HashMap<String, String>>,
     /// MCP-aware rules for Code Mode tool calls (ADR 0036).
     #[serde(rename = "mcp")]
@@ -461,6 +493,11 @@ pub struct ServerExecutionSection {
     pub max_queued_runs: Option<usize>,
     /// Grace period for active executions on shutdown, seconds (default 30).
     pub shutdown_grace_seconds: Option<u64>,
+    /// Let a run that a restart cuts off go on from its last saved step
+    /// (default false). This covers runs started through the API and turns in
+    /// Discord. A permission card that waits stays open.
+    #[serde(alias = "resumeAfterRestart")]
+    pub resume_after_restart: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
@@ -831,6 +868,21 @@ pub struct McpServerEntry {
     /// servers. Unset = static headers only.
     #[serde(default)]
     pub auth: Option<String>,
+    /// Believe the server when it marks a tool as read-only, and run those
+    /// tools without an approval, like the built-in reading tools. Only for a
+    /// server you trust: the mark is its own claim. Rules in
+    /// `permissions.mcp` still come first.
+    #[serde(default, alias = "trustReadOnly")]
+    pub trust_read_only: bool,
+    /// Where a stdio server starts; `None` is the folder of this process.
+    /// Set by the program that hosts the agent, never by a config file.
+    #[serde(skip)]
+    pub folder: Option<std::path::PathBuf>,
+    /// Take `command`, `env` and `headers` as they are, without `${VAR}`.
+    /// For an entry that came from another program, which must not read this
+    /// process's environment.
+    #[serde(skip)]
+    pub literal: bool,
 }
 
 /// The `[code_mode]` section: sandbox runtime budget (ADR 0027).
@@ -999,11 +1051,21 @@ pub fn construct_provider(
     entry: &ProviderEntry,
 ) -> Result<Arc<dyn agentos_core::provider::Provider>, ConfigError> {
     use agentos_core::provider::Capabilities;
-    use agentos_provider::{AnthropicConfig, AnthropicProvider, OpenAiConfig, OpenAiProvider};
+    use agentos_provider::{
+        AnthropicConfig, AnthropicProvider, ClaudeCodeConfig, ClaudeCodeProvider, OpenAiConfig,
+        OpenAiProvider,
+    };
 
+    if entry.command.is_some() && entry.kind != Some(ProviderKind::ClaudeCode) {
+        return Err(ConfigError::InvalidProvider {
+            instance: instance.to_owned(),
+            message: "`command` is only for type claude-code".to_owned(),
+        });
+    }
     let capabilities = entry.capabilities.map(|overrides| {
         let base = match entry.kind {
             Some(ProviderKind::OpenAiCompatible) => Capabilities::compatible_gateway_assumptions(),
+            Some(ProviderKind::ClaudeCode) => agentos_provider::claude_code::default_capabilities(),
             _ => Capabilities::verified_protocol_defaults(),
         };
         let mut resolved = base;
@@ -1101,6 +1163,28 @@ pub fn construct_provider(
                 message: e.to_string(),
             })
         }
+        Some(ProviderKind::ClaudeCode) => {
+            // Refused, not ignored: someone who sets a key here expects it
+            // to be used.
+            if entry.base_url.is_some()
+                || entry.headers.is_some()
+                || !matches!(credential, (None, None))
+            {
+                return Err(ConfigError::InvalidProvider {
+                    instance: instance.to_owned(),
+                    message: "claude-code uses the login of the `claude` program and takes no \
+                              baseURL, headers, apiKey or apiKeyEnv; for the Claude API with a \
+                              key use type anthropic"
+                        .to_owned(),
+                });
+            }
+            Ok(Arc::new(ClaudeCodeProvider::new(ClaudeCodeConfig {
+                name: instance.to_owned(),
+                command: entry.claude_command().to_owned(),
+                capabilities,
+                ..ClaudeCodeConfig::default()
+            })))
+        }
         Some(ProviderKind::OpenAiCompatible) => {
             let base_url = entry
                 .base_url
@@ -1135,8 +1219,7 @@ pub fn construct_provider(
         }
         None => Err(ConfigError::InvalidProvider {
             instance: instance.to_owned(),
-            message: "missing provider type; expected openai, anthropic or openai-compatible"
-                .to_owned(),
+            message: format!("missing provider type; expected {PROVIDER_KINDS}"),
         }),
     }
 }
@@ -1212,7 +1295,19 @@ impl Config {
         .find(|p| p.is_file())
     }
 
+    /// The configuration file for every project of this person, which may not
+    /// exist yet. `None` when there is no place for one.
+    pub fn user_file() -> Option<PathBuf> {
+        Self::user_global_path()
+    }
+
+    /// `~/.config/agentos/agentos.jsonc`, or the file `AGENTOS_USER_CONFIG`
+    /// names. An empty value means none: a run that must not depend on whose
+    /// machine it is on.
     fn user_global_path() -> Option<PathBuf> {
+        if let Some(path) = std::env::var_os("AGENTOS_USER_CONFIG") {
+            return Some(PathBuf::from(path)).filter(|path| !path.as_os_str().is_empty());
+        }
         if let Ok(home) = std::env::var("HOME") {
             if !home.is_empty() {
                 return Some(
@@ -1536,7 +1631,7 @@ mod header_tests {
             api_key_env: None,
             api_key: None,
             headers,
-            capabilities: None,
+            ..ProviderEntry::default()
         }
     }
 

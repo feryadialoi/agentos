@@ -16,6 +16,8 @@
 //!
 //! Environment switches:
 //! - `FAKE_MCP_LIST_ALL=1`: `tools/list` also announces `die`, `rich`.
+//! - `FAKE_MCP_READ_ONLY=1`: marks `echo` as read-only.
+//! - `FAKE_MCP_INSTRUCTIONS=<text>`: the server's instructions.
 //! - `FAKE_MCP_CANCEL_LOG=<path>`: appends the params of every
 //!   `notifications/cancelled` it receives to the file, one JSON line each.
 //! - `FAKE_MCP_REQUIRE_FILE=<path>`: exits at startup unless the file
@@ -66,11 +68,15 @@ fn main() {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "fake", "version": "0.1.0"},
+                "instructions": std::env::var("FAKE_MCP_INSTRUCTIONS").unwrap_or_default(),
             }),
             "tools/list" => {
                 let mut tools = vec![json!({
                     "name": "echo",
                     "description": "Echoes its text argument.",
+                    "annotations": {
+                        "readOnlyHint": std::env::var_os("FAKE_MCP_READ_ONLY").is_some(),
+                    },
                     "inputSchema": {
                         "type": "object",
                         "properties": {"text": {"type": "string"}},

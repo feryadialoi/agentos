@@ -25,6 +25,7 @@ fn mcp_client_lists_and_reads_kb_resources() {
     let bin = env!("CARGO_BIN_EXE_agentos-knowledge-mcp");
     let config = McpServerConfig {
         name: "knowledge".into(),
+        folder: None,
         command: bin.into(),
         args: vec![
             "--cwd".into(),

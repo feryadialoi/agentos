@@ -9,7 +9,8 @@
   "category": "coding.correctness",
   "fixture": {
     "fixtureSource": "./fixtures/rust-grove-bugfix",
-    "sourceRevision": "in-tree v0.6.2b"
+    "sourceRevision": "in-tree v0.6.2b",
+    "fails": ["cargo", "test"]
   },
   "agent": {
     "kind": "model",

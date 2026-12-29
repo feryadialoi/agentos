@@ -133,6 +133,9 @@ impl McpCallGate for PolicyGate {
                 tool: tool.to_owned(),
                 input: input.clone(),
                 side_effect,
+                workspace: None,
+                after_interruption: false,
+                call_id: None,
             })
             .await
     }

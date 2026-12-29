@@ -17,8 +17,11 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
+use crate::persist::OpenTurn;
+use crate::run_record::ChatDelivery;
 use crate::state::ServerState;
 
+mod auto_commands;
 mod question_cards;
 pub use question_cards::DiscordQuestionCards;
 
@@ -110,6 +113,11 @@ impl BotRouter {
             .find(|app| app.settings.application_id.as_deref() == Some(bot))
             .unwrap_or(&self.main)
     }
+
+    /// The main bot, then the extra ones.
+    pub fn all(&self) -> impl Iterator<Item = &Arc<GatewayApp>> {
+        std::iter::once(&self.main).chain(&self.extras)
+    }
 }
 
 #[async_trait::async_trait]
@@ -197,13 +205,7 @@ impl GatewayApp {
 
     /// Whether a conversation key belongs to this bot.
     fn owns_session_key(&self, key: &str) -> bool {
-        key.strip_prefix(&self.session_prefix)
-            .and_then(|rest| rest.strip_prefix(':'))
-            .is_some_and(|rest| {
-                rest.starts_with("thread:")
-                    || rest.starts_with("dm:")
-                    || rest.starts_with("channel:")
-            })
+        owns_conversation(&self.session_prefix, key)
     }
 
     fn note_mention(&self, channel: &str) {
@@ -228,7 +230,7 @@ impl GatewayApp {
             config,
             state.identity.clone(),
             None,
-            "discord".into(),
+            MAIN_BOT_PREFIX.into(),
             None,
         )
     }
@@ -266,7 +268,7 @@ impl GatewayApp {
                 identity.active_identity(),
                 &identity.load_status(),
             );
-            let prefix = format!("discord:{}", bot.application_id);
+            let prefix = extra_bot_prefix(bot);
             if let Some(app) = Self::build(
                 state,
                 config,
@@ -437,8 +439,7 @@ impl GatewayApp {
             identity,
             confirmations,
             settings: config,
-            // Card buttons live in memory, so a restart ends them anyway;
-            // with no request limit they stay usable for 30 days.
+            // With no request limit the buttons stay usable for 30 days.
             permission_card_ttl: state
                 .settings
                 .permissions
@@ -1067,6 +1068,10 @@ pub async fn discord_interactions(
         discord::ParsedRequest::SlashCommand { command, options } if command == "skill" => {
             axum::Json(start_skill_turn(&app, &state, &interaction, options).await).into_response()
         }
+        discord::ParsedRequest::SlashCommand { command, .. } if is_auto_command(command) => {
+            axum::Json(auto_commands::slash_auto_reply(&app, &state, &interaction, command).await)
+                .into_response()
+        }
         discord::ParsedRequest::SlashCommand { command, options } => {
             slash_command(&app, &interaction, command, options.clone(), !state.ready()).await
         }
@@ -1085,6 +1090,11 @@ pub async fn discord_interactions(
             axum::Json(json!({ "type": 8, "data": { "choices": [] } })).into_response()
         }
     }
+}
+
+/// `/auto` or one of its subcommands, which arrive as `auto log`.
+fn is_auto_command(command: &str) -> bool {
+    command.split_whitespace().next() == Some("auto")
 }
 
 /// Reads the interaction options into a typed read-only command.
@@ -1876,7 +1886,8 @@ async fn send_permission_notices(
     }
     let mut delivered = Vec::new();
     for notice in pending {
-        let mint = |decision: &str| {
+        let mut buttons = Vec::new();
+        let mut mint = |decision: &str| {
             let payload = json!({
                 "execution": execution_id,
                 "permission": notice.id,
@@ -1888,13 +1899,28 @@ async fn send_permission_notices(
                 "access": notice.side_effect,
             })
             .to_string();
-            app.confirmations
-                .mint_with_ttl(payload, APPROVALS_OWNER, app.permission_card_ttl)
-                .token
+            let ttl = app.permission_card_ttl;
+            let held = app
+                .confirmations
+                .mint_with_ttl(payload, APPROVALS_OWNER, ttl);
+            buttons.push(crate::persist::CardButton {
+                token: held.token.clone(),
+                permission_id: notice.id.clone(),
+                payload: held.payload,
+                expires_ms: crate::persist::now_ms() + ttl.as_millis() as u64,
+            });
+            held.token
         };
         let allow = mint("allow_once");
         let allow_session = mint("allow_session");
         let deny = mint("deny");
+        let store = broker.card_store();
+        if let Some(store) = store {
+            let saved = store.save_card_buttons(execution_id, &notice.id, &buttons);
+            if let Err(error) = saved.await {
+                tracing::warn!(%error, "saving the buttons of a card failed");
+            }
+        }
         let conversation = gw::domain::ConversationAddress {
             provider: MessageProvider::Discord,
             installation_id: app.settings.application_id.clone().unwrap_or_default(),
@@ -1939,6 +1965,10 @@ async fn send_permission_notices(
             }
         }
         let warning = permission_warning(&app.catalog, &notice.risk);
+        // Neither a root or dangerous command nor a call auto mode always
+        // asks about can be allowed for good.
+        let note = broker.card_note(&notice.id).await;
+        let once_only = notice.risk.is_risky() || note.as_ref().is_some_and(|note| note.once_only);
         let message = gw::domain::OutboundMessage {
             conversation,
             kind: gw::domain::MessageKind::Notice,
@@ -1958,6 +1988,7 @@ async fn send_permission_notices(
                         app.catalog.text("permission.card.body.risky")
                     )
                 }
+                None if once_only => app.catalog.text("permission.card.body.risky"),
                 None => permission_card_body(&app.catalog, &notice.tool, &notice.commands),
             },
             fields: {
@@ -1971,6 +2002,15 @@ async fn send_permission_notices(
                         value: notice.side_effect.clone(),
                     },
                 ];
+                if let Some(note) = &note {
+                    fields.push(gw::domain::MessageField {
+                        label: app.catalog.text("permission.card.field.reason"),
+                        value: truncate_permission_detail(
+                            &sanitize_permission_detail(&note.reason),
+                            300,
+                        ),
+                    });
+                }
                 if let Some(value) = command_field {
                     fields.push(gw::domain::MessageField {
                         label: app.catalog.text("permission.card.field.command"),
@@ -1993,8 +2033,7 @@ async fn send_permission_notices(
                     action: format!("gw:pmallow:{allow}"),
                     style: gw::domain::ActionStyle::Primary,
                 }];
-                // A root or dangerous command has no "always allow".
-                if !notice.risk.is_risky() {
+                if !once_only {
                     actions.push(gw::domain::MessageAction {
                         label: app.catalog.text("permission.button.always_allow"),
                         action: format!("gw:pmsession:{allow_session}"),
@@ -2041,7 +2080,14 @@ async fn send_permission_notices(
             .enqueue_watched("permission", &message, on_dead)
             .await
         {
-            Ok(_id) => delivered.push(notice.id.clone()),
+            Ok(_id) => {
+                if let Some(store) = store {
+                    if let Err(error) = store.mark_card_posted(&notice.id).await {
+                        tracing::warn!(%error, "saving that a card was posted failed");
+                    }
+                }
+                delivered.push(notice.id.clone());
+            }
             Err(error) => tracing::warn!(%error, "permission notice enqueue failed"),
         }
     }
@@ -2420,7 +2466,7 @@ impl crate::reminders::Delivery for ReminderDelivery {
         }
     }
 
-    async fn turn(&self, reminder: &crate::reminders::Reminder) -> bool {
+    async fn turn(&self, reminder: &crate::reminders::Reminder) -> crate::reminders::TurnOutcome {
         run_reminder_turn(
             self.bots.app(&reminder.bot).clone(),
             self.state.clone(),
@@ -2430,18 +2476,23 @@ impl crate::reminders::Delivery for ReminderDelivery {
     }
 }
 
+/// Marks the payload of a turn that a reminder started with the reminder's
+/// id, also while the turn waits in the queue: nobody is there to see what
+/// it does.
+const REMINDER_TURN: &str = "agentos_reminder_turn";
+
 /// Runs a reminder's text as a normal chat turn of the bot that owns it, as
 /// the person who set it: the same authorization, token budget (charged to
 /// that person), tools and memory as if they had sent the message, and the
 /// answer is posted in the reminder's conversation. Like a skill turn it
-/// anchors on a message posted for it. `true` when the turn was answered:
-/// a refusal (daily budget, identity), a failed run or a turn queued behind
-/// a running one is not.
+/// anchors on a message posted for it. A refusal (daily budget, identity), a
+/// failed run or a turn queued behind a running one counts as failed.
 async fn run_reminder_turn(
     app: Arc<GatewayApp>,
     state: Arc<ServerState>,
     reminder: &crate::reminders::Reminder,
-) -> bool {
+) -> crate::reminders::TurnOutcome {
+    use crate::reminders::TurnOutcome;
     let notice = json!({
         "content": format!("\u{23f0} <@{}> {}", reminder.user_id, reminder.text),
         "allowed_mentions": { "users": [reminder.user_id] },
@@ -2458,13 +2509,14 @@ async fn run_reminder_turn(
         }
     };
     let Some(anchor_id) = anchor else {
-        return false;
+        return TurnOutcome::Failed;
     };
     let mut payload = json!({
         "id": anchor_id,
         "channel_id": reminder.conversation,
         "author": { "id": reminder.user_id },
         "content": reminder.text,
+        REMINDER_TURN: reminder.id,
     });
     if !reminder.guild.is_empty() {
         payload["guild_id"] = json!(reminder.guild);
@@ -2477,10 +2529,12 @@ async fn run_reminder_turn(
         reminder.text.clone(),
     ))
     .await;
-    matches!(
-        state.executions.run_status_by_key(&key).await,
-        Ok(Some(crate::api::RunStatus::Completed))
-    )
+    let goes_on = state.settings.execution.resume_after_restart && state.is_shutting_down();
+    match state.executions.run_status_by_key(&key).await {
+        Ok(Some(crate::api::RunStatus::Completed)) => TurnOutcome::Answered,
+        Ok(Some(status)) if goes_on && !status.is_terminal() => TurnOutcome::GoesOn,
+        _ => TurnOutcome::Failed,
+    }
 }
 
 async fn inbound_command(
@@ -2586,14 +2640,13 @@ pub fn spawn_discord_socket(
         });
     });
     // Follow-ups queued before a restart would otherwise wait for the next
-    // new message in their conversation. Nothing runs at boot (in-flight
-    // turns were failed on startup), so each conversation starts its
-    // oldest queued message now.
+    // new message in their conversation. Each conversation starts its
+    // oldest queued message now, unless a turn of it goes on.
     let drain_app = app.clone();
     let drain_state = state.clone();
     tokio::spawn(async move {
-        // A turn the last process was still running is never run again (its
-        // tools may have had side effects). Discord does not redeliver the
+        // A cut-off turn that does not go on is never run again (its tools
+        // may have had side effects). Discord does not redeliver the
         // message either, so the person is told to send it again.
         match drain_state.executions.interrupted_gateway_turns().await {
             Ok(turns) => {
@@ -2602,7 +2655,10 @@ pub fn spawn_discord_socket(
                     .filter(|turn| drain_app.owns_session_key(&turn.conversation_key))
                 {
                     if let Some(channel) = &turn.channel_id {
-                        let notice = json!({ "content": drain_app.catalog.text("chat.restarted") });
+                        let status = turn.progress_message.as_deref();
+                        clear_chat_progress(&drain_app, channel, status).await;
+                        let text = restart_notice(&drain_app.catalog, &turn.uncertain);
+                        let notice = json!({ "content": text });
                         if let Err(error) = drain_app.api.create_message(channel, &notice).await {
                             // Still `interrupted`: the next boot tries again.
                             tracing::warn!(%error, conversation = %turn.conversation_key, "restart notice failed");
@@ -2836,6 +2892,14 @@ async fn handle_socket_interaction(app: Arc<GatewayApp>, state: Arc<ServerState>
                 // reply is), then edit the answer in.
                 defer_interaction(&app, &interaction, 5).await;
                 let reply = start_skill_turn(&app, &state, &interaction, &options).await;
+                finish_deferred(&app, &interaction, &reply, false).await;
+                return;
+            }
+            if is_auto_command(&command) {
+                // It reads the database, so it acknowledges first as well.
+                defer_interaction(&app, &interaction, 5).await;
+                let reply =
+                    auto_commands::slash_auto_reply(&app, &state, &interaction, &command).await;
                 finish_deferred(&app, &interaction, &reply, false).await;
                 return;
             }
@@ -3176,6 +3240,11 @@ async fn handle_socket_message(
                 ),
                 Vec::new(),
             ),
+            "auto" => {
+                let what = words.first().map(String::as_str);
+                let reply = auto_commands::auto_reply(&app, &state, &payload, what).await;
+                (Err(reply), Vec::new())
+            }
             "help" => (Err(help_text(&app.catalog)), Vec::new()),
             _ => (
                 Err(app.catalog.render(
@@ -4151,12 +4220,6 @@ async fn run_discord_chat(
         conversation: Some(surface.clone()),
     };
 
-    // Reaction choreography (best-effort, never blocks the turn):
-    // 👀 received → ⚙️ turn in flight, removed at terminal state →
-    // ✅ answer delivered.
-    const ACK: &str = "👀";
-    const WORKING: &str = "⚙️";
-    const DONE: &str = "✅";
     react(&app, &raw_channel, &message_id, true, ACK).await;
 
     let session_key = app.session_key(
@@ -4229,7 +4292,7 @@ async fn run_discord_chat(
             !active.is_empty() || cancelled_queued != 0,
             interrupted.is_err(),
         );
-        let _ = deliver_chat_chunks(&app, &surface, &message_id, &raw_channel, &reply).await;
+        let _ = deliver_chat_chunks(&app, &surface, &message_id, &raw_channel, &reply, None).await;
         let _ = state
             .executions
             .complete_gateway_ingress("discord", &ingress_installation, &message_id)
@@ -4304,24 +4367,10 @@ async fn run_discord_chat(
     }
     // The model reads mentions as names, not raw ids.
     let text = named_mentions(&text, &payload);
-    // In a shared thread several people talk in one conversation, so each
-    // message names who wrote it.
-    let author_name = payload
-        .pointer("/author/global_name")
-        .and_then(Value::as_str)
-        .or_else(|| payload.pointer("/author/username").and_then(Value::as_str))
-        .unwrap_or(&author_id);
-    // A sibling bot wrote this message. It shares the thread's session with
-    // the people there, so without a label the model reads it as one more
-    // request from them.
+    let author_name = author_name(&payload, &author_id);
     let from_bot = principal == "peer";
-    let spoken = if from_bot {
-        format!("[{author_name}, a bot] {text}")
-    } else if app.settings.shared_thread_sessions && thread_id.is_some() {
-        format!("[{author_name}] {text}")
-    } else {
-        text.clone()
-    };
+    let shared = app.settings.shared_thread_sessions && thread_id.is_some();
+    let spoken = spoken_text(author_name, from_bot, shared, &text);
     let principal_tools = tool_list_for_principal(&app.settings.principal_tools, &principal);
     let no_tools = principal_tools.as_ref().is_some_and(Vec::is_empty);
     // Bots, persona and recalled memory reach the model for this turn only
@@ -4360,7 +4409,9 @@ async fn run_discord_chat(
         agentos::RunToolPolicy::default()
     };
     let tool_policy = restrict_to_principal(tool_policy, principal_tools.as_ref());
-    let tool_policy = require_cards_for_principal(tool_policy, &principal);
+    let tool_policy = require_cards_for_principal(tool_policy, &principal)
+        .with_owner(principal == UNRESTRICTED_PRINCIPAL)
+        .with_unattended(payload.get(REMINDER_TURN).is_some());
     // Memory tools scope every read and write to this caller; reminder
     // tools deliver back to this user in this conversation.
     let tool_policy = tool_policy.with_caller(agentos_core::tool::ToolCaller {
@@ -4415,6 +4466,21 @@ async fn run_discord_chat(
         return;
     }
 
+    let delivery = ChatDelivery {
+        conversation_key: session_key.clone(),
+        message_id: message_id.clone(),
+        raw_channel: raw_channel.clone(),
+        parent_channel: parent_channel.clone(),
+        thread_id: thread_id.clone(),
+        surface: surface.clone(),
+        author_id: author_id.clone(),
+        guild_id: guild_id.clone(),
+        installation_id: ingress_installation.clone(),
+        principal_id: principal.clone(),
+        from_bot,
+        expected_artifact: expected_artifact.clone(),
+        reminder: payload.get(REMINDER_TURN).and_then(Value::as_i64),
+    };
     let outcome = state
         .runtime
         .submit(crate::runtime_control::RuntimeTurnRequest {
@@ -4436,6 +4502,7 @@ async fn run_discord_chat(
             request_hash: message_id.clone(),
             usage_account: Some(usage_account),
             usage_reservation,
+            delivery: Some(delivery.clone()),
         })
         .await;
     typing_alive.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -4466,9 +4533,20 @@ async fn run_discord_chat(
                 }
             };
             if generation > 0 {
+                let saved = state
+                    .settings
+                    .execution
+                    .resume_after_restart
+                    .then(|| serde_json::to_string(&delivery).ok())
+                    .flatten();
                 if let Err(error) = state
                     .executions
-                    .bind_gateway_execution(&session_key, generation, &entry.spec.id)
+                    .bind_gateway_execution(
+                        &session_key,
+                        generation,
+                        &entry.spec.id,
+                        saved.as_deref(),
+                    )
                     .await
                 {
                     tracing::warn!(%error, "durable discord execution bind failed");
@@ -4480,152 +4558,15 @@ async fn run_discord_chat(
             // "(edited)" noise — the bubble IS the progress indicator).
             react(&app, &raw_channel, &message_id, false, ACK).await;
             react(&app, &raw_channel, &message_id, true, WORKING).await;
-            // Whether the run completed, which settles the messages it read.
-            let mut answered = false;
-            match chat_terminal(&app, &state, &surface, &entry).await {
-                Ok(final_text) => {
-                    // Tool results are masked before the model sees them. An
-                    // answer can still carry a known secret (one already in
-                    // an older session history, for example), so the text
-                    // that goes to the channel and to memory is masked too.
-                    let final_text = agentos_core::secrets::redact_owned(final_text);
-                    // A model without tools sometimes writes the tool call
-                    // as text. That is never an answer: a person gets the
-                    // "no output" line, another bot gets silence.
-                    let final_text = match without_tool_markup(&final_text) {
-                        cleaned if !cleaned.is_empty() => cleaned,
-                        _ if from_bot => String::new(),
-                        _ => app.catalog.text("chat.run_no_output"),
-                    };
-                    if let Some(path) = &expected_artifact {
-                        if !path.is_file() {
-                            let error = app
-                                .catalog
-                                .render("chat.artifact_missing", &[("path", &path.display())]);
-                            tracing::warn!(artifact = %path.display(), "discord artifact contract failed");
-                            react(&app, &raw_channel, &message_id, false, WORKING).await;
-                            send_chat_reply(&app, &surface, error).await;
-                            if generation > 0 {
-                                let _ = state
-                                    .executions
-                                    .finish_gateway_turn(&session_key, generation, "failed")
-                                    .await;
-                            }
-                            let _ = state
-                                .executions
-                                .finish_gateway_message(&session_key, &message_id)
-                                .await;
-                            close_steer(&state, &session_key, false).await;
-                            schedule_next_discord_chat(
-                                app.clone(),
-                                state.clone(),
-                                session_key.clone(),
-                            );
-                            let _ = state
-                                .executions
-                                .complete_gateway_ingress(
-                                    "discord",
-                                    &ingress_installation,
-                                    &message_id,
-                                )
-                                .await;
-                            return;
-                        }
-                    }
-                    if state.memory.is_some() {
-                        let turn = Turn {
-                            id: format!("agentos:execution:{}", entry.spec.id),
-                            session_id: session.to_string(),
-                            channel_id: parent_channel.clone(),
-                            thread_id: thread_id.clone(),
-                            author_id: app
-                                .settings
-                                .application_id
-                                .clone()
-                                .unwrap_or_else(|| "agentos".into()),
-                            role: "assistant".into(),
-                            content: final_text.clone(),
-                            reply_to_id: Some(message_id.clone()),
-                            occurred_at_ms: gateway_now_ms(),
-                        };
-                        record_in_background(state.memory.as_ref(), &memory_scope, turn, "answer");
-                    }
-                    react(&app, &raw_channel, &message_id, false, WORKING).await;
-                    react(&app, &raw_channel, &message_id, true, DONE).await;
-                    let delivery_key = format!("discord:{session_key}:{generation}:answer");
-                    match state
-                        .executions
-                        .claim_gateway_delivery(&delivery_key, &session_key, generation, "answer")
-                        .await
-                    {
-                        Ok(true) => {
-                            match deliver_chat_chunks(
-                                &app,
-                                &surface,
-                                &message_id,
-                                &raw_channel,
-                                &final_text,
-                            )
-                            .await
-                            {
-                                Ok(()) => {
-                                    if let Err(error) = state
-                                        .executions
-                                        .complete_gateway_delivery(&delivery_key)
-                                        .await
-                                    {
-                                        tracing::warn!(%error, "discord delivery completion persist failed");
-                                    }
-                                }
-                                Err(error) => {
-                                    tracing::warn!(%error, "discord answer delivery exhausted retries");
-                                    let _ =
-                                        state.executions.fail_gateway_delivery(&delivery_key).await;
-                                }
-                            }
-                        }
-                        Ok(false) => {
-                            tracing::debug!(%delivery_key, "suppressed duplicate discord answer")
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "discord delivery reservation failed closed")
-                        }
-                    }
-                    if generation > 0 {
-                        let _ = state
-                            .executions
-                            .finish_gateway_turn(&session_key, generation, "completed")
-                            .await;
-                    }
-                    answered = true;
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "discord chat run ended abnormally");
-                    react(&app, &raw_channel, &message_id, false, WORKING).await;
-                    // A turn cancelled because the process is stopping says
-                    // nothing now. It stays `running` in the store, so the
-                    // next boot reports it with `chat.restarted`.
-                    let stopping = error.is_empty() && state.is_shutting_down();
-                    if !error.is_empty() {
-                        send_chat_reply(&app, &surface, error).await;
-                    }
-                    if generation > 0 && !stopping {
-                        let _ = state
-                            .executions
-                            .finish_gateway_turn(&session_key, generation, "failed")
-                            .await;
-                    }
-                }
-            }
-            if let Err(error) = state
-                .executions
-                .finish_gateway_message(&session_key, &message_id)
-                .await
-            {
-                tracing::warn!(%error, "discord inbox completion failed");
-            }
-            close_steer(&state, &session_key, answered).await;
-            schedule_next_discord_chat(app.clone(), state.clone(), session_key.clone());
+            let turn = ChatTurn {
+                delivery,
+                session_id: session.to_string(),
+                execution_id: entry.spec.id.clone(),
+                generation,
+                progress_message: None,
+                announced: Default::default(),
+            };
+            follow_turn(&app, &state, turn, &entry).await;
         }
         Err(error) if error.code == "session_busy" => {
             let payload_json = payload.to_string();
@@ -4709,6 +4650,453 @@ async fn run_discord_chat(
     {
         tracing::warn!(%error, "discord ingress completion failed");
     }
+}
+
+/// Reaction choreography (best-effort, never blocks the turn):
+/// 👀 received → ⚙️ turn in flight, removed at terminal state →
+/// ✅ answer delivered.
+const ACK: &str = "👀";
+const WORKING: &str = "⚙️";
+const DONE: &str = "✅";
+
+fn author_name<'a>(payload: &'a Value, author_id: &'a str) -> &'a str {
+    payload
+        .pointer("/author/global_name")
+        .and_then(Value::as_str)
+        .or_else(|| payload.pointer("/author/username").and_then(Value::as_str))
+        .unwrap_or(author_id)
+}
+
+/// A message as the model reads it. In a `shared` thread several people
+/// talk in one conversation, so each message names who wrote it. A sibling
+/// bot shares the session with the people there, so without a label the
+/// model reads its message as one more request from them.
+fn spoken_text(author_name: &str, from_bot: bool, shared: bool, text: &str) -> String {
+    if from_bot {
+        format!("[{author_name}, a bot] {text}")
+    } else if shared {
+        format!("[{author_name}] {text}")
+    } else {
+        text.to_owned()
+    }
+}
+
+/// A turn whose run was accepted, followed by the process that accepted it
+/// or by the next one.
+struct ChatTurn {
+    delivery: ChatDelivery,
+    session_id: String,
+    execution_id: String,
+    generation: u64,
+    /// The status message that is in the channel.
+    progress_message: Option<String>,
+    /// Permission requests whose card is in the channel already.
+    announced: std::collections::HashSet<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnEnd {
+    Answered,
+    Failed,
+    /// The server stops; the next process follows the turn to its end.
+    GoesOn,
+}
+
+/// Follows a run to its end and answers the person.
+async fn follow_turn(
+    app: &Arc<GatewayApp>,
+    state: &Arc<ServerState>,
+    mut turn: ChatTurn,
+    entry: &Arc<crate::registry::ExecutionEntry>,
+) -> TurnEnd {
+    match chat_terminal(app, state, &mut turn, entry).await {
+        Some(result) => finish_turn(app, state, &turn, result).await,
+        None => TurnEnd::GoesOn,
+    }
+}
+
+/// Posts the answer of a turn, or why there is none, and closes its
+/// records. An empty error says nothing.
+async fn finish_turn(
+    app: &Arc<GatewayApp>,
+    state: &Arc<ServerState>,
+    turn: &ChatTurn,
+    result: Result<String, String>,
+) -> TurnEnd {
+    let generation = turn.generation;
+    let ChatDelivery {
+        conversation_key,
+        message_id,
+        raw_channel,
+        surface,
+        ..
+    } = &turn.delivery;
+    let result = result.and_then(|text| match &turn.delivery.expected_artifact {
+        Some(path) if !path.is_file() => {
+            tracing::warn!(artifact = %path.display(), "discord artifact contract failed");
+            let error = app
+                .catalog
+                .render("chat.artifact_missing", &[("path", &path.display())]);
+            Err(error)
+        }
+        _ => Ok(text),
+    });
+    react(app, raw_channel, message_id, false, WORKING).await;
+    // Whether the run completed, which settles the messages it read.
+    let answered = result.is_ok();
+    match result {
+        Ok(final_text) => {
+            // Tool results are masked before the model sees them. An
+            // answer can still carry a known secret (one already in
+            // an older session history, for example), so the text
+            // that goes to the channel and to memory is masked too.
+            let final_text = agentos_core::secrets::redact_owned(final_text);
+            // A model without tools sometimes writes the tool call
+            // as text. That is never an answer: a person gets the
+            // "no output" line, another bot gets silence.
+            let final_text = match without_tool_markup(&final_text) {
+                cleaned if !cleaned.is_empty() => cleaned,
+                _ if turn.delivery.from_bot => String::new(),
+                _ => app.catalog.text("chat.run_no_output"),
+            };
+            if state.memory.is_some() {
+                let scope = MemoryScope {
+                    installation_id: turn.delivery.installation_id.clone(),
+                    principal_id: turn.delivery.principal_id.clone(),
+                    guild_id: turn.delivery.guild_id.clone(),
+                    user_id: turn.delivery.author_id.clone(),
+                    conversation: Some(surface.clone()),
+                };
+                let answer = Turn {
+                    id: format!("agentos:execution:{}", turn.execution_id),
+                    session_id: turn.session_id.clone(),
+                    channel_id: turn.delivery.parent_channel.clone(),
+                    thread_id: turn.delivery.thread_id.clone(),
+                    author_id: app
+                        .settings
+                        .application_id
+                        .clone()
+                        .unwrap_or_else(|| "agentos".into()),
+                    role: "assistant".into(),
+                    content: final_text.clone(),
+                    reply_to_id: Some(message_id.clone()),
+                    occurred_at_ms: gateway_now_ms(),
+                };
+                record_in_background(state.memory.as_ref(), &scope, answer, "answer");
+            }
+            react(app, raw_channel, message_id, true, DONE).await;
+            deliver_answer(app, state, turn, &final_text).await;
+            if generation > 0 {
+                let _ = state
+                    .executions
+                    .finish_gateway_turn(conversation_key, generation, "completed")
+                    .await;
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "discord chat run ended abnormally");
+            // A turn cancelled because the process is stopping says
+            // nothing now. It stays `running` in the store, so the
+            // next boot reports it with `chat.restarted`.
+            let stopping = error.is_empty() && state.is_shutting_down();
+            if !error.is_empty() {
+                send_chat_reply(app, surface, error).await;
+            }
+            if generation > 0 && !stopping {
+                let _ = state
+                    .executions
+                    .finish_gateway_turn(conversation_key, generation, "failed")
+                    .await;
+            }
+        }
+    }
+    if let Err(error) = state
+        .executions
+        .finish_gateway_message(conversation_key, message_id)
+        .await
+    {
+        tracing::warn!(%error, "discord inbox completion failed");
+    }
+    close_steer(state, conversation_key, answered).await;
+    schedule_next_discord_chat(app.clone(), state.clone(), conversation_key.clone());
+    if answered {
+        TurnEnd::Answered
+    } else {
+        TurnEnd::Failed
+    }
+}
+
+/// Sends the answer, unless this turn's answer was already delivered.
+async fn deliver_answer(app: &GatewayApp, state: &ServerState, turn: &ChatTurn, text: &str) {
+    let to = &turn.delivery;
+    let key = format!("discord:{}:{}:answer", to.conversation_key, turn.generation);
+    let executions = &state.executions;
+    match executions
+        .claim_gateway_delivery(&key, &to.conversation_key, turn.generation, "answer")
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::debug!(%key, "suppressed duplicate discord answer");
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(%error, "discord delivery reservation failed closed");
+            return;
+        }
+    }
+    let sent = deliver_chat_chunks(
+        app,
+        &to.surface,
+        &to.message_id,
+        &to.raw_channel,
+        text,
+        Some(&turn.execution_id),
+    )
+    .await;
+    match sent {
+        Ok(()) => {
+            if let Err(error) = executions.complete_gateway_delivery(&key).await {
+                tracing::warn!(%error, "discord delivery completion persist failed");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "discord answer delivery exhausted retries");
+            let _ = executions.fail_gateway_delivery(&key).await;
+        }
+    }
+}
+
+/// How the conversation keys of the main bot begin.
+const MAIN_BOT_PREFIX: &str = "discord";
+
+fn extra_bot_prefix(bot: &crate::config::ExtraBotSettings) -> String {
+    format!("{MAIN_BOT_PREFIX}:{}", bot.application_id)
+}
+
+/// Whether a conversation key belongs to the bot with this prefix.
+fn owns_conversation(prefix: &str, key: &str) -> bool {
+    key.strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .is_some_and(|rest| {
+            rest.starts_with("thread:") || rest.starts_with("dm:") || rest.starts_with("channel:")
+        })
+}
+
+/// Whether a bot of this configuration answers in the conversation.
+pub fn serves_conversation(
+    settings: Option<&crate::config::DiscordGatewaySettings>,
+    conversation_key: &str,
+) -> bool {
+    settings.is_some_and(|main| {
+        let extras = main.extra_bots.iter().filter(|bot| bot.bot_token.is_some());
+        owns_conversation(MAIN_BOT_PREFIX, conversation_key)
+            || extras
+                .map(extra_bot_prefix)
+                .any(|prefix| owns_conversation(&prefix, conversation_key))
+    })
+}
+
+/// A turn of the previous process, ready to be followed by this one.
+pub struct ResumedTurn {
+    turn: OpenTurn,
+    /// The answer, when the run had completed before the restart.
+    answer: String,
+    /// The buttons of the cards that are in the channel.
+    buttons: Vec<crate::persist::CardButton>,
+}
+
+/// Gives the turns that outlive a restart their follow-ups back, before
+/// their runs go on: what the run had read stays read, the rest waits for
+/// its next step. New follow-ups join as in any running turn.
+pub async fn take_up_turns(
+    settings: &crate::config::ServerSettings,
+    store: &dyn agentos::session::SessionStore,
+    executions: &crate::persist::ExecutionStore,
+    turns: Vec<OpenTurn>,
+    going_on: &mut [crate::run_record::GoingOn],
+) -> Result<Vec<ResumedTurn>, String> {
+    let shared_threads = settings
+        .gateway
+        .discord
+        .as_ref()
+        .is_some_and(|discord| discord.shared_thread_sessions);
+    let mut resumed = Vec::with_capacity(turns.len());
+    for turn in turns {
+        let to = &turn.delivery;
+        let session = crate::supervisor::parse_session_id(&turn.session_id);
+        let messages = store
+            .load_messages(session)
+            .await
+            .map_err(|error| format!("reading the conversation of a turn: {error}"))?;
+        let mut read = follow_ups_read(&messages, &turn.input_text);
+        let mut waiting = Vec::new();
+        let (mut sent, mut unread) = (Vec::new(), Vec::new());
+        for row in executions
+            .steered_gateway_messages(&to.conversation_key)
+            .await?
+        {
+            let payload: Value = serde_json::from_str(&row.payload_json).unwrap_or_default();
+            let spoken = spoken_text(
+                author_name(&payload, &to.author_id),
+                to.from_bot,
+                shared_threads && to.thread_id.is_some(),
+                &row.input_text,
+            );
+            let row = (row.message_id, row.payload_json, row.input_text);
+            match read.iter().position(|text| *text == spoken) {
+                Some(index) => {
+                    read.remove(index);
+                    sent.push((spoken, row));
+                }
+                None => {
+                    waiting.push(spoken);
+                    unread.push(row);
+                }
+            }
+        }
+        let (read, mut sent): (Vec<_>, Vec<_>) = sent.into_iter().unzip();
+        sent.append(&mut unread);
+        let queue = Arc::new(agentos::SteerQueue::going_on(read, waiting));
+        let run = going_on
+            .iter_mut()
+            .find(|on| on.run.row.id == turn.execution_id);
+        if let Some(run) = run {
+            run.steer = Some(queue.clone());
+        }
+        chat_steers().lock().expect("chat steers").insert(
+            to.conversation_key.clone(),
+            ActiveSteer {
+                author: to.author_id.clone(),
+                queue,
+                sent,
+            },
+        );
+        let last = messages
+            .iter()
+            .rfind(|message| message.role == agentos_core::message::Role::Assistant);
+        resumed.push(ResumedTurn {
+            answer: last.map(|message| message.text()).unwrap_or_default(),
+            buttons: executions.card_buttons(&turn.execution_id).await?,
+            turn,
+        });
+    }
+    Ok(resumed)
+}
+
+/// The follow-ups that joined the run started with `input_text`, as the
+/// model read them.
+fn follow_ups_read(messages: &[agentos_core::message::Message], input_text: &str) -> Vec<String> {
+    use agentos_core::message::{ContentBlock, Role};
+    let texts = |message: &agentos_core::message::Message| -> Vec<String> {
+        message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } if message.role == Role::User => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let began = messages
+        .iter()
+        .rposition(|message| texts(message).iter().any(|text| text == input_text));
+    let Some(began) = began else {
+        return Vec::new();
+    };
+    messages[began..]
+        .iter()
+        .flat_map(texts)
+        .filter_map(|text| {
+            let text = text.strip_prefix(agentos::STEERED_PREFIX)?;
+            text.strip_suffix("\n</message-while-working>")
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// Follows the turns of the previous process to their answers.
+pub fn resume_turns(bots: &Arc<BotRouter>, state: &Arc<ServerState>, turns: Vec<ResumedTurn>) {
+    for resumed in turns {
+        let ResumedTurn {
+            turn,
+            answer,
+            buttons,
+        } = resumed;
+        let key = &turn.delivery.conversation_key;
+        let Some(app) = bots.all().find(|app| app.owns_session_key(key)).cloned() else {
+            continue;
+        };
+        let mut announced = std::collections::HashSet::new();
+        for button in buttons {
+            announced.insert(button.permission_id);
+            app.confirmations.restore(gw::ExpiringConfirmation {
+                token: button.token,
+                payload: button.payload,
+                owner_key: APPROVALS_OWNER.to_owned(),
+                expires_at: std::time::UNIX_EPOCH
+                    + std::time::Duration::from_millis(button.expires_ms),
+            });
+        }
+        let (bots, state) = (bots.clone(), state.clone());
+        tokio::spawn(async move {
+            let reminder = turn.delivery.reminder;
+            let entry = state.supervisor.registry.get(&turn.execution_id).await;
+            let turn = ChatTurn {
+                delivery: turn.delivery,
+                session_id: turn.session_id,
+                execution_id: turn.execution_id,
+                generation: turn.generation,
+                progress_message: turn.progress_message,
+                announced,
+            };
+            let end = match entry {
+                Some(entry) => follow_turn(&app, &state, turn, &entry).await,
+                None => {
+                    let status = turn.progress_message.as_deref();
+                    clear_chat_progress(&app, &turn.delivery.surface, status).await;
+                    finish_turn(&app, &state, &turn, Ok(answer)).await
+                }
+            };
+            let store = state.reminders.clone();
+            if let (Some(store), Some(id)) = (store, reminder) {
+                if end != TurnEnd::GoesOn {
+                    let delivery = Arc::new(ReminderDelivery { bots, state });
+                    crate::reminders::settle_resumed(
+                        &store,
+                        delivery,
+                        id,
+                        end == TurnEnd::Answered,
+                    )
+                    .await;
+                }
+            }
+        });
+    }
+}
+
+/// Calls the restart notice names at most.
+const RESTART_NOTICE_CALLS: usize = 5;
+
+/// What a person reads when their turn was cut off and does not go on.
+fn restart_notice(catalog: &gw::Catalog, calls: &[crate::run_record::UncertainCall]) -> String {
+    if calls.is_empty() {
+        return catalog.text("chat.restarted");
+    }
+    let redact = agentos_core::secrets::redact_owned;
+    let mut lines: Vec<String> = calls
+        .iter()
+        .take(RESTART_NOTICE_CALLS)
+        .map(|call| {
+            let summary = permission_request_summary(catalog, &call.tool, &call.input);
+            format!("\u{2022} {}", redact(summary))
+        })
+        .collect();
+    let more = calls.len().saturating_sub(RESTART_NOTICE_CALLS);
+    if more > 0 {
+        lines.push(catalog.render("chat.restarted.more", &[("count", &more)]));
+    }
+    catalog.render("chat.restarted.uncertain", &[("calls", &lines.join("\n"))])
 }
 
 /// The one notice a person gets when a daily token limit refuses their
@@ -5218,7 +5606,8 @@ fn gateway_now_ms() -> u64 {
 }
 
 /// Follows the execution entry until it reaches terminal state and returns
-/// its final text. There is no wall-clock limit: a turn ends when it finishes,
+/// its final text, or why there is none; `None` when the server stops and
+/// the run goes on in the next process. There is no wall-clock limit: a turn ends when it finishes,
 /// fails, or the user stops it (`/stop`, see `is_stop_request`). Every
 /// permission id is surfaced once, permission expiry stops the Discord turn
 /// instead of inviting a silent retry loop, and one editable status message
@@ -5230,18 +5619,19 @@ const CHAT_PROGRESS_HEARTBEAT: std::time::Duration = std::time::Duration::from_s
 async fn chat_terminal(
     app: &GatewayApp,
     state: &Arc<ServerState>,
-    surface: &str,
+    turn: &mut ChatTurn,
     entry: &Arc<crate::registry::ExecutionEntry>,
-) -> Result<String, String> {
+) -> Option<Result<String, String>> {
     let started = std::time::Instant::now();
     let mut next_progress = started + CHAT_PROGRESS_DELAY;
     let mut next_heartbeat = started + CHAT_PROGRESS_HEARTBEAT;
-    let mut progress_message = None;
+    let surface = turn.delivery.surface.clone();
+    let surface = surface.as_str();
     let catalog = &app.catalog;
     let mut progress_text = catalog.text("progress.thinking");
     let mut progress_changed = true;
     let mut tool_activity = std::collections::HashMap::<String, String>::new();
-    let mut announced_permissions = std::collections::HashSet::new();
+    let mut announced_permissions = std::mem::take(&mut turn.announced);
     let mut events = entry.subscribe();
     loop {
         let live = entry.status_async().await;
@@ -5253,15 +5643,7 @@ async fn chat_terminal(
             let unseen = unseen_permission_notices(&announced_permissions, pending);
             if let Some(notice) = unseen.first() {
                 progress_text = permission_wait_activity(catalog, notice);
-                publish_chat_progress(
-                    app,
-                    surface,
-                    &mut progress_message,
-                    &progress_text,
-                    started.elapsed(),
-                    true,
-                )
-                .await;
+                show_progress(app, state, turn, &progress_text, started.elapsed(), true).await;
                 progress_changed = false;
                 next_progress = std::time::Instant::now() + CHAT_PROGRESS_INTERVAL;
                 next_heartbeat = std::time::Instant::now() + CHAT_PROGRESS_HEARTBEAT;
@@ -5282,20 +5664,19 @@ async fn chat_terminal(
         if ((progress_changed && now >= next_progress) || now >= next_heartbeat)
             && !matches!(live.status, crate::api::RunStatus::WaitingPermission)
         {
-            publish_chat_progress(
-                app,
-                surface,
-                &mut progress_message,
-                &progress_text,
-                started.elapsed(),
-                progress_changed,
-            )
-            .await;
+            let elapsed = started.elapsed();
+            show_progress(app, state, turn, &progress_text, elapsed, progress_changed).await;
             progress_changed = false;
             next_progress = now + CHAT_PROGRESS_INTERVAL;
             next_heartbeat = now + CHAT_PROGRESS_HEARTBEAT;
         }
-        match tokio::time::timeout(std::time::Duration::from_millis(400), events.recv()).await {
+        let next = tokio::time::timeout(std::time::Duration::from_millis(400), events.recv());
+        let next = tokio::select! {
+            // The status message stays: the next process goes on with it.
+            _ = entry.paused.cancelled() => return None,
+            next = next => next,
+        };
+        match next {
             Ok(Ok(envelope)) => match &envelope.data.event {
                 crate::events::ExecutionEvent::PermissionRequested {
                     permission_id,
@@ -5316,15 +5697,8 @@ async fn chat_terminal(
                     );
                     if let Some(notice) = unseen.first() {
                         progress_text = permission_wait_activity(catalog, notice);
-                        publish_chat_progress(
-                            app,
-                            surface,
-                            &mut progress_message,
-                            &progress_text,
-                            started.elapsed(),
-                            true,
-                        )
-                        .await;
+                        let elapsed = started.elapsed();
+                        show_progress(app, state, turn, &progress_text, elapsed, true).await;
                         progress_changed = false;
                         next_progress = std::time::Instant::now() + CHAT_PROGRESS_INTERVAL;
                         next_heartbeat = std::time::Instant::now() + CHAT_PROGRESS_HEARTBEAT;
@@ -5345,17 +5719,17 @@ async fn chat_terminal(
                     permission_id,
                     outcome: crate::events::PermissionOutcome::Timeout,
                 } if announced_permissions.contains(permission_id) => {
-                    clear_chat_progress(app, surface, progress_message.as_deref()).await;
+                    clear_chat_progress(app, surface, turn.progress_message.as_deref()).await;
                     entry.cancel.cancel();
-                    return Err(catalog.text("chat.permission_expired"));
+                    return Some(Err(catalog.text("chat.permission_expired")));
                 }
                 crate::events::ExecutionEvent::PermissionDecided {
                     permission_id,
                     outcome: crate::events::PermissionOutcome::Denied,
                 } if take_undeliverable(permission_id) => {
-                    clear_chat_progress(app, surface, progress_message.as_deref()).await;
+                    clear_chat_progress(app, surface, turn.progress_message.as_deref()).await;
                     entry.cancel.cancel();
-                    return Err(catalog.text("chat.permission_undeliverable"));
+                    return Some(Err(catalog.text("chat.permission_undeliverable")));
                 }
                 crate::events::ExecutionEvent::PermissionDecided {
                     outcome: crate::events::PermissionOutcome::Allowed,
@@ -5409,9 +5783,9 @@ async fn chat_terminal(
             Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => {}
         }
     }
-    clear_chat_progress(app, surface, progress_message.as_deref()).await;
+    clear_chat_progress(app, surface, turn.progress_message.as_deref()).await;
     let snapshot = entry.terminal_snapshot.lock().await.clone();
-    match snapshot {
+    let result = match snapshot {
         Some(terminal) if !terminal.final_text.is_empty() => Ok(terminal.final_text),
         Some(terminal) => match terminal.status {
             crate::api::RunStatus::Failed => Err(match &terminal.error_message {
@@ -5435,6 +5809,41 @@ async fn chat_terminal(
             _ => Err(catalog.text("chat.run_no_output")),
         },
         None => Ok(String::new()),
+    };
+    Some(result)
+}
+
+/// Shows what the turn is doing, and saves which message says it, so that
+/// the next process finds it after a crash.
+async fn show_progress(
+    app: &GatewayApp,
+    state: &ServerState,
+    turn: &mut ChatTurn,
+    text: &str,
+    elapsed: std::time::Duration,
+    move_to_latest: bool,
+) {
+    let before = turn.progress_message.clone();
+    publish_chat_progress(
+        app,
+        &turn.delivery.surface,
+        &mut turn.progress_message,
+        text,
+        elapsed,
+        move_to_latest,
+    )
+    .await;
+    if turn.progress_message == before || turn.generation == 0 {
+        return;
+    }
+    let key = &turn.delivery.conversation_key;
+    let message = turn.progress_message.as_deref();
+    let saved = state
+        .executions
+        .save_turn_progress(key, turn.generation, message)
+        .await;
+    if let Err(error) = saved {
+        tracing::warn!(%error, "saving the status message of a discord turn failed");
     }
 }
 
@@ -5830,6 +6239,9 @@ async fn deliver_chat_chunks(
     source: &str,
     source_channel: &str,
     text: &str,
+    // The run whose answer this is. The answer is then sent again without
+    // being posted twice, also by the next process.
+    answer_of: Option<&str>,
 ) -> Result<(), String> {
     // Nothing to say is not a message: Discord rejects an empty one.
     if text.trim().is_empty() {
@@ -5842,7 +6254,8 @@ async fn deliver_chat_chunks(
         if index == 0 && same_channel {
             payload["message_reference"] = json!({ "type": 0, "message_id": source });
         }
-        if let Err(error) = send_chat_chunk(app, surface, &payload).await {
+        let nonce = answer_of.map_or_else(chat_nonce, |run| answer_nonce(run, index));
+        if let Err(error) = send_chat_chunk(app, surface, &payload, &nonce).await {
             record_dead_chunks(app, surface, source, same_channel, &chunks, index, &error).await;
             return Err(error);
         }
@@ -5909,12 +6322,17 @@ async fn record_dead_chunks(
 const CHAT_CHUNK_ATTEMPTS: u32 = 3;
 
 /// One Discord send with its bounded retry budget (200/400 ms back-off).
-async fn send_chat_chunk(app: &GatewayApp, surface: &str, payload: &Value) -> Result<(), String> {
+async fn send_chat_chunk(
+    app: &GatewayApp,
+    surface: &str,
+    payload: &Value,
+    nonce: &str,
+) -> Result<(), String> {
     // One nonce for every attempt: when a send reached Discord but its
     // response was lost, the retry returns that message instead of posting
     // the chunk twice.
     let mut payload = payload.clone();
-    payload["nonce"] = json!(chat_nonce());
+    payload["nonce"] = json!(nonce);
     payload["enforce_nonce"] = json!(true);
     retry_chat_send(|| app.api.create_message(surface, &payload)).await
 }
@@ -5968,6 +6386,15 @@ fn chat_nonce() -> String {
         crate::persist::now_ms(),
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     )
+}
+
+/// The nonce of one chunk of a run's answer, the same in every process.
+fn answer_nonce(execution_id: &str, index: usize) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(format!("{execution_id}:{index}"));
+    let mut nonce: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    nonce.truncate(25);
+    nonce
 }
 
 /// Discord message limit is 2000 chars; split with boundary discipline
@@ -7318,6 +7745,7 @@ mod tests {
         let sources = [
             include_str!("gateway.rs"),
             include_str!("gateway/question_cards.rs"),
+            include_str!("gateway/auto_commands.rs"),
             include_str!("mcp_status.rs"),
             include_str!("quiet_hours.rs"),
             include_str!("outbox.rs"),
@@ -7527,6 +7955,7 @@ mod tests {
             crate::persist::ExecutionStore::open(&dir.path().join("executions.sqlite3"))
                 .await
                 .expect("reopen");
+        restarted.recover_gateway(&[], &[]).await.expect("recover");
         assert_eq!(queued_ids(&restarted, "steer-crash").await, ["c1"]);
     }
 
@@ -7633,41 +8062,58 @@ mod tests {
         app: Arc<GatewayApp>,
         state: Arc<ServerState>,
         discord: Arc<FakeDiscord>,
+        model: Arc<agentos::MockProvider>,
         tag: &'static str,
         _dir: tempfile::TempDir,
     }
 
     impl BudgetChat {
         async fn start(tag: &'static str, budgets: BudgetSettings, answers: &[&str]) -> Self {
+            let turns = answers
+                .iter()
+                .map(|text| agentos::MockTurn::Text((*text).to_owned()))
+                .collect();
+            Self::start_in(tag, budgets, turns, agentos::auto_mode::Mode::Ask).await
+        }
+
+        /// With the default tools, the `permissions.mode` given, and a
+        /// `member` who may use the shell and write files.
+        async fn start_in(
+            tag: &'static str,
+            budgets: BudgetSettings,
+            turns: Vec<agentos::MockTurn>,
+            mode: agentos::auto_mode::Mode,
+        ) -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let sessions: Arc<dyn agentos::SessionStore> =
                 Arc::new(agentos::session::memory::MemoryStore::new());
-            let agent = agentos::Agent::builder()
+            let model = Arc::new(agentos::MockProvider::new(turns));
+            let mut agent = agentos::Agent::builder()
                 .name("budget-chat")
                 .workspace(dir.path())
                 .model("mock/text")
                 .with_session_store(sessions.clone())
-                .with_mock_provider(
-                    answers
-                        .iter()
-                        .map(|text| agentos::MockTurn::Text((*text).to_owned()))
-                        .collect(),
-                )
-                .build()
-                .expect("agent");
+                .with_provider(model.clone());
+            let mut principal_tools = std::collections::BTreeMap::new();
+            if mode != agentos::auto_mode::Mode::Ask {
+                agent = agent.with_default_tools();
+                let tools = ["shell", "write_file"].map(str::to_owned);
+                principal_tools.insert("member".to_owned(), tools.to_vec());
+            }
+            let agent = agent.build().expect("agent");
             let settings = crate::config::ServerSettings {
                 budgets,
                 ..Default::default()
             };
-            let state = ServerState::start(crate::state::ServerConfig::new(
+            let config = crate::state::ServerConfig::new(
                 agent,
                 sessions,
-                dir.path().join("executions.sqlite3"),
+                dir.path().join(".agentos/executions.sqlite3"),
                 settings,
                 Vec::new(),
-            ))
-            .await
-            .expect("state");
+            )
+            .with_auto_mode(mode, None);
+            let state = ServerState::start(config).await.expect("state");
             let bind = |user: &str, principal: &str| {
                 (String::new(), format!("{tag}-{user}"), principal.to_owned())
             };
@@ -7678,6 +8124,7 @@ mod tests {
                     bind("olivia", "operator"),
                     bind("zorp", "peer"),
                 ],
+                principal_tools: principal_tools.into_iter().collect(),
                 ..Default::default()
             };
             let mut app = GatewayApp::build(
@@ -7695,6 +8142,7 @@ mod tests {
                 app: Arc::new(app),
                 state,
                 discord,
+                model,
                 tag,
                 _dir: dir,
             }
@@ -7748,6 +8196,163 @@ mod tests {
         }
     }
 
+    // spec: claude-subscription.R-023
+    #[tokio::test]
+    async fn only_a_turn_of_the_operator_asks_the_model_as_the_owner() {
+        let answers = ["one", "two"];
+        let chat = BudgetChat::start("asowner", BudgetSettings::default(), &answers).await;
+        chat.say("as1", "ann", "hello").await;
+        chat.say("as2", "olivia", "hello").await;
+        let origins = chat.model.origins();
+        let owner: Vec<bool> = origins.iter().map(|origin| origin.owner).collect();
+        assert_eq!(owner, [false, true], "a member, then the operator");
+        assert!(origins.iter().all(|origin| origin.run.is_some()));
+    }
+
+    fn tool_turn(tool: &str, input: Value) -> Vec<agentos::MockTurn> {
+        vec![
+            agentos::MockTurn::ToolUses(vec![(tool.to_owned(), input)]),
+            agentos::MockTurn::Text("done".into()),
+        ]
+    }
+
+    impl BudgetChat {
+        /// Refuses every card that comes until `turn` ends; returns the
+        /// notices the cards were made of.
+        async fn refuse_cards(&self, turn: impl Future<Output = ()>) -> Vec<PermissionNotice> {
+            let done = std::cell::Cell::new(false);
+            // Both at once: a turn that is not polled may be next in line for
+            // the database lock, and refusing a card would wait for ever.
+            let turn = async {
+                turn.await;
+                done.set(true);
+            };
+            tokio::join!(turn, self.refuse_until(&done)).1
+        }
+
+        async fn refuse_until(&self, done: &std::cell::Cell<bool>) -> Vec<PermissionNotice> {
+            let mut seen = Vec::new();
+            loop {
+                if done.get() {
+                    return seen;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                for entry in self.state.supervisor.registry.active_entries().await {
+                    let id = entry.spec.id.clone();
+                    for notice in pending_permission_notices(&en(), &self.state, &id).await {
+                        // The card is drawn from the notice a moment later.
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        let deny = crate::broker::Decision::Deny;
+                        let _ = self.state.broker.decide(&id, &notice.id, deny).await;
+                        seen.push(notice);
+                    }
+                }
+            }
+        }
+
+        /// The cards the turns so far queued for Discord.
+        async fn sent_cards(&self) -> String {
+            let mut texts = String::new();
+            while let Ok(Some(row)) = self.state.executions.claim_due_outbox(u64::MAX >> 1).await {
+                texts.push_str(&row.payload_json);
+            }
+            texts
+        }
+
+        async fn auto(&self, name: &str, what: &str) -> String {
+            let payload = self.payload("auto", name);
+            auto_commands::auto_reply(&self.app, &self.state, &payload, Some(what)).await
+        }
+    }
+
+    // spec: auto-mode.R-003, auto-mode.R-004
+    #[tokio::test]
+    async fn auto_mode_acts_for_the_present_operator_only() {
+        let write = || tool_turn("write_file", json!({ "path": "a.txt", "content": "x" }));
+        let turns = [write(), write(), write()].concat();
+        let auto = agentos::auto_mode::Mode::Auto;
+        let chat = BudgetChat::start_in("autowho", Default::default(), turns, auto).await;
+
+        let cards = chat.refuse_cards(chat.say("w1", "olivia", "go")).await;
+        assert!(cards.is_empty(), "{cards:?}");
+        let cards = chat.refuse_cards(chat.say("w2", "ann", "go")).await;
+        assert_eq!(cards.len(), 1);
+        let card = chat.sent_cards().await;
+        assert!(!card.contains("Why it asks"), "today's card: {card}");
+
+        let reminder = crate::reminders::Reminder {
+            id: 9,
+            user_id: chat.user("olivia"),
+            bot: BUDGET_BOT.into(),
+            conversation: "autowho-dm-olivia".into(),
+            text: "tidy up".into(),
+            due_ms: 0,
+            guild: String::new(),
+            repeat: None,
+            run_as_turn: true,
+            paused: false,
+        };
+        let turn = async {
+            run_reminder_turn(chat.app.clone(), chat.state.clone(), &reminder).await;
+        };
+        let cards = chat.refuse_cards(turn).await;
+        assert_eq!(cards.len(), 1, "nobody is there to look");
+        assert_eq!(chat.state.auto_log.latest(9).await.unwrap().len(), 1);
+    }
+
+    // spec: auto-mode.R-006, auto-mode.R-017
+    #[tokio::test]
+    async fn a_card_of_auto_mode_says_why_it_asks() {
+        let push = tool_turn("shell", json!({ "command": "git push" }));
+        let auto = agentos::auto_mode::Mode::Auto;
+        let chat = BudgetChat::start_in("autowhy", Default::default(), push, auto).await;
+        let cards = chat.refuse_cards(chat.say("y1", "olivia", "go")).await;
+        assert_eq!(cards.len(), 1);
+        let texts = chat.sent_cards().await;
+        assert!(texts.contains("Why it asks") && texts.contains("pushes, merges"));
+        assert!(texts.contains("There is no Always allow for it"));
+        assert!(!texts.contains("gw:pmsession"), "{texts}");
+    }
+
+    // spec: auto-mode.R-002, auto-mode.R-016, auto-mode.R-019
+    #[tokio::test]
+    async fn the_auto_command_switches_and_shows() {
+        let write = || tool_turn("write_file", json!({ "path": "a.txt", "content": "x" }));
+        let turns = [write(), write(), write()].concat();
+        let auto = agentos::auto_mode::Mode::Auto;
+        let chat = BudgetChat::start_in("autocmd", Default::default(), turns, auto).await;
+        for what in ["on", "off", "log", "report"] {
+            assert!(chat.auto("ann", what).await.contains("Only the operator"));
+        }
+        assert!(chat.auto("olivia", "off").await.contains("no conversation"));
+        assert!(chat.auto("olivia", "log").await.contains("nothing yet"));
+
+        chat.say("c1", "olivia", "go").await;
+        let log = chat.auto("olivia", "log").await;
+        assert!(log.contains("`write_file a.txt` ran (rules: "), "{log}");
+
+        assert!(chat.auto("olivia", "off").await.contains("is off"));
+        let cards = chat.refuse_cards(chat.say("c2", "olivia", "go")).await;
+        assert_eq!(cards.len(), 1, "it asks again");
+        assert!(chat.auto("olivia", "on").await.contains("is on"));
+        let cards = chat.refuse_cards(chat.say("c3", "olivia", "go")).await;
+        assert!(cards.is_empty());
+
+        // The trial run cannot be skipped from chat.
+        let shadow = agentos::auto_mode::Mode::Shadow;
+        let turns = [write(), write()].concat();
+        let chat = BudgetChat::start_in("autotrial", Default::default(), turns, shadow).await;
+        let cards = chat.refuse_cards(chat.say("t1", "olivia", "go")).await;
+        assert_eq!(cards.len(), 1);
+        let reply = chat.auto("olivia", "on").await;
+        assert!(reply.contains("Nothing changed") && reply.contains("`shadow`"));
+        let cards = chat.refuse_cards(chat.say("t2", "olivia", "go")).await;
+        assert_eq!(cards.len(), 1, "every card as today");
+        let report = chat.auto("olivia", "report").await;
+        assert!(report.contains("although you refused: 2"), "{report}");
+        assert!(report.contains("Not ready"), "{report}");
+    }
+
     #[tokio::test]
     async fn without_limits_every_turn_runs_and_its_tokens_are_recorded() {
         let chat = BudgetChat::start("nolimit", BudgetSettings::default(), &["one", "two"]).await;
@@ -7777,7 +8382,10 @@ mod tests {
             run_as_turn: true,
             paused: false,
         };
-        assert!(run_reminder_turn(chat.app.clone(), chat.state.clone(), &reminder).await);
+        assert_eq!(
+            run_reminder_turn(chat.app.clone(), chat.state.clone(), &reminder).await,
+            crate::reminders::TurnOutcome::Answered
+        );
         let posts = chat.discord.posts();
         assert_eq!(posts.len(), 2, "{posts:?}");
         assert!(
@@ -7795,7 +8403,10 @@ mod tests {
         // Over the owner's daily limit the turn is refused: not answered.
         chat.spend(&chat.account("ann", "member"), 10).await;
         let again = crate::reminders::Reminder { id: 8, ..reminder };
-        assert!(!run_reminder_turn(chat.app.clone(), chat.state.clone(), &again).await);
+        assert_eq!(
+            run_reminder_turn(chat.app.clone(), chat.state.clone(), &again).await,
+            crate::reminders::TurnOutcome::Failed
+        );
         let ledger = chat.ledger().await;
         assert_eq!(
             ledger.iter().map(|(_, tokens, _)| *tokens).sum::<u64>(),
@@ -7972,16 +8583,39 @@ mod tests {
         };
 
         let capped = cancelled(crate::budgets::TOKEN_CAP_REASON).await;
-        let told = chat_terminal(&chat.app, &chat.state, "cap-dm", &capped)
+        let mut turn = ChatTurn {
+            delivery: ChatDelivery {
+                conversation_key: "discord:dm:cap".into(),
+                message_id: "cap-message".into(),
+                raw_channel: "cap-dm".into(),
+                parent_channel: "cap-dm".into(),
+                thread_id: None,
+                surface: "cap-dm".into(),
+                author_id: "42".into(),
+                guild_id: None,
+                installation_id: "app".into(),
+                principal_id: "operator".into(),
+                from_bot: false,
+                expected_artifact: None,
+                reminder: None,
+            },
+            session_id: String::new(),
+            execution_id: capped.spec.id.clone(),
+            generation: 0,
+            progress_message: None,
+            announced: Default::default(),
+        };
+        let told = chat_terminal(&chat.app, &chat.state, &mut turn, &capped)
             .await
+            .expect("the run has ended")
             .expect_err("a cancelled turn has no answer");
         assert!(told.contains("limit of 5000 tokens"), "{told}");
 
         // A turn the person stopped themselves says nothing more.
         let stopped = cancelled("cancelled").await;
         assert_eq!(
-            chat_terminal(&chat.app, &chat.state, "cap-dm", &stopped).await,
-            Err(String::new())
+            chat_terminal(&chat.app, &chat.state, &mut turn, &stopped).await,
+            Some(Err(String::new()))
         );
     }
 }

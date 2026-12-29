@@ -267,6 +267,7 @@ fn tools_execute_against_engine() {
         cancellation: tokio_util::sync::CancellationToken::new(),
         approval: None,
         caller: None,
+        owner: false,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

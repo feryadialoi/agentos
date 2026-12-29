@@ -23,6 +23,9 @@ Runs persist under `.agentos/eval/runs/<run-id>/` (gitignored):
 `manifest.json`, one `<scenario>.json` per scenario, and
 `traces/<scenario>.jsonl` per-scenario trace streams.
 
+AgentOS against Claude Code, as whole programs: `agentos eval versus`, see
+`docs/wiki/harness-scoreboard.md`.
+
 ## Scenario manifests
 
 JSONC (`benchmarks/**/*.jsonc`), required `schemaVersion: "1.0"`.

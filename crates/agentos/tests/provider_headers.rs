@@ -124,6 +124,7 @@ async fn declared_headers_are_attached() {
         api_key: None,
         headers: Some(headers),
         capabilities: None,
+        command: None,
     };
     let provider = construct_provider("opencode", &entry).expect("provider");
     run_model(&provider).await;
@@ -154,6 +155,7 @@ async fn non_gateway_endpoints_are_not_injected() {
         api_key: None,
         headers: Some(headers),
         capabilities: None,
+        command: None,
     };
     let provider = construct_provider("plain", &entry).expect("provider");
     run_model(&provider).await;

@@ -120,6 +120,8 @@ pub struct McpServerConfig {
     pub args: Vec<String>,
     /// Extra environment variables handed to the server process.
     pub env: std::collections::HashMap<String, String>,
+    /// Where it starts; `None` is the folder of this process.
+    pub folder: Option<std::path::PathBuf>,
 }
 
 /// Streamable HTTP transport configuration.
@@ -172,6 +174,9 @@ pub struct ConnectionCapabilities {
     pub capabilities: Value,
     pub server_name: String,
     pub server_version: String,
+    /// How the server says its tools are meant to be used; empty when it
+    /// says nothing.
+    pub instructions: String,
     pub transport: TransportKind,
     /// Echoed `Mcp-Session-Id` (HTTP only; `None` on stdio and when the
     /// server does not issue sessions).
@@ -234,6 +239,7 @@ impl McpServerConfig {
             command: self.command.clone(),
             args: self.args.clone(),
             env,
+            folder: self.folder.clone(),
         })
     }
 }
@@ -361,6 +367,9 @@ impl Client {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit());
+        if let Some(folder) = &spec.folder {
+            command.current_dir(folder);
+        }
 
         let mut child = command
             .spawn()
@@ -569,6 +578,12 @@ impl Client {
                 .get("version")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
+                .to_owned(),
+            instructions: result
+                .get("instructions")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
                 .to_owned(),
             transport: if self.http.read().expect("http lock").is_some() {
                 TransportKind::Http
@@ -1774,6 +1789,7 @@ mod tests {
             ]
             .into_iter()
             .collect(),
+            folder: None,
         };
         let expanded = expand_with_lookup(&config.env["K"], &vars).expect("all vars present");
         assert_eq!(expanded, "ok");

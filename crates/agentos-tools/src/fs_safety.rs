@@ -1,6 +1,8 @@
 //! Workspace containment helpers shared by filesystem tools.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 use agentos_core::tool::ToolError;
 
@@ -20,6 +22,32 @@ pub fn effective_workspace(registered: &Path, runtime: &Path) -> Result<PathBuf,
     } else {
         canonical_workspace(runtime)
     }
+}
+
+/// Waits until no other tool call of this process is changing `path`, and
+/// keeps others out until the guard is dropped. Calls of one model response
+/// run at the same time, and so do subagents in one workspace: without this,
+/// two edits of a file read the same text and the later write drops the
+/// earlier edit. Waiting calls go in the order they asked.
+pub(crate) async fn lock_for_change(path: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    type Locks = HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>;
+    static LOCKS: LazyLock<Mutex<Locks>> = LazyLock::new(Mutex::default);
+
+    // One file can have several names; a new file has only the one given.
+    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let lock = {
+        let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        match locks.get(&key).and_then(Weak::upgrade) {
+            Some(lock) => lock,
+            None => {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(key, Arc::downgrade(&lock));
+                lock
+            }
+        }
+    };
+    lock.lock_owned().await
 }
 
 /// Directory names that are never interesting to a coding agent, and must
@@ -335,6 +363,8 @@ pub(crate) fn normalize_lexical(requested: &str) -> Option<String> {
 }
 
 /// Writes `bytes` to a requested workspace path atomically.
+/// Atomic is not enough for a change based on what the file held: hold
+/// [`lock_for_change`] from the read to this write.
 ///
 /// Atomicity/temp-file protocol: bytes go to a sibling temp file in the
 /// same directory (required for atomic `rename`), are fsynced, then renamed
@@ -355,6 +385,38 @@ pub async fn atomic_write(
     requested: &str,
     bytes: &[u8],
 ) -> Result<PathBuf, ToolError> {
+    let candidate = prepare_write(root, requested).await?;
+    replace_file(&candidate, bytes).await?;
+    Ok(candidate)
+}
+
+/// Like [`atomic_write`], through `host` when it writes files. Returns what
+/// the file holds now, which a host may have formatted.
+pub(crate) async fn write_text(
+    root: &Path,
+    requested: &str,
+    text: &str,
+    host: Option<&std::sync::Arc<dyn crate::host::HostFiles>>,
+) -> Result<Vec<u8>, ToolError> {
+    let candidate = prepare_write(root, requested).await?;
+    if let Some(host) = host {
+        let done = host.write(&candidate, text).await.map_err(|error| {
+            ToolError::Execution(format!("the editor did not write {requested}: {error}"))
+        })?;
+        if done {
+            return tokio::fs::read(&candidate).await.map_err(|error| {
+                ToolError::Execution(format!(
+                    "the editor accepted {requested}, but the file cannot be read: {error}"
+                ))
+            });
+        }
+    }
+    replace_file(&candidate, text.as_bytes()).await?;
+    Ok(text.as_bytes().to_vec())
+}
+
+/// The checks before a write, and the missing parent directories.
+async fn prepare_write(root: &Path, requested: &str) -> Result<PathBuf, ToolError> {
     let normalized = normalize_lexical(requested)
         .ok_or_else(|| ToolError::Execution(format!("path escapes workspace: {requested}")))?;
     if normalized.is_empty() {
@@ -417,7 +479,11 @@ pub async fn atomic_write(
             reject_protected(&root_canonical, &parent_canonical.join(name), requested)?;
         }
     }
+    Ok(candidate)
+}
 
+/// Puts `bytes` in the place of the file `candidate`, all or nothing.
+async fn replace_file(candidate: &Path, bytes: &[u8]) -> Result<(), ToolError> {
     let unique = format!(
         "{}.agentos-tmp-{}-{}",
         candidate
@@ -445,7 +511,7 @@ pub async fn atomic_write(
             .map_err(|e| ToolError::Execution(format!("syncing temp file: {e}")))?;
     }
 
-    tokio::fs::rename(&tmp, &candidate).await.map_err(|e| {
+    tokio::fs::rename(&tmp, candidate).await.map_err(|e| {
         // Clean the temp file before reporting; rename is atomic so the
         // original file (if any) is untouched.
         let tmp_path = tmp.clone();
@@ -454,9 +520,7 @@ pub async fn atomic_write(
             let _ = tokio::fs::remove_file(&tmp_path).await;
         });
         ToolError::Execution(format!("replacing file atomically: {original}"))
-    })?;
-
-    Ok(candidate)
+    })
 }
 
 /// Canonicalizes the deepest existing ancestor of `path`.

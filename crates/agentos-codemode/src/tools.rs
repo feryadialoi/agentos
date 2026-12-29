@@ -328,6 +328,7 @@ mod tests {
             cancellation: tokio_util::sync::CancellationToken::new(),
             approval: None,
             caller: None,
+            owner: false,
         }
     }
 

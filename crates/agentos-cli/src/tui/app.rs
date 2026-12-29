@@ -58,8 +58,11 @@ pub struct PendingApproval {
     pub tool: String,
     pub input: Value,
     pub risk: String,
-    /// What "always" covers, such as `shell: cargo` or `write_file`.
-    pub always_label: String,
+    /// What to know before answering, such as why the call is risky.
+    pub warnings: Vec<String>,
+    /// What "always" covers, such as "`cargo test`" or "file edits". `None`
+    /// for a call that only a person can allow, each time.
+    pub always: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -489,16 +492,19 @@ impl App {
     fn toggle_auto(&mut self) -> Vec<Effect> {
         self.auto_approve = !self.auto_approve;
         self.toast(if self.auto_approve {
-            "auto-approve on: tool calls run without asking"
+            "auto-approve on: only risky calls ask"
         } else {
             "auto-approve off: tool calls ask first"
         });
         let mut effects = vec![Effect::SetAutoApprove(self.auto_approve)];
         if self.auto_approve {
-            // Waiting cards are answered too.
-            while let Some(a) = self.approvals.pop_front() {
-                effects.push(Effect::Answer(a.id, Answer::Allow));
-            }
+            // Waiting cards are answered too, but for the risky ones.
+            self.approvals.retain(|a| {
+                if a.always.is_some() {
+                    effects.push(Effect::Answer(a.id, Answer::Allow));
+                }
+                a.always.is_none()
+            });
         }
         effects
     }
@@ -690,11 +696,9 @@ impl App {
                 self.transcript
                     .update_tool(&call.id, |t| t.status = ToolStatus::Approval);
             }
-            AgentEvent::ToolCallResolved { call_id, approved } => {
-                if !approved {
-                    self.transcript
-                        .update_tool(&call_id, |t| t.status = ToolStatus::Denied);
-                }
+            AgentEvent::ToolCallResolved { call_id, approved } if !approved => {
+                self.transcript
+                    .update_tool(&call_id, |t| t.status = ToolStatus::Denied);
             }
             AgentEvent::ToolExecutionStarted { call_id, .. } => {
                 self.transcript.update_tool(&call_id, |t| {
@@ -943,7 +947,7 @@ impl App {
     }
 
     pub fn approval_requested(&mut self, approval: PendingApproval) -> Vec<Effect> {
-        if self.auto_approve {
+        if self.auto_approve && approval.always.is_some() {
             return vec![Effect::Answer(approval.id, Answer::Allow)];
         }
         self.approvals.push_back(approval);
@@ -952,13 +956,14 @@ impl App {
     }
 
     fn answer(&mut self, answer: Answer) -> Vec<Effect> {
+        if answer == Answer::Always && self.approvals.front().is_some_and(|a| a.always.is_none()) {
+            self.toast("this call can only be allowed once: y allow · n deny");
+            return Vec::new();
+        }
         match self.approvals.pop_front() {
             Some(a) => {
-                if answer == Answer::Always {
-                    self.toast(format!(
-                        "always allowed in this session: {}",
-                        a.always_label
-                    ));
+                if let (Answer::Always, Some(covers)) = (answer, &a.always) {
+                    self.toast(format!("always allowed until you quit: {covers}"));
                 }
                 vec![Effect::Answer(a.id, answer)]
             }
@@ -1117,10 +1122,8 @@ impl App {
             KeyCode::Char('z') if ctrl && shift => {
                 self.composer.redo();
             }
-            KeyCode::Char('z') if ctrl => {
-                if !self.composer.undo() {
-                    self.toast("nothing to undo");
-                }
+            KeyCode::Char('z') if ctrl && !self.composer.undo() => {
+                self.toast("nothing to undo");
             }
             KeyCode::Char('y') if ctrl => {
                 self.composer.redo();
@@ -1151,15 +1154,11 @@ impl App {
             KeyCode::End if ctrl => self.scroll = 0,
             KeyCode::Home => self.composer.home(shift),
             KeyCode::End => self.composer.end(shift),
-            KeyCode::Up => {
-                if !self.composer.vertical(cols, false, shift) && !shift {
-                    self.composer.history(true);
-                }
+            KeyCode::Up if !self.composer.vertical(cols, false, shift) && !shift => {
+                self.composer.history(true);
             }
-            KeyCode::Down => {
-                if !self.composer.vertical(cols, true, shift) && !shift {
-                    self.composer.history(false);
-                }
+            KeyCode::Down if !self.composer.vertical(cols, true, shift) && !shift => {
+                self.composer.history(false);
             }
             KeyCode::PageUp => self.scroll_by(self.page() as isize),
             KeyCode::PageDown => self.scroll_by(-(self.page() as isize)),
@@ -1514,8 +1513,27 @@ mod tests {
             tool: "shell".into(),
             input: json!({"command": "ls"}),
             risk: "runs a command".into(),
-            always_label: "shell: ls".into(),
+            warnings: Vec::new(),
+            always: Some("`ls`".into()),
         }
+    }
+
+    #[test]
+    fn a_risky_call_is_only_allowed_by_a_person_and_once() {
+        let mut app = ready();
+        app.toggle_auto();
+        let risky = PendingApproval {
+            always: None,
+            ..approval(1)
+        };
+        assert!(app.approval_requested(risky).is_empty());
+        assert!(app.answer(Answer::Always).is_empty());
+        assert_eq!(app.approvals.len(), 1);
+        app.toggle_auto();
+        app.toggle_auto();
+        assert_eq!(app.approvals.len(), 1);
+        let allowed = app.answer(Answer::Allow);
+        assert_eq!(allowed, [Effect::Answer(1, Answer::Allow)]);
     }
 
     #[test]
@@ -1740,6 +1758,7 @@ mod tests {
             usage: agentos_core::model::Usage {
                 input_tokens: 1000,
                 output_tokens: 200,
+                ..Default::default()
             },
             turns: 2,
         });

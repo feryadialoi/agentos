@@ -9,7 +9,9 @@ use futures::stream;
 use serde_json::Value;
 
 use agentos_core::message::ContentBlock;
-use agentos_core::model::{ModelRequest, ModelResponse, ProviderEvent, StopReason, Usage};
+use agentos_core::model::{
+    ModelRequest, ModelResponse, ProviderEvent, RequestOrigin, StopReason, Usage,
+};
 use agentos_core::provider::{ModelStream, Provider, ProviderError};
 
 /// One scripted model turn.
@@ -34,6 +36,7 @@ pub enum MockTurn {
 pub struct MockProvider {
     script: Mutex<Script>,
     requests: AtomicUsize,
+    origins: Mutex<Vec<RequestOrigin>>,
 }
 
 #[derive(Default)]
@@ -52,6 +55,7 @@ impl MockProvider {
                 repeat: None,
             }),
             requests: AtomicUsize::new(0),
+            origins: Mutex::default(),
         }
     }
 
@@ -64,12 +68,21 @@ impl MockProvider {
                 repeat: Some(turn),
             }),
             requests: AtomicUsize::new(0),
+            origins: Mutex::default(),
         }
     }
 
     /// Number of model requests served so far.
     pub fn request_count(&self) -> usize {
         self.requests.load(Ordering::SeqCst)
+    }
+
+    /// For whom each request was made, oldest first.
+    pub fn origins(&self) -> Vec<RequestOrigin> {
+        self.origins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 }
 
@@ -83,6 +96,18 @@ impl Default for MockProvider {
 impl Provider for MockProvider {
     fn name(&self) -> &str {
         "mock"
+    }
+
+    async fn complete_stream_for(
+        &self,
+        request: ModelRequest,
+        origin: RequestOrigin,
+    ) -> Result<ModelStream, ProviderError> {
+        self.origins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(origin);
+        self.complete_stream(request).await
     }
 
     async fn complete_stream(&self, _request: ModelRequest) -> Result<ModelStream, ProviderError> {
@@ -107,6 +132,7 @@ impl Provider for MockProvider {
                     usage: Usage {
                         input_tokens: 10,
                         output_tokens: 5,
+                        ..Usage::default()
                     },
                 };
                 scripted_response_events(response)
@@ -132,6 +158,7 @@ impl Provider for MockProvider {
                     usage: Usage {
                         input_tokens: 10,
                         output_tokens: 20,
+                        ..Usage::default()
                     },
                 };
                 scripted_response_events(response)

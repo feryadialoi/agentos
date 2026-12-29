@@ -12,7 +12,8 @@
   "category": "coding.correctness",
   "fixture": {
     "fixtureSource": "./fixtures/opsqueue-repair-fixture",
-    "sourceRevision": "in-tree v0.6.2"
+    "sourceRevision": "in-tree v0.6.2",
+    "fails": ["python3", "run_tests.py"]
   },
   "agent": {
     "kind": "model",

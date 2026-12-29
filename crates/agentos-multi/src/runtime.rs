@@ -75,9 +75,20 @@ pub struct MultiAgentRuntime {
     permits: Arc<tokio::sync::Semaphore>,
     factory: Arc<dyn AgentFactory>,
     detached: Arc<std::sync::Mutex<std::collections::HashMap<RunId, mailbox::DetachedChild>>>,
+    /// Whether children started through this handle act for the owner.
+    owner: bool,
 }
 
 impl MultiAgentRuntime {
+    /// A handle on the same runtime whose children act for the owner of the
+    /// deployment, or not, like the run that delegates to them.
+    pub fn acting_for(&self, owner: bool) -> Self {
+        Self {
+            owner,
+            ..self.clone()
+        }
+    }
+
     /// Creates a runtime over `registry`; children are built via
     /// `factory` and bounded by `limits`.
     pub fn new(
@@ -91,6 +102,7 @@ impl MultiAgentRuntime {
             permits: Arc::new(tokio::sync::Semaphore::new(limits.max_concurrent)),
             factory,
             detached: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            owner: false,
         }
     }
 
@@ -369,7 +381,13 @@ impl MultiAgentRuntime {
         child_token: &CancellationToken,
         outbox_rx: &mut OutboxReceiver,
     ) -> ChildOutcome {
-        let result = match agent.stream_with_cancel(None, invocation.task, child_token.clone()) {
+        let options = agentos::RunOptions {
+            tool_policy: agentos::RunToolPolicy::default().with_owner(self.owner),
+            ..agentos::RunOptions::default()
+        };
+        let started =
+            agent.stream_with_options(None, invocation.task, child_token.clone(), options);
+        let result = match started {
             Ok(stream) => stream.result().await,
             Err(e) => Err(e),
         };

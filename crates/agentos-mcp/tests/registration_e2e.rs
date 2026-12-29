@@ -36,6 +36,7 @@ fn tool_context(workspace: PathBuf) -> ToolContext {
         cancellation: CancellationToken::new(),
         approval: None,
         caller: None,
+        owner: false,
     }
 }
 
@@ -150,6 +151,92 @@ async fn codemode_registration_installs_the_two_agent_facing_tools() {
         !names.iter().any(|n| n.starts_with("mcp_echo_")),
         "{names:?}"
     );
+}
+
+// spec: coding-harness.R-007
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trusted_server_runs_the_tools_it_marks_read_only_without_asking() {
+    use agentos::mcp_policy::{McpToolPolicy, McpToolRules};
+    use agentos::policies::Decision;
+
+    // (trusted, marked read-only by the server, runs with nobody to ask)
+    for (trust, marked, runs) in [
+        (true, true, true),
+        (false, true, false),
+        (true, false, false),
+    ] {
+        for mode in ["code", "direct"] {
+            let dir = tempfile::tempdir().expect("tmp");
+            let mut server = serde_json::json!({
+                "command": env!("CARGO_BIN_EXE_fake-mcp-server"),
+                "trustReadOnly": trust,
+            });
+            if marked {
+                server["env"] = serde_json::json!({ "FAKE_MCP_READ_ONLY": "1" });
+            }
+            let config = serde_json::json!({ "mcp": {
+                "executionMode": mode, "servers": { "echo": server } } });
+            std::fs::write(dir.path().join("agentos.jsonc"), config.to_string()).unwrap();
+            let (builder, loaded) = register_configured(
+                agentos::Agent::builder(),
+                dir.path(),
+                Arc::new(McpToolPolicy::new(McpToolRules::default(), Decision::Ask)),
+                None,
+            )
+            .await
+            .expect("registration works");
+            assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+            let agent = builder
+                .workspace(dir.path())
+                .with_mock_provider(Vec::new())
+                .model("mock/mock")
+                .build()
+                .unwrap();
+            let case = format!("{mode}: trust={trust} marked={marked}");
+            if mode == "direct" {
+                let tool = agent.registry_tool("mcp_echo_echo").expect("registered");
+                let asks = tool.side_effect().requires_approval_default();
+                assert_eq!(!asks, runs, "{case}");
+                // spec: durable-execution.R-008
+                assert_eq!(tool.repeatable(), runs, "{case}");
+                continue;
+            }
+            let input = serde_json::json!({
+                "code": "return await mcp.call('echo.echo', { text: 'hello' });" });
+            let tool = agent.registry_tool("mcp_execute").expect("registered");
+            let context = tool_context(dir.path().to_path_buf());
+            let ran = match tool.execute(&input, &context).await {
+                Ok(output) => output.content.contains("echo: hello"),
+                Err(_) => false,
+            };
+            assert_eq!(ran, runs, "{case}");
+        }
+    }
+}
+
+// spec: coding-harness.R-008
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_server_says_about_its_tools_is_ready_for_the_prompt() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let long = format!("Use echo to repeat. {}", "x".repeat(5000));
+    let command = env!("CARGO_BIN_EXE_fake-mcp-server");
+    let config = serde_json::json!({ "mcp": { "servers": {
+        "talks": { "command": command, "env": { "FAKE_MCP_INSTRUCTIONS": long } },
+        "silent": { "command": command },
+    } } });
+    std::fs::write(dir.path().join("agentos.jsonc"), config.to_string()).unwrap();
+    let gate = Arc::new(AllowAllGate);
+    let (_builder, loaded) = register_configured(agentos::Agent::builder(), dir.path(), gate, None)
+        .await
+        .expect("registration works");
+    let text = &loaded.instructions;
+    assert!(text.contains("<tool-server-instructions server=\"talks\">\nUse echo to repeat."));
+    assert!(
+        text.contains("[cut]") && text.len() < 4096 + 500,
+        "{}",
+        text.len()
+    );
+    assert!(!text.contains("silent"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

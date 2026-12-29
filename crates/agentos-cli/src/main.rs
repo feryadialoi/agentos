@@ -590,27 +590,31 @@ async fn open_session_store(resolved: &ResolvedConfig) -> Option<Arc<dyn Session
     if !resolved.sessions_enabled {
         return None;
     }
-    if let Some(database_url) = resolved.session_database_url.as_deref() {
-        return match agentos::session::postgres::PostgresSessionStore::connect(database_url).await {
-            Ok(store) => Some(Arc::new(store)),
-            Err(error) => {
-                tracing::error!(%error, "PostgreSQL session store unavailable");
-                None
-            }
-        };
-    }
-    if let Some(parent) = resolved.session_db.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            tracing::warn!("sessions disabled: cannot create {}: {e}", parent.display());
-            return None;
-        }
-    }
-    match agentos::session::sqlite::SqliteSessionStore::open(&resolved.session_db).await {
-        Ok(store) => Some(Arc::new(store)),
-        Err(e) => {
-            tracing::warn!("sessions disabled: {e}");
+    match try_session_store(resolved).await {
+        Ok(store) => Some(store),
+        Err(why) => {
+            tracing::error!("sessions unavailable: {why}");
             None
         }
+    }
+}
+
+/// The configured session store, or why it cannot be opened.
+async fn try_session_store(resolved: &ResolvedConfig) -> Result<Arc<dyn SessionStore>, String> {
+    if let Some(database_url) = resolved.session_database_url.as_deref() {
+        return match agentos::session::postgres::PostgresSessionStore::connect(database_url).await {
+            Ok(store) => Ok(Arc::new(store)),
+            Err(error) => Err(format!("PostgreSQL: {error}")),
+        };
+    }
+    let path = &resolved.session_db;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    }
+    match agentos::session::sqlite::SqliteSessionStore::open(path).await {
+        Ok(store) => Ok(Arc::new(store)),
+        Err(error) => Err(format!("cannot open {}: {error}", path.display())),
     }
 }
 

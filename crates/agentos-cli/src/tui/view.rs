@@ -5,13 +5,14 @@
 use std::time::Instant;
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use serde_json::Value;
 
-use super::app::{Answer, App, COMMANDS, Overlay, Phase, PickerKind, tokens};
+use super::app::{Answer, App, COMMANDS, Overlay, Phase, PickerKind, Selection, tokens};
 use super::theme;
 use super::transcript::Rendered;
 use super::wrap::{truncate, width, wrap};
@@ -20,6 +21,27 @@ use super::wrap::{truncate, width, wrap};
 pub struct FrameInfo {
     pub top: usize,
     pub rendered: Rendered,
+    /// Everything as it was drawn, to copy text from outside the
+    /// conversation.
+    pub screen: Buffer,
+}
+
+/// The rows of `area` as text.
+pub fn screen_lines(screen: &Buffer, area: Rect) -> Vec<Line<'static>> {
+    let area = area.intersection(screen.area);
+    (area.top()..area.bottom())
+        .map(|y| {
+            let mut row = String::new();
+            let mut x = area.left();
+            while x < area.right() {
+                let symbol = screen[(x, y)].symbol();
+                row.push_str(symbol);
+                // A wide character covers the next cell too.
+                x += width(symbol).max(1) as u16;
+            }
+            Line::raw(row)
+        })
+        .collect()
 }
 
 const MAX_TEXT: usize = 120;
@@ -33,6 +55,7 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
     let area = f.area();
     app.regions.buttons.clear();
     app.regions.jump = None;
+    app.regions.texts.clear();
 
     // Panels are rounded cards with their title in the top border, as in
     // CodeOS: the conversation card, the input card under it, and one
@@ -61,7 +84,7 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
     ])
     .split(main);
 
-    let info = draw_transcript(f, app, rows[0], text_w);
+    let (top, rendered) = draw_transcript(f, app, rows[0], text_w);
 
     let lower_x = main.x;
     let lower_w = main.width;
@@ -130,6 +153,7 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
         comp_rows,
     );
     draw_status(f, app, status);
+    app.regions.texts.push(status);
 
     // Slash command popup above the input box.
     let matches = app.slash_matches();
@@ -174,7 +198,36 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
         Some(Overlay::Picker(_)) => draw_picker(f, app, area),
         None => {}
     }
-    info
+    let screen = f.buffer_mut().clone();
+    if let Some((area, sel)) = app.screen_selection {
+        highlight(f, area, 0, sel);
+    }
+    FrameInfo {
+        top,
+        rendered,
+        screen,
+    }
+}
+
+/// Marks a selection of the rows shown in `area`, the first of which is row
+/// `top`.
+fn highlight(f: &mut Frame, area: Rect, top: usize, sel: Selection) {
+    let (a, b) = sel.ordered();
+    let last = top + (area.height as usize).saturating_sub(1);
+    let buf = f.buffer_mut();
+    for row in a.0.max(top)..=b.0.min(last) {
+        let y = area.y + (row - top) as u16;
+        let from = if row == a.0 { a.1 } else { 0 };
+        let to = if row == b.0 { b.1 } else { area.width as usize };
+        for x in from..to.min(area.width as usize) {
+            if let Some(cell) = buf.cell_mut((area.x + x as u16, y)) {
+                // Image cells carry the image id in their color.
+                if !cell.symbol().starts_with('\u{10EEEE}') {
+                    cell.modifier.insert(Modifier::REVERSED);
+                }
+            }
+        }
+    }
 }
 
 /// A rounded card with its title set into the top border, as in CodeOS.
@@ -201,7 +254,8 @@ fn card(title: &str, focused: bool) -> Block<'static> {
     ))
 }
 
-fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect, text_w: usize) -> FrameInfo {
+/// Draws the conversation and returns its rows and the first one shown.
+fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect, text_w: usize) -> (usize, Rendered) {
     let title = app
         .session
         .as_ref()
@@ -252,7 +306,8 @@ fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect, text_w: usize) -> Fram
 
     if total == 0 {
         draw_welcome(f, app, area);
-        return FrameInfo { top: 0, rendered };
+        app.regions.texts.push(area);
+        return (0, rendered);
     }
 
     let visible: Vec<Line> = rendered.lines[top..(top + h).min(total)].to_vec();
@@ -260,21 +315,7 @@ fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect, text_w: usize) -> Fram
 
     // Selection highlight.
     if let Some(sel) = app.selection {
-        let (a, b) = sel.ordered();
-        let buf = f.buffer_mut();
-        for row in a.0.max(top)..=b.0.min(top + h.saturating_sub(1)) {
-            let y = area.y + (row - top) as u16;
-            let from = if row == a.0 { a.1 } else { 0 };
-            let to = if row == b.0 { b.1 } else { area.width as usize };
-            for x in from..to.min(area.width as usize) {
-                if let Some(cell) = buf.cell_mut((area.x + x as u16, y)) {
-                    // Image cells carry the image id in their color.
-                    if !cell.symbol().starts_with('\u{10EEEE}') {
-                        cell.modifier.insert(Modifier::REVERSED);
-                    }
-                }
-            }
-        }
+        highlight(f, area, top, sel);
     }
 
     if app.scroll > 0 {
@@ -299,7 +340,7 @@ fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect, text_w: usize) -> Fram
         );
         app.regions.jump = Some(jr);
     }
-    FrameInfo { top, rendered }
+    (top, rendered)
 }
 
 /// The header at the top of every conversation, as in Claude Code: the
@@ -412,7 +453,7 @@ fn draw_welcome(f: &mut Frame, app: &App, r: Rect) {
         lines.push(Line::default());
         lines.extend(wrap(
             &[Span::styled(
-                format!("{why}. Each message starts a fresh conversation."),
+                format!("This chat is not saved: {why}."),
                 Style::default().fg(theme::WARN),
             )],
             r.width as usize,
@@ -560,6 +601,7 @@ fn draw_card(f: &mut Frame, app: &mut App, r: Rect, lines: Vec<Line<'static>>) {
     ];
     buttons.retain(|(area, _)| area.width > 0);
     app.regions.buttons = buttons;
+    app.regions.texts.push(r.inner(Margin::new(1, 1)));
     f.render_widget(Clear, r);
     f.render_widget(
         Paragraph::new(lines).block(
@@ -816,6 +858,9 @@ fn draw_picker(f: &mut Frame, app: &mut App, area: Rect) {
     let r = centered(area, 76, rows.min(area.height.saturating_sub(4)).min(24));
     f.render_widget(Clear, r);
     let title = match p.kind {
+        PickerKind::Sessions if app.sessions_off.is_some() => {
+            " open a session (not saved, gone when agentos closes) "
+        }
         PickerKind::Sessions => " open a session ",
         PickerKind::Models => " switch model ",
     };
@@ -1044,6 +1089,22 @@ mod tests {
         assert_eq!(
             under,
             ["y  allow", "a  always allow `git commit`", "n  deny"]
+        );
+    }
+
+    #[test]
+    fn the_text_of_the_welcome_can_be_copied() {
+        let why = Some("PostgreSQL: 你好 is down".to_owned());
+        let mut app = App::new("~/p".into(), None, "m/x".into(), why);
+        let mut t = Terminal::new(TestBackend::new(70, 26)).unwrap();
+        let mut info = None;
+        t.draw(|f| info = Some(draw(f, &mut app))).unwrap();
+        let lines = screen_lines(&info.unwrap().screen, app.regions.texts[0]);
+        let text: Vec<String> = lines.iter().map(crate::tui::wrap::line_text).collect();
+        let row = text.iter().find(|row| row.contains("not saved")).unwrap();
+        assert_eq!(
+            row.trim_end(),
+            "⚠ This chat is not saved: PostgreSQL: 你好 is down."
         );
     }
 

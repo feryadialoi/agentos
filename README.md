@@ -32,7 +32,7 @@ Next.js app that talks to the server over HTTP.
 | Area | What you get |
 |---|---|
 | Providers | Anthropic and any OpenAI-compatible endpoint (OpenAI, OpenRouter, Ollama, gateways), registered by name and routed by `provider/model` prefix |
-| Tools | `read_file`, `list_files`, `write_file`, `edit_file`, `grep`, `glob`, `git_status`, `git_diff`, `git_commit`, `shell`, with workspace containment |
+| Tools | `read_file`, `list_files`, `write_file`, `edit_file`, `grep`, `glob`, `git_status`, `git_diff`, `git_commit`, `shell`, with workspace containment, and `web_fetch` for coding agents |
 | Permissions | Per-tool `allow` / `ask` / `deny`, approval handlers that deny by default, layered MCP tool rules |
 | Sessions | Durable conversations in SQLite (local) or PostgreSQL (server deployments) |
 | MCP and Code Mode | stdio and HTTP MCP servers with OAuth, exposed to the model as a sandboxed JavaScript runner |
@@ -46,7 +46,17 @@ Next.js app that talks to the server over HTTP.
 
 ## Install
 
-Requires the Rust stable toolchain.
+On a Mac with Apple silicon, or Linux on x86_64:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/feryadialoi/agentos/main/install.sh | sh
+```
+
+This puts the latest release into `~/.local/bin`, or where `agentos` already is.
+Then `agentos code` opens the coding chat in a project, `agentos update` gets a
+newer release and `agentos uninstall` removes it.
+
+From a checkout, with the Rust stable toolchain:
 
 ```bash
 make install      # release build into ~/.cargo/bin, then cargo clean
@@ -67,6 +77,7 @@ The Anthropic example needs `ANTHROPIC_API_KEY`.
 
 ```bash
 agentos                          # full-screen chat in this repository (also `agentos chat`)
+agentos code                     # the chat for coding, with modes, panels and hooks
 agentos run --model anthropic/claude-sonnet-4-5 "Explain this repository"
 agentos run --auto-approve "Fix the failing test"
 agentos run --session <id> "Now also update the docs"   # continue a session

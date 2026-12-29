@@ -38,10 +38,11 @@ jobs:
           shellcheck -x deploy/release-checks.sh deploy/release-deploy.sh deploy/release-deploy-native.sh \
             deploy/native/install.sh deploy/native/worker-entrypoint.sh \
             deploy/tests/release-deploy.test.sh deploy/tests/release-deploy-native.test.sh \
-            deploy/tests/install.test.sh
+            deploy/tests/install.test.sh install.sh deploy/tests/get-agentos.test.sh
           CHECK_TIMEOUT=1 bash deploy/tests/release-deploy.test.sh
           CHECK_TIMEOUT=1 bash deploy/tests/release-deploy-native.test.sh
           bash deploy/tests/install.test.sh
+          bash deploy/tests/get-agentos.test.sh
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy

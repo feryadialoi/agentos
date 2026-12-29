@@ -20,6 +20,11 @@ sometimes out of macOS runners and cancels the job after 15 minutes. The run the
 failed although the VPS is up to date; `gh run rerun <run> --failed` adds the archive.
 Until 2026-12-27 this blocked the deploy. The next release waits until the run has ended.
 
+People get a release with `install.sh` in the root of the repository, and later ones with
+`agentos update`. Both take the archives by the names in `release.yml` and check the
+published SHA-256. Until the macOS archive is there, both fail on a Mac and change nothing.
+`deploy/native/install.sh` is another script, for the server.
+
 The `deploy` job of `.github/workflows/release.yml` (job timeout 25 minutes) picks the
 path by the VPS's state: when `agentos.service` is enabled (the VPS was switched to
 systemd, ADR 0041) it runs `deploy/release-deploy-native.sh <tag>`, which downloads the

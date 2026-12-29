@@ -20,6 +20,7 @@ use super::records::{now_ms, rfc3339};
 use super::rpc::{AUTH_REQUIRED, RpcError, lock};
 use super::session::{Mode, Session, Turn};
 use crate::approval::{EDITS, Grant, card_answer, grant_of, warnings};
+use crate::chat_text::{self, keep_end, whole_lines};
 
 const PLAN_NOTE: &str = "Plan mode is on: only read and search. Do not change files and do not \
     run commands that change anything; such calls are refused. Answer with a plan. The person \
@@ -139,34 +140,8 @@ fn rpc_error(error: AgentError) -> RpcError {
 }
 
 async fn undo(session: &Session) -> Result<&'static str, RpcError> {
-    let undone = agentos_tools::undo::undo(&session.root)
-        .await
-        .map_err(|error| RpcError::internal(error.to_string()))?;
-    let mut lines = Vec::new();
-    lines.extend(
-        undone
-            .restored
-            .iter()
-            .map(|path| format!("- Restored `{path}`")),
-    );
-    lines.extend(
-        undone
-            .removed
-            .iter()
-            .map(|path| format!("- Deleted `{path}`")),
-    );
-    lines.extend(
-        undone
-            .left
-            .iter()
-            .map(|(path, why)| format!("- Left `{path}` as it is: {why}")),
-    );
-    if lines.is_empty() {
-        lines.push("There is nothing to take back.".into());
-    } else {
-        lines.push("\nChanges made by commands or subagents are not covered.".into());
-    }
-    session.say(&lines.join("\n"));
+    let undone = chat_text::undo(&session.root).await;
+    session.say(&undone.map_err(RpcError::internal)?);
     Ok("end_turn")
 }
 
@@ -175,20 +150,7 @@ async fn show_servers(session: &Session, turn: &Turn) -> Result<&'static str, Rp
         agent = session.agent() => agent?,
         () = turn.cancel.cancelled() => return Ok("cancelled"),
     };
-    let lines: Vec<String> = session
-        .servers(&agent)
-        .into_iter()
-        .map(|(name, health)| match health {
-            Ok(1) => format!("- **{name}**: connected, 1 tool"),
-            Ok(tools) => format!("- **{name}**: connected, {tools} tools"),
-            Err(why) => format!("- **{name}**: {}", agentos_core::secrets::redact(&why)),
-        })
-        .collect();
-    session.say(&if lines.is_empty() {
-        "No MCP servers are set up.".to_owned()
-    } else {
-        lines.join("\n")
-    });
+    session.say(&chat_text::servers_text(session.servers(&agent)));
     Ok("end_turn")
 }
 
@@ -219,9 +181,6 @@ impl std::fmt::Debug for View {
             .finish()
     }
 }
-
-/// How much of a running command's output is shown: its end.
-const MAX_LIVE: usize = 16 * 1024;
 
 impl View {
     fn new(session: Arc<Session>) -> Self {
@@ -427,25 +386,11 @@ fn is_finish_check(id: &str) -> bool {
     id.starts_with("finish-check-")
 }
 
-/// Up to the last line break: a secret that is only half there could not be
-/// recognised.
-fn whole_lines(bytes: &[u8]) -> Option<String> {
-    let end = bytes.iter().rposition(|byte| *byte == b'\n')?;
-    let text = String::from_utf8_lossy(&bytes[..end]);
-    Some(agentos_core::secrets::redact_owned(text.into_owned())).filter(|text| !text.is_empty())
-}
-
 impl OutputView for View {
     fn printed(&self, call: &String, bytes: &[u8]) {
         let mut printed = lock(&self.printed);
         let (kept, changed) = printed.entry(call.clone()).or_default();
-        kept.extend_from_slice(bytes);
-        if kept.len() > MAX_LIVE {
-            // From the start of a line, for the same reason as above.
-            let from = kept.len() - MAX_LIVE;
-            let line = kept[from..].iter().position(|byte| *byte == b'\n');
-            kept.drain(..from + line.map_or(0, |at| at + 1));
-        }
+        keep_end(kept, bytes);
         *changed = true;
         self.more.notify_one();
     }

@@ -169,8 +169,8 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
         );
     }
 
-    match &app.overlay {
-        Some(Overlay::Help) => draw_help(f, area),
+    match &mut app.overlay {
+        Some(Overlay::Help(scroll)) => *scroll = draw_help(f, area, *scroll),
         Some(Overlay::Picker(_)) => draw_picker(f, app, area),
         None => {}
     }
@@ -731,7 +731,9 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
     }
 }
 
-fn draw_help(f: &mut Frame, area: Rect) {
+/// Draws the help from row `scroll` on, or the last row that makes sense,
+/// and returns that row.
+fn draw_help(f: &mut Frame, area: Rect, scroll: usize) -> usize {
     let rows: &[(&str, &str)] = &[
         ("Enter", "send (queues while an answer runs)"),
         ("Shift+Enter, Ctrl+J, \\ Enter", "new line"),
@@ -761,33 +763,49 @@ fn draw_help(f: &mut Frame, area: Rect) {
             "line start, end, delete to start, end, word",
         ),
     ];
-    let mut lines = vec![Line::default()];
-    for (k, v) in rows {
-        lines.push(Line::from(vec![
-            Span::styled(format!(" {k:<32}"), theme::key()),
-            Span::styled(*v, Style::default()),
-        ]));
+    let commands = COMMANDS
+        .iter()
+        .map(|c| (c.name, c.help, theme::accent(), theme::dim()));
+    let keys = rows
+        .iter()
+        .map(|(k, v)| (*k, *v, theme::key(), Style::new()));
+    let full = Rect {
+        height: u16::MAX,
+        ..area
+    };
+    let cols = centered(full, 86, u16::MAX).width.saturating_sub(2) as usize;
+    let mut lines = Vec::new();
+    for (name, help, name_style, help_style) in commands.chain(keys) {
+        lines.extend(wrap(
+            &[Span::styled(help, help_style)],
+            cols,
+            &[Span::styled(format!(" {name:<31}"), name_style)],
+            &[Span::raw(" ".repeat(32))],
+        ));
     }
-    lines.push(Line::default());
-    for c in COMMANDS {
-        lines.push(Line::from(vec![
-            Span::styled(format!(" {:<32}", c.name), theme::accent()),
-            Span::styled(c.help, theme::dim()),
-        ]));
-    }
-    lines.push(Line::default());
-    lines.push(Line::styled(" any key closes", theme::dim()));
     let r = centered(area, 86, lines.len() as u16 + 2);
+    // Too low for all rows: the arrows and the wheel move through them.
+    let hidden = lines
+        .len()
+        .saturating_sub(r.height.saturating_sub(2) as usize);
+    let first = scroll.min(hidden);
+    let foot = if hidden > 0 {
+        " ↑ ↓ for more · any other key closes "
+    } else {
+        " any key closes "
+    };
     f.render_widget(Clear, r);
     f.render_widget(
-        Paragraph::new(lines).block(
+        Paragraph::new(lines.split_off(first)).block(
             Block::bordered()
                 .border_type(BorderType::Rounded)
                 .border_style(theme::accent())
-                .title(" keys and commands "),
+                .title(" keys and commands ")
+                .title_bottom(foot),
         ),
         r,
     );
+    first
 }
 
 fn draw_picker(f: &mut Frame, app: &mut App, area: Rect) {
@@ -914,15 +932,13 @@ mod tests {
             label: Some("glm-5.3".into()),
         });
         app.transcript.push(Entry::Tool(Tool {
-            id: "1".into(),
-            name: "read_file".into(),
-            input: json!({"path": "src/parser.rs"}),
-            status: ToolStatus::Done,
-            started: None,
             duration_ms: Some(12),
-            error: None,
-            output: None,
-            expanded: false,
+            ..Tool::new(
+                "1".into(),
+                "read_file".into(),
+                json!({"path": "src/parser.rs"}),
+                ToolStatus::Done,
+            )
         }));
         app.transcript.push(Entry::Assistant {
             text: "The test expects a **trailing newline**. Fixed in `parse_line`:\n\n```rust\nfn parse_line() {}\n```".into(),

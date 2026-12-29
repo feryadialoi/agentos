@@ -5,6 +5,7 @@ mod acp;
 mod approval;
 mod auto_cmd;
 mod backup_cmd;
+mod chat_text;
 mod config_resolve;
 mod eval;
 mod knowledge_cmd;

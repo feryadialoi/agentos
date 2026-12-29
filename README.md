@@ -88,9 +88,10 @@ agentos acp                      # agent of a code editor, which starts this
 agentos doctor                   # environment checks
 ```
 
-The CLI is non-interactive: each invocation runs one prompt or one
-management command. Longer work continues with `run --session <id>`,
-through the HTTP server, or through the SDK.
+Without a command, `agentos` opens the chat. Every other command is
+non-interactive: it runs one prompt or one management command. Longer work
+continues with `run --session <id>`, through the HTTP server, or through
+the SDK.
 
 ### Configuration
 

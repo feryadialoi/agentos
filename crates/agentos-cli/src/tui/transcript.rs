@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::time::Instant;
 
+use agentos_tools::task_list::{self, TASK_LIST};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -15,6 +16,7 @@ use super::images::{Thumb, human_size};
 use super::markdown;
 use super::theme;
 use super::wrap::{truncate, width, wrap};
+use crate::chat_text::whole_lines;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ToolStatus {
@@ -36,7 +38,29 @@ pub struct Tool {
     pub duration_ms: Option<u64>,
     pub error: Option<String>,
     pub output: Option<String>,
+    /// The end of what a running command printed so far.
+    pub live: Vec<u8>,
+    /// A task list that a newer one replaces: only the newest is open.
+    pub replaced: bool,
     pub expanded: bool,
+}
+
+impl Tool {
+    pub fn new(id: String, name: String, input: Value, status: ToolStatus) -> Self {
+        Self {
+            id,
+            name,
+            input,
+            status,
+            started: None,
+            duration_ms: None,
+            error: None,
+            output: None,
+            live: Vec::new(),
+            replaced: false,
+            expanded: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -108,6 +132,16 @@ impl Transcript {
     }
 
     pub fn push(&mut self, entry: Entry) {
+        let is_list = |e: &Entry| matches!(e, Entry::Tool(t) if t.name == TASK_LIST);
+        if is_list(&entry) {
+            if let Some(before) = self.items.iter().rposition(|i| is_list(&i.entry)) {
+                self.update(before, |e| {
+                    if let Entry::Tool(t) = e {
+                        t.replaced = true;
+                    }
+                });
+            }
+        }
         self.rev += 1;
         self.items.push(Item {
             entry,
@@ -426,11 +460,21 @@ fn render_tool(tool: &Tool, cols: usize) -> Vec<Line<'static>> {
         ToolStatus::Denied => "denied".to_owned(),
         _ => tool.duration_ms.map(format_ms).unwrap_or_default(),
     };
+    let tasks = (tool.name == TASK_LIST)
+        .then(|| task_list::as_text(&tool.input))
+        .flatten();
     // One mark per row: the status icon. Clicking the row opens it.
     let head_w = INDENT + 2 + width(&tool.name) + 2;
     let right_w = width(&right);
     let room = cols.saturating_sub(head_w + right_w + 2);
-    let summary = truncate(&tool_summary(&tool.name, &tool.input), room);
+    let summary = match &tasks {
+        Some(tasks) => {
+            let done = tasks.lines().filter(|t| t.starts_with("[x]")).count();
+            format!("{done} of {} done", tasks.lines().count())
+        }
+        None => tool_summary(&tool.name, &tool.input),
+    };
+    let summary = truncate(&summary, room);
     let pad = cols.saturating_sub(head_w + width(&summary) + right_w);
     let mut out = vec![Line::from(vec![
         Span::raw(" ".repeat(INDENT)),
@@ -446,6 +490,32 @@ fn render_tool(tool: &Tool, cols: usize) -> Vec<Line<'static>> {
         Span::raw(" ".repeat(INDENT + 2)),
         Span::styled("│ ", theme::faint()),
     ];
+    // The plan is what the person wants to see, so it is open by itself.
+    let open = tasks.iter().filter(|_| tool.expanded || !tool.replaced);
+    for task in open.flat_map(|tasks| tasks.lines()) {
+        let (mark, title) = task.split_at(4.min(task.len()));
+        let (mark, style) = match mark {
+            "[x] " => ("✓ ", theme::dim()),
+            "[>] " => ("▸ ", theme::bold()),
+            _ => ("○ ", Style::default()),
+        };
+        out.extend(wrap(
+            &[Span::styled(format!("{mark}{title}"), style)],
+            cols,
+            &gutter,
+            &[gutter.clone(), vec![Span::raw("  ")]].concat(),
+        ));
+    }
+    if tool.status == ToolStatus::Running {
+        let rows = if tool.expanded { 40 } else { 4 };
+        let printed = whole_lines(&tool.live).unwrap_or_default();
+        let lines: Vec<&str> = printed.trim_end().lines().collect();
+        for line in &lines[lines.len().saturating_sub(rows)..] {
+            let line = truncate(&plain(line), cols.saturating_sub(INDENT + 4));
+            let line = Span::styled(line, theme::dim());
+            out.push(Line::from([gutter.clone(), vec![line]].concat()));
+        }
+    }
     if let Some(err) = &tool.error {
         if !tool.expanded {
             let first = err.lines().next().unwrap_or("");
@@ -466,7 +536,7 @@ fn render_tool(tool: &Tool, cols: usize) -> Vec<Line<'static>> {
         let lines: Vec<&str> = text.trim_end().lines().collect();
         for l in lines.iter().take(max) {
             out.extend(wrap(
-                &[Span::styled((*l).to_owned(), style)],
+                &[Span::styled(plain(l), style)],
                 cols,
                 &gutter,
                 &gutter,
@@ -517,6 +587,7 @@ fn render_tool(tool: &Tool, cols: usize) -> Vec<Line<'static>> {
                 &mut out,
             );
         }
+        _ if tasks.is_some() => {}
         _ => {
             let pretty = serde_json::to_string_pretty(&tool.input).unwrap_or_default();
             if pretty != "{}" {
@@ -528,7 +599,7 @@ fn render_tool(tool: &Tool, cols: usize) -> Vec<Line<'static>> {
         block(err, Style::default().fg(theme::ERR), 40, &mut out);
     }
     match &tool.output {
-        Some(output) if !output.trim().is_empty() => {
+        Some(output) if !output.trim().is_empty() && Some(output) != tool.error.as_ref() => {
             out.push(Line::from(
                 gutter
                     .iter()
@@ -538,18 +609,30 @@ fn render_tool(tool: &Tool, cols: usize) -> Vec<Line<'static>> {
             ));
             block(output, Style::default(), 200, &mut out);
         }
-        Some(_) => {}
-        None if matches!(tool.status, ToolStatus::Done) => out.push(Line::from(
-            gutter
-                .iter()
-                .cloned()
-                .chain([Span::styled(
-                    "output shows when the run ends",
-                    theme::faint(),
-                )])
-                .collect::<Vec<_>>(),
-        )),
-        None => {}
+        _ => {}
+    }
+    out
+}
+
+/// A line of output as a terminal would leave it: without color codes, tabs
+/// as spaces, and of a progress bar only its last state.
+fn plain(line: &str) -> String {
+    let line = line.trim_end_matches('\r');
+    let line = line.rsplit('\r').next().unwrap_or(line);
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => {
+                // `ESC [ ... letter`; of any other sequence one character.
+                if chars.next() == Some('[') {
+                    chars.by_ref().find(|c| ('@'..='~').contains(c));
+                }
+            }
+            '\t' => out.push_str("    "),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
     }
     out
 }
@@ -562,16 +645,40 @@ mod tests {
 
     fn tool(name: &str, input: Value) -> Tool {
         Tool {
-            id: "t1".into(),
-            name: name.into(),
-            input,
-            status: ToolStatus::Done,
-            started: None,
             duration_ms: Some(12),
-            error: None,
             output: Some("line one\nline two".into()),
-            expanded: false,
+            ..Tool::new("t1".into(), name.into(), input, ToolStatus::Done)
         }
+    }
+
+    #[test]
+    fn a_running_command_shows_the_end_of_what_it_printed() {
+        let mut t = tool("shell", json!({"command": "make"}));
+        t.status = ToolStatus::Running;
+        t.output = None;
+        t.live = b"1\n2\n3\n4\n\x1b[32mok\x1b[0m\t5\r\n10%\r90%\nhalf a li".to_vec();
+        let text: Vec<String> = render_tool(&t, 60).iter().map(line_text).collect();
+        assert_eq!(text[1..], ["  │ 3", "  │ 4", "  │ ok    5", "  │ 90%"]);
+        t.status = ToolStatus::Done;
+        assert_eq!(render_tool(&t, 60).len(), 1);
+    }
+
+    #[test]
+    fn a_task_list_is_shown_as_a_list() {
+        let tasks = json!({"tasks": [
+            {"title": "read", "status": "done"},
+            {"title": "write", "status": "in_progress"},
+            {"title": "check", "status": "pending"},
+        ]});
+        let t = tool(TASK_LIST, tasks);
+        let text: Vec<String> = render_tool(&t, 60).iter().map(line_text).collect();
+        assert!(text[0].contains("1 of 3 done"), "{}", text[0]);
+        assert_eq!(text[1..], ["  │ ✓ read", "  │ ▸ write", "  │ ○ check"]);
+        let mut transcript = Transcript::default();
+        transcript.push(Entry::Tool(t.clone()));
+        transcript.push(Entry::Tool(t));
+        // One row for the replaced list, four for the newest.
+        assert_eq!(transcript.render(60).lines.len(), 5);
     }
 
     #[test]

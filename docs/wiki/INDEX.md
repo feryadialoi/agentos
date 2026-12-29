@@ -11,6 +11,7 @@ format and upkeep rules are in [CONVENTIONS.md](CONVENTIONS.md).
 - [Tool safety](tool-safety.md): what an injected prompt can and cannot reach through tools, and the defaults that limit it.
 - [Coding handoff](coding-handoff.md): how a chat turn hands coding work to a worker (VPS or Mac), and how the job is contained and reported.
 - [Coding harness](coding-harness.md): project rules, command output, trusted read-only tools, the check that must pass before work counts as finished, task list, background commands and undo.
+- [Chat in the terminal](terminal-chat.md): the full-screen chat that `agentos` opens, its cards, live output and commands.
 - [AgentOS in a code editor (ACP server)](acp-server.md): how Zed and the JetBrains IDEs use AgentOS as their agent, its sessions, modes and permission questions.
 - [Reminders and morning brief](reminders-and-morning-brief.md): one-shot and recurring reminders, and reminders that run as a model turn.
 - [Owner alerts and digest](owner-alerts-and-digest.md): how the owner hears about a dead bot or failing provider, and the daily summary.

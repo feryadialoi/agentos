@@ -75,7 +75,9 @@ sequenceDiagram
 - `crates/agentos-cli/src/acp/mod.rs`: `serve`, the methods, opening and reopening sessions
 - `crates/agentos-cli/src/acp/rpc.rs`: `Client`, `take_stdio`
 - `crates/agentos-cli/src/acp/session.rs`: `Session`, `Settings`, `Mode`
-- `crates/agentos-cli/src/acp/turn.rs`: `run`, `View` (what is shown), `EditorApproval`, `grant_of`
+- `crates/agentos-cli/src/acp/turn.rs`: `run`, `View` (what is shown), `EditorApproval`
+- `crates/agentos-cli/src/approval.rs` (`grant_of`, `warnings`) and `chat_text.rs` (live output, `/undo`, `/mcp`):
+  shared with the [chat in the terminal](terminal-chat.md)
 - `crates/agentos-cli/src/acp/host.rs`: `HostSession`, `EditorFiles`, `PlanPolicy`, `PlanGate`, `AskUser`
 - `crates/agentos-cli/src/acp/content.rs`: `Prompt`, `written`, `replay`
 - `crates/agentos-cli/src/acp/describe.rs`: titles, diffs, results; `records.rs`; `setup.rs`

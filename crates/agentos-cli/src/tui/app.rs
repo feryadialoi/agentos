@@ -18,6 +18,7 @@ use std::sync::Arc;
 use super::composer::Composer;
 use super::images::{Attachment, Thumb};
 use super::transcript::{Entry, ImageRef, Level, Rendered, Tool, ToolStatus, Transcript};
+use crate::chat_text::{keep_end, whole_lines};
 
 /// Something the event loop must do.
 #[derive(Debug, PartialEq)]
@@ -36,6 +37,10 @@ pub enum Effect {
     SetModel(String),
     SetAutoApprove(bool),
     Copy(String),
+    /// Take back the file changes of the last run.
+    Undo,
+    /// Show the MCP servers.
+    Servers,
     Quit,
 }
 
@@ -116,7 +121,8 @@ impl Picker {
 
 pub enum Overlay {
     Picker(Picker),
-    Help,
+    /// The keys and commands, from this row on.
+    Help(usize),
 }
 
 /// A text selection in transcript rows and columns (start may be after
@@ -163,6 +169,14 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "/tools",
         help: "show or hide tool call details",
+    },
+    Command {
+        name: "/undo",
+        help: "take back the last file changes",
+    },
+    Command {
+        name: "/mcp",
+        help: "show the MCP servers and their state",
     },
     Command {
         name: "/copy",
@@ -286,6 +300,15 @@ impl App {
 
     pub fn toast(&mut self, text: impl Into<String>) {
         self.toast = Some((text.into(), Instant::now()));
+    }
+
+    /// Shows `text` (Markdown) as said by agentos itself, not by the model.
+    pub fn say(&mut self, text: String) {
+        self.scroll = 0;
+        self.transcript.push(Entry::Assistant {
+            text,
+            label: Some(String::new()),
+        });
     }
 
     fn notice(&mut self, level: Level, text: impl Into<String>) {
@@ -467,9 +490,15 @@ impl App {
                 }
             },
             "/help" => {
-                self.overlay = Some(Overlay::Help);
+                self.overlay = Some(Overlay::Help(0));
                 Vec::new()
             }
+            "/undo" | "/mcp" if self.running() => {
+                self.toast("stop the running answer first (Esc)");
+                Vec::new()
+            }
+            "/undo" => vec![Effect::Undo],
+            "/mcp" => vec![Effect::Servers],
             "/quit" => vec![Effect::Quit],
             _ => Vec::new(),
         }
@@ -680,17 +709,12 @@ impl App {
             }
             AgentEvent::ToolCallRequested { call } => {
                 self.run_tools += 1;
-                self.transcript.push(Entry::Tool(Tool {
-                    id: call.id,
-                    name: call.tool,
-                    input: call.input,
-                    status: ToolStatus::Requested,
-                    started: None,
-                    duration_ms: None,
-                    error: None,
-                    output: None,
-                    expanded: false,
-                }));
+                self.transcript.push(Entry::Tool(Tool::new(
+                    call.id,
+                    call.tool,
+                    call.input,
+                    ToolStatus::Requested,
+                )));
             }
             AgentEvent::ToolApprovalRequested { call } => {
                 self.transcript
@@ -829,12 +853,37 @@ impl App {
                     .get_or_insert_with(|| "stopped before it finished".into());
             });
         }
+        // Of a stopped command, what it had printed is all there is.
+        let stopped: Vec<String> = self
+            .transcript
+            .entries()
+            .filter_map(|e| match e {
+                Entry::Tool(t) if t.output.is_none() && !t.live.is_empty() => Some(t.id.clone()),
+                _ => None,
+            })
+            .collect();
+        for id in stopped {
+            self.transcript
+                .update_tool(&id, |t| t.output = whole_lines(&t.live));
+        }
         self.approvals.clear();
         if !self.queue.is_empty() {
             let next = self.queue.remove(0);
             return self.start_run(next);
         }
         Vec::new()
+    }
+
+    /// A running command printed this.
+    pub fn tool_printed(&mut self, id: &str, bytes: &[u8]) {
+        self.transcript
+            .update_tool(id, |t| keep_end(&mut t.live, bytes));
+    }
+
+    /// The result of a call, as soon as it has one.
+    pub fn tool_result(&mut self, id: &str, content: String) {
+        self.transcript
+            .update_tool(id, |t| t.output = Some(content));
     }
 
     /// Fills tool outputs from the stored conversation after a run.
@@ -922,17 +971,12 @@ impl App {
                                 label: Some(String::new()),
                             });
                         }
-                        self.transcript.push(Entry::Tool(Tool {
-                            id: id.clone(),
-                            name: name.clone(),
-                            input: input.clone(),
-                            status: ToolStatus::Done,
-                            started: None,
-                            duration_ms: None,
-                            error: None,
-                            output: None,
-                            expanded: false,
-                        }));
+                        self.transcript.push(Entry::Tool(Tool::new(
+                            id.clone(),
+                            name.clone(),
+                            input.clone(),
+                            ToolStatus::Done,
+                        )));
                         last_user = false;
                     }
                     _ => {}
@@ -997,7 +1041,7 @@ impl App {
         // Ctrl+C: copy the selected input, else clear the input, else stop
         // the run, else quit on the second press.
         if ctrl && key.code == KeyCode::Char('c') {
-            if let Some(Overlay::Picker(_) | Overlay::Help) = self.overlay {
+            if self.overlay.is_some() {
                 self.overlay = None;
                 return Vec::new();
             }
@@ -1023,8 +1067,14 @@ impl App {
 
         if let Some(overlay) = &mut self.overlay {
             return match overlay {
-                Overlay::Help => {
-                    self.overlay = None;
+                Overlay::Help(row) => {
+                    match key.code {
+                        KeyCode::Up => *row = row.saturating_sub(1),
+                        KeyCode::Down => *row += 1,
+                        KeyCode::PageUp => *row = row.saturating_sub(10),
+                        KeyCode::PageDown => *row += 10,
+                        _ => self.overlay = None,
+                    }
                     Vec::new()
                 }
                 Overlay::Picker(p) => {
@@ -1249,6 +1299,8 @@ impl App {
                     } else {
                         (p.selected + 1).min(n.saturating_sub(1))
                     };
+                } else if let Some(Overlay::Help(row)) = &mut self.overlay {
+                    *row = if up { row.saturating_sub(1) } else { *row + 1 };
                 } else {
                     self.scroll_by(if up { 3 } else { -3 });
                 }
@@ -1270,7 +1322,7 @@ impl App {
                     }
                     return (Vec::new(), false);
                 }
-                if matches!(self.overlay, Some(Overlay::Help)) {
+                if matches!(self.overlay, Some(Overlay::Help(_))) {
                     self.overlay = None;
                     return (Vec::new(), false);
                 }
@@ -1793,17 +1845,12 @@ mod tests {
     #[test]
     fn click_on_tool_row_toggles_it_and_drag_selects() {
         let mut app = ready();
-        app.transcript.push(Entry::Tool(Tool {
-            id: "c".into(),
-            name: "x".into(),
-            input: json!({}),
-            status: ToolStatus::Done,
-            started: None,
-            duration_ms: None,
-            error: None,
-            output: None,
-            expanded: false,
-        }));
+        app.transcript.push(Entry::Tool(Tool::new(
+            "c".into(),
+            "x".into(),
+            json!({}),
+            ToolStatus::Done,
+        )));
         app.regions.transcript = Rect::new(0, 1, 40, 10);
         let ev = |kind, column, row| MouseEvent {
             kind,

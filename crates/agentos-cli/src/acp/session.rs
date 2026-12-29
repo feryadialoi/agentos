@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agentos::auto_mode;
-use agentos::mcp_hub::ServerHealth;
 use agentos::policies::ApprovalChoice;
 use agentos::session::SessionStore;
 use agentos::{Agent, SessionId};
@@ -469,25 +468,8 @@ impl Session {
 
     /// Each tool server with its number of tools, or why it has none.
     pub fn servers(&self, agent: &Agent) -> Vec<(String, Result<usize, String>)> {
-        let Some(hub) = agent.mcp_hub() else {
-            return Vec::new();
-        };
-        let mut names: Vec<&String> = self.resolved.mcp_servers.keys().collect();
-        names.extend(self.host.servers.servers.keys());
-        names.sort();
-        names.dedup();
-        names
-            .into_iter()
-            .filter_map(|name| {
-                let health = match hub.health(name)? {
-                    ServerHealth::Connected { tools } => Ok(tools),
-                    ServerHealth::NeedsAuth(why) => Err(format!("needs a sign-in: {why}")),
-                    ServerHealth::Disconnected(why) => Err(why),
-                    ServerHealth::Disabled => Err("switched off".into()),
-                };
-                Some((name.clone(), health))
-            })
-            .collect()
+        let own = self.resolved.mcp_servers.keys();
+        crate::chat_text::servers(agent, own.chain(self.host.servers.servers.keys()))
     }
 
     /// Starts a turn; an error while another one runs.

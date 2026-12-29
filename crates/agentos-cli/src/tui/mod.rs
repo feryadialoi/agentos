@@ -30,10 +30,11 @@ use std::time::{Duration, Instant};
 
 use agentos::auto_mode::{AutoRun, CardAnswer, CardNote};
 use agentos::session::{SessionStore, SessionSummary};
-use agentos::{Agent, RunOptions, SessionId};
+use agentos::{Agent, OutputView, RunOptions, RunToolPolicy, SessionId};
 use agentos_core::events::AgentEvent;
 use agentos_core::message::Message;
 use agentos_core::permission::{ApprovalHandler, ApprovalOutcome, PermissionRequest};
+use agentos_core::run_journal::{RunJournal, RunProgress};
 use agentos_core::tool::SideEffect;
 use anyhow::Result;
 use crossterm::event::{
@@ -49,6 +50,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::approval::{Grant, card_answer, grant_of, warnings};
+use crate::chat_text;
 use crate::config_resolve::ResolvedConfig;
 use app::{Answer, App, Effect, PendingApproval};
 
@@ -66,6 +68,12 @@ enum Msg {
     ToolOutputs(SessionId, Vec<Message>),
     Models(Vec<String>),
     Approval(PendingApproval, oneshot::Sender<Answer>),
+    /// A command printed this while it runs.
+    Printed(String, Vec<u8>),
+    /// The result of a tool call.
+    ToolResult(String, String),
+    /// Something agentos itself has to say, as Markdown.
+    Say(String),
     Error(String),
     /// An image is ready to attach (or why it is not).
     Attach(Result<(String, images::Prepared), String>),
@@ -149,6 +157,37 @@ impl ApprovalHandler for TuiApproval {
             return ApprovalOutcome::Approved;
         }
         self.card(request, grant.as_ref(), None).await.outcome
+    }
+}
+
+/// Sends what the events do not carry: what commands print while they run,
+/// and the results of the calls.
+#[derive(Debug)]
+struct Watching(mpsc::UnboundedSender<Msg>);
+
+impl OutputView for Watching {
+    fn printed(&self, call: &String, bytes: &[u8]) {
+        let _ = self.0.send(Msg::Printed(call.clone(), bytes.to_vec()));
+    }
+}
+
+#[async_trait::async_trait]
+impl RunJournal for Watching {
+    async fn began(&self, _position: usize) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn answered(&self, _progress: &RunProgress) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn started(&self, _call: &String, _tool: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn finished(&self, call: &String, content: &str, _error: bool) -> Result<(), String> {
+        let _ = self.0.send(Msg::ToolResult(call.clone(), content.into()));
+        Ok(())
     }
 }
 
@@ -673,6 +712,22 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
                             tx.clone(),
                         );
                     }
+                    Effect::Undo => {
+                        let (folder, tx) = (approval.folder.clone(), tx.clone());
+                        tokio::spawn(async move {
+                            let _ = tx.send(match chat_text::undo(&folder).await {
+                                Ok(text) => Msg::Say(text),
+                                Err(e) => Msg::Error(format!("could not undo: {e}")),
+                            });
+                        });
+                    }
+                    Effect::Servers => match &st.agent {
+                        Some(agent) => {
+                            let servers = chat_text::servers(agent, resolved.mcp_servers.keys());
+                            app.say(chat_text::servers_text(servers));
+                        }
+                        None => app.toast("the agent is not ready yet"),
+                    },
                     Effect::Copy(text) => {
                         let n = text.chars().count();
                         if copy_to_clipboard(&text) {
@@ -798,6 +853,18 @@ fn handle_msg(
             st.replies.insert(pending.id, reply);
             app.approval_requested(pending)
         }
+        Msg::Printed(id, bytes) => {
+            app.tool_printed(&id, &bytes);
+            Vec::new()
+        }
+        Msg::ToolResult(id, content) => {
+            app.tool_result(&id, content);
+            Vec::new()
+        }
+        Msg::Say(text) => {
+            app.say(text);
+            Vec::new()
+        }
         Msg::Error(e) => {
             app.toast(e);
             Vec::new()
@@ -817,7 +884,15 @@ fn start_run(
     let tx = cards.tx.clone();
     let cancel = CancellationToken::new();
     let token = cancel.clone();
+    let watching = Arc::new(Watching(tx.clone()));
     let mut options = RunOptions {
+        tool_policy: RunToolPolicy {
+            // Whoever sits at this terminal runs agentos as themselves.
+            owner: true,
+            journal: Some(watching.clone()),
+            output: Some(watching),
+            ..RunToolPolicy::default()
+        },
         images: attachments
             .into_iter()
             .map(|a| agentos_core::message::ContentBlock::Image {

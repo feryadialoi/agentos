@@ -22,6 +22,10 @@ bot, and inside it each user, has its own scope, see [Memory](memory.md)).
   user (not the role). A joined thread needs no further mention. A DM needs none.
   A reply without a ping is ignored on purpose. Guild and channel allowlists and
   the user-to-principal binding (`user_bindings`) apply first.
+- **Personas are for bots only.** Only `agentos serve` adds the identity package
+  (Orbi by default) to the main agent's prompt, through `with_identity`. The
+  interactive modes (the full-screen chat, `agentos run`, the REPL) answer as
+  plain agentos with no persona.
 - **Principals.** `operator`, `member`, `peer`, or another bound role. The
   principal decides which tools a turn offers (see [Tool safety](tool-safety.md)).
 - **Inbox and turns.** A message is stored in `gateway_inbox` keyed
@@ -87,6 +91,8 @@ safety").
 - `crates/agentos-gateway-discord/src/`: `gateway_ws.rs` (socket), `rest.rs`,
   `interaction.rs`.
 - `crates/agentos-server/src/identity.rs`, `crates/agentos-identity/`: persona packages.
+- `crates/agentos-cli/src/main.rs`: `with_identity` (bot mode only, called in
+  `serve`); `build_agent_builder` adds no persona.
 - `crates/agentos-server/tests/persona_behaviour.rs`: offline persona suite.
 
 ## Related

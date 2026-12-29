@@ -1,0 +1,972 @@
+//! `agentos` with no subcommand in a terminal: a full-screen chat with the
+//! agent. The agent runs in this process; tool calls that need approval
+//! show a card in the TUI; sessions are the same SQLite/PostgreSQL store
+//! `agentos run --session` uses.
+//!
+//! Design notes:
+//! - The screen only changes in response to an event (a key, a mouse
+//!   action, a runtime event); the loop ticks only while something
+//!   animates (a spinner, a timer, a toast).
+//! - ratatui diffs frames, so a redraw writes only changed cells: text
+//!   selection, scroll position and clicks survive live output.
+//! - stderr is pointed at `~/.agentos/tui.log` while the TUI runs, so logs
+//!   and MCP server output never draw over the screen.
+
+mod app;
+mod composer;
+mod diacritics;
+mod graphics;
+mod images;
+mod markdown;
+mod theme;
+mod transcript;
+mod view;
+mod wrap;
+
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use agentos::auto_mode::{AutoRun, CardAnswer, CardNote};
+use agentos::session::{SessionStore, SessionSummary};
+use agentos::{Agent, OutputView, RunOptions, RunToolPolicy, SessionId};
+use agentos_core::events::AgentEvent;
+use agentos_core::message::Message;
+use agentos_core::permission::{ApprovalHandler, ApprovalOutcome, PermissionRequest};
+use agentos_core::run_journal::{RunJournal, RunProgress};
+use agentos_core::tool::SideEffect;
+use anyhow::Result;
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
+};
+use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
+use futures::StreamExt;
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::approval::{Grant, card_answer, grant_of, warnings};
+use crate::chat_text;
+use crate::config_resolve::ResolvedConfig;
+use app::{Answer, App, Effect, PendingApproval};
+
+/// Messages from background tasks to the event loop.
+enum Msg {
+    AgentReady(Result<(Arc<Agent>, String), String>),
+    Event(AgentEvent),
+    RunEnded {
+        session: Option<SessionId>,
+        error: Option<String>,
+    },
+    SessionCreated(SessionSummary),
+    Sessions(Vec<SessionSummary>),
+    SessionLoaded(SessionSummary, Vec<Message>),
+    ToolOutputs(SessionId, Vec<Message>),
+    Models(Vec<String>),
+    Approval(PendingApproval, oneshot::Sender<Answer>),
+    /// A command printed this while it runs.
+    Printed(String, Vec<u8>),
+    /// The result of a tool call.
+    ToolResult(String, String),
+    /// Something agentos itself has to say, as Markdown.
+    Say(String),
+    Error(String),
+    /// An image is ready to attach (or why it is not).
+    Attach(Result<(String, images::Prepared), String>),
+    /// A thumbnail is ready to upload: key, RGBA, pixel and cell size.
+    Thumb(u64, Vec<u8>, (u32, u32), (u16, u16)),
+}
+
+/// Asks the TUI about tool calls the policy marks `ask`.
+struct TuiApproval {
+    tx: mpsc::UnboundedSender<Msg>,
+    next_id: Mutex<u64>,
+    /// Keys of the grants given with "always allow".
+    always: Mutex<HashSet<String>>,
+    /// Auto-approve is on. A call that only a person can allow still asks.
+    auto: std::sync::atomic::AtomicBool,
+    folder: std::path::PathBuf,
+}
+
+fn risk(side_effect: SideEffect) -> &'static str {
+    match side_effect {
+        SideEffect::ReadOnly => "reads only",
+        SideEffect::MutatesWorkspace => "changes files",
+        SideEffect::ExternalProcess => "runs a program",
+        SideEffect::Network => "uses the network",
+    }
+}
+
+impl TuiApproval {
+    /// Nothing needs to be asked: "always allow" or auto-approve covers it.
+    fn covered(&self, grant: Option<&Grant>) -> bool {
+        grant.is_some_and(|grant| {
+            let always = self.always.lock().expect("always set");
+            self.auto.load(std::sync::atomic::Ordering::Relaxed)
+                || grant.keys.iter().all(|key| always.contains(key))
+        })
+    }
+
+    async fn card(
+        &self,
+        request: &PermissionRequest,
+        grant: Option<&Grant>,
+        note: Option<CardNote>,
+    ) -> CardAnswer {
+        let grant = grant.filter(|_| !note.as_ref().is_some_and(|note| note.once_only));
+        let id = {
+            let mut n = self.next_id.lock().expect("approval id");
+            *n += 1;
+            *n
+        };
+        let (reply, answer) = oneshot::channel();
+        let pending = PendingApproval {
+            id,
+            tool: request.tool.clone(),
+            input: request.input.clone(),
+            risk: risk(request.side_effect).to_owned(),
+            warnings: warnings(request, note.as_ref()),
+            always: grant.map(|grant| grant.covers.clone()),
+        };
+        // A dropped reply (TUI closed, run stopped) is no answer.
+        let answer = match self.tx.send(Msg::Approval(pending, reply)) {
+            Ok(()) => answer.await.ok(),
+            Err(_) => None,
+        };
+        if let (Some(Answer::Always), Some(grant)) = (answer, grant) {
+            let mut always = self.always.lock().expect("always set");
+            always.extend(grant.keys.iter().cloned());
+        }
+        card_answer(answer.map(|answer| answer != Answer::Deny))
+    }
+}
+
+#[async_trait::async_trait]
+impl ApprovalHandler for TuiApproval {
+    async fn request_approval(&self, request: &PermissionRequest) -> bool {
+        self.request_approval_outcome(request).await == ApprovalOutcome::Approved
+    }
+
+    async fn request_approval_outcome(&self, request: &PermissionRequest) -> ApprovalOutcome {
+        let grant = grant_of(request, &self.folder);
+        if self.covered(grant.as_ref()) {
+            return ApprovalOutcome::Approved;
+        }
+        self.card(request, grant.as_ref(), None).await.outcome
+    }
+}
+
+/// Sends what the events do not carry: what commands print while they run,
+/// and the results of the calls.
+#[derive(Debug)]
+struct Watching(mpsc::UnboundedSender<Msg>);
+
+impl OutputView for Watching {
+    fn printed(&self, call: &String, bytes: &[u8]) {
+        let _ = self.0.send(Msg::Printed(call.clone(), bytes.to_vec()));
+    }
+}
+
+#[async_trait::async_trait]
+impl RunJournal for Watching {
+    async fn began(&self, _position: usize) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn answered(&self, _progress: &RunProgress) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn started(&self, _call: &String, _tool: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn finished(&self, call: &String, content: &str, _error: bool) -> Result<(), String> {
+        let _ = self.0.send(Msg::ToolResult(call.clone(), content.into()));
+        Ok(())
+    }
+}
+
+/// The configured auto mode in front of the cards, for one run.
+struct AutoTuiApproval {
+    run: Arc<AutoRun>,
+    cards: Arc<TuiApproval>,
+}
+
+#[async_trait::async_trait]
+impl ApprovalHandler for AutoTuiApproval {
+    async fn request_approval(&self, request: &PermissionRequest) -> bool {
+        self.request_approval_outcome(request).await == ApprovalOutcome::Approved
+    }
+
+    async fn request_approval_outcome(&self, request: &PermissionRequest) -> ApprovalOutcome {
+        let grant = grant_of(request, &self.cards.folder);
+        let covered = self.cards.covered(grant.as_ref());
+        self.run
+            .resolve(request, covered, |note| {
+                self.cards.card(request, grant.as_ref(), note)
+            })
+            .await
+    }
+}
+
+/// Restores the terminal however the TUI ends.
+struct TerminalGuard {
+    saved_stderr: Option<i32>,
+    /// Kitty graphics support and cell size in pixels.
+    caps: graphics::Caps,
+}
+
+impl TerminalGuard {
+    fn enter() -> Result<Self> {
+        let saved_stderr = redirect_stderr();
+        crossterm::terminal::enable_raw_mode()?;
+        let mut out = std::io::stdout();
+        crossterm::execute!(
+            out,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        )?;
+        if crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false) {
+            // Tells Shift+Enter apart from Enter where the terminal can.
+            let _ = crossterm::execute!(
+                out,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            );
+        }
+        // Ask the terminal about kitty graphics before anything reads input.
+        // AGENTOS_TUI_IMAGES=off skips the question (and the images).
+        let caps = match std::env::var("AGENTOS_TUI_IMAGES").as_deref() {
+            Ok("off") | Ok("0") => graphics::Caps {
+                kitty: false,
+                cell_w: 8,
+                cell_h: 16,
+            },
+            _ => graphics::probe(),
+        };
+        Ok(TerminalGuard { saved_stderr, caps })
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal();
+        if let Some(fd) = self.saved_stderr.take() {
+            // SAFETY: restoring the stderr descriptor duplicated at start.
+            unsafe {
+                libc::dup2(fd, 2);
+                libc::close(fd);
+            }
+        }
+    }
+}
+
+fn restore_terminal() {
+    let mut out = std::io::stdout();
+    let _ = crossterm::execute!(
+        out,
+        PopKeyboardEnhancementFlags,
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        crossterm::cursor::Show
+    );
+    let _ = crossterm::terminal::disable_raw_mode();
+}
+
+fn log_path() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    std::path::PathBuf::from(home)
+        .join(".agentos")
+        .join("tui.log")
+}
+
+/// Points stderr at the log file. Returns the saved descriptor.
+fn redirect_stderr() -> Option<i32> {
+    use std::os::fd::IntoRawFd;
+    let path = log_path();
+    let _ = std::fs::create_dir_all(path.parent()?);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()?;
+    let fd = file.into_raw_fd();
+    // SAFETY: plain descriptor duplication; fd 2 is replaced, the old one kept.
+    unsafe {
+        let saved = libc::dup(2);
+        if saved < 0 {
+            libc::close(fd);
+            return None;
+        }
+        libc::dup2(fd, 2);
+        libc::close(fd);
+        Some(saved)
+    }
+}
+
+/// Copies text to the clipboard: pbcopy, wl-copy or xclip when present,
+/// else the terminal's OSC 52.
+fn copy_to_clipboard(text: &str) -> bool {
+    use std::process::{Command, Stdio};
+    for (cmd, args) in [
+        ("pbcopy", &[][..]),
+        ("wl-copy", &[][..]),
+        ("xclip", &["-selection", "clipboard"][..]),
+    ] {
+        if let Ok(mut child) = Command::new(cmd)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if child.wait().map(|s| s.success()).unwrap_or(false) {
+                return true;
+            }
+        }
+    }
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+    let mut out = std::io::stdout();
+    out.write_all(format!("\x1b]52;c;{encoded}\x07").as_bytes())
+        .is_ok()
+        && out.flush().is_ok()
+}
+
+fn home_relative(path: &std::path::Path) -> String {
+    let p = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let s = p.display().to_string();
+    match std::env::var("HOME") {
+        Ok(home) if s.starts_with(&home) => format!("~{}", &s[home.len()..]),
+        _ => s,
+    }
+}
+
+fn git_branch(path: &std::path::Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(path)
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let b = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+    (out.status.success() && !b.is_empty()).then_some(b)
+}
+
+/// Builds the agent for `model` in the background.
+fn spawn_build(
+    resolved: ResolvedConfig,
+    store: Option<Arc<dyn SessionStore>>,
+    approval: Arc<TuiApproval>,
+    tx: mpsc::UnboundedSender<Msg>,
+) {
+    tokio::spawn(async move {
+        let fallback = crate::model_fallback_of(&resolved);
+        let result = async {
+            let builder =
+                crate::build_agent_builder(&resolved, &fallback, store, Some(approval), None, None)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
+            match builder.build() {
+                Ok(agent) => {
+                    let model = resolved
+                        .model
+                        .clone()
+                        .unwrap_or_else(|| agent.model().to_owned());
+                    Ok((Arc::new(agent), model))
+                }
+                Err(agentos::builder::BuildError::AmbiguousModel(_))
+                    if resolved.model.is_none() =>
+                {
+                    Err(format!("{}", crate::model_selection_hint(&resolved).await))
+                }
+                Err(e) => Err(format!("{e}")),
+            }
+        }
+        .await;
+        let _ = tx.send(Msg::AgentReady(result));
+    });
+}
+
+fn load_sessions(store: &Option<Arc<dyn SessionStore>>, tx: &mpsc::UnboundedSender<Msg>) {
+    let Some(store) = store.clone() else { return };
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        match store.list_sessions().await {
+            Ok(list) => {
+                let _ = tx.send(Msg::Sessions(list));
+            }
+            Err(e) => {
+                let _ = tx.send(Msg::Error(format!("could not list sessions: {e}")));
+            }
+        }
+    });
+}
+
+fn load_models(resolved: &ResolvedConfig, current: String, tx: &mpsc::UnboundedSender<Msg>) {
+    let resolved = resolved.clone();
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        let mut models = vec![current];
+        models.extend(resolved.model.clone());
+        models.extend(resolved.fallback_models.clone());
+        if let Ok(instances) = crate::construct_provider_instances(&resolved) {
+            let lookups = instances.into_iter().map(|(name, provider)| async move {
+                match tokio::time::timeout(Duration::from_secs(8), provider.list_models()).await {
+                    Ok(Ok(list)) => list.into_iter().map(|m| format!("{name}/{m}")).collect(),
+                    _ => Vec::new(),
+                }
+            });
+            for list in futures::future::join_all(lookups).await {
+                models.extend(list);
+            }
+        }
+        let mut seen = HashSet::new();
+        models.retain(|m| !m.is_empty() && seen.insert(m.clone()));
+        let _ = tx.send(Msg::Models(models));
+    });
+}
+
+struct Run {
+    cancel: CancellationToken,
+}
+
+/// What the event loop holds between events.
+#[derive(Default)]
+struct LoopState {
+    agent: Option<Arc<Agent>>,
+    run: Option<Run>,
+    /// Waiting approvals: the reply channel of each.
+    replies: HashMap<u64, oneshot::Sender<Answer>>,
+    /// Kitty image ids uploaded, freed when the TUI ends.
+    uploaded: Vec<u32>,
+}
+
+pub async fn run(resolved: ResolvedConfig) -> Result<()> {
+    // From here on logs go to the log file, so the store's own error lands
+    // there too.
+    let guard = TerminalGuard::enter()?;
+    let caps = guard.caps;
+    tracing::info!(
+        kitty = caps.kitty,
+        cell_w = caps.cell_w,
+        cell_h = caps.cell_h,
+        "terminal graphics"
+    );
+    let store = crate::open_session_store(&resolved).await;
+    let sessions_off = match (
+        &store,
+        resolved.sessions_enabled,
+        &resolved.session_database_url,
+    ) {
+        (Some(_), _, _) => None,
+        (None, false, _) => {
+            Some("sessions are off in agentos.jsonc ([sessions] enabled = false)".to_owned())
+        }
+        (None, true, Some(_)) => Some(format!(
+            "sessions unavailable: the PostgreSQL store in AGENTOS_DATABASE_URL did not connect (details in {})",
+            log_path().display()
+        )),
+        (None, true, None) => Some(format!(
+            "sessions unavailable: could not open {} (details in {})",
+            resolved.session_db.display(),
+            log_path().display()
+        )),
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
+    let approval = Arc::new(TuiApproval {
+        tx: tx.clone(),
+        next_id: Mutex::new(0),
+        always: Mutex::new(HashSet::new()),
+        auto: std::sync::atomic::AtomicBool::new(false),
+        folder: resolved
+            .workspace
+            .canonicalize()
+            .unwrap_or_else(|_| resolved.workspace.clone()),
+    });
+
+    let mut app = App::new(
+        home_relative(&resolved.workspace),
+        git_branch(&resolved.workspace),
+        resolved
+            .model
+            .clone()
+            .unwrap_or_else(|| "no model set".into()),
+        sessions_off,
+    );
+    let mut resolved = resolved;
+    spawn_build(
+        resolved.clone(),
+        store.clone(),
+        approval.clone(),
+        tx.clone(),
+    );
+    load_sessions(&store, &tx);
+
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        default_hook(info);
+    }));
+    /// One terminal input event: keys, pastes (an image file attaches) and
+    /// the mouse (a finished selection is copied).
+    fn on_input(
+        app: &mut App,
+        ev: Event,
+        info: Option<&view::FrameInfo>,
+        tx: &mpsc::UnboundedSender<Msg>,
+    ) -> Vec<Effect> {
+        match ev {
+            Event::Key(k) if k.kind != KeyEventKind::Release => app.on_key(k),
+            Event::Paste(text) => match images::pasted_paths(&text) {
+                // A dropped or pasted image file attaches instead of
+                // pasting its path.
+                Some(paths) if app.overlay.is_none() => {
+                    for path in paths {
+                        let tx = tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let label = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let r = images::load_file(&path).map(|p| (label, p));
+                            let _ = tx.send(Msg::Attach(r));
+                        });
+                    }
+                    Vec::new()
+                }
+                _ => {
+                    app.on_paste(&text);
+                    Vec::new()
+                }
+            },
+            Event::Mouse(m) => {
+                let empty = transcript::Rendered {
+                    lines: Vec::new(),
+                    owner: Vec::new(),
+                };
+                let (top, rendered) = info.map(|i| (i.top, &i.rendered)).unwrap_or((0, &empty));
+                let (mut effects, copy) = app.on_mouse(m, top, rendered);
+                if copy {
+                    if let Some(sel) = app.selection {
+                        let text = selected_text(&rendered.lines, sel);
+                        if !text.is_empty() {
+                            effects.push(Effect::Copy(text));
+                        }
+                    }
+                }
+                effects
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
+    terminal.clear()?;
+
+    let mut st = LoopState::default();
+    let mut input = EventStream::new();
+    let mut info = None::<view::FrameInfo>;
+    terminal.draw(|f| info = Some(view::draw(f, &mut app)))?;
+
+    loop {
+        let tick = app
+            .animating()
+            .then(|| tokio::time::sleep(Duration::from_millis(120)));
+        let mut effects: Vec<Effect> = Vec::new();
+        tokio::select! {
+            ev = input.next() => {
+                let Some(Ok(ev)) = ev else { break };
+                effects = on_input(&mut app, ev, info.as_ref(), &tx);
+                // Take the input already waiting before drawing, so a burst
+                // of trackpad scroll events does not keep scrolling after
+                // the wheel stops (as CodeOS does).
+                let until = Instant::now() + Duration::from_millis(30);
+                // Synchronous poll(0) and read: polling the EventStream here
+                // with a no-op waker would leave crossterm holding that
+                // waker, and the loop would never wake for input again.
+                while Instant::now() < until
+                    && crossterm::event::poll(Duration::ZERO).unwrap_or(false)
+                {
+                    match crossterm::event::read() {
+                        Ok(ev) => effects.extend(on_input(&mut app, ev, info.as_ref(), &tx)),
+                        Err(_) => break,
+                    }
+                }
+            }
+            msg = rx.recv() => {
+                if let Some(msg) = msg {
+                    effects = handle_msg(&mut app, msg, &mut st, &store, &tx);
+                    // Take everything else already waiting, then draw once.
+                    while let Ok(msg) = rx.try_recv() {
+                        effects.extend(handle_msg(&mut app, msg, &mut st, &store, &tx));
+                    }
+                }
+            }
+            _ = async { match tick { Some(t) => t.await, None => std::future::pending().await } } => {
+                app.expire(Instant::now());
+            }
+        }
+
+        let mut quit = false;
+        while !effects.is_empty() {
+            let mut next = Vec::new();
+            for effect in effects {
+                match effect {
+                    Effect::Quit => quit = true,
+                    Effect::Send(prompt, attachments) => match st.agent.clone() {
+                        Some(a) => {
+                            st.run = Some(start_run(
+                                a,
+                                prompt,
+                                attachments,
+                                app.session.as_ref().map(|s| s.id),
+                                store.clone(),
+                                resolved.clone(),
+                                approval.clone(),
+                            ))
+                        }
+                        None => next.extend(app.run_ended(Some("the agent is not ready".into()))),
+                    },
+                    Effect::Thumbnail(key, data) => {
+                        if caps.kitty {
+                            let tx = tx.clone();
+                            let cell = (caps.cell_w, caps.cell_h);
+                            let max_cols =
+                                (app.composer_cols.saturating_sub(4)).clamp(8, 48) as u16;
+                            tokio::task::spawn_blocking(move || {
+                                if let Some((rgba, w, h, cols, rows)) =
+                                    images::thumbnail(&data, cell, max_cols, 12)
+                                {
+                                    let _ = tx.send(Msg::Thumb(key, rgba, (w, h), (cols, rows)));
+                                }
+                            });
+                        }
+                    }
+                    Effect::PasteImage => {
+                        let tx = tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let r = match images::clipboard_png() {
+                                Some(png) => {
+                                    images::prepare(png).map(|p| ("clipboard.png".to_owned(), p))
+                                }
+                                None => Err("no image on the clipboard".to_owned()),
+                            };
+                            let _ = tx.send(Msg::Attach(r));
+                        });
+                    }
+                    Effect::Cancel => {
+                        if let Some(r) = &st.run {
+                            r.cancel.cancel();
+                        }
+                        st.replies.clear();
+                    }
+                    Effect::Answer(id, answer) => {
+                        if let Some(reply) = st.replies.remove(&id) {
+                            let _ = reply.send(answer);
+                        }
+                    }
+                    Effect::SetAutoApprove(on) => approval
+                        .auto
+                        .store(on, std::sync::atomic::Ordering::Relaxed),
+                    Effect::NewSession => {
+                        app.toast("new session: your next message starts it");
+                    }
+                    Effect::OpenSession(id) => {
+                        if let Some(store) = store.clone() {
+                            let tx = tx.clone();
+                            tokio::spawn(async move {
+                                let loaded = async {
+                                    let summary = store.get_session(id).await?;
+                                    let messages = store.load_messages(id).await?;
+                                    Ok::<_, agentos::session::SessionError>((summary, messages))
+                                }
+                                .await;
+                                let _ = tx.send(match loaded {
+                                    Ok((s, m)) => Msg::SessionLoaded(s, m),
+                                    Err(e) => {
+                                        Msg::Error(format!("could not open the session: {e}"))
+                                    }
+                                });
+                            });
+                        }
+                    }
+                    Effect::LoadSessions => load_sessions(&store, &tx),
+                    Effect::LoadModels => load_models(&resolved, app.model.clone(), &tx),
+                    Effect::SetModel(model) => {
+                        resolved.model = Some(model);
+                        st.agent = None;
+                        spawn_build(
+                            resolved.clone(),
+                            store.clone(),
+                            approval.clone(),
+                            tx.clone(),
+                        );
+                    }
+                    Effect::Undo => {
+                        let (folder, tx) = (approval.folder.clone(), tx.clone());
+                        tokio::spawn(async move {
+                            let _ = tx.send(match chat_text::undo(&folder).await {
+                                Ok(text) => Msg::Say(text),
+                                Err(e) => Msg::Error(format!("could not undo: {e}")),
+                            });
+                        });
+                    }
+                    Effect::Servers => match &st.agent {
+                        Some(agent) => {
+                            let servers = chat_text::servers(agent, resolved.mcp_servers.keys());
+                            app.say(chat_text::servers_text(servers));
+                        }
+                        None => app.toast("the agent is not ready yet"),
+                    },
+                    Effect::Copy(text) => {
+                        let n = text.chars().count();
+                        if copy_to_clipboard(&text) {
+                            app.toast(format!("copied {n} characters"));
+                        } else {
+                            app.toast("could not reach the clipboard");
+                        }
+                    }
+                }
+            }
+            effects = next;
+        }
+        if quit {
+            break;
+        }
+        terminal.draw(|f| info = Some(view::draw(f, &mut app)))?;
+    }
+
+    if let Some(r) = st.run {
+        r.cancel.cancel();
+    }
+    let mut out = std::io::stdout();
+    for id in st.uploaded {
+        let _ = out.write_all(&graphics::kitty_delete(id));
+    }
+    let _ = out.flush();
+    drop(terminal);
+    Ok(())
+}
+
+/// The text inside a selection, rows joined with newlines and trailing
+/// spaces trimmed.
+fn selected_text(lines: &[ratatui::text::Line<'static>], sel: app::Selection) -> String {
+    let (a, b) = sel.ordered();
+    let mut out = Vec::new();
+    for (row, line) in lines.iter().enumerate().take(b.0 + 1).skip(a.0) {
+        let text = wrap::line_text(line);
+        let from = if row == a.0 { a.1 } else { 0 };
+        let to = if row == b.0 { b.1 } else { usize::MAX };
+        let piece = wrap::slice_cols(&text, from, to);
+        // Image cells are kitty placeholders, not text.
+        let piece: String = piece
+            .chars()
+            .filter(|c| *c != '\u{10EEEE}' && !diacritics::DIACRITICS.contains(c))
+            .collect();
+        out.push(piece.trim_end().to_owned());
+    }
+    out.join("\n").trim_matches('\n').to_owned()
+}
+
+fn handle_msg(
+    app: &mut App,
+    msg: Msg,
+    st: &mut LoopState,
+    store: &Option<Arc<dyn SessionStore>>,
+    tx: &mpsc::UnboundedSender<Msg>,
+) -> Vec<Effect> {
+    match msg {
+        Msg::AgentReady(Ok((a, model))) => {
+            st.agent = Some(a);
+            app.agent_ready(Ok(model))
+        }
+        Msg::AgentReady(Err(why)) => app.agent_ready(Err(why)),
+        Msg::Event(e) => {
+            app.on_event(e);
+            Vec::new()
+        }
+        Msg::RunEnded { session, error } => {
+            st.run = None;
+            st.replies.clear();
+            if let (Some(id), Some(store)) = (session, store.clone()) {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(m) = store.load_messages(id).await {
+                        let _ = tx.send(Msg::ToolOutputs(id, m));
+                    }
+                });
+            }
+            load_sessions(store, tx);
+            app.run_ended(error)
+        }
+        Msg::SessionCreated(s) => {
+            app.session_created(s);
+            Vec::new()
+        }
+        Msg::Sessions(list) => {
+            app.set_sessions(list);
+            Vec::new()
+        }
+        Msg::SessionLoaded(s, m) => app.load_session(s, m),
+        Msg::Attach(Ok((label, p))) => {
+            app.toast(format!("attached {label}"));
+            app.attach(label, p.media_type, p.data, p.dims)
+        }
+        Msg::Attach(Err(e)) => {
+            app.toast(e);
+            Vec::new()
+        }
+        Msg::Thumb(key, rgba, (w, h), (cols, rows)) => {
+            let id = graphics::alloc_id();
+            let mut out = std::io::stdout();
+            if out
+                .write_all(&graphics::kitty_upload(id, &rgba, w, h, cols, rows))
+                .and_then(|_| out.flush())
+                .is_ok()
+            {
+                st.uploaded.push(id);
+                app.set_thumb(key, images::Thumb { id, cols, rows });
+            }
+            Vec::new()
+        }
+        Msg::ToolOutputs(id, m) => {
+            if app.session.as_ref().is_some_and(|s| s.id == id) {
+                app.tool_outputs(&m);
+            }
+            Vec::new()
+        }
+        Msg::Models(list) => {
+            app.set_models(list);
+            Vec::new()
+        }
+        Msg::Approval(pending, reply) => {
+            st.replies.insert(pending.id, reply);
+            app.approval_requested(pending)
+        }
+        Msg::Printed(id, bytes) => {
+            app.tool_printed(&id, &bytes);
+            Vec::new()
+        }
+        Msg::ToolResult(id, content) => {
+            app.tool_result(&id, content);
+            Vec::new()
+        }
+        Msg::Say(text) => {
+            app.say(text);
+            Vec::new()
+        }
+        Msg::Error(e) => {
+            app.toast(e);
+            Vec::new()
+        }
+    }
+}
+
+fn start_run(
+    agent: Arc<Agent>,
+    prompt: String,
+    attachments: Vec<images::Attachment>,
+    session: Option<SessionId>,
+    store: Option<Arc<dyn SessionStore>>,
+    resolved: ResolvedConfig,
+    cards: Arc<TuiApproval>,
+) -> Run {
+    let tx = cards.tx.clone();
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    let watching = Arc::new(Watching(tx.clone()));
+    let mut options = RunOptions {
+        tool_policy: RunToolPolicy {
+            // Whoever sits at this terminal runs agentos as themselves.
+            owner: true,
+            journal: Some(watching.clone()),
+            output: Some(watching),
+            ..RunToolPolicy::default()
+        },
+        images: attachments
+            .into_iter()
+            .map(|a| agentos_core::message::ContentBlock::Image {
+                media_type: a.media_type,
+                data: (*a.data).clone(),
+            })
+            .collect(),
+        ..RunOptions::default()
+    };
+    tokio::spawn(async move {
+        // The first message of a new conversation creates its session, so
+        // the next message continues it.
+        let session = match (session, &store) {
+            (Some(id), _) => Some(id),
+            (None, Some(store)) => {
+                let title: String = prompt
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(80)
+                    .collect();
+                match store.create_session(&title).await {
+                    Ok(id) => {
+                        if let Ok(summary) = store.get_session(id).await {
+                            let _ = tx.send(Msg::SessionCreated(summary));
+                        }
+                        Some(id)
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Msg::RunEnded {
+                            session: None,
+                            error: Some(format!("could not create a session: {e}")),
+                        });
+                        return;
+                    }
+                }
+            }
+            (None, None) => None,
+        };
+        let auto = crate::auto_cmd::for_run(&resolved, store.as_ref(), session, &prompt).await;
+        let auto = match auto {
+            Ok(auto) => auto,
+            Err(e) => {
+                let _ = tx.send(Msg::RunEnded {
+                    session,
+                    error: Some(format!("auto mode: {e:#}")),
+                });
+                return;
+            }
+        };
+        if let Some(run) = auto.clone() {
+            options.approval = Some(Arc::new(AutoTuiApproval { run, cards }));
+        }
+        let mut stream = match agent.stream_with_options(session, &prompt, token, options) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = tx.send(Msg::RunEnded {
+                    session,
+                    error: Some(e.to_string()),
+                });
+                return;
+            }
+        };
+        while let Some(event) = stream.next().await {
+            if tx.send(Msg::Event(event)).is_err() {
+                return;
+            }
+        }
+        let error = stream.result().await.err().map(|e| e.to_string());
+        if let Some(auto) = auto {
+            auto.settle().await;
+        }
+        let _ = tx.send(Msg::RunEnded { session, error });
+    });
+    Run { cancel }
+}

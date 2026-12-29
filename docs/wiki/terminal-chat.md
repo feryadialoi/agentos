@@ -1,0 +1,75 @@
+---
+title: Chat in the terminal
+last_synthesized: 2026-12-29
+sources: [ADR 0056, docs/wiki/acp-server.md]
+---
+
+# Chat in the terminal
+
+## Purpose
+
+`agentos` without a command (also `agentos chat`) opens a full-screen chat for the folder it is started in. It is
+the agent of `agentos run`, with the same rules and tools, for people who work in a terminal and want to see and
+allow what the agent does. It keeps no state of its own: conversations are in the session store of the folder.
+
+## How it works
+
+```mermaid
+flowchart LR
+    keys[Keys and mouse] --> app["App (app.rs)<br/>state, no I/O"]
+    app -->|effects| loop["Event loop (mod.rs)"]
+    loop -->|start_run| run[Runtime]
+    run -->|events| loop
+    run -->|"journal: results<br/>output view: live output"| loop
+    run -->|approval handler| loop
+    loop -->|messages| app
+    app --> view["Drawing (view.rs,<br/>transcript.rs)"]
+```
+
+- **State and drawing.** `App` holds everything on screen and does no I/O; what must be done comes back as an
+  `Effect`. The loop draws only after input, a message or, while something runs, a tick of 120 ms for the spinner.
+- **Conversation.** Rows are cached per entry and width. Only a running tool is drawn anew each time.
+- **Messages while the agent works** are queued and sent when the turn ends. Esc stops the turn; what a stopped
+  command had printed stays in its details.
+- **Tool calls** are one row each; a click or Ctrl+O shows input and result. A running command shows its last 4
+  lines, whole lines only, known secrets masked, without color codes. A task list is shown as a list, the newest
+  one open.
+- **Cards.** Asked when the rules of the configuration say so. Keys `y`, `a` and `n`, or a click. Cut-off text is
+  announced ("… 2 more lines"), and a risky call says why it is risky. "Always" lasts until the program ends and
+  covers what the card names. A call that only a person can allow has no "always".
+- **Auto-approve** (Shift+Tab or `/auto`) allows what "always" could allow. Risky calls still ask.
+- **Auto mode** (`permissions.mode: "auto"`) works as in `agentos run` and in the editor, with these cards.
+- **`/undo`** takes back the file changes of the last run that made any. **`/mcp`** shows the MCP servers.
+- **Images** are pasted or dropped. A thumbnail needs a terminal with kitty graphics; else a caption shows.
+- **Copying.** Dragging selects and copies on release, a double click copies a word or path, a triple click a line.
+
+## Configuration
+
+- Nothing of its own: model, tools, permissions and MCP servers come from `agentos.jsonc`.
+- `AGENTOS_TUI_IMAGES=off` switches thumbnails off.
+
+## Failure modes
+
+| What breaks | What the person sees |
+|---|---|
+| No provider or key | The status row says why; `/model` still opens |
+| A turn fails | A notice in the conversation; the next message goes on in the same session |
+| The program is closed during a turn | The turn is cancelled; `/sessions` opens the conversation up to the last stored step |
+| The terminal is too low for the help | The help scrolls with the arrows and the wheel |
+| No clipboard | "could not reach the clipboard" |
+
+Not there: skills as commands (the model loads them itself), plan mode, and answering while a card waits.
+
+## Source pointers
+
+- `crates/agentos-cli/src/tui/mod.rs`: `run`, `start_run`, `TuiApproval`, `AutoTuiApproval`, `Watching`
+- `crates/agentos-cli/src/tui/app.rs`: `App`, `Effect`, `COMMANDS`, `PendingApproval`
+- `crates/agentos-cli/src/tui/view.rs`: `draw`, `approval_lines`, `draw_help`
+- `crates/agentos-cli/src/tui/transcript.rs`: `Transcript`, `render_tool`; `markdown.rs`, `wrap.rs`, `composer.rs`
+- `crates/agentos-cli/src/approval.rs`: `grant_of`, `warnings`, shared with the editor server
+- `crates/agentos-cli/src/chat_text.rs`: live output, `/undo` and `/mcp`, shared with the editor server
+
+## Related
+
+- [AgentOS in a code editor (ACP server)](acp-server.md), [Coding harness](coding-harness.md)
+- [Permissions and approval cards](permissions-and-approval-cards.md), [Auto mode](auto-mode.md)

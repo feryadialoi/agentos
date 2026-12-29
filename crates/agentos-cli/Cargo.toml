@@ -43,6 +43,13 @@ tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid.workspace = true
 walkdir.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+pulldown-cmark.workspace = true
+unicode-width.workspace = true
+unicode-segmentation.workspace = true
+flate2.workspace = true
+image.workspace = true
 
 [dev-dependencies]
 jsonschema.workspace = true

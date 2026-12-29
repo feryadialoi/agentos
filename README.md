@@ -66,6 +66,7 @@ Pick a model with `model` in `agentos.jsonc` or `--model provider/model`.
 The Anthropic example needs `ANTHROPIC_API_KEY`.
 
 ```bash
+agentos                          # full-screen chat in this repository (also `agentos chat`)
 agentos run --model anthropic/claude-sonnet-4-5 "Explain this repository"
 agentos run --auto-approve "Fix the failing test"
 agentos run --session <id> "Now also update the docs"   # continue a session
@@ -87,9 +88,10 @@ agentos acp                      # agent of a code editor, which starts this
 agentos doctor                   # environment checks
 ```
 
-The CLI is non-interactive: each invocation runs one prompt or one
-management command. Longer work continues with `run --session <id>`,
-through the HTTP server, or through the SDK.
+Without a command, `agentos` opens the chat. Every other command is
+non-interactive: it runs one prompt or one management command. Longer work
+continues with `run --session <id>`, through the HTTP server, or through
+the SDK.
 
 ### Configuration
 

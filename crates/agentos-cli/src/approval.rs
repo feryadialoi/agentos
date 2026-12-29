@@ -5,7 +5,79 @@ use std::sync::{Arc, Mutex};
 
 use agentos::auto_mode::{AutoRun, CardAnswer, CardNote};
 use agentos_core::permission::{ApprovalHandler, ApprovalOutcome, PermissionRequest};
+use agentos_core::tool::SideEffect;
+use agentos_server::broker::{grant_covers_whole_tool, shell_grant_names};
+use agentos_tools::auto_rules::{self, Verdict};
+use agentos_tools::command_risk;
 use async_trait::async_trait;
+
+/// What an "always allow" on a call covers, for the rest of a session.
+pub struct Grant {
+    pub keys: Vec<String>,
+    /// For the person, such as "`cargo test`" or "file edits".
+    pub covers: String,
+}
+
+/// The key of all ordinary file edits.
+pub const EDITS: &str = "edits";
+
+/// `None` when only a person can allow the call, each time.
+pub fn grant_of(request: &PermissionRequest, folder: &std::path::Path) -> Option<Grant> {
+    if request.after_interruption
+        || command_risk::needs_fresh_approval(&request.tool, &request.input)
+    {
+        return None;
+    }
+    if request.tool == "shell" {
+        let names = shell_grant_names(&request.tool, &request.input);
+        let shown: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+        return (!names.is_empty()).then(|| Grant {
+            keys: names.iter().map(|name| format!("shell:{name}")).collect(),
+            covers: shown.join(", "),
+        });
+    }
+    if request.side_effect == SideEffect::MutatesWorkspace
+        && !grant_covers_whole_tool(&request.tool)
+    {
+        let ordinary = matches!(
+            auto_rules::judge(&request.tool, &request.input, folder),
+            Verdict::Safe(_)
+        );
+        return ordinary.then(|| Grant {
+            keys: vec![EDITS.into()],
+            covers: "file edits".into(),
+        });
+    }
+    Some(Grant {
+        keys: vec![format!("tool:{}", request.tool)],
+        covers: request.tool.clone(),
+    })
+}
+
+/// What a person should know before they answer: why the call is risky, that
+/// it may have run already, and why auto mode asks.
+pub fn warnings(request: &PermissionRequest, note: Option<&CardNote>) -> Vec<String> {
+    let risks = command_risk::assess_tool_call(&request.tool, &request.input)
+        .filter(command_risk::Risk::is_risky)
+        .map(|risk| format!("Careful: {}.", risk.matches.join(", ")));
+    let again = request
+        .after_interruption
+        .then(|| "This call may have run already, before it was interrupted.".to_owned());
+    let why = note.map(|note| format!("Why it asks: {}", note.reason));
+    [risks, again, why].into_iter().flatten().collect()
+}
+
+/// The answer of a card; `None` when nobody answered.
+pub fn card_answer(owner: Option<bool>) -> CardAnswer {
+    CardAnswer {
+        outcome: match owner {
+            Some(true) => ApprovalOutcome::Approved,
+            Some(false) => ApprovalOutcome::Denied,
+            None => ApprovalOutcome::NoAnswer,
+        },
+        owner,
+    }
+}
 
 /// Prompts the human operator for approval on `ask` decisions.
 #[derive(Default)]
@@ -85,14 +157,7 @@ impl AutoApproval {
             let mut remembered = remembered.lock().expect("remembered approvals");
             remembered.insert(key(request));
         }
-        CardAnswer {
-            outcome: match owner {
-                Some(true) => ApprovalOutcome::Approved,
-                Some(false) => ApprovalOutcome::Denied,
-                None => ApprovalOutcome::NoAnswer,
-            },
-            owner,
-        }
+        card_answer(owner)
     }
 }
 

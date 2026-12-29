@@ -5,6 +5,7 @@ mod acp;
 mod approval;
 mod auto_cmd;
 mod backup_cmd;
+mod chat_text;
 mod config_resolve;
 mod eval;
 mod knowledge_cmd;
@@ -13,6 +14,7 @@ mod protect;
 mod skills_cmd;
 mod smoke_cmd;
 mod team_cmd;
+mod tui;
 #[cfg(unix)]
 mod versus_cmd;
 mod worker;
@@ -54,6 +56,14 @@ enum OutputFormat {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Open the full-screen chat (also what bare `agentos` does in a terminal).
+    Chat {
+        /// Model as `provider/model` or a bare model id.
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
     /// Run a single prompt through the agent.
     Run {
         prompt: String,
@@ -548,13 +558,24 @@ async fn main() -> Result<()> {
         }
         Some(Command::Doctor) => doctor().await,
         Some(Command::Eval { command }) => crate::eval::dispatch(command).await,
+        Some(Command::Chat { model, workspace }) => open_chat(workspace, model).await,
         None => {
-            // No subcommand: print the CLI usage instead of an
-            // interactive surface.
-            Cli::command().print_help().ok();
-            Ok(())
+            // No subcommand: the chat in a terminal, the usage otherwise.
+            use std::io::IsTerminal;
+            if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                open_chat(None, None).await
+            } else {
+                Cli::command().print_help().ok();
+                Ok(())
+            }
         }
     }
+}
+
+async fn open_chat(workspace: Option<PathBuf>, model: Option<String>) -> Result<()> {
+    let resolved = ResolvedConfig::resolve(workspace, model, None, false, false)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    tui::run(resolved).await
 }
 
 fn parse_session_id(text: &str) -> Result<SessionId> {
@@ -591,6 +612,26 @@ async fn open_session_store(resolved: &ResolvedConfig) -> Option<Arc<dyn Session
             None
         }
     }
+}
+
+/// Bot mode only: the companion persona (v0.12 identity subsystem, Orbi by
+/// default) shapes how the bots present themselves. A missing or degraded
+/// package keeps the neutral block and never blocks startup. It is
+/// presentation only: the identity cannot alter permissions, commands or
+/// operational policy.
+fn with_identity(mut builder: AgentBuilder, resolved: &ResolvedConfig) -> AgentBuilder {
+    let identity_dir = resolved
+        .identity_package
+        .clone()
+        .unwrap_or_else(|| resolved.workspace.join("identities").join("orbi"));
+    if identity_dir.join("SOUL.md").is_file() {
+        let service = agentos_identity::FileIdentityService::load(&identity_dir);
+        builder = builder.persona_block(agentos_identity::persona_prompt_guarded(
+            agentos_identity::IdentityService::active_identity(&service),
+            &agentos_identity::IdentityService::load_status(&service),
+        ));
+    }
+    builder
 }
 
 /// Builds an agent, or reports why it cannot be built. Interactive flows
@@ -725,24 +766,10 @@ async fn build_agent_builder(
     memory: Option<Arc<dyn agentos_memory::Memory>>,
     host: Option<&crate::acp::host::HostSession>,
 ) -> Result<AgentBuilder> {
+    // No persona here: the interactive modes (TUI, run, REPL) answer as
+    // plain agentos. Bot mode adds the companion persona with
+    // `with_identity`.
     let mut builder = Agent::builder().name(&resolved.agent_name);
-
-    // Companion persona (v0.12 identity subsystem): the active identity
-    // package shapes how the agent presents itself across every
-    // interface. A missing or degraded package keeps the neutral block
-    // and never blocks startup. This is presentation-only — the identity
-    // cannot alter permissions, commands, or operational policy.
-    let identity_dir = resolved
-        .identity_package
-        .clone()
-        .unwrap_or_else(|| resolved.workspace.join("identities").join("orbi"));
-    if identity_dir.join("SOUL.md").is_file() {
-        let service = agentos_identity::FileIdentityService::load(&identity_dir);
-        builder = builder.persona_block(agentos_identity::persona_prompt_guarded(
-            agentos_identity::IdentityService::active_identity(&service),
-            &agentos_identity::IdentityService::load_status(&service),
-        ));
-    }
 
     // Provider instances from configuration: registered under their
     // config names; resolution and family fallbacks are provider-neutral
@@ -1385,6 +1412,7 @@ async fn serve(
         None,
     )
     .await?;
+    builder = with_identity(builder, &resolved_for_agent);
     if fallback_mock {
         builder = builder.with_mock_provider(vec![]);
     }
@@ -2289,6 +2317,23 @@ mod tests {
         ] {
             assert!(UNTRUSTED_CONTENT_NOTE.contains(part), "{part}");
         }
+    }
+
+    /// Orbi is a bot feature: only `serve` adds the persona. The builder
+    /// shared with the TUI, `run` and the REPL must not.
+    #[test]
+    fn only_bot_mode_gets_the_persona() {
+        let source = include_str!("main.rs");
+        let shared = source
+            .split("async fn build_agent_builder(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("build_agent_builder body");
+        assert!(!shared.contains("persona_block"));
+        let call = ["with_identity(builder, &resolved", "_for_agent)"].concat();
+        assert_eq!(source.matches(&call).count(), 1);
+        let serve = source.split("async fn serve(").nth(1).expect("serve fn");
+        assert!(serve.contains(&call), "with_identity is called in serve");
     }
 
     #[test]

@@ -9,10 +9,6 @@ use agentos::{AgentError, AgentEvent, OutputView, RunOptions, RunToolPolicy};
 use agentos_core::permission::{ApprovalHandler, ApprovalOutcome, PermissionRequest};
 use agentos_core::provider::ProviderError;
 use agentos_core::run_journal::{RunJournal, RunProgress};
-use agentos_core::tool::SideEffect;
-use agentos_server::broker::{grant_covers_whole_tool, shell_grant_names};
-use agentos_tools::auto_rules::{self, Verdict};
-use agentos_tools::command_risk;
 use async_trait::async_trait;
 use futures::StreamExt as _;
 use serde_json::{Value, json};
@@ -23,6 +19,8 @@ use super::describe;
 use super::records::{now_ms, rfc3339};
 use super::rpc::{AUTH_REQUIRED, RpcError, lock};
 use super::session::{Mode, Session, Turn};
+use crate::approval::{EDITS, Grant, card_answer, grant_of, warnings};
+use crate::chat_text::{self, keep_end, whole_lines};
 
 const PLAN_NOTE: &str = "Plan mode is on: only read and search. Do not change files and do not \
     run commands that change anything; such calls are refused. Answer with a plan. The person \
@@ -142,34 +140,8 @@ fn rpc_error(error: AgentError) -> RpcError {
 }
 
 async fn undo(session: &Session) -> Result<&'static str, RpcError> {
-    let undone = agentos_tools::undo::undo(&session.root)
-        .await
-        .map_err(|error| RpcError::internal(error.to_string()))?;
-    let mut lines = Vec::new();
-    lines.extend(
-        undone
-            .restored
-            .iter()
-            .map(|path| format!("- Restored `{path}`")),
-    );
-    lines.extend(
-        undone
-            .removed
-            .iter()
-            .map(|path| format!("- Deleted `{path}`")),
-    );
-    lines.extend(
-        undone
-            .left
-            .iter()
-            .map(|(path, why)| format!("- Left `{path}` as it is: {why}")),
-    );
-    if lines.is_empty() {
-        lines.push("There is nothing to take back.".into());
-    } else {
-        lines.push("\nChanges made by commands or subagents are not covered.".into());
-    }
-    session.say(&lines.join("\n"));
+    let undone = chat_text::undo(&session.root).await;
+    session.say(&undone.map_err(RpcError::internal)?);
     Ok("end_turn")
 }
 
@@ -178,20 +150,7 @@ async fn show_servers(session: &Session, turn: &Turn) -> Result<&'static str, Rp
         agent = session.agent() => agent?,
         () = turn.cancel.cancelled() => return Ok("cancelled"),
     };
-    let lines: Vec<String> = session
-        .servers(&agent)
-        .into_iter()
-        .map(|(name, health)| match health {
-            Ok(1) => format!("- **{name}**: connected, 1 tool"),
-            Ok(tools) => format!("- **{name}**: connected, {tools} tools"),
-            Err(why) => format!("- **{name}**: {}", agentos_core::secrets::redact(&why)),
-        })
-        .collect();
-    session.say(&if lines.is_empty() {
-        "No MCP servers are set up.".to_owned()
-    } else {
-        lines.join("\n")
-    });
+    session.say(&chat_text::servers_text(session.servers(&agent)));
     Ok("end_turn")
 }
 
@@ -222,9 +181,6 @@ impl std::fmt::Debug for View {
             .finish()
     }
 }
-
-/// How much of a running command's output is shown: its end.
-const MAX_LIVE: usize = 16 * 1024;
 
 impl View {
     fn new(session: Arc<Session>) -> Self {
@@ -430,25 +386,11 @@ fn is_finish_check(id: &str) -> bool {
     id.starts_with("finish-check-")
 }
 
-/// Up to the last line break: a secret that is only half there could not be
-/// recognised.
-fn whole_lines(bytes: &[u8]) -> Option<String> {
-    let end = bytes.iter().rposition(|byte| *byte == b'\n')?;
-    let text = String::from_utf8_lossy(&bytes[..end]);
-    Some(agentos_core::secrets::redact_owned(text.into_owned())).filter(|text| !text.is_empty())
-}
-
 impl OutputView for View {
     fn printed(&self, call: &String, bytes: &[u8]) {
         let mut printed = lock(&self.printed);
         let (kept, changed) = printed.entry(call.clone()).or_default();
-        kept.extend_from_slice(bytes);
-        if kept.len() > MAX_LIVE {
-            // From the start of a line, for the same reason as above.
-            let from = kept.len() - MAX_LIVE;
-            let line = kept[from..].iter().position(|byte| *byte == b'\n');
-            kept.drain(..from + line.map_or(0, |at| at + 1));
-        }
+        keep_end(kept, bytes);
         *changed = true;
         self.more.notify_one();
     }
@@ -486,47 +428,6 @@ struct EditorApproval {
     auto: Option<Arc<AutoRun>>,
 }
 
-/// What an "Always allow" on a call covers.
-struct Grant {
-    keys: Vec<String>,
-    name: String,
-}
-
-const EDITS: &str = "edits";
-
-/// `None` when only a person can allow the call, each time.
-fn grant_of(request: &PermissionRequest, folder: &std::path::Path) -> Option<Grant> {
-    if request.after_interruption
-        || command_risk::needs_fresh_approval(&request.tool, &request.input)
-    {
-        return None;
-    }
-    if request.tool == "shell" {
-        let names = shell_grant_names(&request.tool, &request.input);
-        let shown: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
-        return (!names.is_empty()).then(|| Grant {
-            keys: names.iter().map(|name| format!("shell:{name}")).collect(),
-            name: format!("Always allow {} in this session", shown.join(", ")),
-        });
-    }
-    if request.side_effect == SideEffect::MutatesWorkspace
-        && !grant_covers_whole_tool(&request.tool)
-    {
-        let ordinary = matches!(
-            auto_rules::judge(&request.tool, &request.input, folder),
-            Verdict::Safe(_)
-        );
-        return ordinary.then(|| Grant {
-            keys: vec![EDITS.into()],
-            name: "Always allow file edits in this session".into(),
-        });
-    }
-    Some(Grant {
-        keys: vec![format!("tool:{}", request.tool)],
-        name: format!("Always allow {} in this session", request.tool),
-    })
-}
-
 impl EditorApproval {
     async fn card(
         &self,
@@ -543,20 +444,10 @@ impl EditorApproval {
         let change = self.view.announce(&id, &request.tool, &request.input).await;
 
         let mut content = Vec::new();
-        let risks = command_risk::assess_tool_call(&request.tool, &request.input)
-            .filter(command_risk::Risk::is_risky)
-            .map(|risk| format!("Careful: {}.", risk.matches.join(", ")));
-        let again = request
-            .after_interruption
-            .then(|| "This call may have run already, before it was interrupted.".to_owned());
-        let why = note
-            .as_ref()
-            .map(|note| format!("Why it asks: {}", note.reason));
         content.extend(
-            [risks, again, why]
-                .into_iter()
-                .flatten()
-                .map(|t| describe::note(&t)),
+            warnings(request, note.as_ref())
+                .iter()
+                .map(|t| describe::note(t)),
         );
         content.extend(describe::details(&request.tool, &request.input));
         content.extend(change);
@@ -572,7 +463,8 @@ impl EditorApproval {
         let grant = grant.filter(|_| !note.is_some_and(|note| note.once_only));
         if let Some(grant) = grant {
             options.push(json!({
-                "optionId": "always", "name": grant.name, "kind": "allow_always",
+                "optionId": "always", "kind": "allow_always",
+                "name": format!("Always allow {} in this session", grant.covers),
             }));
         }
         options.push(json!({ "optionId": "reject", "name": "Reject", "kind": "reject_once" }));
@@ -607,14 +499,7 @@ impl EditorApproval {
             let text = if owner == Some(true) { "" } else { "Not run." };
             self.view.end(&id, text, owner != Some(true)).await;
         }
-        CardAnswer {
-            outcome: match owner {
-                Some(true) => ApprovalOutcome::Approved,
-                Some(false) => ApprovalOutcome::Denied,
-                None => ApprovalOutcome::NoAnswer,
-            },
-            owner,
-        }
+        card_answer(owner)
     }
 }
 
@@ -657,6 +542,8 @@ impl ApprovalHandler for EditorApproval {
 
 #[cfg(test)]
 mod tests {
+    use agentos_core::tool::SideEffect;
+
     use super::*;
 
     fn request(tool: &str, side_effect: SideEffect, input: Value) -> PermissionRequest {
@@ -683,10 +570,7 @@ mod tests {
             )
         };
         let grant = shell("cargo test | tail -3").unwrap();
-        assert_eq!(
-            grant.name,
-            "Always allow `cargo test`, `tail` in this session"
-        );
+        assert_eq!(grant.covers, "`cargo test`, `tail`");
         assert!(shell("sudo ls").is_none());
         let write = |path: &str| {
             let input = json!({ "path": path, "content": "x" });

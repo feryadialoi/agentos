@@ -178,6 +178,7 @@ async fn a_trusted_server_runs_the_tools_it_marks_read_only_without_asking() {
     use agentos::mcp_policy::{McpToolPolicy, McpToolRules};
     use agentos::policies::Decision;
 
+    without_user_config();
     // (trusted, marked read-only by the server, runs with nobody to ask)
     for (trust, marked, runs) in [
         (true, true, true),

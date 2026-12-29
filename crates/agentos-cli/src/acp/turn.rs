@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use agentos::auto_mode::{self, AutoRun, CardAnswer, CardNote};
 use agentos::{AgentError, AgentEvent, OutputView, RunOptions, RunToolPolicy};
+use agentos_core::hooks::HookNote;
 use agentos_core::permission::{ApprovalHandler, ApprovalOutcome, PermissionRequest};
 use agentos_core::provider::ProviderError;
 use agentos_core::run_journal::{RunJournal, RunProgress};
@@ -20,16 +21,20 @@ use super::mail::Letter;
 use super::records::{now_ms, rfc3339};
 use super::rpc::{AUTH_REQUIRED, RpcError, lock};
 use super::session::{Mode, Reach, Session, Turn};
-use crate::approval::{EDITS, Grant, card_answer, grant_of, warnings};
+use crate::approval::{EDITS, Grant, card_answer, grant_of, note_of_hook, warnings};
 use crate::chat_text::{self, keep_end, whole_lines};
 
 const PLAN_NOTE: &str = "Plan mode is on: only read and search. Do not change files and do not \
     run commands that change anything; such calls are refused. Answer with a plan. The person \
     leaves plan mode when they want it carried out.";
 
+/// A hook stopped the message, and has said why.
+const BLOCKED: &str = "blocked";
+
 /// Runs the prompt and returns the result of `session/prompt`.
 pub async fn run(session: &Arc<Session>, turn: Turn, prompt: Prompt) -> Result<Value, RpcError> {
     let cancelled = turn.cancel.clone();
+    let resting = session.hooks.clone();
     let done = tokio::select! {
         done = answer(session, &turn, prompt) => done,
         // Before the run starts nothing listens to the token; after that the
@@ -40,7 +45,14 @@ pub async fn run(session: &Arc<Session>, turn: Turn, prompt: Prompt) -> Result<V
         } => Ok("cancelled"),
     };
     session.save();
+    if let Some(hooks) = resting {
+        hooks.rests();
+    }
     match done {
+        // The protocol's word for a message that does not count.
+        Ok(BLOCKED) => Ok(json!({
+            "stopReason": "refusal", "_meta": { "agentos.dev/blocked": true },
+        })),
         Ok(reason) => Ok(json!({ "stopReason": reason })),
         Err(_) if turn.cancel.is_cancelled() => Ok(json!({ "stopReason": "cancelled" })),
         Err(error) => Err(error),
@@ -63,6 +75,18 @@ async fn answer(
     }
     let skill = chat_text::skill_note(&prompt.written, &session.skills);
     prompt.attached.extend(skill);
+    if let Some(hooks) = &session.hooks {
+        // Nobody wrote a turn for the messages of other agents.
+        let written = Some(prompt.written.as_str()).filter(|text| !text.is_empty());
+        let added = tokio::select! {
+            added = hooks.submitted(written) => added,
+            () = turn.cancel.cancelled() => return Ok("cancelled"),
+        };
+        match added {
+            Some(added) => prompt.attached.extend(added),
+            None => return Ok(BLOCKED),
+        }
+    }
 
     let agent = tokio::select! {
         agent = session.agent() => agent?,
@@ -103,6 +127,7 @@ async fn answer(
         owner: true,
         effort: session.effort(),
         ephemeral_context: (session.mode() == Mode::Plan).then(|| PLAN_NOTE.to_owned()),
+        hooks: session.hooks.as_ref().map(|hooks| hooks.of_turn()),
         ..RunToolPolicy::default()
     };
     let options = RunOptions {
@@ -135,6 +160,9 @@ async fn answer(
     read.extend(turn.reach.steer.read_so_far());
     lock(&session.mail).read(&read);
     session.tell_mail();
+    if !lock(&view.stopped).is_empty() {
+        view.end_open("Did not finish.").await;
+    }
     view.close_open("Did not finish.");
     if let Some(auto) = auto {
         auto.settle().await;
@@ -196,6 +224,8 @@ struct View {
     reach: Reach,
     /// How many messages the run has read that joined it.
     joined: Mutex<usize>,
+    /// Calls that a hook stopped, until they end with its reason.
+    stopped: Mutex<Vec<HookNote>>,
 }
 
 impl std::fmt::Debug for View {
@@ -218,6 +248,7 @@ impl View {
             counted: Mutex::new(0),
             reach,
             joined: Mutex::new(0),
+            stopped: Mutex::default(),
         }
     }
 
@@ -319,9 +350,18 @@ impl View {
             let open = calls.iter().filter(|(_, call)| call.open);
             open.map(|(id, _)| id.clone()).collect()
         };
+        let mut stopped = std::mem::take(&mut *lock(&self.stopped));
         for id in open {
-            self.end(&id, why, true).await;
+            let of_call = |note: &HookNote| note.call_id.as_ref() == Some(&id);
+            let by_hook = stopped.iter().position(of_call).map(|at| {
+                let note = stopped.remove(at);
+                // The reason first: the row shows only the beginning.
+                format!("{}\n{}.", note.text, crate::hooked::words(&note).0)
+            });
+            self.end(&id, by_hook.as_deref().unwrap_or(why), true).await;
         }
+        // Calls inside a script or of a subagent have no row of their own.
+        stopped.iter().for_each(|note| self.session.show_hook(note));
     }
 
     fn close_open(self: &Arc<Self>, why: &'static str) {
@@ -420,6 +460,8 @@ impl View {
                 let why = format!("{from} failed ({error_class}).");
                 session.tell("warning", &title, &why, false);
             }
+            AgentEvent::Hook(note) if note.call_id.is_some() => lock(&self.stopped).push(note),
+            AgentEvent::Hook(note) => session.show_hook(&note),
             _ => {}
         }
     }
@@ -504,6 +546,9 @@ impl EditorApproval {
         grant: Option<&Grant>,
         note: Option<CardNote>,
     ) -> CardAnswer {
+        if let Some(hooks) = &self.session.hooks {
+            hooks.asks(&request.tool);
+        }
         // A call from inside a script has no id of its own.
         let own_id = request.call_id.is_none();
         let id = request
@@ -606,6 +651,12 @@ impl ApprovalHandler for EditorApproval {
             None if covered => ApprovalOutcome::Approved,
             None => self.card(request, grant.as_ref(), None).await.outcome,
         }
+    }
+
+    async fn request_from_person(&self, request: &PermissionRequest, why: &str) -> ApprovalOutcome {
+        self.card(request, None, Some(note_of_hook(why)))
+            .await
+            .outcome
     }
 }
 

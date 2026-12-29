@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use agentos::auto_mode;
@@ -13,6 +13,7 @@ use agentos::mcp_registration::Listener;
 use agentos::policies::ApprovalChoice;
 use agentos::session::SessionStore;
 use agentos::{Agent, SessionId, SteerQueue};
+use agentos_core::hooks::{HookNote, HookNoteKind};
 use agentos_core::model::Effort;
 use agentos_mcp::client::NoticeSender;
 use serde_json::{Value, json};
@@ -25,6 +26,7 @@ use super::mail::{Letter, Mailbox};
 use super::records::{Record, Records, now_ms, rfc3339};
 use super::rpc::{Client, RpcError, lock};
 use crate::config_resolve::ResolvedConfig;
+use crate::hooked::{self, Hooked};
 
 /// What the editor says it can do.
 #[derive(Debug, Clone, Default)]
@@ -38,6 +40,8 @@ pub struct Abilities {
     pub terminal_auth: bool,
     /// It starts a turn when other agents wrote.
     pub mail: bool,
+    /// It writes what a hook has for the terminal to its own.
+    pub terminal: bool,
 }
 
 impl Abilities {
@@ -53,6 +57,7 @@ impl Abilities {
             compaction: named("/session/compaction"),
             terminal_auth: on("/auth/terminal"),
             mail: on("/_meta/agentos/mail"),
+            terminal: on("/_meta/agentos/terminal"),
         }
     }
 }
@@ -72,6 +77,14 @@ impl Mode {
             Self::AcceptEdits => "accept_edits",
             Self::Plan => "plan",
             Self::Auto => "auto",
+        }
+    }
+
+    /// As hooks written for Claude Code know it.
+    fn for_hooks(self) -> &'static str {
+        match self {
+            Self::AcceptEdits => "acceptEdits",
+            other => other.id(),
         }
     }
 
@@ -336,6 +349,8 @@ pub struct Session {
     notices: NoticeSender,
     /// Follows the other agents for the client, while it shows them.
     following: Mutex<Option<tokio_util::sync::DropGuard>>,
+    /// `None` when the person has no hooks.
+    pub hooks: Option<Arc<Hooked>>,
 }
 
 /// Marks the session as busy until it is dropped.
@@ -382,7 +397,8 @@ impl Session {
         parts.host.planning.store(planning, Ordering::SeqCst);
         let file = parts.records.as_ref().and_then(|all| all.mail(&parts.id));
         let (notices, mut heard) = tokio::sync::mpsc::unbounded_channel();
-        let session = Arc::new(Self {
+        let session = Arc::new_cyclic(|session: &Weak<Self>| Self {
+            hooks: hooks(&parts, session),
             mail: Mutex::new(Mailbox::open(file)),
             notices,
             following: Mutex::default(),
@@ -539,6 +555,20 @@ impl Session {
         } else if matters {
             self.say(&format!("{title}: {description}\n\n"));
         }
+    }
+
+    /// Shows what a hook has for the person.
+    pub fn show_hook(&self, note: &HookNote) {
+        if note.kind == HookNoteKind::Terminal {
+            if self.abilities.terminal {
+                let news = json!({ "sessionId": self.id, "sequence": note.text });
+                self.client.notify("_agentos/terminal", &news);
+            }
+            return;
+        }
+        let (title, is_warning) = hooked::words(note);
+        let severity = if is_warning { "warning" } else { "info" };
+        self.tell(severity, &title, &note.text, true);
     }
 
     pub fn say(&self, text: &str) {
@@ -717,6 +747,9 @@ impl Session {
         for problem in &resolved.extensions.warnings {
             self.tell("warning", "An extension is not used", problem, false);
         }
+        for problem in &resolved.hooks.warnings {
+            self.tell("warning", "Not every hook runs", problem, false);
+        }
         for (name, health) in self.servers(&agent) {
             if let Err(problem) = health {
                 let title = format!("The MCP server {name} is not connected");
@@ -812,6 +845,15 @@ impl Session {
             .is_some_and(|(_, reach)| reach.steer.push(text))
     }
 
+    /// [`Session::steer`] with what the person wrote, once their hooks have
+    /// seen it.
+    pub async fn steer_checked(&self, text: &str) -> bool {
+        match &self.hooks {
+            Some(hooks) => hooks.steered(text).await && self.steer(text),
+            None => self.steer(text),
+        }
+    }
+
     /// Moves the running commands to the background.
     pub fn leave_commands(&self) {
         if let Some((_, reach)) = &*lock(&self.turn) {
@@ -820,7 +862,8 @@ impl Session {
     }
 
     /// Cancels what runs, waits for its end and lets go of everything.
-    pub async fn close(&self) {
+    /// `reason` is for the hooks.
+    pub async fn close(&self, reason: &'static str) {
         *lock(&self.following) = None;
         self.cancel();
         loop {
@@ -831,6 +874,9 @@ impl Session {
                 break;
             }
             ended.await;
+        }
+        if let Some(hooks) = &self.hooks {
+            hooks.end(reason).await;
         }
         if let Some((_, agent)) = self.agent.lock().await.take() {
             stop_servers(&agent).await;
@@ -853,6 +899,27 @@ impl Session {
         }));
         json!({ "sessionUpdate": "available_commands_update", "availableCommands": commands })
     }
+}
+
+/// The hooks of the session that is made of `parts`.
+fn hooks(parts: &Parts, session: &Weak<Session>) -> Option<Arc<Hooked>> {
+    let (moded, told) = (session.clone(), session.clone());
+    let mode = move || {
+        let mode = moded.upgrade().map(|session| session.mode());
+        mode.unwrap_or(Mode::Default).for_hooks()
+    };
+    let tell = move |note| {
+        if let Some(session) = told.upgrade() {
+            session.show_hook(&note);
+        }
+    };
+    Hooked::new(
+        &parts.resolved,
+        parts.id.clone(),
+        parts.host.servers.servers.keys().cloned(),
+        Box::new(mode),
+        Box::new(tell),
+    )
 }
 
 async fn stop_servers(agent: &Agent) {

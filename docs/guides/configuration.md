@@ -1039,6 +1039,56 @@ it; the variable is left out the first time.
 - For a server with the same name, your configuration wins.
 - A file with a mistake is named in a warning, and the others still work.
 
+### Hooks (`hooks`)
+
+A hook is a command of yours that runs at a fixed moment of a session. The
+format is that of Claude Code, so a hook written for it works here too. Hooks
+are read only from your own configuration file, never from one of a project.
+
+```jsonc
+// ~/.config/agentos/agentos.jsonc
+{
+  "hooks": {
+    "PreToolUse": [{
+      "matcher": "Bash",
+      "hooks": [{
+        "type": "command",
+        "if": "Bash(rm *)",
+        "command": "echo 'Use the trash instead of rm' >&2; exit 2"
+      }]
+    }],
+    "PostToolUse": [{
+      "matcher": "Edit|Write",
+      "hooks": [{ "type": "command", "command": "jq -r .tool_input.file_path | xargs prettier --write" }]
+    }]
+  }
+}
+```
+
+| Event | When | What a hook can do |
+|---|---|---|
+| `SessionStart` | a session opens | add to the first message, set variables through `CLAUDE_ENV_FILE` |
+| `UserPromptSubmit` | you send a message | stop it, add to it |
+| `PreToolUse` | before a call | stop it, ask you, allow it, change its input |
+| `PostToolUse`, `PostToolUseFailure` | after a call | add to the result, or replace it |
+| `Stop` | the model is done | make it go on |
+| `Notification` | a card waits, or nothing was typed for 60 s | tell you, for example with a desktop notification |
+| `SessionEnd` | the session closes | clean up |
+
+- A hook reads one JSON object from standard input. Exit code 2 stops what it
+  checks, with standard error as the reason. Any other failure is shown to you
+  and stops nothing, unless the hook has `"onFailure": "block"`.
+- `matcher` and `if` know a tool by its name here and by the one in Claude
+  Code: `Bash` is `shell`, `Edit` is `edit_file`. A tool of an MCP server is
+  `mcp__<server>__<tool>`.
+- `args` runs `command` as a program without a shell, `timeout` is in seconds,
+  and `"async": true` does not wait for the hook.
+- A hook that allows a call saves you the question, but no rule that denies,
+  no plan mode and no card for a dangerous command.
+- `/hooks` in the chat lists them. `"disableAllHooks": true` switches all off.
+- They run in the chat, in an editor and in `agentos run`, not in
+  `agentos serve`. What is not there is listed in `specs/hooks.md`.
+
 ### Auto mode (`permissions.mode`)
 
 Fewer approval cards for the operator. Everyone else, bots and reminder turns

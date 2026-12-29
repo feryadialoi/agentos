@@ -60,6 +60,11 @@ sequenceDiagram
   person the server refuses more until the client sends `goOn`.
 - **`_agentos/fleet`** lists the other agents, follows the workers with `follow: true` (from `fleetos events`, no
   polling), and with `to` and `text` sends a message of the person.
+- **Hooks** of the person (`specs/hooks.md`) run at the fixed moments of a session. SessionStart begins with the
+  answer to `session/new`, and the first prompt waits for it. A prompt that a hook stops ends with `refusal` and
+  `_meta["agentos.dev/blocked"]`, and nothing of it is stored. A call that a hook stops ends with its reason; other
+  words of a hook are notices. A client with `_meta.agentos.terminal` gets `_agentos/terminal` with sequences for
+  its terminal. `_agentos/hooks` lists the hooks.
 - **End.** When the input ends or on SIGTERM: turns are cancelled, up to 4 s to store, exit 0.
 
 ## Configuration
@@ -93,6 +98,8 @@ sequenceDiagram
 - `crates/agentos-cli/src/acp/content.rs`: `Prompt`, `written`, `replay`
 - `crates/agentos-cli/src/acp/describe.rs`: titles, diffs, results; `records.rs`; `setup.rs`
 - `crates/agentos-cli/src/acp/mail.rs` (`Letter`, `Mailbox`) and `fleet.rs`; `crates/agentos/src/mcp_hub.rs`: `listen`
+- `crates/agentos-cli/src/hooked.rs` (`Hooked`: the hooks of a session), `crates/agentos/src/hooks/` (reads and runs
+  them), `crates/agentos-core/src/hooks.rs` (the contract); `crates/agentos-cli/tests/hooks.rs`
 - `crates/agentos-cli/src/main.rs`: `build_agent_builder`
 - `crates/agentos-tools/src/host.rs`: `HostFiles`, `show_output`
 - `crates/agentos-cli/tests/acp.rs`, `tests/acp/editor.rs`: an editor that checks every message against

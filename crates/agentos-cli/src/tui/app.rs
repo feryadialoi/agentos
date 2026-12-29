@@ -5,8 +5,10 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use agentos::hooks::HookInfo;
 use agentos::session::SessionSummary;
 use agentos_core::events::{AgentEvent, AutomaticOutcome};
+use agentos_core::hooks::HookNoteKind;
 use agentos_core::message::{ContentBlock, Message, Role};
 use agentos_core::model::Usage;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -23,8 +25,10 @@ use super::fleet;
 use super::images::{Attachment, Thumb};
 use super::memory::{self, Panel};
 use super::shell::Exit;
+use super::status::Status;
 use super::themes::{AUTO, THEMES};
 use super::transcript::{Entry, Fold, ImageRef, Level, Rendered, Tool, ToolStatus, Transcript};
+use crate::acp::describe::title_and_kind;
 use crate::chat_text::{Server, keep_end, whole_lines};
 use crate::settings::{Setting, Settings};
 
@@ -55,6 +59,8 @@ pub enum Effect {
     Servers,
     /// Connect an MCP server again, or switch it off.
     Server(String, bool),
+    /// List the hooks.
+    Hooks,
     /// Read the settings of `/config`.
     Settings,
     /// Write one of them; nothing takes it out.
@@ -142,6 +148,7 @@ pub enum PickerKind {
     /// One of them, `App::setting`: a text to type, or a model to choose.
     Setting,
     Skills,
+    Hooks,
     Servers,
     /// One MCP server, `App::server`: what can be done with it, its tools.
     Server,
@@ -150,6 +157,9 @@ pub enum PickerKind {
     /// The chosen row shows at once, before it is taken.
     Theme,
 }
+
+/// How a turn ends whose message a hook stopped.
+pub const BLOCKED: &str = "blocked";
 
 /// The categories of options in ACP.
 pub const MODE: &str = "mode";
@@ -297,6 +307,10 @@ pub const COMMANDS: &[Command] = &[
         help: "show the skills and use one",
     },
     Command {
+        name: "/hooks",
+        help: "show your commands that run at fixed moments",
+    },
+    Command {
         name: "/memory",
         help: "show or hide what the agent remembers",
     },
@@ -381,6 +395,8 @@ pub struct App {
     pub setting: Setting,
     /// `/name` and description of each skill.
     pub skills: Vec<(String, String)>,
+    /// Where the listed hooks come from.
+    pub hooks_file: String,
     /// The MCP servers as they were when last asked.
     pub servers: Vec<Server>,
     /// The name of the one that is open.
@@ -447,6 +463,8 @@ pub struct App {
     pub composer_cols: usize,
     run_tools: u32,
     run_ended: bool,
+    /// How the last run ended, until the person does something here.
+    unseen: Option<Status>,
 }
 
 impl App {
@@ -474,6 +492,7 @@ impl App {
             settings: Settings::default(),
             setting: Setting::UserNickname,
             skills: Vec::new(),
+            hooks_file: String::new(),
             servers: Vec::new(),
             server: String::new(),
             approvals: VecDeque::new(),
@@ -513,7 +532,42 @@ impl App {
             composer_cols: 60,
             run_tools: 0,
             run_ended: true,
+            unseen: None,
         }
+    }
+
+    /// What this chat is doing, for the terminal to show.
+    pub fn status(&self) -> Status {
+        if let Some(asks) = self.approvals.front() {
+            let (what, _) = title_and_kind(&asks.tool, &asks.input);
+            return Status::Asks(format!("Allow {what}?"));
+        }
+        match &self.phase {
+            Phase::Starting => Status::Working("Starting".into()),
+            Phase::Running { .. } => {
+                let command = self.shell.as_ref().and_then(|id| {
+                    self.transcript.entries().rev().find_map(|e| match e {
+                        Entry::Tool(t) if t.id == *id => t.input["command"].as_str(),
+                        _ => None,
+                    })
+                });
+                let asked = || {
+                    self.transcript.entries().rev().find_map(|e| match e {
+                        Entry::User(text) => Some(text.as_str()),
+                        _ => None,
+                    })
+                };
+                Status::Working(command.or_else(asked).unwrap_or_default().to_owned())
+            }
+            Phase::Unavailable(why) => Status::Failed(why.clone()),
+            Phase::Ready => self.unseen.clone().unwrap_or(Status::Idle),
+        }
+    }
+
+    /// The last run failed, and why.
+    fn failed(&mut self, why: String) {
+        self.unseen = Some(Status::Failed(why.clone()));
+        self.notice(Level::Error, why);
     }
 
     pub fn running(&self) -> bool {
@@ -866,6 +920,7 @@ impl App {
             since: Instant::now(),
         };
         self.is_command = is_command;
+        self.unseen = None;
         self.run_tools = 0;
         self.run_ended = false;
         self.run_usage = Usage::default();
@@ -950,6 +1005,7 @@ impl App {
             "/undo" => vec![Effect::Undo],
             "/mcp" => self.open_picker(PickerKind::Servers),
             "/skills" => self.open_picker(PickerKind::Skills),
+            "/hooks" => self.open_picker(PickerKind::Hooks),
             "/memory" => {
                 self.memory = match self.memory {
                     Some(_) => None,
@@ -1061,6 +1117,7 @@ impl App {
                 self.overlay = Some(Overlay::Picker(picker));
                 return Vec::new();
             }
+            PickerKind::Hooks => Effect::Hooks,
             PickerKind::Models => Effect::LoadModels,
             PickerKind::Choice(option) => Effect::LoadChoices(option),
             PickerKind::Config => {
@@ -1430,6 +1487,24 @@ impl App {
     }
 
     /// The servers as they are now; an open list of them follows.
+    pub fn set_hooks(&mut self, hooks: Vec<HookInfo>) {
+        if let Some(hook) = hooks.first() {
+            self.hooks_file = super::home_relative(std::path::Path::new(&hook.from));
+        }
+        let Some(Overlay::Picker(p)) = &mut self.overlay else {
+            return;
+        };
+        if p.kind == PickerKind::Hooks {
+            let items = hooks.into_iter().map(|hook| PickItem {
+                label: format!("{} {}", hook.event, hook.matcher).trim().to_owned(),
+                detail: hook.command.replace('\n', " "),
+                value: String::new(),
+            });
+            p.items = items.collect();
+            p.loading = false;
+        }
+    }
+
     pub fn set_servers(&mut self, servers: Vec<Server>) {
         self.servers = servers;
         self.show_servers(false);
@@ -1627,7 +1702,8 @@ impl App {
                 let effect = chosen.map(|value| Effect::Choose(option, value));
                 effect.into_iter().collect()
             }
-            PickerKind::Servers | PickerKind::Server => Vec::new(),
+            // The list of hooks is only to look at.
+            PickerKind::Servers | PickerKind::Server | PickerKind::Hooks => Vec::new(),
             PickerKind::Skills => {
                 if let Some(name) = chosen {
                     self.composer.set(&format!("{name} "));
@@ -1767,6 +1843,14 @@ impl App {
                 input,
                 outcome,
             } => self.automatic(call_id, tool, about, input, outcome),
+            AgentEvent::Hook(note) if note.kind == HookNoteKind::Terminal => {
+                super::status::pass(&note.text);
+            }
+            AgentEvent::Hook(note) => {
+                let (title, is_warning) = crate::hooked::words(&note);
+                let level = if is_warning { Level::Warn } else { Level::Info };
+                self.notice(level, format!("{title}: {}", note.text));
+            }
             AgentEvent::TurnCompleted { usage, .. } => {
                 // The event carries the sum of the run up to here.
                 let before = std::mem::replace(&mut self.run_usage, usage);
@@ -1801,7 +1885,7 @@ impl App {
                 self.run_completed(&format!(" · {turns} turn{s}"), usage.total());
             }
             AgentEvent::RunFailed { error, .. } => {
-                self.notice(Level::Error, humanize_error(&error));
+                self.failed(humanize_error(&error));
                 self.run_ended = true;
             }
             AgentEvent::RunCancelled { .. } => self.run_cancelled(),
@@ -1858,6 +1942,11 @@ impl App {
         let mut who = vec![short_model(&self.model), secs];
         who.splice(0..0, self.transcript.agent.clone());
         who.retain(|word| !word.is_empty());
+        let said = self.transcript.entries().rev().find_map(|e| match e {
+            Entry::Assistant { text } if !text.trim().is_empty() => Some(text.clone()),
+            _ => None,
+        });
+        self.unseen = Some(Status::Done(said.unwrap_or_default()));
         let text = format!("✓ {}{tools}{turns}{used}", who.join(" · "));
         self.transcript.push(Entry::Footer { text, ok: true });
         self.run_ended = true;
@@ -1876,6 +1965,11 @@ impl App {
     pub fn run_stopped(&mut self, reason: &str) {
         let why = match reason {
             "cancelled" => return self.run_cancelled(),
+            // The hook has said why.
+            BLOCKED => {
+                self.run_ended = true;
+                return;
+            }
             "end_turn" if self.is_command => {
                 self.run_ended = true;
                 return;
@@ -1888,7 +1982,9 @@ impl App {
             "refusal" => "the model refused to go on",
             other => other,
         };
-        self.notice(Level::Warn, format!("the agent stopped: {why}"));
+        let why = format!("the agent stopped: {why}");
+        self.unseen = Some(Status::Failed(why.clone()));
+        self.notice(Level::Warn, why);
         self.run_ended = true;
     }
 
@@ -1912,7 +2008,7 @@ impl App {
         self.transcript.end_thinking();
         if let Some(e) = error {
             if !self.run_ended {
-                self.notice(Level::Error, humanize_error(&e));
+                self.failed(humanize_error(&e));
             }
         }
         self.run_ended = true;
@@ -2107,6 +2203,7 @@ impl App {
     // ----- keys -----
 
     pub fn on_paste(&mut self, text: &str) -> Vec<Effect> {
+        self.unseen = None;
         if self.in_memory() {
             if let Some(panel) = &mut self.memory {
                 panel.query.push_str(text.lines().next().unwrap_or(""));
@@ -2131,6 +2228,7 @@ impl App {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        self.unseen = None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -2451,6 +2549,10 @@ impl App {
         top: usize,
         rendered: &Rendered,
     ) -> (Vec<Effect>, bool) {
+        // A pointer that only passes over is no sign of a reader.
+        if m.kind != MouseEventKind::Moved {
+            self.unseen = None;
+        }
         let hit = |r: Rect| {
             m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height
         };
@@ -2804,6 +2906,34 @@ mod tests {
         app.agent_ready(Ok("x/m".into()));
         app
     }
+    #[test]
+    fn the_terminal_hears_what_the_chat_does() {
+        let mut app = ready();
+        assert_eq!(app.status(), Status::Idle);
+        typed(&mut app, "fix it");
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.status(), Status::Working("fix it".into()));
+        app.approvals.push_back(approval(1));
+        assert_eq!(app.status(), Status::Asks("Allow `ls`?".into()));
+        app.approvals.clear();
+        app.say("Fixed.".into());
+        app.run_stopped("end_turn");
+        app.run_ended(None);
+        assert_eq!(app.status(), Status::Done("Fixed.".into()));
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.status(), Status::Idle);
+
+        typed(&mut app, "again");
+        app.on_key(key(KeyCode::Enter));
+        app.run_ended(Some("no network".into()));
+        assert!(matches!(app.status(), Status::Failed(_)));
+        typed(&mut app, "again");
+        app.on_key(key(KeyCode::Enter));
+        app.run_stopped("cancelled");
+        app.run_ended(None);
+        assert_eq!(app.status(), Status::Idle);
+    }
+
     fn approval(id: u64) -> PendingApproval {
         PendingApproval {
             id,

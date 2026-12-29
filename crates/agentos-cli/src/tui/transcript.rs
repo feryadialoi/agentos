@@ -263,7 +263,7 @@ impl Transcript {
         }
     }
 
-    pub fn entries(&self) -> impl Iterator<Item = &Entry> {
+    pub fn entries(&self) -> impl DoubleEndedIterator<Item = &Entry> {
         self.items.iter().map(|i| &i.entry)
     }
 

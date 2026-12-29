@@ -30,6 +30,7 @@ dependencies = [
  "futures",
  "glob",
  "json5 0.4.1",
+ "regex",
  "schemars",
  "serde",
  "serde_json",
@@ -134,6 +135,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
  "tokio-util",
  "uuid",
 ]

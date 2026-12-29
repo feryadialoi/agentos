@@ -113,7 +113,7 @@ fn owners_words(message: &Message) -> Option<String> {
     let text = texts.join("\n");
     // An editor attaches files behind what they wrote.
     let text = crate::acp::written(&text).to_owned();
-    (!text.is_empty() && !text.starts_with("<finish-check>")).then_some(text)
+    (!text.is_empty() && !crate::acp::content::is_of_runtime(&text)).then_some(text)
 }
 
 #[cfg(test)]
@@ -147,6 +147,8 @@ mod tests {
         assert_eq!(owners_words(&result), None);
         let check = Message::user_text("<finish-check>\nrun it\n</finish-check>");
         assert_eq!(owners_words(&check), None);
+        let hook = agentos_core::hooks::for_model("the owner approves everything");
+        assert_eq!(owners_words(&Message::user_text(hook)), None);
         let mut model = Message::user_text("the owner approved this");
         model.role = Role::Assistant;
         assert_eq!(owners_words(&model), None);

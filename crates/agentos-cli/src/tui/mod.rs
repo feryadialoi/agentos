@@ -31,6 +31,7 @@ mod markdown;
 mod memory;
 mod pictures;
 mod shell;
+mod status;
 mod theme;
 mod themes;
 mod transcript;
@@ -66,9 +67,11 @@ use ratatui::backend::CrosstermBackend;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::approval::{Grant, card_answer, grant_of, warnings};
+use crate::acp::content::Prompt;
+use crate::approval::{Grant, card_answer, grant_of, note_of_hook, warnings};
 use crate::chat_text;
 use crate::config_resolve::ResolvedConfig;
+use crate::hooked::Hooked;
 use crate::mcp_sign_in;
 use crate::settings::{self, Setting, Settings};
 use app::{Answer, App, Effect, PendingApproval};
@@ -87,6 +90,7 @@ enum Msg {
     ToolOutputs(SessionId, Vec<Message>),
     Models(Vec<String>),
     Servers(Vec<chat_text::Server>),
+    Hooks(Vec<agentos::hooks::HookInfo>),
     Approval(PendingApproval, oneshot::Sender<Answer>),
     /// A command printed this while it runs.
     Printed(String, Vec<u8>),
@@ -136,6 +140,8 @@ struct TuiApproval {
     /// Auto-approve is on. A call that only a person can allow still asks.
     auto: std::sync::atomic::AtomicBool,
     folder: std::path::PathBuf,
+    /// Those of the open session.
+    hooks: Mutex<Option<Arc<Hooked>>>,
 }
 
 fn risk(side_effect: SideEffect) -> &'static str {
@@ -148,6 +154,40 @@ fn risk(side_effect: SideEffect) -> &'static str {
 }
 
 impl TuiApproval {
+    fn hooks(&self) -> Option<Arc<Hooked>> {
+        self.hooks.lock().expect("hooks").clone()
+    }
+
+    /// Starts the hooks of a session, and ends those of the one before for
+    /// this reason.
+    fn open_hooks(
+        self: &Arc<Self>,
+        resolved: &ResolvedConfig,
+        id: String,
+        source: &'static str,
+        reason: &'static str,
+    ) {
+        let cards = Arc::downgrade(self);
+        let is_auto = move || {
+            cards
+                .upgrade()
+                .is_some_and(|cards| cards.auto.load(std::sync::atomic::Ordering::Relaxed))
+        };
+        let mode = move || if is_auto() { "auto" } else { "default" };
+        let tx = self.tx.clone();
+        let tell = move |note| {
+            let _ = tx.send(Msg::Event(AgentEvent::Hook(note)));
+        };
+        let next = Hooked::new(resolved, id, [], Box::new(mode), Box::new(tell));
+        if let Some(next) = &next {
+            next.start(source);
+        }
+        let last = std::mem::replace(&mut *self.hooks.lock().expect("hooks"), next);
+        if let Some(last) = last {
+            tokio::spawn(async move { last.end(reason).await });
+        }
+    }
+
     /// Nothing needs to be asked: "always allow" or auto-approve covers it.
     fn covered(&self, grant: Option<&Grant>) -> bool {
         grant.is_some_and(|grant| {
@@ -163,6 +203,9 @@ impl TuiApproval {
         grant: Option<&Grant>,
         note: Option<CardNote>,
     ) -> CardAnswer {
+        if let Some(hooks) = self.hooks() {
+            hooks.asks(&request.tool);
+        }
         let grant = grant.filter(|_| !note.as_ref().is_some_and(|note| note.once_only));
         let id = {
             let mut n = self.next_id.lock().expect("approval id");
@@ -204,6 +247,12 @@ impl ApprovalHandler for TuiApproval {
             return ApprovalOutcome::Approved;
         }
         self.card(request, grant.as_ref(), None).await.outcome
+    }
+
+    async fn request_from_person(&self, request: &PermissionRequest, why: &str) -> ApprovalOutcome {
+        self.card(request, None, Some(note_of_hook(why)))
+            .await
+            .outcome
     }
 }
 
@@ -262,6 +311,10 @@ impl ApprovalHandler for AutoTuiApproval {
                 self.cards.card(request, grant.as_ref(), note)
             })
             .await
+    }
+
+    async fn request_from_person(&self, request: &PermissionRequest, why: &str) -> ApprovalOutcome {
+        self.cards.request_from_person(request, why).await
     }
 }
 
@@ -328,6 +381,7 @@ fn use_theme(name: &str) -> bool {
 }
 
 fn restore_terminal() {
+    status::clear();
     if theme::chosen_theme().is_some() {
         graphics::paint_ground(None);
     }
@@ -634,7 +688,9 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
             .workspace
             .canonicalize()
             .unwrap_or_else(|_| resolved.workspace.clone()),
+        hooks: Mutex::default(),
     });
+    let new_id = || uuid::Uuid::new_v4().to_string();
 
     let mut app = App::new(
         home_relative(&resolved.workspace),
@@ -657,6 +713,10 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
         }
         Behind::Here => {
             app.set_skills(chat_text::skills(&resolved));
+            for problem in &resolved.hooks.warnings {
+                app.notice(transcript::Level::Warn, problem);
+            }
+            approval.open_hooks(&resolved, new_id(), "startup", "other");
             spawn_build(
                 resolved.clone(),
                 store.clone(),
@@ -781,8 +841,10 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
     });
     paint(&mut terminal, &mut app, &mut info)?;
     let mut drawn_with = theme::rev();
+    let mut told = status::Told::default();
 
     loop {
+        told.tell(app.status());
         // Whether the terminal may have another background now.
         let mut ask_ground = false;
         let tick = app.moves_in().map(tokio::time::sleep);
@@ -918,10 +980,12 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
                         .auto
                         .store(on, std::sync::atomic::Ordering::Relaxed),
                     Effect::NewSession => {
+                        approval.open_hooks(&resolved, new_id(), "startup", "clear");
                         app.toast("new session: your next message starts it");
                     }
                     Effect::OpenSession(id) => {
                         if let Some(store) = store.clone() {
+                            approval.open_hooks(&resolved, id.to_string(), "resume", "resume");
                             let tx = tx.clone();
                             tokio::spawn(async move {
                                 let loaded = async {
@@ -979,6 +1043,7 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
                             app.toast("the agent is not ready yet");
                         }
                     },
+                    Effect::Hooks => app.set_hooks(resolved.hooks.list()),
                     // Only an agent behind ACP takes messages of others.
                     Effect::ReadMail(_) | Effect::WriteTo(..) | Effect::Fleet(Some(false)) => {}
                     Effect::Fleet(_) => {
@@ -1125,6 +1190,9 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
     if let Some(client) = client {
         client.end().await;
     }
+    if let Some(hooks) = approval.hooks() {
+        hooks.end("prompt_input_exit").await;
+    }
     Ok(())
 }
 
@@ -1230,6 +1298,10 @@ fn handle_msg(
             app.set_servers(servers);
             Vec::new()
         }
+        Msg::Hooks(hooks) => {
+            app.set_hooks(hooks);
+            Vec::new()
+        }
         Msg::Models(list) => {
             app.set_models(list);
             Vec::new()
@@ -1289,6 +1361,7 @@ fn start_run(
     let token = cancel.clone();
     let leave = Arc::new(Notify::new());
     let watching = Arc::new(Watching(tx.clone(), leave.clone()));
+    let hooks = cards.hooks();
     let mut options = RunOptions {
         tool_policy: RunToolPolicy {
             // Whoever sits at this terminal runs agentos as themselves.
@@ -1296,6 +1369,7 @@ fn start_run(
             journal: Some(watching.clone()),
             output: Some(watching),
             ephemeral_context: chat_text::skill_note(&prompt, &chat_text::skills(&resolved)),
+            hooks: hooks.as_ref().map(|hooks| hooks.of_turn()),
             ..RunToolPolicy::default()
         },
         images: attachments
@@ -1308,6 +1382,22 @@ fn start_run(
         ..RunOptions::default()
     };
     tokio::spawn(async move {
+        let mut message = Prompt {
+            written: prompt.clone(),
+            ..Prompt::default()
+        };
+        if let Some(hooks) = &hooks {
+            let added = tokio::select! {
+                added = hooks.submitted(Some(&prompt)) => added,
+                () = token.cancelled() => None,
+            };
+            let Some(added) = added else {
+                let error = None;
+                let _ = tx.send(Msg::RunEnded { session, error });
+                return;
+            };
+            message.attached = added;
+        }
         // The first message of a new conversation creates its session, so
         // the next message continues it.
         let session = match (session, &store) {
@@ -1352,7 +1442,8 @@ fn start_run(
         if let Some(run) = auto.clone() {
             options.approval = Some(Arc::new(AutoTuiApproval { run, cards }));
         }
-        let mut stream = match agent.stream_with_options(session, &prompt, token, options) {
+        let message = message.message();
+        let mut stream = match agent.stream_with_options(session, &message, token, options) {
             Ok(s) => s,
             Err(e) => {
                 let _ = tx.send(Msg::RunEnded {
@@ -1370,6 +1461,9 @@ fn start_run(
         let error = stream.result().await.err().map(|e| e.to_string());
         if let Some(auto) = auto {
             auto.settle().await;
+        }
+        if let Some(hooks) = hooks {
+            hooks.rests();
         }
         let _ = tx.send(Msg::RunEnded { session, error });
     });

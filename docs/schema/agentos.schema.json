@@ -75,6 +75,14 @@
         }
       ]
     },
+    "disableAllHooks": {
+      "description": "Switches all hooks off.",
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "default": null
+    },
     "fallback_cooldown_seconds": {
       "description": "Seconds a model that failed is skipped before it is probed again\n(default 300). `0` tries it first on every request.",
       "type": [
@@ -94,6 +102,19 @@
       "default": null,
       "items": {
         "type": "string"
+      }
+    },
+    "hooks": {
+      "description": "Commands that run at fixed moments of a session on this computer, by\nevent, in the form of Claude Code. Only the user's own file counts.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/HookGroup"
+        }
       }
     },
     "identity": {
@@ -863,6 +884,88 @@
         }
       },
       "additionalProperties": false
+    },
+    "HookEntry": {
+      "type": "object",
+      "properties": {
+        "args": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        },
+        "async": {
+          "description": "Runs while the agent goes on. It cannot stop anything then.",
+          "type": "boolean",
+          "default": false
+        },
+        "asyncRewake": {
+          "type": "boolean",
+          "default": false
+        },
+        "command": {
+          "description": "A line for `sh`, or with `args` the program.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "if": {
+          "description": "Only for calls that match, such as `Bash(git *)` or `Edit(*.ts)`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "onFailure": {
+          "description": "`block`: what it checks is also stopped when the hook itself fails.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "timeout": {
+          "description": "Seconds it may take.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "default": null
+        },
+        "type": {
+          "description": "Only `command` runs.",
+          "type": "string",
+          "default": ""
+        }
+      }
+    },
+    "HookGroup": {
+      "description": "Hooks of one event for the same tools. What AgentOS does not know in it is\nnamed in a warning or ignored: such files are also written for Claude Code.",
+      "type": "object",
+      "properties": {
+        "hooks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HookEntry"
+          }
+        },
+        "matcher": {
+          "description": "The names of tools, separated by `|`, or a regular expression.\nWithout it: all.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      }
     },
     "IdentitySection": {
       "description": "Operator-selectable companion identity (v0.12). Presentation-only\nconfiguration: the package cannot alter authorization or policy\n(enforced structurally by `agentos-identity`, not trusted here).",

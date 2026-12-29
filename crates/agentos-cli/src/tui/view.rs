@@ -1489,6 +1489,8 @@ fn draw_picker(f: &mut Frame, app: &mut App, input: Rect, room: u16) {
             }
         }
         PickerKind::Skills => ("skills", "type to filter, enter puts it in your message"),
+        PickerKind::Hooks if app.hooks_file.is_empty() => ("hooks", "type to filter"),
+        PickerKind::Hooks => ("hooks", app.hooks_file.as_str()),
         PickerKind::Servers => ("mcp servers", "type to filter"),
         PickerKind::Server => (app.server.as_str(), "type to find a tool, esc goes back"),
     };
@@ -1509,6 +1511,9 @@ fn draw_picker(f: &mut Frame, app: &mut App, input: Rect, room: u16) {
         0 if p.loading => "loading…".to_owned(),
         0 if p.kind == PickerKind::Servers && p.items.is_empty() => {
             "none yet, add one under mcpServers in agentos.jsonc".to_owned()
+        }
+        0 if p.kind == PickerKind::Hooks && p.items.is_empty() => {
+            "none yet, add one under hooks in agentos.jsonc".to_owned()
         }
         0 if p.kind == PickerKind::Skills && p.items.is_empty() => {
             "none yet, add one as .agents/skills/<name>/SKILL.md".to_owned()
@@ -1555,7 +1560,11 @@ fn draw_picker(f: &mut Frame, app: &mut App, input: Rect, room: u16) {
         // What a tool does stands behind its name, as far as it fits.
         if matches!(
             p.kind,
-            PickerKind::Server | PickerKind::Skills | PickerKind::Config | PickerKind::Choice(_)
+            PickerKind::Server
+                | PickerKind::Skills
+                | PickerKind::Hooks
+                | PickerKind::Config
+                | PickerKind::Choice(_)
         ) {
             let name = truncate(&it.label, names.min(cols));
             let about = truncate(&it.detail, cols.saturating_sub(names + 2));

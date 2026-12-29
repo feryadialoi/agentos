@@ -11,6 +11,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use agentos_core::events::{AgentEvent, ToolCallView};
+use agentos_core::hooks::{
+    self, HookEvent, HookNote, HookNoteKind, HookOutcome, HookedCall, Hooks, RunHooks,
+};
 use agentos_core::ids::{MessageId, RunId, SessionId, ToolCallId};
 use agentos_core::message::{ContentBlock, Message, Role};
 use agentos_core::model::{
@@ -84,6 +87,8 @@ pub struct RunToolPolicy {
     pub output: Option<Arc<dyn OutputView>>,
     /// How hard the model thinks in this run.
     pub effort: Option<agentos_core::model::Effort>,
+    /// The hooks of the session, for tool calls and the end of the turn.
+    pub hooks: Option<Arc<dyn Hooks>>,
 }
 
 /// Shows the output of tool calls while they run. Not masked for secrets and
@@ -590,6 +595,21 @@ struct RunSoFar {
     uncertain: Vec<(String, serde_json::Value)>,
     /// Told to the model with its next request.
     note: Option<&'static str>,
+    hooks: Option<Arc<RunHooks>>,
+}
+
+/// So often a hook can make the model go on without a tool call in between.
+const MOST_STOPS_BLOCKED: u32 = 8;
+
+/// The hooks of a run, which show what they have to say as `events`.
+fn hooks_of(policy: &RunToolPolicy, events: &EventSink) -> Option<Arc<RunHooks>> {
+    let hooks = policy.hooks.clone()?;
+    let events = events.clone();
+    let tell = move |note: HookNote| -> futures::future::BoxFuture<'static, ()> {
+        let events = events.clone();
+        Box::pin(async move { emit(&events, AgentEvent::Hook(note)).await })
+    };
+    Some(Arc::new(RunHooks::new(hooks, Arc::new(tell))))
 }
 
 const RESTART_NOTE: &str = "<system-note>\nThe server restarted while you worked. You go on from \
@@ -613,6 +633,7 @@ impl RunSoFar {
             calls: HashMap::new(),
             uncertain: Vec::new(),
             note: None,
+            hooks: None,
         }
     }
 
@@ -1284,6 +1305,7 @@ impl Executor {
                 so_far
             }
         };
+        so_far.hooks = hooks_of(&tool_policy, &events);
 
         let outcome = this_run
             .drive_loop(
@@ -1434,6 +1456,7 @@ impl Executor {
         }
         let mut folder_rules = project_rules::FolderRules::default();
         let mut check_failures = 0;
+        let mut stops_blocked = 0;
         let mut of_run = extension::OfRun::default();
         // What extensions look up for the message goes with it to the model
         // and is not stored. A run that goes on after a restart has it not.
@@ -1766,6 +1789,41 @@ impl Executor {
                         emit(events, AgentEvent::ModelResponseChunk { text }).await;
                     }
                 }
+                if let Some(hooks) = &so_far.hooks {
+                    let event = HookEvent::Stop {
+                        again: stops_blocked > 0,
+                        said: final_text.clone(),
+                    };
+                    let outcome = tokio::select! {
+                        () = cancel.cancelled() => return Err(AgentError::Cancelled),
+                        outcome = hooks.at(&event) => outcome,
+                    };
+                    let why: Vec<String> =
+                        outcome.block.into_iter().chain(outcome.context).collect();
+                    let goes_on = !why.is_empty() && !outcome.end;
+                    if goes_on && stops_blocked < MOST_STOPS_BLOCKED {
+                        stops_blocked += 1;
+                        let message = Message::user_text(hooks::for_model(&why.join("\n\n")));
+                        if let Some(handle) = session {
+                            handle.persist(&message).await;
+                        }
+                        messages.push(message);
+                        continue;
+                    }
+                    if goes_on {
+                        let note = HookNote {
+                            event: "Stop".into(),
+                            command: String::new(),
+                            kind: HookNoteKind::Ended,
+                            text: format!(
+                                "The turn ends although a hook wants it to go on: that happened \
+                                 {MOST_STOPS_BLOCKED} times in a row."
+                            ),
+                            call_id: None,
+                        };
+                        emit(events, AgentEvent::Hook(note)).await;
+                    }
+                }
                 emit(
                     events,
                     AgentEvent::TurnCompleted {
@@ -1781,6 +1839,7 @@ impl Executor {
             if tool_policy.is_pausing() {
                 return Err(AgentError::Paused);
             }
+            stops_blocked = 0;
             transition(state, events, run_id, AgentState::WaitingForTool).await?;
             let round_started = finish_check::run_start();
             let mut results = self
@@ -1859,6 +1918,13 @@ impl Executor {
             for text in self.registry.take_notices() {
                 results_message.content.push(ContentBlock::Text { text });
             }
+            if let Some(hooks) = &so_far.hooks {
+                let texts = hooks.take_beside().into_iter();
+                let blocks = texts.map(|text| ContentBlock::Text {
+                    text: hooks::for_model(&text),
+                });
+                results_message.content.extend(blocks);
+            }
             let may_change = |name: &String| {
                 let tool = self.registry.get(name);
                 tool.is_some_and(|tool| tool.side_effect() != SideEffect::ReadOnly)
@@ -1907,6 +1973,10 @@ impl Executor {
             .await;
             let transitioned = transition(state, events, run_id, AgentState::Running).await;
             transitioned?;
+            // Also only now, with the results stored.
+            if so_far.hooks.as_ref().is_some_and(|hooks| hooks.ended()) {
+                return Ok(());
+            }
         }
     }
 
@@ -2002,7 +2072,33 @@ impl Executor {
         // resolution arriving after cancellation is never observed —
         // cancellation is idempotent, the tool cannot execute afterwards.
         let mut clearances: Vec<Clearance> = Vec::with_capacity(fresh.len());
-        for (_, (id, name, input)) in &fresh {
+        // What each call runs with: a hook can change it.
+        let mut inputs: Vec<serde_json::Value> = Vec::with_capacity(fresh.len());
+        for (_, (id, name, asked)) in &fresh {
+            // Only for a call that could run as the model wrote it.
+            let usable = tool_policy.allows(name)
+                && self.registry.get(name).is_some_and(|tool| {
+                    self.registry.validate(name, asked).is_ok()
+                        && tool.validate_input(asked).is_ok()
+                });
+            let mut hooked = match so_far.hooks.as_ref().filter(|_| usable) {
+                None => HookOutcome::default(),
+                Some(hooks) => {
+                    let call = HookedCall {
+                        id: id.to_string(),
+                        tool: name.clone(),
+                        input: asked.clone(),
+                    };
+                    tokio::select! {
+                        biased;
+                        // The permission check below sees it too.
+                        () = cancel.cancelled() => HookOutcome::default(),
+                        outcome = hooks.before(&call) => outcome,
+                    }
+                }
+            };
+            inputs.push(hooked.input.take().unwrap_or_else(|| asked.clone()));
+            let input = &inputs[inputs.len() - 1];
             emit(
                 events,
                 AgentEvent::ToolCallRequested {
@@ -2029,6 +2125,10 @@ impl Executor {
                 clearances.push(Clearance::Denied(error.to_string()));
                 continue;
             }
+            if let Some(why) = &hooked.block {
+                clearances.push(Clearance::Denied(format!("denied by a hook: {why}")));
+                continue;
+            }
 
             let request = PermissionRequest {
                 tool: name.clone(),
@@ -2044,7 +2144,7 @@ impl Executor {
                         .clone()
                         .unwrap_or_else(|| self.workspace.clone()),
                 ),
-                after_interruption: so_far.is_uncertain(name, input),
+                after_interruption: so_far.is_uncertain(name, asked),
                 call_id: Some(id.to_string()),
             };
             let metrics = agentos_core::metrics::global();
@@ -2054,6 +2154,7 @@ impl Executor {
                 decision = self.permission.evaluate(&request) => Some(decision),
             };
             let decision = decision.map(|decision| {
+                let decision = hooked.decide(decision);
                 // A root or dangerous shell command always raises a card,
                 // whatever the policy says about the shell, and so does a
                 // call that may have run already.
@@ -2123,12 +2224,18 @@ impl Executor {
                             None => std::future::pending().await,
                         }
                     };
+                    let answer = async {
+                        match &hooked.ask {
+                            Some(why) => approval.request_from_person(&request, why).await,
+                            None => approval.request_approval_outcome(&request).await,
+                        }
+                    };
                     let resolved = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => None,
                         _ = pausing => return Err(AgentError::Paused),
                         _ = message_waiting => Some(None),
-                        outcome = approval.request_approval_outcome(&request) => Some(Some(outcome)),
+                        outcome = answer => Some(Some(outcome)),
                     };
                     emit(
                         events,
@@ -2140,7 +2247,7 @@ impl Executor {
                     .await;
                     match resolved {
                         Some(Some(ApprovalOutcome::Approved)) => {
-                            so_far.uncertain.retain(|(n, i)| (n, i) != (name, input));
+                            so_far.uncertain.retain(|(n, i)| (n, i) != (name, asked));
                             Clearance::Run
                         }
                         Some(Some(ApprovalOutcome::Denied)) => {
@@ -2168,8 +2275,9 @@ impl Executor {
         let runnable: Vec<(usize, (ToolCallId, String, serde_json::Value))> = fresh
             .iter()
             .zip(&clearances)
-            .filter_map(|((i, call), clearance)| match clearance {
-                Clearance::Run => Some((*i, (call.0.clone(), call.1.clone(), call.2.clone()))),
+            .zip(inputs)
+            .filter_map(|(((i, call), clearance), input)| match clearance {
+                Clearance::Run => Some((*i, (call.0.clone(), call.1.clone(), input))),
                 Clearance::Denied(reason) => {
                     results[*i] = Some(ContentBlock::ToolResult {
                         tool_use_id: call.0.clone(),
@@ -2183,13 +2291,19 @@ impl Executor {
 
         let workspace = tool_policy.workspace.as_deref().unwrap_or(&self.workspace);
         let approval = &approval;
+        let hooks = so_far.hooks.as_ref();
         let mut executed = futures::stream::iter(runnable)
             .map(|(i, call)| async move {
-                (
-                    i,
-                    self.execute_one(&call, cancel, events, workspace, approval, tool_policy)
-                        .await,
-                )
+                let done = self.execute_one(
+                    &call,
+                    cancel,
+                    events,
+                    workspace,
+                    approval,
+                    tool_policy,
+                    hooks,
+                );
+                (i, done.await)
             })
             .buffer_unordered(self.config.tool_concurrency.max(1));
 
@@ -2297,6 +2411,7 @@ impl Executor {
     /// cancellation. Failures become `is_error` tool results; the model sees
     /// them and can react. `None` when the run pauses: the call did not
     /// start, or was cut off when the time to finish it was over.
+    #[allow(clippy::too_many_arguments)]
     async fn execute_one(
         &self,
         call: &(ToolCallId, String, serde_json::Value),
@@ -2305,6 +2420,7 @@ impl Executor {
         workspace: &std::path::Path,
         approval: &Arc<dyn ApprovalHandler>,
         tool_policy: &RunToolPolicy,
+        hooks: Option<&Arc<RunHooks>>,
     ) -> Option<ContentBlock> {
         let (id, name, input) = call;
         let started = Instant::now();
@@ -2357,6 +2473,7 @@ impl Executor {
                             None => fut.await,
                         }
                     };
+                    let fut = hooks::within(hooks.cloned(), fut);
                     tokio::select! {
                         _ = cancel.cancelled() => Err(ToolError::Cancelled),
                         _ = tokio::time::sleep(tool.timeout()) => Err(ToolError::Timeout(tool.timeout())),
@@ -2377,7 +2494,7 @@ impl Executor {
             return None;
         }
         let save_result = saved_start && !cancelled;
-        let (content, is_error) = match outcome {
+        let (mut content, is_error) = match outcome {
             Ok(output) => {
                 metrics.tool_call(false);
                 emit(
@@ -2410,6 +2527,29 @@ impl Executor {
                 (error, true)
             }
         };
+        if let Some(hooks) = hooks.filter(|_| !cancelled) {
+            let call = HookedCall {
+                id: id.to_string(),
+                tool: name.clone(),
+                input: input.clone(),
+            };
+            let result = match is_error {
+                true => Err(content.clone()),
+                false => Ok(content.clone()),
+            };
+            tokio::select! {
+                () = cancel.cancelled() => {}
+                (instead, added) = hooks.after(call, result, duration_ms) => {
+                    if let Some(instead) = instead {
+                        content = instead;
+                    }
+                    for text in added {
+                        content.push_str("\n\n");
+                        content.push_str(&text);
+                    }
+                }
+            }
+        }
         if let Some(journal) = journal.filter(|_| save_result) {
             // The run goes on: after a crash the call then counts as one
             // whose outcome is unknown, never as one that did not run.

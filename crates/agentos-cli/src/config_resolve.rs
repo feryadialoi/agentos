@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use agentos::Config;
 use agentos::policies::Decision;
@@ -51,6 +52,8 @@ pub struct ResolvedConfig {
     pub mcp_servers: std::collections::BTreeMap<String, agentos::config::McpServerEntry>,
     /// None until [`ResolvedConfig::with_extensions`].
     pub extensions: agentos::extensions::Extensions,
+    /// None until then either.
+    pub hooks: Arc<agentos::hooks::HookSet>,
     pub compaction: Option<String>,
     pub compaction_soft_tokens: Option<u64>,
     /// v0.7: byte-exact unchanged-read elision for `read_file`.
@@ -78,6 +81,7 @@ impl ResolvedConfig {
     /// where several people talk to the agent.
     #[must_use]
     pub fn with_extensions(mut self) -> Self {
+        self.hooks = Arc::new(agentos::hooks::HookSet::load(&self.workspace));
         self.extensions = agentos::extensions::Extensions::load();
         self.extensions.add_servers(&mut self.mcp_servers);
         self
@@ -223,6 +227,7 @@ impl ResolvedConfig {
                 .and_then(|m| m.servers.clone())
                 .unwrap_or_default(),
             extensions: agentos::extensions::Extensions::default(),
+            hooks: Arc::default(),
             compaction: config.context.as_ref().and_then(|c| c.compaction.clone()),
             compaction_soft_tokens: config.context.as_ref().and_then(|c| c.soft_tokens),
             read_file_elide_unchanged: config

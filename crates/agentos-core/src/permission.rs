@@ -69,6 +69,13 @@ pub trait ApprovalHandler: Send + Sync {
             ApprovalOutcome::Denied
         }
     }
+
+    /// For a call about which a hook wants the person to decide, for the
+    /// reason `why`. A handler that answers by itself must not do so here.
+    async fn request_from_person(&self, request: &PermissionRequest, why: &str) -> ApprovalOutcome {
+        let _ = why;
+        self.request_approval_outcome(request).await
+    }
 }
 
 /// How an approval request ended.

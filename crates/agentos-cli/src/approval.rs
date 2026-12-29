@@ -67,6 +67,15 @@ pub fn warnings(request: &PermissionRequest, note: Option<&CardNote>) -> Vec<Str
     [risks, again, why].into_iter().flatten().collect()
 }
 
+/// The note on the card of a call about which a hook wants the person to
+/// decide. An "always allow" would not count: the hook asks again.
+pub fn note_of_hook(why: &str) -> CardNote {
+    CardNote {
+        reason: format!("a hook asks: {why}"),
+        once_only: true,
+    }
+}
+
 /// The answer of a card; `None` when nobody answered.
 pub fn card_answer(owner: Option<bool>) -> CardAnswer {
     CardAnswer {
@@ -132,6 +141,11 @@ impl ApprovalHandler for InteractiveApproval {
     async fn request_approval(&self, request: &PermissionRequest) -> bool {
         self.ask(request, None).await == Some(true)
     }
+
+    async fn request_from_person(&self, request: &PermissionRequest, why: &str) -> ApprovalOutcome {
+        let reason = note_of_hook(why).reason;
+        card_answer(self.ask(request, Some(&reason)).await).outcome
+    }
 }
 
 /// Auto mode in front of the terminal prompt.
@@ -179,5 +193,9 @@ impl ApprovalHandler for AutoApproval {
         self.run
             .resolve(request, granted, |note| self.card(request, note))
             .await
+    }
+
+    async fn request_from_person(&self, request: &PermissionRequest, why: &str) -> ApprovalOutcome {
+        InteractiveApproval.request_from_person(request, why).await
     }
 }

@@ -129,6 +129,45 @@ pub struct Config {
     pub backup: Option<BackupSection>,
     /// Extra host paths the agent's tools must never read or write.
     pub security: Option<SecuritySection>,
+    /// Commands that run at fixed moments of a session on this computer, by
+    /// event, in the form of Claude Code. Only the user's own file counts.
+    pub hooks: Option<std::collections::BTreeMap<String, Vec<HookGroup>>>,
+    /// Switches all hooks off.
+    #[serde(rename = "disableAllHooks")]
+    pub disable_all_hooks: Option<bool>,
+}
+
+/// Hooks of one event for the same tools. What AgentOS does not know in it is
+/// named in a warning or ignored: such files are also written for Claude Code.
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct HookGroup {
+    /// The names of tools, separated by `|`, or a regular expression.
+    /// Without it: all.
+    pub matcher: Option<String>,
+    pub hooks: Vec<HookEntry>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(default, rename_all = "camelCase")]
+pub struct HookEntry {
+    /// Only `command` runs.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// A line for `sh`, or with `args` the program.
+    pub command: Option<String>,
+    pub args: Option<Vec<String>>,
+    /// Only for calls that match, such as `Bash(git *)` or `Edit(*.ts)`.
+    #[serde(rename = "if")]
+    pub condition: Option<String>,
+    /// Seconds it may take.
+    pub timeout: Option<f64>,
+    /// Runs while the agent goes on. It cannot stop anything then.
+    #[serde(rename = "async")]
+    pub background: bool,
+    pub async_rewake: bool,
+    /// `block`: what it checks is also stopped when the hook itself fails.
+    pub on_failure: Option<String>,
 }
 
 /// `security`: what the agent's own tools keep away from. The server
@@ -1084,6 +1123,9 @@ fn merge_layered(
         coding: project.coding.clone().or_else(|| global.coding.clone()),
         backup: project.backup.clone().or_else(|| global.backup.clone()),
         security: project.security.clone().or_else(|| global.security.clone()),
+        // A project that was cloned must not run its commands.
+        hooks: global.hooks.clone(),
+        disable_all_hooks: global.disable_all_hooks,
     })
 }
 
@@ -1330,7 +1372,7 @@ impl Config {
         }
     }
 
-    fn project_config_path(root: &Path) -> Option<PathBuf> {
+    pub(crate) fn project_config_path(root: &Path) -> Option<PathBuf> {
         [
             root.join("agentos.jsonc"),
             root.join(".agentos/agentos.jsonc"),
@@ -1418,7 +1460,7 @@ impl Config {
         Some(Self::user_global_path()?.parent()?.to_path_buf())
     }
 
-    fn read_jsonc(path: &Path) -> Result<Config, ConfigError> {
+    pub(crate) fn read_jsonc(path: &Path) -> Result<Config, ConfigError> {
         let text =
             std::fs::read_to_string(path).map_err(|e| ConfigError::Read(path.to_owned(), e))?;
         let config: Config = json5::from_str(&text).map_err(|e| ConfigError::InvalidJsonc {

@@ -219,6 +219,7 @@ impl Tool for ShellTool {
         }
 
         let mut outer = self.sh_in(&cwd)?;
+        let script = with_env_file(&parsed.command);
         if parsed.background {
             let jobs = self.jobs.as_ref().ok_or_else(|| {
                 ToolError::InvalidInput("this agent cannot run commands in the background".into())
@@ -226,7 +227,7 @@ impl Tool for ShellTool {
             outer
                 .arg(RUN_WITH_LIFELINE)
                 .arg("agentos-background")
-                .arg(&parsed.command);
+                .arg(&script);
             return jobs
                 .start(&parsed.command, outer, self.config.max_output_bytes)
                 .map(ToolOutput::text);
@@ -239,7 +240,7 @@ impl Tool for ShellTool {
         let timeout = requested.clamp(Duration::from_secs(1), self.config.max_timeout);
 
         outer
-            .arg(&parsed.command)
+            .arg(&script)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -256,7 +257,7 @@ impl Tool for ShellTool {
         // its process group: the select below on cancel or timeout, and an
         // outer caller dropping this future first (the executor races its
         // own cancel and timeout against it).
-        let mut group = GroupGuard { pid, armed: true };
+        let mut group = GroupGuard::new(pid);
 
         let stdout = child
             .stdout
@@ -368,6 +369,19 @@ impl Tool for ShellTool {
                 "command failed with exit code {exit_code}\nstdout:\n{out_text}\nstderr:\n{err_text}"
             )))
         }
+    }
+}
+
+/// `command` after the environment that hooks of the session have set.
+fn with_env_file(command: &str) -> String {
+    let file = agentos_core::hooks::current().and_then(|hooks| hooks.env_file());
+    match file {
+        // A file that is gone must not stop the shell.
+        Some(file) => {
+            let file = file.display().to_string().replace('\'', r"'\''");
+            format!("[ -r '{file}' ] && . '{file}'\n{command}")
+        }
+        None => command.to_owned(),
     }
 }
 
@@ -552,9 +566,16 @@ fn names_private_state(word: &str) -> bool {
 /// Kills the command's process group when dropped while armed. The child
 /// is not `kill_on_drop`, and even that would reach only the group leader,
 /// so without this guard a dropped tool future leaves the tree running.
-pub(crate) struct GroupGuard {
+pub struct GroupGuard {
     pid: u32,
-    pub(crate) armed: bool,
+    pub armed: bool,
+}
+
+impl GroupGuard {
+    /// For the process `pid`, which leads a group of its own.
+    pub fn new(pid: u32) -> Self {
+        Self { pid, armed: true }
+    }
 }
 
 impl Drop for GroupGuard {

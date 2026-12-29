@@ -34,7 +34,7 @@ pub fn call(id: &str, tool: &str, input: &Value, cwd: &Path) -> Value {
     out
 }
 
-fn title_and_kind(tool: &str, input: &Value) -> (String, &'static str) {
+pub fn title_and_kind(tool: &str, input: &Value) -> (String, &'static str) {
     let text = |key: &str| input[key].as_str().map(one_line).unwrap_or_default();
     let within = || match text("path") {
         path if path.is_empty() || path == "." => String::new(),

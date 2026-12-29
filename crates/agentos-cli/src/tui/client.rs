@@ -24,7 +24,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 
 use super::Msg;
-use super::app::{Answer, App, Choice, EFFORT, Effect, MODE, PendingApproval, Phase};
+use super::app::{Answer, App, BLOCKED, Choice, EFFORT, Effect, MODE, PendingApproval, Phase};
 use super::diff::Change;
 use super::fleet::Mail;
 use super::images::Attachment;
@@ -297,7 +297,7 @@ impl Inner {
                 "fs": { "readTextFile": false, "writeTextFile": false },
                 "terminal": false,
                 "session": { "notices": {} },
-                "_meta": { "agentos": { "mail": true } },
+                "_meta": { "agentos": { "mail": true, "terminal": true } },
             },
         });
         let answer = self.request("initialize", hello).await?;
@@ -436,6 +436,9 @@ impl Inner {
                     self.news(News::Mail(from.collect(), params["held"] == true));
                 }
             }
+            ("_agentos/terminal", None) => {
+                super::status::pass(params["sequence"].as_str().unwrap_or_default());
+            }
             ("_agentos/fleet", None) => {
                 let _ = self.tx.send(fleet_of(params.clone()));
             }
@@ -547,7 +550,10 @@ impl Inner {
         }));
         let params = json!({ "sessionId": session, "prompt": blocks });
         let answer = self.request("session/prompt", params).await;
-        let ended = answer.map(|a| a["stopReason"].as_str().unwrap_or("end_turn").to_owned());
+        let ended = answer.map(|a| match a["_meta"]["agentos.dev/blocked"] == true {
+            true => BLOCKED.to_owned(),
+            false => a["stopReason"].as_str().unwrap_or("end_turn").to_owned(),
+        });
         self.news(News::Ended(ended));
         // The first prompt gives the session its title.
         if let Err(error) = self.list_sessions().await {
@@ -644,7 +650,7 @@ impl Client {
                     }
                 });
             }
-            Effect::Undo | Effect::Servers if !lock(&inner.state).is_agentos => {
+            Effect::Undo | Effect::Servers | Effect::Hooks if !lock(&inner.state).is_agentos => {
                 app.overlay = None;
                 app.toast("this agent does not have this command");
             }
@@ -663,6 +669,20 @@ impl Client {
                     });
                     let _ = inner.tx.send(match servers {
                         Ok(servers) => Msg::Servers(servers),
+                        Err(why) => Msg::Error(why),
+                    });
+                });
+            }
+            Effect::Hooks => {
+                let params = json!({ "sessionId": lock(&inner.state).session });
+                tokio::spawn(async move {
+                    let answer = inner.request("_agentos/hooks", params).await;
+                    let hooks = answer.and_then(|mut answer| {
+                        serde_json::from_value(answer["hooks"].take())
+                            .map_err(|error| error.to_string())
+                    });
+                    let _ = inner.tx.send(match hooks {
+                        Ok(hooks) => Msg::Hooks(hooks),
                         Err(why) => Msg::Error(why),
                     });
                 });

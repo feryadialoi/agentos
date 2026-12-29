@@ -2,7 +2,7 @@
 
 Commands of the person that AgentOS runs at fixed moments of a run, in the format of Claude Code. Asked by
 兴来大人 on 2026-12-29: "aku butuh fitur terpisah seperti hook seperti di claude code juga". The approach was
-approved on 2026-12-29; this text is waiting for review.
+approved on 2026-12-29, and building it with `if` and `args` the same day.
 
 Read from https://code.claude.com/docs/en/hooks on 2026-12-29. Claude Code has 35 events; this takes the 8 that a
 hook written for Claude Code most likely uses.
@@ -99,6 +99,17 @@ In `~/.config/agentos/agentos.jsonc`, the same as `hooks` in a `settings.json` o
 - R-017: `continue: false` ends the turn, and the person sees `stopReason`.
 - R-018: Text from a hook over 10,000 characters is cut, and the text says so.
 
+- R-021: `if` on a hook of a tool call, such as `Bash(git push *)` or `Edit(src/**)`, narrows it to the calls that
+  the permission rule fits. With `args`, `command` is a program that runs without a shell.
+- R-022: `"onFailure": "block"` makes a PreToolUse, UserPromptSubmit or Stop hook that fails or takes too long
+  block. Without it a failure blocks nothing (R-010).
+- R-023: `terminalSequence` reaches the terminal only when it consists of OSC 0, 1, 2, 9, 99 or 777, or a bell. Any
+  other is left out.
+- R-024: SessionStart gets the path of a file in `CLAUDE_ENV_FILE`. The variables it writes there are set for every
+  command that the agent runs in the session. The first message waits for the end of these hooks.
+- R-025: `"async": true` starts a hook and goes on. What it says for the model comes with the next message or call.
+- R-026: PostToolUse with `updatedToolOutput` replaces the result that the model gets.
+
 ### What the person sees
 
 - R-019: A hook that blocks, fails or has a `systemMessage` is shown with its command. One that only succeeds is
@@ -111,5 +122,10 @@ In `~/.config/agentos/agentos.jsonc`, the same as `hooks` in a `settings.json` o
 
 ## Not included
 
-- The types `http`, `mcp_tool`, `prompt` and `agent`, `async` hooks, `if`, and the other 27 events.
-- Hooks in `agentos serve`.
+- The types `http`, `mcp_tool`, `prompt` and `agent`, `asyncRewake`, and the other 27 events. They are named in a
+  warning.
+- The fields `transcript_path`, `background_tasks`, `session_crons` and `mcp_server` on standard input: there is no
+  transcript file, and the rest is not known where hooks run.
+- The answers `reloadSkills`, `watchPaths`, `initialUserMessage` and `sessionTitle`. They do nothing. `defer` counts
+  as `ask`.
+- Hooks in `agentos serve`. In `agentos run`, Notification does not run, and Ctrl+C ends it without SessionEnd.

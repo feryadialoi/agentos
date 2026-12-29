@@ -295,13 +295,19 @@ pub fn letters(text: &str) -> Vec<Letter> {
     beside.map(Letter::all_in).unwrap_or_default()
 }
 
+/// Whether a finish check or a hook made this message, which the model gets
+/// in the role of the person.
+pub fn is_of_runtime(text: &str) -> bool {
+    text.starts_with("<finish-check>") || text.starts_with(agentos_core::hooks::FOR_MODEL)
+}
+
 /// What the person said in this text; `None` when the runtime wrote it.
 pub fn persons_text(text: &str, beside_results: bool) -> Option<&str> {
     if let Some(steered) = text.strip_prefix(agentos::STEERED_PREFIX) {
         let steered = steered.trim_end_matches("\n</message-while-working>");
         return Some(steered).filter(|_| letters(text).is_empty());
     }
-    if beside_results || text.starts_with("<finish-check>") {
+    if beside_results || is_of_runtime(text) {
         return None;
     }
     Some(written(text)).filter(|text| !text.is_empty())

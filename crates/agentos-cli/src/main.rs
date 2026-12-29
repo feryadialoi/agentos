@@ -8,6 +8,7 @@ mod backup_cmd;
 mod chat_text;
 mod config_resolve;
 mod eval;
+mod hooked;
 mod install_cmd;
 mod knowledge_cmd;
 mod mcp_cmd;
@@ -467,15 +468,11 @@ async fn main() -> Result<()> {
                 Arc::new(approval) as Arc<dyn ApprovalHandler>
             });
             let agent = build_agent_with(&resolved, store.clone(), approvals).await?;
-            let done = match (session_id, store) {
-                (Some(session_id), Some(_)) => {
-                    run_session_checked(&agent, session_id, &prompt, output_format).await
-                }
-                (Some(_), None) => Err(anyhow::anyhow!(
-                    "sessions are disabled; cannot continue a session"
-                )),
-                (None, _) => run_streaming(&agent, &prompt, output_format).await,
-            };
+            anyhow::ensure!(
+                session_id.is_none() || store.is_some(),
+                "sessions are disabled; cannot continue a session"
+            );
+            let done = run_hooked(&agent, &resolved, session_id, prompt, output_format).await;
             if let Some(auto) = auto {
                 auto.settle().await;
             }
@@ -1265,21 +1262,69 @@ async fn undo(workspace: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-async fn run_session_checked(
+/// `agentos run`: one message, between the hooks of the person.
+async fn run_hooked(
     agent: &Agent,
-    session_id: SessionId,
-    prompt: &str,
+    resolved: &ResolvedConfig,
+    session: Option<SessionId>,
+    prompt: String,
     format: OutputFormat,
 ) -> Result<()> {
-    let stream = agent
-        .stream_resuming(session_id, prompt)
-        .await
-        .context("resuming agent run")?;
-    print_run(stream, format).await
+    let id = session.map_or_else(|| Uuid::new_v4().to_string(), |id| id.to_string());
+    let mode = match resolved.auto_mode {
+        agentos::auto_mode::Mode::Auto => "auto",
+        _ => "default",
+    };
+    let tell = |note: agentos_core::hooks::HookNote| {
+        if note.kind != agentos_core::hooks::HookNoteKind::Terminal {
+            eprintln!("{}: {}", hooked::words(&note).0, note.text);
+        }
+    };
+    for problem in &resolved.hooks.warnings {
+        eprintln!("{problem}");
+    }
+    let hooks = hooked::Hooked::new(resolved, id, [], Box::new(move || mode), Box::new(tell));
+    let Some(hooks) = hooks else {
+        return run_streaming(agent, session, &prompt, format, None).await;
+    };
+    hooks.start(if session.is_some() {
+        "resume"
+    } else {
+        "startup"
+    });
+    let done = match hooks.submitted(Some(&prompt)).await {
+        Some(attached) => {
+            let message = acp::content::Prompt {
+                written: prompt,
+                attached,
+                ..Default::default()
+            };
+            let (message, of_turn) = (message.message(), hooks.of_turn());
+            run_streaming(agent, session, &message, format, Some(of_turn)).await
+        }
+        None => Err(anyhow::anyhow!("a hook stopped the message")),
+    };
+    hooks.end("other").await;
+    done
 }
 
-async fn run_streaming(agent: &Agent, prompt: &str, format: OutputFormat) -> Result<()> {
-    let stream = agent.stream(prompt).await.context("starting agent run")?;
+async fn run_streaming(
+    agent: &Agent,
+    session: Option<SessionId>,
+    prompt: &str,
+    format: OutputFormat,
+    hooks: Option<Arc<dyn agentos_core::hooks::Hooks>>,
+) -> Result<()> {
+    let options = agentos::RunOptions {
+        tool_policy: agentos::RunToolPolicy {
+            hooks,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let stream = agent
+        .stream_with_options(session, prompt, Default::default(), options)
+        .context("starting agent run")?;
     print_run(stream, format).await
 }
 
@@ -1377,6 +1422,9 @@ async fn print_event_stream(mut stream: EventStream) -> Result<()> {
                 let about = chat_text::automatic(&about, Some(&outcome));
                 writeln!(out, "\n· {tool} {about}")?;
                 let _ = out.flush();
+            }
+            AgentEvent::Hook(note) if note.kind != agentos_core::hooks::HookNoteKind::Terminal => {
+                writeln!(out, "\n· {}: {}", hooked::words(&note).0, note.text)?;
             }
             AgentEvent::RunCompleted { usage, turns, .. } => {
                 writeln!(out, "\n[done in {turns} turn(s), {} tokens]", usage.total())?;

@@ -107,6 +107,8 @@ pub enum AgentEvent {
         input: serde_json::Value,
         outcome: Option<AutomaticOutcome>,
     },
+    /// A hook of the person has something to show.
+    Hook(crate::hooks::HookNote),
     TurnCompleted {
         index: u32,
         usage: Usage,

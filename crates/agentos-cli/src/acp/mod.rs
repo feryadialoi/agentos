@@ -84,7 +84,10 @@ pub async fn serve() -> anyhow::Result<()> {
         }
     }
     let sessions: Vec<_> = lock(&server.sessions).drain().map(|(_, s)| s).collect();
-    let closing = futures::future::join_all(sessions.iter().map(|session| session.close()));
+    let closing = sessions
+        .iter()
+        .map(|session| session.close("prompt_input_exit"));
+    let closing = futures::future::join_all(closing);
     let _ = tokio::time::timeout(LAST_WAIT, closing).await;
     let _ = tokio::time::timeout(Duration::from_millis(500), client.flush()).await;
     // Nothing may hold up the end, such as a read that never returns.
@@ -192,11 +195,17 @@ impl Server {
             }
             // Not in the protocol: `_meta` of the capabilities names them.
             "_agentos/steer" => {
-                let done = self.live_of(&params).and_then(|session| {
-                    lock(&session.mail).go_on();
-                    Ok(json!({ "taken": session.steer(text(&params, "text")?) }))
-                });
-                return Done::Now(done);
+                let session = match self.live_of(&params) {
+                    Ok(session) => session,
+                    Err(error) => return Done::Now(Err(error)),
+                };
+                lock(&session.mail).go_on();
+                // Hooks take time, so that goes on in a task.
+                if session.hooks.is_none() {
+                    let said = text(&params, "text");
+                    let taken = said.map(|said| json!({ "taken": session.steer(said) }));
+                    return Done::Now(taken);
+                }
             }
             "_agentos/background" => {
                 let done = self.live_of(&params).map(|session| {
@@ -242,7 +251,7 @@ impl Server {
             "session/new" | "session/load" | "session/resume" | "session/list"
             | "session/close" | "session/delete" | "session/set_title" | "session/options"
             | "authenticate" | "auth/status" | "_agentos/servers" | "_agentos/memory"
-            | "_agentos/fleet" => None,
+            | "_agentos/fleet" | "_agentos/hooks" | "_agentos/steer" => None,
             _ => {
                 return Done::Now(Err(RpcError::new(
                     METHOD_NOT_FOUND,
@@ -275,16 +284,21 @@ impl Server {
                 },
             };
             lock(&server.open).remove(&key);
-            let opened = match (&result, method.as_str()) {
-                (Ok(result), "session/new") => result["sessionId"].as_str().map(str::to_owned),
+            let (opened, source) = match (&result, method.as_str()) {
+                (Ok(result), "session/new") => (result["sessionId"].as_str(), "startup"),
                 (Ok(_), "session/load" | "session/resume") => {
-                    params["sessionId"].as_str().map(str::to_owned)
+                    (params["sessionId"].as_str(), "resume")
                 }
-                _ => None,
+                _ => (None, ""),
             };
+            let opened = opened.and_then(|id| server.live(id));
+            // Before the first prompt can come, which waits for them.
+            if let Some(hooks) = opened.as_ref().and_then(|session| session.hooks.as_ref()) {
+                hooks.start(source);
+            }
             server.client.respond(&id, result);
             // An editor knows the session only from the answer on.
-            if let Some(session) = opened.and_then(|id| server.live(&id)) {
+            if let Some(session) = opened {
                 server.opened(session).await;
             }
         });
@@ -311,7 +325,7 @@ impl Server {
             "session/close" => {
                 let session = lock(&self.sessions).remove(text(params, "sessionId")?);
                 if let Some(session) = session {
-                    session.close().await;
+                    session.close("other").await;
                 }
                 Ok(json!({}))
             }
@@ -329,6 +343,12 @@ impl Server {
                 }
             }
             "auth/status" => Ok(sign_in().await.status()),
+            "_agentos/steer" => {
+                let said = text(params, "text")?;
+                let taken = self.live_of(params)?.steer_checked(said).await;
+                Ok(json!({ "taken": taken }))
+            }
+            "_agentos/hooks" => Ok(json!({ "hooks": self.live_of(params)?.resolved.hooks.list() })),
             "_agentos/memory" => {
                 let query = text(params, "query")?;
                 self.live_of(params)?.recall(query).await
@@ -479,7 +499,7 @@ impl Server {
         let (conversation, store, kept) = match live {
             Some(session) => {
                 lock(&self.sessions).remove(id);
-                session.close().await;
+                session.close("resume").await;
                 let old = lock(&session.settings).clone();
                 (settings.mode, settings.model) = (old.mode, old.model);
                 let conversation = lock(&session.conversation).clone();
@@ -618,7 +638,7 @@ impl Server {
     async fn delete(&self, id: &str) -> Result<Value, RpcError> {
         let live = lock(&self.sessions).remove(id);
         if let Some(session) = live {
-            session.close().await;
+            session.close("other").await;
         }
         let Some(record) = self.records.read(id) else {
             return Ok(json!({}));

@@ -464,9 +464,11 @@ dependencies = [
  "async-trait",
  "futures",
  "glob",
+ "htmd",
  "jsonschema",
  "libc",
  "regex",
+ "reqwest 0.12.28",
  "schemars",
  "serde",
  "serde_json",
@@ -1625,6 +1627,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ego-tree"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7bd50d24b1b75aa817bb0339cb9f2e0e664bdfab1e160a69a0fda9145b77fab2"
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2232,6 +2240,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
 dependencies = [
  "digest 0.11.3",
+]
+
+[[package]]
+name = "htmd"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "501a40656eea1339ac031895b1a4b4d4bf89c9411228a3dafe01e3db68c0e593"
+dependencies = [
+ "ego-tree",
+ "html5ever",
 ]
 
 [[package]]

@@ -50,6 +50,7 @@ const PAIRS: &[(&str, &str, &[Field])] = &[
     ),
     ("read_file", "Read", &[("path", "file_path", InFolder)]),
     ("glob", "Glob", &[("pattern", "pattern", Same)]),
+    ("web_fetch", "WebFetch", &[("url", "url", Same)]),
     (
         "grep",
         "Grep",

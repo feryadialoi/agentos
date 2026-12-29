@@ -17,7 +17,7 @@
 //! of a command that also runs a network client. Plain words such as
 //! `worker` in `ls worker/` or `echo worker` stay allowed.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Compose service names and well-known internal hostnames.
 const INTERNAL_HOSTS: &[&str] = &[
@@ -177,6 +177,23 @@ fn ipv4_of(text: &str) -> Option<Ipv4Addr> {
         value |= n << (8 * (3 - index as u32));
     }
     Some(Ipv4Addr::from(value as u32))
+}
+
+/// Whether an address is not one of the public internet.
+pub fn internal_ip(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(v4) => {
+            internal_v4(v4) || v4.is_broadcast() || v4.is_multicast() || v4.octets()[0] == 0
+        }
+        IpAddr::V6(v6) => {
+            // `64:ff9b::/96` leads to the IPv4 address at its end.
+            let [a, b, .., high, low] = v6.segments();
+            let [c, d] = high.to_be_bytes();
+            let [e, f] = low.to_be_bytes();
+            let translated = (a, b) == (0x64, 0xff9b) && internal_v4(Ipv4Addr::new(c, d, e, f));
+            internal_v6(v6) || v6.is_multicast() || translated
+        }
+    }
 }
 
 fn internal_v4(address: Ipv4Addr) -> bool {

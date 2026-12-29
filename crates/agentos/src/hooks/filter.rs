@@ -50,8 +50,13 @@ pub struct Condition {
 
 #[derive(Debug, Clone)]
 enum Pattern {
-    Command { shape: Regex, says_more: bool },
+    Command {
+        shape: Regex,
+        says_more: bool,
+    },
     File(String),
+    /// The host of a page, without `www.`.
+    Site(Regex),
 }
 
 /// `*` stands for anything.
@@ -80,6 +85,13 @@ impl Condition {
                 glob::Pattern::new(of).map_err(|_| unreadable())?;
                 Some(Pattern::File(of.to_owned()))
             }
+            ("WebFetch", Some(of)) => {
+                let host = of.strip_prefix("domain:").ok_or_else(unreadable)?;
+                let host = host.trim().to_ascii_lowercase();
+                Some(Pattern::Site(wildcard(
+                    host.strip_prefix("www.").unwrap_or(&host),
+                )))
+            }
             _ => return Err(unreadable()),
         };
         // A rule about edits is one about every change of a file, and one
@@ -106,6 +118,9 @@ impl Condition {
             Some(Pattern::File(pattern)) => {
                 let path = text("file_path").or(text("path")).unwrap_or(".");
                 names_file(pattern, &names::absolute(path, folder), folder)
+            }
+            Some(Pattern::Site(host)) => {
+                agentos_tools::web_fetch::site_of(input).is_some_and(|site| host.is_match(&site))
             }
         }
     }
@@ -299,7 +314,25 @@ mod tests {
         assert!(takes("Edit(**/src/**)", "Edit", "/w/web/src/a.rs"));
         assert!(!takes("Read(*.env)", "Edit", "/w/.env"));
         assert!(Condition::read("Edit(*.ts").is_err());
-        assert!(Condition::read("WebFetch(domain:x)").is_err());
+        assert!(Condition::read("WebSearch(x)").is_err());
         assert!(Condition::read("Bash(a) && Bash(b)").is_err());
+    }
+
+    // spec: hooks.R-021
+    // spec: web-fetch.R-008
+    #[test]
+    fn a_condition_looks_at_the_host_of_a_page() {
+        let takes = |rule: &str, url: &str| {
+            let rule = Condition::read(rule).unwrap();
+            rule.takes(&["WebFetch"], &json!({ "url": url }), Path::new("/w"))
+        };
+        assert!(takes("WebFetch(domain:docs.rs)", "https://docs.rs/tokio"));
+        assert!(takes("WebFetch(domain:docs.rs)", "https://www.docs.rs/"));
+        assert!(takes("WebFetch(domain:*.rs)", "https://docs.rs/"));
+        assert!(!takes(
+            "WebFetch(domain:docs.rs)",
+            "https://docs.rs.evil.com/"
+        ));
+        assert!(Condition::read("WebFetch(docs.rs)").is_err());
     }
 }

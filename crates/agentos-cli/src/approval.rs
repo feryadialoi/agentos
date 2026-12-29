@@ -10,6 +10,7 @@ use agentos_core::tool::SideEffect;
 use agentos_server::broker::{grant_covers_whole_tool, shell_grant_names};
 use agentos_tools::auto_rules::{self, Verdict};
 use agentos_tools::command_risk;
+use agentos_tools::web_fetch::{self, WEB_FETCH};
 use async_trait::async_trait;
 
 /// What an "always allow" on a call covers, for the rest of a session.
@@ -56,6 +57,12 @@ pub fn grant_of(
         return (!names.is_empty()).then(|| Grant {
             keys: names.iter().map(|name| format!("shell:{name}")).collect(),
             covers: shown.join(", "),
+        });
+    }
+    if request.tool == WEB_FETCH {
+        return web_fetch::site_of(&request.input).map(|site| Grant {
+            keys: vec![format!("web:{site}")],
+            covers: format!("pages of {site}"),
         });
     }
     if request.side_effect == SideEffect::MutatesWorkspace

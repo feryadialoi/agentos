@@ -323,8 +323,14 @@ pub fn only_looks(tool: &str, side_effect: SideEffect, input: &Value) -> bool {
         let command = input["command"].as_str().unwrap_or_default();
         return input["background"] != true && agentos_tools::command_risk::is_read_only(command);
     }
-    // A script reaches nothing but the tools the gate below decides about.
-    tool == agentos_codemode::tools::EXECUTE_TOOL_NAME || side_effect == SideEffect::ReadOnly
+    // A script reaches nothing but the tools the gate below decides about. A
+    // page of the web still asks, as in the other modes.
+    [
+        agentos_codemode::tools::EXECUTE_TOOL_NAME,
+        agentos_tools::web_fetch::WEB_FETCH,
+    ]
+    .contains(&tool)
+        || side_effect == SideEffect::ReadOnly
 }
 
 /// Refuses every change but that of a spec while the session is in plan mode,
@@ -408,6 +414,7 @@ mod tests {
         assert!(shell(json!({ "command": "ls -la" })));
         assert!(!shell(json!({ "command": "ls -la", "background": true })));
         assert!(!shell(json!({ "command": "touch a" })));
+        assert!(only_looks("web_fetch", SideEffect::Network, &json!({})));
         assert!(!only_looks(
             "write_file",
             SideEffect::MutatesWorkspace,

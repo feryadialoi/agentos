@@ -6,6 +6,7 @@
 use std::time::Instant;
 
 use agentos_codemode::tools::EXECUTE_TOOL_NAME;
+use agentos_tools::web_fetch::WEB_FETCH;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -888,6 +889,7 @@ fn approval_lines(
             Some(Language::Shell),
         ),
         ("read_file", _) => (get("path").unwrap_or("").to_owned(), None),
+        (WEB_FETCH, _) => (get("url").unwrap_or("").to_owned(), None),
         (EXECUTE_TOOL_NAME, _) => (
             get("code").unwrap_or("").to_owned(),
             Some(Language::JavaScript),

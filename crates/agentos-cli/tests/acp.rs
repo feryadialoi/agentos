@@ -488,6 +488,9 @@ async fn the_model_can_be_changed() {
     let session = editor.new_session(&home.project()).await;
     editor.prompt(&session, "hi").await;
     assert_eq!(home.model.last_model(), "first");
+    let told = home.model.last_request();
+    assert!(told.contains("You are AgentOS, a coding agent"), "{told}");
+    assert!(told.contains("You run on the model test/first."), "{told}");
     let mut set = json!({ "sessionId": session, "configId": "model", "value": "test/second" });
     let now = editor
         .request("session/set_config_option", set.clone())
@@ -495,6 +498,9 @@ async fn the_model_can_be_changed() {
     assert_eq!(now["configOptions"][1]["currentValue"], "test/second");
     editor.prompt(&session, "hi").await;
     assert_eq!(home.model.last_model(), "second");
+    let told = home.model.last_request();
+    assert!(told.contains("You run on the model test/second."), "{told}");
+    assert!(!told.contains("test/first"), "{told}");
     set["value"] = json!("test/none");
     let none = editor.try_request("session/set_config_option", set).await;
     assert_eq!(none.unwrap_err()["code"], -32602);

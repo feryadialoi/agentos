@@ -1,6 +1,6 @@
 ---
 title: AgentOS in a code editor (ACP server)
-last_synthesized: 2026-12-28
+last_synthesized: 2026-12-29
 sources: [ADR 0056, specs/acp-server.md]
 ---
 
@@ -40,6 +40,8 @@ sequenceDiagram
   in a task of its own. A second prompt during a turn is refused with -32600.
 - **Sessions.** Each has its own folder (`cwd`), configuration, tool servers, mode, model and agent. The agent
   is built right after `session/new` and again when the model changes.
+- **Who it says it is.** The system prompt names it `AgentOS` (or `agent.name`) and tells it the current model with
+  the fallback models, so it can answer when asked. `agentos run`, the terminal chat and the bots get the same.
 - **Records.** `~/.agentos/acp/sessions/<id>.json` (mode 0600) holds folder, conversation id, title, mode and
   model, from the first prompt on. The conversation itself is in the session store of the folder.
 - **Tool calls.** Shown when the model asks for them, before they run. The journal waits up to 5 s for that, so

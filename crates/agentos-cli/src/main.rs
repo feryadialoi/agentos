@@ -8,9 +8,11 @@ mod backup_cmd;
 mod chat_text;
 mod config_resolve;
 mod eval;
+mod install_cmd;
 mod knowledge_cmd;
 mod mcp_cmd;
 mod protect;
+mod settings;
 mod skills_cmd;
 mod smoke_cmd;
 mod team_cmd;
@@ -59,6 +61,17 @@ enum Command {
     /// Open the full-screen chat (also what bare `agentos` does in a terminal).
     Chat {
         /// Model as `provider/model` or a bare model id.
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Open the full-screen coding TUI in front of an ACP agent.
+    Code {
+        /// Command of another agent that speaks ACP, such as `opencode acp`.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Model, as the agent names it.
         #[arg(long)]
         model: Option<String>,
         #[arg(long)]
@@ -200,6 +213,27 @@ enum Command {
     },
     /// Check that the environment is ready.
     Doctor,
+    /// Install the latest release in the place of this program.
+    Update {
+        /// Only say whether there is a newer one.
+        #[arg(long)]
+        check: bool,
+        /// Install it even over the same version or a build from source.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Delete this program.
+    Uninstall {
+        /// Also delete ~/.config/agentos and ~/.agentos.
+        #[arg(long)]
+        delete_data: bool,
+        /// Only say what would be deleted.
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not ask first.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Evaluation & benchmarking (v0.6, ADR 0018–0025).
     Eval {
         #[command(subcommand)]
@@ -475,7 +509,11 @@ async fn main() -> Result<()> {
         Some(Command::Config) => {
             let resolved = ResolvedConfig::resolve(None, None, None, false, false)
                 .map_err(|e| anyhow::anyhow!(e))?;
-            println!("agent-name:      {}", resolved.agent_name);
+            println!(
+                "user-nickname:   {}",
+                resolved.user_nickname.as_deref().unwrap_or("(none)")
+            );
+            println!("agent-nickname:  {}", resolved.agent_name);
             println!(
                 "model:           {}",
                 resolved
@@ -557,8 +595,23 @@ async fn main() -> Result<()> {
             std::process::exit(crate::smoke_cmd::run(config, timeout).await)
         }
         Some(Command::Doctor) => doctor().await,
+        Some(Command::Update { check, force }) => install_cmd::update(check, force).await,
+        Some(Command::Uninstall {
+            delete_data,
+            dry_run,
+            yes,
+        }) => install_cmd::uninstall(delete_data, dry_run, yes),
         Some(Command::Eval { command }) => crate::eval::dispatch(command).await,
         Some(Command::Chat { model, workspace }) => open_chat(workspace, model).await,
+        Some(Command::Code {
+            agent,
+            model,
+            workspace,
+        }) => {
+            let resolved = ResolvedConfig::resolve(workspace, None, None, false, false)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            tui::run(resolved, tui::Behind::Acp { agent, model }).await
+        }
         None => {
             // No subcommand: the chat in a terminal, the usage otherwise.
             use std::io::IsTerminal;
@@ -575,7 +628,7 @@ async fn main() -> Result<()> {
 async fn open_chat(workspace: Option<PathBuf>, model: Option<String>) -> Result<()> {
     let resolved = ResolvedConfig::resolve(workspace, model, None, false, false)
         .map_err(|e| anyhow::anyhow!(e))?;
-    tui::run(resolved).await
+    tui::run(resolved, tui::Behind::Here).await
 }
 
 fn parse_session_id(text: &str) -> Result<SessionId> {
@@ -883,6 +936,11 @@ async fn build_agent_builder(
     // roots sit between them. The summary goes into the system prompt and
     // full bodies load through `load_skill`.
     let mut system_suffix = model_note(resolved);
+    if let Some(nickname) = &resolved.user_nickname {
+        system_suffix.push_str(&format!(
+            "\nThe person you talk with is called {nickname:?}. Call them that.\n"
+        ));
+    }
     if resolved.skills_enabled {
         let skill_tool = Arc::new(agentos_skills::LoadSkillTool::new(skill_roots_of(resolved)));
         system_suffix.push_str(&skill_tool.summary_for_prompt());
@@ -1332,8 +1390,10 @@ async fn serve(
 
     // The server requires durable sessions so run events and session
     // detail are always available.
-    let resolved = ResolvedConfig::resolve(config_root, None, None, false, false)
+    let mut resolved = ResolvedConfig::resolve(config_root, None, None, false, false)
         .map_err(|e| anyhow::anyhow!(e))?;
+    // Its bots talk with many people, not with the owner of this file.
+    resolved.user_nickname = None;
     let store = open_session_store(&resolved)
         .await
         .ok_or_else(|| anyhow::anyhow!("the server requires sessions; enable [sessions]"))?;

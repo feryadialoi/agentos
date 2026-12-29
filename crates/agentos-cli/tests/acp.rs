@@ -403,6 +403,40 @@ async fn a_turn_can_be_cancelled_and_does_not_overlap_another() {
     assert_eq!(answer["stopReason"], "end_turn");
 }
 
+#[tokio::test]
+async fn a_running_turn_takes_messages_and_leaves_its_command_behind() {
+    let home = Home::new([
+        call("shell", json!({ "command": "echo begun; sleep 60" })),
+        say("on it"),
+    ])
+    .await;
+    let mut editor = home.editor();
+    editor.hello(abilities()).await;
+    editor.answers = Box::new(|_, _| Some(Ok(chosen("allow"))));
+    let session = editor.new_session(&home.project()).await;
+    let running = editor.start_prompt(&session, "work").await;
+    editor.until(|u| u.to_string().contains("begun\\n")).await;
+    let message = json!({ "sessionId": session, "text": "use tabs" });
+    let taken = editor.try_request("_agentos/steer", message.clone()).await;
+    assert_eq!(taken.unwrap()["taken"], true);
+    let here = json!({ "sessionId": session });
+    let moved = editor.try_request("_agentos/background", here).await;
+    moved.unwrap();
+    // It ends long before the command would.
+    assert_eq!(
+        editor.response(running).await.unwrap()["stopReason"],
+        "end_turn"
+    );
+    let updates = editor.take();
+    let ended = of(&updates, "tool_call_update");
+    let ended = ended.iter().find(|u| u["status"] == "completed").unwrap();
+    assert!(ended.to_string().contains("background as b1"), "{ended}");
+    assert_eq!(text_of(&updates, "user_message_chunk"), "use tabs");
+    // Nothing runs: the client keeps the message.
+    let taken = editor.try_request("_agentos/steer", message).await;
+    assert_eq!(taken.unwrap()["taken"], false);
+}
+
 // spec: acp-server.R-018
 #[tokio::test]
 async fn a_mode_decides_what_needs_the_person() {
@@ -589,6 +623,17 @@ async fn tool_servers_of_the_editor_run_in_the_folder_of_the_session() {
     editor.prompt(&session, "/mcp").await;
     let shown = text_of(&editor.take(), "agent_message_chunk");
     assert_eq!(shown, "- **my-server**: connected, 1 tool");
+
+    // A client can also switch it off and on.
+    for (on, tools) in [(false, 0), (true, 1)] {
+        let change = json!({ "sessionId": session, "name": "my-server", "on": on });
+        let now = editor
+            .try_request("_agentos/servers", change)
+            .await
+            .unwrap();
+        assert_eq!(now["servers"][0]["on"], on);
+        assert_eq!(now["servers"][0]["tools"].as_array().unwrap().len(), tools);
+    }
 
     editor.prompt(&session, "where").await;
     let asked = editor.asked("session/request_permission");

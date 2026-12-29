@@ -7,9 +7,11 @@ use std::time::{Duration, Instant};
 
 use agentos_core::ids::RunId;
 use agentos_core::tool::{Tool, ToolContext, ToolError};
+use agentos_tools::host::show_output;
 use agentos_tools::undo::{Undone, undo};
 use agentos_tools::{EditFileTool, ShellTool, TaskListTool, ToolRegistry, WriteFileTool};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 fn all_runs(root: &Path) -> ToolRegistry {
@@ -148,6 +150,45 @@ async fn the_end_of_the_run_ends_its_background_commands() {
     let report = call(&run, "background_command", read).await.unwrap();
     let pid = report.lines().last().unwrap().to_owned();
     assert!(is_alive(&pid), "{report}");
+    drop(run);
+    eventually("ended", || !is_alive(&pid)).await;
+}
+
+#[tokio::test]
+async fn a_running_command_is_moved_to_the_background() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = one_run(dir.path());
+    // Runs `command`, and moves it once it has printed something.
+    let move_away = async |command: &str| {
+        let leave = Arc::new(Notify::new());
+        let printed = {
+            let leave = leave.clone();
+            Arc::new(move |_: &[u8]| leave.notify_waiters())
+        };
+        let shell = call(&run, "shell", json!({ "command": command }));
+        show_output(printed, Some(leave), shell).await.unwrap()
+    };
+
+    // It goes on where it was, and nothing it prints is lost.
+    let told = move_away("echo one; sleep 0.5; echo two; echo bad >&2; exit 3").await;
+    assert!(
+        told.contains("background as b1") && told.contains("one"),
+        "{told}"
+    );
+    let rest = until_the_end(&run, "b1").await;
+    assert!(rest.contains("two") && rest.contains("bad"), "{rest}");
+    let again = rest.lines().any(|line| line == "one");
+    assert!(rest.contains("ended with exit code 3") && !again, "{rest}");
+
+    // It can be stopped, and the end of the run ends it too.
+    let told = move_away("echo $$; exec sleep 60").await;
+    let pid = told.lines().last().unwrap().to_owned();
+    assert!(is_alive(&pid), "{told}");
+    let stop = json!({ "id": "b2", "action": "stop" });
+    let stopped = call(&run, "background_command", stop).await.unwrap();
+    assert!(stopped.contains("was stopped"), "{stopped}");
+    let told = move_away("echo $$; exec sleep 60").await;
+    let pid = told.lines().last().unwrap().to_owned();
     drop(run);
     eventually("ended", || !is_alive(&pid)).await;
 }

@@ -11,9 +11,11 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 
-use super::graphics::{id_color, placeholder};
+use super::code::{self, Language};
+use super::diff::Change;
 use super::images::{Thumb, human_size};
-use super::markdown;
+use super::markdown::{self, on_surface, picture_rows};
+use super::pictures::{Kind, Pictures, Shown};
 use super::theme;
 use super::wrap::{truncate, width, wrap};
 use crate::chat_text::whole_lines;
@@ -28,11 +30,26 @@ pub enum ToolStatus {
     Denied,
 }
 
+/// How much of a tool call shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Fold {
+    /// Its row and the first lines of what it did.
+    #[default]
+    Preview,
+    Full,
+    /// Only its row.
+    Closed,
+}
+
 #[derive(Clone, Debug)]
 pub struct Tool {
     pub id: String,
     pub name: String,
+    /// What another agent calls this call, when it has no tool names.
+    pub title: Option<String>,
     pub input: Value,
+    /// What the call changes in a file.
+    pub change: Option<Change>,
     pub status: ToolStatus,
     pub started: Option<Instant>,
     pub duration_ms: Option<u64>,
@@ -42,14 +59,16 @@ pub struct Tool {
     pub live: Vec<u8>,
     /// A task list that a newer one replaces: only the newest is open.
     pub replaced: bool,
-    pub expanded: bool,
+    pub fold: Fold,
 }
 
 impl Tool {
     pub fn new(id: String, name: String, input: Value, status: ToolStatus) -> Self {
         Self {
             id,
+            change: Change::of_call(&name, &input),
             name,
+            title: None,
             input,
             status,
             started: None,
@@ -58,7 +77,7 @@ impl Tool {
             output: None,
             live: Vec::new(),
             replaced: false,
-            expanded: false,
+            fold: Fold::default(),
         }
     }
 }
@@ -73,12 +92,11 @@ pub enum Level {
 #[derive(Clone, Debug)]
 pub enum Entry {
     User(String),
-    /// Answer text; `label` names the model on the first part of an answer.
+    /// Answer text. An empty one opens the answer before its first call.
     Assistant {
         text: String,
-        label: Option<String>,
     },
-    Tool(Tool),
+    Tool(Box<Tool>),
     Notice {
         level: Level,
         text: String,
@@ -104,17 +122,29 @@ pub struct ImageRef {
     pub thumb: Option<Thumb>,
 }
 
+/// The rows of an entry, with the width and the revisions they are for.
+type Cached = ((usize, u64, u64), Vec<Line<'static>>);
+
 struct Item {
     entry: Entry,
     rev: u64,
-    cache: RefCell<Option<(usize, u64, Vec<Line<'static>>)>>,
+    cache: RefCell<Option<Cached>>,
 }
 
 #[derive(Default)]
 pub struct Transcript {
     items: Vec<Item>,
     rev: u64,
+    /// Who answers, when it is not agentos itself.
+    pub agent: Option<String>,
+    /// How much of a tool call shows until a click on it says otherwise.
+    pub fold: Fold,
+    /// Diagrams and drawings in the answers.
+    pub pictures: Pictures,
 }
+
+/// The owner of a row between the entries.
+pub const NOBODY: usize = usize::MAX;
 
 /// All rows of the transcript for one width, and which entry owns each row.
 pub struct Rendered {
@@ -131,7 +161,10 @@ impl Transcript {
         self.items.is_empty()
     }
 
-    pub fn push(&mut self, entry: Entry) {
+    pub fn push(&mut self, mut entry: Entry) {
+        if let Entry::Tool(tool) = &mut entry {
+            tool.fold = self.fold;
+        }
         let is_list = |e: &Entry| matches!(e, Entry::Tool(t) if t.name == TASK_LIST);
         if is_list(&entry) {
             if let Some(before) = self.items.iter().rposition(|i| is_list(&i.entry)) {
@@ -150,12 +183,15 @@ impl Transcript {
         });
     }
 
-    #[cfg(test)]
     pub fn last(&self) -> Option<&Entry> {
         self.items.last().map(|i| &i.entry)
     }
 
-    #[cfg(test)]
+    pub fn is_message(&self, index: usize) -> bool {
+        let entry = self.items.get(index).map(|i| &i.entry);
+        matches!(entry, Some(Entry::User(_)))
+    }
+
     pub fn entry(&self, index: usize) -> Option<&Entry> {
         self.items.get(index).map(|i| &i.entry)
     }
@@ -196,17 +232,54 @@ impl Transcript {
         self.items.iter().map(|i| &i.entry)
     }
 
-    /// Sets every tool's expanded flag.
-    pub fn expand_all(&mut self, expanded: bool) {
+    /// Shows more of every tool call, now and later: all of it, then only
+    /// the rows, then the first lines again.
+    pub fn fold_next(&mut self) -> Fold {
+        self.fold = match self.fold {
+            Fold::Preview => Fold::Full,
+            Fold::Full => Fold::Closed,
+            Fold::Closed => Fold::Preview,
+        };
+        let fold = self.fold;
         for i in 0..self.items.len() {
             if matches!(self.items[i].entry, Entry::Tool(_)) {
                 self.update(i, |e| {
                     if let Entry::Tool(t) = e {
-                        t.expanded = expanded
+                        t.fold = fold;
                     }
                 });
             }
         }
+        fold
+    }
+
+    /// A click on row `row` of the tool call `index`, which has `rows` rows
+    /// at `cols` columns. Its first row closes and opens it, the others
+    /// show more or less of it. `false`: it is not a tool call.
+    pub fn click(&mut self, index: usize, row: usize, rows: usize, cols: usize) -> bool {
+        let Some(Entry::Tool(tool)) = self.entry(index) else {
+            return false;
+        };
+        let fold = match tool.fold {
+            Fold::Preview if row > 0 => Fold::Full,
+            Fold::Full if row > 0 => Fold::Preview,
+            _ if rows > 1 => Fold::Closed,
+            _ => {
+                // Some calls have nothing to say in short.
+                let mut short = tool.clone();
+                short.fold = Fold::Preview;
+                match render_tool(&short, cols, &self.pictures).len() {
+                    1 => Fold::Full,
+                    _ => Fold::Preview,
+                }
+            }
+        };
+        self.update(index, |e| {
+            if let Entry::Tool(t) = e {
+                t.fold = fold;
+            }
+        });
+        true
     }
 
     /// Sets the thumbnail of every image with `key`.
@@ -224,11 +297,6 @@ impl Transcript {
                 });
             }
         }
-    }
-
-    pub fn any_expanded(&self) -> bool {
-        self.entries()
-            .any(|e| matches!(e, Entry::Tool(t) if t.expanded))
     }
 
     /// The text of the latest answer (all parts after the last message
@@ -267,20 +335,25 @@ impl Transcript {
                     );
                 if !tight {
                     lines.push(Line::default());
-                    owner.push(index);
+                    owner.push(NOBODY);
                 }
             }
             prev = Some(&item.entry);
             let live = matches!(&item.entry, Entry::Tool(t) if t.status == ToolStatus::Running);
             let rows = if live {
-                render_entry(&item.entry, cols)
+                self.render_entry(&item.entry, cols)
             } else {
                 let mut cache = item.cache.borrow_mut();
+                let pictures = match item.entry {
+                    Entry::Assistant { .. } | Entry::Tool(_) => self.pictures.rev(),
+                    _ => 0,
+                };
+                let now = (cols, item.rev, pictures);
                 match cache.as_ref() {
-                    Some((w, rev, rows)) if *w == cols && *rev == item.rev => rows.clone(),
+                    Some((then, rows)) if *then == now => rows.clone(),
                     _ => {
-                        let rows = render_entry(&item.entry, cols);
-                        *cache = Some((cols, item.rev, rows.clone()));
+                        let rows = self.render_entry(&item.entry, cols);
+                        *cache = Some((now, rows.clone()));
                         rows
                     }
                 }
@@ -290,47 +363,37 @@ impl Transcript {
         }
         Rendered { lines, owner }
     }
+
+    fn render_entry(&self, entry: &Entry, cols: usize) -> Vec<Line<'static>> {
+        match entry {
+            // Who answered stands in the summary under the run.
+            Entry::Assistant { text, .. } if text.is_empty() => Vec::new(),
+            Entry::Assistant { text, .. } => {
+                markdown::render(text, cols.min(PROSE), INDENT, &self.pictures)
+            }
+            Entry::Tool(tool) => render_tool(tool, cols, &self.pictures),
+            entry => render_plain(entry, cols),
+        }
+    }
 }
 
 /// Message bodies start in the same column as their label.
 const INDENT: usize = 0;
 
-fn render_entry(entry: &Entry, cols: usize) -> Vec<Line<'static>> {
+/// Answers get no wider: longer lines are hard to read.
+const PROSE: usize = 110;
+
+/// An entry that needs nothing but itself.
+fn render_plain(entry: &Entry, cols: usize) -> Vec<Line<'static>> {
     match entry {
+        Entry::Assistant { .. } | Entry::Tool(_) => Vec::new(),
         Entry::User(text) => {
-            // Labelled like an answer, so who said what reads at a glance.
-            let mut out = vec![Line::from(vec![
-                Span::styled("● ", theme::accent()),
-                Span::styled("you", theme::key()),
-            ])];
-            for para in text.split('\n') {
-                out.extend(wrap(&[Span::raw(para.to_owned())], cols, &[], &[]));
-            }
-            out
+            // The view puts them on a surface with a bar, like the input.
+            let lines = text.trim_end().split('\n');
+            lines
+                .flat_map(|line| wrap(&[Span::raw(line.to_owned())], cols, &[], &[]))
+                .collect()
         }
-        Entry::Assistant { text, label } => {
-            let mut out = Vec::new();
-            if let Some(model) = label {
-                let mut spans = vec![
-                    Span::styled("◆ ", Style::default().fg(theme::AGENT)),
-                    Span::styled(
-                        "agentos",
-                        Style::default()
-                            .fg(theme::AGENT)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ];
-                if !model.is_empty() {
-                    spans.push(Span::styled(format!(" · {model}"), theme::dim()));
-                }
-                out.push(Line::from(spans));
-            }
-            if !text.is_empty() {
-                out.extend(markdown::render(text, cols, INDENT));
-            }
-            out
-        }
-        Entry::Tool(tool) => render_tool(tool, cols),
         Entry::Images(images) => render_images(images, cols),
         Entry::Notice { level, text } => {
             let (mark, style) = match level {
@@ -360,11 +423,9 @@ fn render_images(images: &[ImageRef], cols: usize) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     for img in images {
         if let Some(t) = img.thumb.filter(|t| INDENT + t.cols as usize <= cols) {
-            let style = Style::default().fg(id_color(t.id));
-            for row in 0..t.rows {
-                let mut spans = vec![Span::raw(" ".repeat(INDENT))];
-                spans.extend((0..t.cols).map(|c| Span::styled(placeholder(row, c), style)));
-                out.push(Line::from(spans));
+            for cells in picture_rows(t) {
+                let indent = vec![Span::raw(" ".repeat(INDENT))];
+                out.push(Line::from([indent, cells].concat()));
             }
         }
         let caption = format!(
@@ -431,7 +492,99 @@ fn format_ms(ms: u64) -> String {
 
 const SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
 
-fn render_tool(tool: &Tool, cols: usize) -> Vec<Line<'static>> {
+/// The tool that runs a script which calls other tools.
+const EXECUTE: &str = agentos_codemode::tools::EXECUTE_TOOL_NAME;
+
+/// Rows of a change, a script and an output that show without a click.
+const CHANGE_ROWS: usize = 16;
+const SCRIPT_ROWS: usize = 10;
+const OUTPUT_ROWS: usize = 5;
+const RESULT_ROWS: usize = 8;
+
+/// The MCP tools a script calls, each once: `mcp.call("codeos.refs", …)`.
+fn called(script: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    for call in script.split("mcp.call(").skip(1) {
+        let call = call.trim_start();
+        let quote = call.chars().next().filter(|c| "\"'`".contains(*c));
+        let name = quote.and_then(|quote| call[1..].split_once(quote));
+        if let Some((name, _)) = name.filter(|(name, _)| !names.contains(name)) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Whether the result of a script says that it failed.
+fn script_failed(tool: &Tool) -> bool {
+    let output = tool.output.as_deref().filter(|_| tool.name == EXECUTE);
+    let result = output.and_then(|text| serde_json::from_str::<Value>(text).ok());
+    result.is_some_and(|result| result["ok"] == false)
+}
+
+/// JSON with a line per value, anything else as it is.
+fn readable(output: &str) -> (String, Option<Language>) {
+    let json = serde_json::from_str::<Value>(output).ok();
+    let json = json.filter(|json| json.is_object() || json.is_array());
+    match json.and_then(|json| serde_json::to_string_pretty(&json).ok()) {
+        Some(pretty) => (pretty, Some(Language::Json)),
+        None => (output.trim_end().to_owned(), None),
+    }
+}
+
+/// `cells` in one row, cut at `cols`.
+fn cut_row(cells: Vec<Span<'static>>, cols: usize) -> Line<'static> {
+    let mut room = cols;
+    let mut row = Vec::new();
+    for cell in cells {
+        let text = truncate(&plain(&cell.content), room);
+        room = room.saturating_sub(width(&text));
+        row.push(Span::styled(text, cell.style));
+        if room == 0 {
+            break;
+        }
+    }
+    Line::from(row)
+}
+
+/// What a command printed, without the words of the shell tool around it.
+fn printed(result: &str) -> String {
+    let parts = || {
+        let (_, rest) = result.split_once("\nstdout:\n")?;
+        rest.split_once("\nstderr:\n")
+    };
+    match parts() {
+        Some((out, err)) => {
+            let parts = [out.trim_end(), err.trim_end()];
+            let parts = parts.into_iter().filter(|part| !part.is_empty());
+            parts.collect::<Vec<_>>().join("\n")
+        }
+        None => result.trim_end().to_owned(),
+    }
+}
+
+/// `text` in the colors of `language`, cut to `room` columns.
+fn one_line(text: &str, language: Language, room: usize) -> Vec<Span<'static>> {
+    let text = truncate(text, room);
+    let lines = code::lines(Some(language), &text);
+    lines.into_iter().next().unwrap_or_default()
+}
+
+/// The marks at the end of a row: it can be opened, it can be closed.
+const CLOSED: &str = " ▸";
+const OPEN: &str = " ▾";
+
+fn render_tool(tool: &Tool, cols: usize, pictures: &Pictures) -> Vec<Line<'static>> {
+    let mut rows = tool_rows(tool, cols, pictures);
+    let open = rows.len() > 1;
+    if let Some(mark) = rows[0].spans.last_mut().filter(|_| open) {
+        mark.content = OPEN.into();
+    }
+    rows
+}
+
+fn tool_rows(tool: &Tool, cols: usize, pictures: &Pictures) -> Vec<Line<'static>> {
+    let full = tool.fold == Fold::Full;
     let (icon, icon_style) = match tool.status {
         ToolStatus::Requested => ("○", theme::dim()),
         ToolStatus::Approval => (
@@ -447,6 +600,8 @@ fn render_tool(tool: &Tool, cols: usize) -> Vec<Line<'static>> {
                 .unwrap_or(0);
             (SPINNER[frame], Style::default().fg(theme::WARN))
         }
+        // A script that ran to an error is not one that worked.
+        ToolStatus::Done if script_failed(tool) => ("✗", Style::default().fg(theme::ERR)),
         ToolStatus::Done => ("✓", Style::default().fg(theme::OK)),
         ToolStatus::Failed => ("✗", Style::default().fg(theme::ERR)),
         ToolStatus::Denied => ("⊘", Style::default().fg(theme::ERR)),
@@ -465,33 +620,62 @@ fn render_tool(tool: &Tool, cols: usize) -> Vec<Line<'static>> {
         .flatten();
     // One mark per row: the status icon. Clicking the row opens it.
     let head_w = INDENT + 2 + width(&tool.name) + 2;
-    let right_w = width(&right);
+    let counts = tool.change.as_ref().map(Change::counts);
+    let counts = counts.map(|(added, removed)| [format!("+{added}"), format!(" -{removed}  ")]);
+    let right_w =
+        width(&right) + width(CLOSED) + counts.iter().flatten().map(|c| width(c)).sum::<usize>();
     let room = cols.saturating_sub(head_w + right_w + 2);
     let summary = match &tasks {
         Some(tasks) => {
             let done = tasks.lines().filter(|t| t.starts_with("[x]")).count();
             format!("{done} of {} done", tasks.lines().count())
         }
-        None => tool_summary(&tool.name, &tool.input),
+        None => match (&tool.change, &tool.title) {
+            (Some(change), _) => change.path.clone(),
+            (None, Some(title)) if tool.name != "shell" => title.replace('\n', " "),
+            _ => tool_summary(&tool.name, &tool.input),
+        },
     };
-    let summary = truncate(&summary, room);
-    let pad = cols.saturating_sub(head_w + width(&summary) + right_w);
-    let mut out = vec![Line::from(vec![
+    let summary = match tool.name.as_str() {
+        "shell" => one_line(&summary, Language::Shell, room),
+        // The script itself stands below.
+        EXECUTE => {
+            let calls = called(tool.input["code"].as_str().unwrap_or_default());
+            let says = match calls.is_empty() {
+                true => "runs a script".to_owned(),
+                false => format!("calls {}", calls.join(", ")),
+            };
+            vec![Span::styled(truncate(&says, room), theme::dim())]
+        }
+        _ => vec![Span::styled(truncate(&summary, room), theme::dim())],
+    };
+    let summary_w: usize = summary.iter().map(|s| width(&s.content)).sum();
+    let pad = cols.saturating_sub(head_w + summary_w + right_w);
+    let mut head = vec![
         Span::raw(" ".repeat(INDENT)),
         Span::styled(format!("{icon} "), icon_style),
         Span::styled(tool.name.clone(), theme::bold()),
         Span::raw("  "),
-        Span::styled(summary, theme::dim()),
-        Span::raw(" ".repeat(pad)),
-        Span::styled(right, theme::faint()),
-    ])];
+    ];
+    head.extend(summary);
+    head.push(Span::raw(" ".repeat(pad)));
+    if let Some([added, removed]) = counts {
+        head.push(Span::styled(added, Style::default().fg(theme::ADD)));
+        head.push(Span::styled(removed, Style::default().fg(theme::DEL)));
+    }
+    head.push(Span::styled(right, theme::faint()));
+    head.push(Span::styled(CLOSED, theme::faint()));
+    let mut out = vec![Line::from(head)];
+    if tool.fold == Fold::Closed {
+        return out;
+    }
 
     let gutter = vec![
         Span::raw(" ".repeat(INDENT + 2)),
         Span::styled("│ ", theme::faint()),
     ];
     // The plan is what the person wants to see, so it is open by itself.
-    let open = tasks.iter().filter(|_| tool.expanded || !tool.replaced);
+    let open = tasks.iter().filter(|_| full || !tool.replaced);
     for task in open.flat_map(|tasks| tasks.lines()) {
         let (mark, title) = task.split_at(4.min(task.len()));
         let (mark, style) = match mark {
@@ -506,8 +690,95 @@ fn render_tool(tool: &Tool, cols: usize) -> Vec<Line<'static>> {
             &[gutter.clone(), vec![Span::raw("  ")]].concat(),
         ));
     }
+    let more = |n: usize, what: &str| {
+        let click = if full { "" } else { ", click to show" };
+        let s = if n == 1 { "" } else { "s" };
+        let text = format!("… {n} {what}line{s}{click}");
+        Line::from([gutter.clone(), vec![Span::styled(text, theme::faint())]].concat())
+    };
+    // While a card asks about a change, the card shows it.
+    let open = matches!(
+        tool.status,
+        ToolStatus::Requested | ToolStatus::Running | ToolStatus::Done
+    );
+    // Of a drawing the picture says more than its source.
+    let drawing = tool.change.as_ref().filter(|_| open).and_then(|change| {
+        let room = cols.saturating_sub(INDENT + 4) as u16;
+        match pictures.show(Kind::of_file(change)?, &change.new, room) {
+            Shown::Thumb(thumb) => Some(thumb),
+            _ => None,
+        }
+    });
+    if let Some(thumb) = drawing {
+        out.extend(picture_rows(thumb).map(|cells| Line::from([gutter.clone(), cells].concat())));
+    }
+    let has_diff = full || (open && drawing.is_none());
+    if let Some(change) = tool.change.as_ref().filter(|_| has_diff) {
+        let most = if full { 400 } else { CHANGE_ROWS };
+        let (rows, rest) = change.render(cols.saturating_sub(INDENT + 4), most);
+        out.extend(
+            rows.into_iter()
+                .map(|row| Line::from([gutter.clone(), row.spans].concat())),
+        );
+        if rest > 0 {
+            out.push(more(rest, "more "));
+        }
+    }
+    let script = match tool.name.as_str() {
+        EXECUTE => tool.input.get("code").and_then(Value::as_str),
+        _ => None,
+    };
+    if let Some(script) = script {
+        let lines = code::lines(Some(Language::JavaScript), script.trim_end());
+        let most = if full { 400 } else { SCRIPT_ROWS };
+        let rest = lines.len().saturating_sub(most);
+        for line in lines.into_iter().take(most) {
+            let rows = wrap(&line, cols, &gutter, &gutter);
+            out.extend(rows.into_iter().map(|row| on_surface(row, cols)));
+        }
+        if rest > 0 {
+            out.push(more(rest, "more "));
+        }
+    }
+    // What the script made of all it called.
+    let made = tool.output.as_deref().filter(|_| script.is_some() && !full);
+    if let Some(made) = made.filter(|made| !made.trim().is_empty()) {
+        let (text, language) = readable(made);
+        let lines = code::lines(language, &text);
+        let rest = lines.len().saturating_sub(RESULT_ROWS);
+        for line in lines.into_iter().take(RESULT_ROWS) {
+            let cells: Vec<Span> = [gutter.clone(), line].concat();
+            out.push(cut_row(cells, cols));
+        }
+        if rest > 0 {
+            out.push(more(rest, "more "));
+        }
+    }
+    // The end of what a command printed says how it went.
+    let ended = match (tool.name.as_str(), tool.status, full) {
+        ("shell", ToolStatus::Done, false) => tool.output.as_deref(),
+        ("shell", ToolStatus::Failed, false) => tool.error.as_deref(),
+        _ => None,
+    };
+    if let Some(result) = ended {
+        let text = printed(result);
+        let mut lines: Vec<&str> = text.lines().collect();
+        // The first line of an error stands below by itself.
+        if tool.status == ToolStatus::Failed && text == result.trim_end() {
+            lines.clear();
+        }
+        let rest = lines.len().saturating_sub(OUTPUT_ROWS);
+        if rest > 0 {
+            out.push(more(rest, "earlier "));
+        }
+        for line in &lines[rest..] {
+            let line = truncate(&plain(line), cols.saturating_sub(INDENT + 4));
+            let line = Span::styled(line, theme::dim());
+            out.push(Line::from([gutter.clone(), vec![line]].concat()));
+        }
+    }
     if tool.status == ToolStatus::Running {
-        let rows = if tool.expanded { 40 } else { 4 };
+        let rows = if full { 40 } else { 4 };
         let printed = whole_lines(&tool.live).unwrap_or_default();
         let lines: Vec<&str> = printed.trim_end().lines().collect();
         for line in &lines[lines.len().saturating_sub(rows)..] {
@@ -517,7 +788,7 @@ fn render_tool(tool: &Tool, cols: usize) -> Vec<Line<'static>> {
         }
     }
     if let Some(err) = &tool.error {
-        if !tool.expanded {
+        if !full {
             let first = err.lines().next().unwrap_or("");
             let msg = truncate(first, cols.saturating_sub(INDENT + 4));
             out.push(Line::from(
@@ -529,74 +800,48 @@ fn render_tool(tool: &Tool, cols: usize) -> Vec<Line<'static>> {
             ));
         }
     }
-    if !tool.expanded {
+    if !full {
         return out;
     }
-    let block = |text: &str, style: Style, max: usize, out: &mut Vec<Line<'static>>| {
-        let lines: Vec<&str> = text.trim_end().lines().collect();
-        for l in lines.iter().take(max) {
-            out.extend(wrap(
-                &[Span::styled(plain(l), style)],
-                cols,
-                &gutter,
-                &gutter,
-            ));
+    // Text in the colors of its language, else in `style`.
+    let block = |text: &str,
+                 language: Option<Language>,
+                 style: Style,
+                 max: usize,
+                 out: &mut Vec<Line<'static>>| {
+        let text: Vec<String> = text.trim_end().lines().map(plain).collect();
+        let lines = code::lines(language, &text.join("\n"));
+        let rest = lines.len().saturating_sub(max);
+        for mut line in lines.into_iter().take(max) {
+            for span in &mut line {
+                span.style = style.patch(span.style);
+            }
+            out.extend(wrap(&line, cols, &gutter, &gutter));
         }
-        if lines.len() > max {
-            out.push(Line::from(
-                gutter
-                    .iter()
-                    .cloned()
-                    .chain([Span::styled(
-                        format!("… {} more lines", lines.len() - max),
-                        theme::faint(),
-                    )])
-                    .collect::<Vec<_>>(),
-            ));
+        if rest > 0 {
+            out.push(more(rest, "more "));
         }
     };
     let get = |k: &str| tool.input.get(k).and_then(Value::as_str);
+    let plain_style = Style::default();
     match tool.name.as_str() {
         "shell" => block(
             &format!("$ {}", get("command").unwrap_or("")),
-            theme::bold(),
+            Some(Language::Shell),
+            plain_style,
             40,
             &mut out,
         ),
-        "edit_file" => {
-            block(get("path").unwrap_or(""), theme::bold(), 1, &mut out);
-            let del: String = get("old_string")
-                .unwrap_or("")
-                .lines()
-                .map(|l| format!("- {l}\n"))
-                .collect();
-            let add: String = get("new_string")
-                .unwrap_or("")
-                .lines()
-                .map(|l| format!("+ {l}\n"))
-                .collect();
-            block(&del, Style::default().fg(theme::DEL), 40, &mut out);
-            block(&add, Style::default().fg(theme::ADD), 40, &mut out);
-        }
-        "write_file" => {
-            block(get("path").unwrap_or(""), theme::bold(), 1, &mut out);
-            block(
-                get("content").unwrap_or(""),
-                Style::default().fg(theme::ADD),
-                30,
-                &mut out,
-            );
-        }
-        _ if tasks.is_some() => {}
+        _ if tasks.is_some() || tool.change.is_some() || script.is_some() => {}
         _ => {
             let pretty = serde_json::to_string_pretty(&tool.input).unwrap_or_default();
             if pretty != "{}" {
-                block(&pretty, theme::dim(), 30, &mut out);
+                block(&pretty, Some(Language::Json), plain_style, 30, &mut out);
             }
         }
     }
     if let Some(err) = &tool.error {
-        block(err, Style::default().fg(theme::ERR), 40, &mut out);
+        block(err, None, Style::default().fg(theme::ERR), 40, &mut out);
     }
     match &tool.output {
         Some(output) if !output.trim().is_empty() && Some(output) != tool.error.as_ref() => {
@@ -607,7 +852,15 @@ fn render_tool(tool: &Tool, cols: usize) -> Vec<Line<'static>> {
                     .chain([Span::styled("output", theme::faint())])
                     .collect::<Vec<_>>(),
             ));
-            block(output, Style::default(), 200, &mut out);
+            let (output, language) = match tool.name.as_str() {
+                "shell" => (printed(output), None),
+                "read_file" | "read" => {
+                    let path = get("path").or(get("filePath")).unwrap_or_default();
+                    (output.clone(), Language::of_path(path))
+                }
+                _ => readable(output),
+            };
+            block(&output, language, plain_style, 200, &mut out);
         }
         _ => {}
     }
@@ -640,8 +893,32 @@ fn plain(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::graphics::{id_color, placeholder};
     use crate::tui::wrap::line_text;
     use serde_json::json;
+
+    fn render_tool(tool: &Tool, cols: usize) -> Vec<Line<'static>> {
+        super::render_tool(tool, cols, &Pictures::default())
+    }
+
+    #[test]
+    fn a_written_drawing_shows_as_a_picture() {
+        let input = json!({"path": "a.svg", "content": "<svg/>\n"});
+        let t = tool("write_file", input);
+        assert!(line_text(&render_tool(&t, 60)[1]).contains("+ <svg/>"));
+        let mut pictures = Pictures::default();
+        pictures.on = true;
+        super::render_tool(&t, 60, &pictures);
+        let thumb = Thumb {
+            id: 5,
+            cols: 3,
+            rows: 2,
+        };
+        pictures.drawn(pictures.take_wanted()[0].key, Ok(thumb));
+        let rows = super::render_tool(&t, 60, &pictures);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].spans[2].content, placeholder(0, 0));
+    }
 
     fn tool(name: &str, input: Value) -> Tool {
         Tool {
@@ -675,8 +952,8 @@ mod tests {
         assert!(text[0].contains("1 of 3 done"), "{}", text[0]);
         assert_eq!(text[1..], ["  │ ✓ read", "  │ ▸ write", "  │ ○ check"]);
         let mut transcript = Transcript::default();
-        transcript.push(Entry::Tool(t.clone()));
-        transcript.push(Entry::Tool(t));
+        transcript.push(Entry::Tool(t.clone().into()));
+        transcript.push(Entry::Tool(t.into()));
         // One row for the replaced list, four for the newest.
         assert_eq!(transcript.render(60).lines.len(), 5);
     }
@@ -688,7 +965,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         let text = line_text(&rows[0]);
         assert!(text.contains("read_file  src/main.rs"), "{text}");
-        assert!(text.ends_with("12ms"), "{text}");
+        assert!(text.ends_with("12ms ▸"), "{text}");
         assert_eq!(width(&text), 50);
     }
 
@@ -698,11 +975,52 @@ mod tests {
             "edit_file",
             json!({"path": "a.rs", "old_string": "x", "new_string": "y"}),
         );
-        t.expanded = true;
-        let text: Vec<String> = render_tool(&t, 60).iter().map(line_text).collect();
-        assert!(text.iter().any(|l| l.ends_with("- x")));
-        assert!(text.iter().any(|l| l.ends_with("+ y")));
+        let rows = |t: &Tool| -> Vec<String> {
+            let rows = render_tool(t, 60);
+            rows.iter()
+                .map(|l| line_text(l).trim_end().to_owned())
+                .collect()
+        };
+        let text = rows(&t);
+        assert!(text[0].contains("a.rs") && text[0].ends_with("+1 -1  12ms ▾"));
+        assert_eq!(text[1..], ["  │ - x", "  │ + y"]);
+        t.fold = Fold::Closed;
+        let text = rows(&t);
+        assert!(text.len() == 1 && text[0].ends_with("12ms ▸"));
+        t.fold = Fold::Full;
+        let text = rows(&t);
+        assert_eq!(text[1..3], ["  │ - x", "  │ + y"]);
         assert!(text.iter().any(|l| l.ends_with("line two")));
+        // The card shows a change that waits for an answer.
+        t.fold = Fold::Preview;
+        t.status = ToolStatus::Approval;
+        assert_eq!(rows(&t).len(), 1);
+    }
+
+    #[test]
+    fn a_finished_command_shows_the_end_of_its_output() {
+        let mut t = tool("shell", json!({"command": "make"}));
+        let out: String = (1..=8).map(|n| format!("{n}\n")).collect();
+        t.output = Some(format!("exit_code: 0\nstdout:\n{out}\nstderr:\n"));
+        let text: Vec<String> = render_tool(&t, 60).iter().map(line_text).collect();
+        assert_eq!(text[1], "  │ … 3 earlier lines, click to show");
+        assert_eq!(text[2..], ["  │ 4", "  │ 5", "  │ 6", "  │ 7", "  │ 8"]);
+    }
+
+    #[test]
+    fn a_script_shows_without_a_click() {
+        let script = "const a = mcp.call(\"codeos.refs\", {});\nreturn mcp.call('codeos.refs', a);";
+        let mut t = tool(EXECUTE, json!({ "code": script }));
+        t.output = Some(r#"{"uses":[1,2]}"#.into());
+        let rows = render_tool(&t, 60);
+        let rows: Vec<String> = rows.iter().map(line_text).collect();
+        assert!(rows[0].contains("calls codeos.refs "), "{}", rows[0]);
+        assert!(rows[1].starts_with("  │ const a = mcp.call"));
+        // The result has a row per value.
+        assert_eq!(rows[4].trim_end(), "  │   \"uses\": [");
+        assert!(rows[0].starts_with("✓"));
+        t.output = Some(r#"{"ok":false,"message":"file is required"}"#.into());
+        assert!(line_text(&render_tool(&t, 60)[0]).starts_with("✗"));
     }
 
     #[test]
@@ -719,13 +1037,13 @@ mod tests {
     fn consecutive_tools_have_no_blank_row_between() {
         let mut tr = Transcript::default();
         tr.push(Entry::User("hi".into()));
-        tr.push(Entry::Tool(tool("read_file", json!({"path": "a"}))));
-        tr.push(Entry::Tool(tool("read_file", json!({"path": "b"}))));
+        tr.push(Entry::Tool(tool("read_file", json!({"path": "a"})).into()));
+        tr.push(Entry::Tool(tool("read_file", json!({"path": "b"})).into()));
         let r = tr.render(40);
         let text: Vec<String> = r.lines.iter().map(line_text).collect();
-        assert_eq!(text.len(), 5);
-        assert_eq!(text[2], "");
-        assert_eq!(r.owner, vec![0, 0, 1, 1, 2]);
+        assert_eq!(text.len(), 4);
+        assert_eq!(text[1], "");
+        assert_eq!(r.owner, vec![0, NOBODY, 1, 2]);
     }
 
     #[test]
@@ -740,7 +1058,7 @@ mod tests {
             thumb: None,
         }]));
         let text: Vec<String> = tr.render(40).lines.iter().map(line_text).collect();
-        assert_eq!(text, vec!["● you", "look", "▣ a.png · 40×20 · 2 KB"]);
+        assert_eq!(text, vec!["look", "▣ a.png · 40×20 · 2 KB"]);
         tr.set_thumb(
             9,
             Thumb {
@@ -750,30 +1068,21 @@ mod tests {
             },
         );
         let r = tr.render(40);
-        assert_eq!(r.lines.len(), 5);
-        assert_eq!(width(&line_text(&r.lines[2])), 3);
-        assert_eq!(r.lines[2].spans[1].content, placeholder(0, 0));
-        assert_eq!(r.lines[2].spans[1].style.fg, Some(id_color(5)));
+        assert_eq!(r.lines.len(), 4);
+        assert_eq!(width(&line_text(&r.lines[1])), 3);
+        assert_eq!(r.lines[1].spans[1].content, placeholder(0, 0));
+        assert_eq!(r.lines[1].spans[1].style.fg, Some(id_color(5)));
     }
 
     #[test]
     fn last_answer_joins_parts_after_last_message() {
         let mut tr = Transcript::default();
         tr.push(Entry::User("a".into()));
-        tr.push(Entry::Assistant {
-            text: "old".into(),
-            label: None,
-        });
+        tr.push(Entry::Assistant { text: "old".into() });
         tr.push(Entry::User("b".into()));
-        tr.push(Entry::Assistant {
-            text: "one".into(),
-            label: None,
-        });
-        tr.push(Entry::Tool(tool("x", json!({}))));
-        tr.push(Entry::Assistant {
-            text: "two".into(),
-            label: None,
-        });
+        tr.push(Entry::Assistant { text: "one".into() });
+        tr.push(Entry::Tool(tool("x", json!({})).into()));
+        tr.push(Entry::Assistant { text: "two".into() });
         assert_eq!(tr.last_answer().as_deref(), Some("one\n\ntwo"));
     }
 }

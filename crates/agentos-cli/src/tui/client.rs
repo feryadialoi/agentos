@@ -1,0 +1,1080 @@
+//! The TUI as an ACP client (`agentos code`): the agent is a process of its
+//! own, `agentos acp` or any other agent that speaks the Agent Client
+//! Protocol on its standard input and output, one JSON-RPC message per line.
+//!
+//! What the agent says arrives as [`News`]; what the person does goes out
+//! through [`Client::handle`].
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use agentos::SessionId;
+use agentos::session::SessionSummary;
+use agentos_core::events::AgentEvent;
+use agentos_tools::command_risk;
+use agentos_tools::task_list::TASK_LIST;
+use base64::Engine as _;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, oneshot};
+
+use super::Msg;
+use super::app::{Answer, App, Effect, PendingApproval, Phase};
+use super::diff::Change;
+use super::images::Attachment;
+use super::transcript::{Entry, Level, Tool, ToolStatus};
+use crate::acp::rpc::lock;
+
+/// What the agent process has to say.
+pub enum News {
+    /// It is ready for a prompt.
+    Ready,
+    /// It cannot be used, and why.
+    Gone(String),
+    /// A `session/update` of this session.
+    Update(Value),
+    /// It asks about this call.
+    Asked(Value),
+    /// The person answered about this call.
+    Answered(String, bool),
+    /// The turn ended with this stop reason, or it failed.
+    Ended(Result<String, String>),
+    /// The saved sessions, and which one is open.
+    Sessions(Vec<SessionSummary>, Option<SessionId>),
+}
+
+#[derive(Default)]
+struct State {
+    /// The name the agent gives itself.
+    agent: String,
+    /// It is `agentos acp`, which knows `/undo` and `/mcp`.
+    is_agentos: bool,
+    can_load: bool,
+    can_list: bool,
+    can_see: bool,
+    /// It takes an addition to its system prompt.
+    takes_system: bool,
+    /// It takes messages while it works, and moves commands to the
+    /// background.
+    can_steer: bool,
+    session: Option<String>,
+    /// The ids of the agent by the ids the TUI uses for them.
+    ids: HashMap<SessionId, String>,
+    /// The `configOptions` of the session.
+    options: Vec<Value>,
+    /// The calls whose change was sent with the whole file.
+    whole: HashSet<String>,
+}
+
+impl State {
+    fn option(&self, category: &str) -> Option<&Value> {
+        let is = |o: &&Value| o["category"] == category || o["id"] == category;
+        self.options.iter().find(is)
+    }
+
+    /// The choices of an option as (value, name), groups taken apart.
+    fn choices(&self, category: &str) -> Vec<(String, String)> {
+        let options = self.option(category).map(|o| &o["options"]);
+        let flat = options.and_then(Value::as_array).into_iter().flatten();
+        let flat = flat.flat_map(|choice| match choice["options"].as_array() {
+            Some(group) => group.iter().collect::<Vec<_>>(),
+            None => vec![choice],
+        });
+        flat.filter_map(|choice| {
+            let value = choice["value"].as_str()?;
+            let name = choice["name"].as_str().unwrap_or(value);
+            Some((value.to_owned(), name.to_owned()))
+        })
+        .collect()
+    }
+
+    fn current(&self, category: &str) -> Option<&str> {
+        self.option(category)?["currentValue"].as_str()
+    }
+
+    /// The id the TUI uses for a session of the agent.
+    fn id_of(&mut self, session: &str) -> SessionId {
+        if let Some((id, _)) = self.ids.iter().find(|(_, known)| *known == session) {
+            return *id;
+        }
+        let uuid = uuid::Uuid::parse_str(session).unwrap_or_else(|_| uuid::Uuid::now_v7());
+        let id = SessionId::from_uuid(uuid);
+        self.ids.insert(id, session.to_owned());
+        id
+    }
+}
+
+type Reply = Result<Value, String>;
+
+struct Inner {
+    /// Lines for the agent. `None` once the TUI ends.
+    out: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    next: AtomicU64,
+    waiting: Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
+    state: Mutex<State>,
+    tx: mpsc::UnboundedSender<Msg>,
+    cwd: PathBuf,
+    /// The terminal shows pictures.
+    draws: bool,
+}
+
+/// What an agent that takes it is told about this screen.
+const DRAWS: &str = "The person reads your answers in a terminal that draws pictures. A fenced \
+    code block marked `mermaid` shows as a diagram, and one marked `svg` that holds a whole \
+    <svg> element shows as an image. One marked `chart` shows numbers as a chart; it holds JSON \
+    such as {\"type\": \"bar\", \"title\": \"Build time\", \"unit\": \"s\", \"labels\": [\"before\", \
+    \"after\"], \"series\": [{\"name\": \"main\", \"values\": [41.2, 12.9]}]}. Its types are line, bar, \
+    histogram, heatmap and stat. A line takes labels or points as [[\"2026-01-31T09:00:00Z\", 3], \
+    ...], a histogram takes \"buckets\": {\"0.5\": 40, \"1\": 30, \"+Inf\": 2} (counts by upper bound), \
+    a heatmap has a row per series, and {\"panels\": [...]} holds up to 4 charts. Units are s, ms, \
+    percent, bytes, reqps, a currency sign or any word. When someone asks for a diagram, a chart \
+    or a drawing, put it in your answer that way instead of writing a file, unless they ask for \
+    a file. Use a chart by yourself where numbers over time or between things are the answer.";
+
+pub struct Client {
+    inner: Arc<Inner>,
+    child: Option<Child>,
+}
+
+/// Starts the agent (`None`: this program as `agentos acp`) and opens a new
+/// session in `cwd`, with `model` when one is given.
+pub fn start(
+    agent: Option<&str>,
+    model: Option<String>,
+    cwd: PathBuf,
+    draws: bool,
+    tx: mpsc::UnboundedSender<Msg>,
+) -> Client {
+    let (out, lines) = mpsc::unbounded_channel();
+    let inner = Arc::new(Inner {
+        out: Mutex::new(Some(out)),
+        next: AtomicU64::new(1),
+        waiting: Mutex::default(),
+        state: Mutex::default(),
+        tx,
+        cwd,
+        draws,
+    });
+    let child = spawn(agent, model, &inner, lines);
+    if let Err(why) = &child {
+        let _ = inner.tx.send(Msg::Acp(News::Gone(why.clone())));
+    }
+    Client {
+        inner,
+        child: child.ok(),
+    }
+}
+
+fn spawn(
+    agent: Option<&str>,
+    model: Option<String>,
+    inner: &Arc<Inner>,
+    mut lines: mpsc::UnboundedReceiver<String>,
+) -> Result<Child, String> {
+    let mut command = match agent {
+        Some(agent) => {
+            let mut command = Command::new("sh");
+            command.arg("-c").arg(format!("exec {agent}"));
+            command
+        }
+        None => {
+            let program = std::env::current_exe().map_err(|error| error.to_string())?;
+            let mut command = Command::new(program);
+            command.arg("acp");
+            command
+        }
+    };
+    // Its standard error goes where the TUI's own goes: to the log.
+    let mut child = command
+        .current_dir(&inner.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| format!("the agent does not start: {error}"))?;
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        return Err("the agent has no standard input and output".into());
+    };
+    tokio::spawn(async move {
+        while let Some(line) = lines.recv().await {
+            let sent = async {
+                stdin.write_all(line.as_bytes()).await?;
+                stdin.write_all(b"\n").await?;
+                stdin.flush().await
+            };
+            if sent.await.is_err() {
+                return;
+            }
+        }
+        // Dropping its input tells the agent to end.
+    });
+    let reader = inner.clone();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).split(b'\n');
+        while let Ok(Some(line)) = lines.next_segment().await {
+            match serde_json::from_slice::<Value>(&line) {
+                Ok(message) => reader.message(message),
+                Err(error) if !line.is_empty() => {
+                    tracing::warn!(%error, "the agent wrote something that is not JSON");
+                }
+                Err(_) => {}
+            }
+        }
+        // In this order, so that no request waits for an answer for good.
+        lock(&reader.out).take();
+        lock(&reader.waiting).clear();
+        let why = "the agent has stopped. Its last words are in ~/.agentos/tui.log";
+        reader.news(News::Gone(why.into()));
+    });
+    let opener = inner.clone();
+    tokio::spawn(async move {
+        if let Err(why) = opener.greet().await {
+            opener.news(News::Gone(why));
+            return;
+        }
+        if let Some(model) = model {
+            if let Err(why) = opener.set_option("model", model).await {
+                let _ = opener.tx.send(Msg::Error(why));
+            }
+        }
+        opener.news(News::Ready);
+    });
+    Ok(child)
+}
+
+impl Inner {
+    fn news(&self, news: News) {
+        let _ = self.tx.send(Msg::Acp(news));
+    }
+
+    fn send(&self, message: &Value) {
+        if let Some(out) = lock(&self.out).as_ref() {
+            let _ = out.send(message.to_string());
+        }
+    }
+
+    fn has_ended(&self) -> bool {
+        lock(&self.out).is_none()
+    }
+
+    fn notify(&self, method: &str, params: &Value) {
+        self.send(&json!({ "jsonrpc": "2.0", "method": method, "params": params }));
+    }
+
+    async fn request(&self, method: &str, params: Value) -> Reply {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (reply, answer) = oneshot::channel();
+        lock(&self.waiting).insert(id, reply);
+        if self.has_ended() {
+            lock(&self.waiting).remove(&id);
+        }
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        answer
+            .await
+            .unwrap_or_else(|_| Err("the agent has stopped".into()))
+    }
+
+    async fn greet(&self) -> Result<(), String> {
+        let hello = json!({
+            "protocolVersion": 1,
+            "clientInfo": {
+                "name": "agentos-code", "title": "agentos code", "version": crate::VERSION,
+            },
+            "clientCapabilities": {
+                "fs": { "readTextFile": false, "writeTextFile": false },
+                "terminal": false,
+                "session": { "notices": {} },
+            },
+        });
+        let answer = self.request("initialize", hello).await?;
+        if answer["protocolVersion"] != 1 {
+            return Err("the agent speaks another version of ACP than 1".into());
+        }
+        {
+            let able = &answer["agentCapabilities"];
+            let info = &answer["agentInfo"];
+            let name = info["title"].as_str().or(info["name"].as_str());
+            let mut state = lock(&self.state);
+            state.is_agentos = info["name"] == "agentos";
+            state.agent = match state.is_agentos {
+                true => "agentos".into(),
+                false => name.unwrap_or("agent").to_owned(),
+            };
+            state.can_load = able["loadSession"] == true;
+            state.takes_system = able["sessionCapabilities"]["systemPrompt"].is_object();
+            state.can_steer = able["_meta"]["agentos"]["steer"] == true;
+            state.can_list = able["sessionCapabilities"]["list"].is_object();
+            state.can_see = able["promptCapabilities"]["image"] == true;
+        }
+        self.new_session().await
+    }
+
+    /// `params` with what every opened session gets.
+    fn session_params(&self, mut params: Value) -> Value {
+        params["cwd"] = json!(self.cwd);
+        params["mcpServers"] = json!([]);
+        if self.draws && lock(&self.state).takes_system {
+            params["systemPrompt"] = json!({
+                "mode": "append",
+                "content": [{ "type": "text", "text": DRAWS }],
+            });
+        }
+        params
+    }
+
+    async fn new_session(&self) -> Result<(), String> {
+        let params = self.session_params(json!({}));
+        let answer = self.request("session/new", params).await?;
+        let id = answer["sessionId"].as_str();
+        let id = id.ok_or("the agent opened no session")?.to_owned();
+        let mut state = lock(&self.state);
+        state.session = Some(id);
+        state.options = options(&answer).unwrap_or_default();
+        Ok(())
+    }
+
+    async fn load_session(&self, id: String) -> Result<(), String> {
+        // Before the request: the conversation comes before its answer.
+        lock(&self.state).session = Some(id.clone());
+        let params = self.session_params(json!({ "sessionId": id }));
+        let answer = self.request("session/load", params).await?;
+        lock(&self.state).options = options(&answer).unwrap_or_default();
+        Ok(())
+    }
+
+    async fn list_sessions(&self) -> Result<(), String> {
+        if !lock(&self.state).can_list {
+            self.news(News::Sessions(Vec::new(), None));
+            return Ok(());
+        }
+        let answer = self.request("session/list", json!({ "cwd": self.cwd }));
+        let answer = answer.await?;
+        let mut state = lock(&self.state);
+        let listed = answer["sessions"].as_array().into_iter().flatten();
+        let sessions = listed
+            .filter_map(|session| {
+                let at = millis(session["updatedAt"].as_str().unwrap_or_default());
+                Some(SessionSummary {
+                    id: state.id_of(session["sessionId"].as_str()?),
+                    title: session["title"].as_str().unwrap_or_default().to_owned(),
+                    created_at_ms: at.unwrap_or_default(),
+                    updated_at_ms: at.unwrap_or_default(),
+                    // The protocol does not say.
+                    message_count: 0,
+                })
+            })
+            .collect();
+        let open = state.session.clone().map(|id| state.id_of(&id));
+        drop(state);
+        self.news(News::Sessions(sessions, open));
+        Ok(())
+    }
+
+    fn message(self: &Arc<Self>, message: Value) {
+        let Some(method) = message["method"].as_str() else {
+            let waiting = message["id"].as_u64();
+            let Some(reply) = waiting.and_then(|id| lock(&self.waiting).remove(&id)) else {
+                return;
+            };
+            let _ = reply.send(match message.get("error") {
+                Some(error) => Err(error["message"].as_str().unwrap_or("an error").to_owned()),
+                None => Ok(message["result"].clone()),
+            });
+            return;
+        };
+        let params = &message["params"];
+        match (method, message.get("id")) {
+            ("session/update", _) => {
+                let update = &params["update"];
+                {
+                    let mut state = lock(&self.state);
+                    let open = state.session.as_deref();
+                    if open.is_some_and(|open| params["sessionId"] != open) {
+                        return;
+                    }
+                    if change_of(update, &self.cwd).is_some_and(|change| change.whole) {
+                        state
+                            .whole
+                            .extend(update["toolCallId"].as_str().map(str::to_owned));
+                    }
+                    if let Some(options) = options(update) {
+                        state.options = options;
+                    }
+                }
+                self.news(News::Update(update.clone()));
+            }
+            ("session/request_permission", Some(id)) => self.asked(id.clone(), params),
+            (_, Some(id)) => self.send(&json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": { "code": -32601, "message": format!("no method {method:?} here") },
+            })),
+            _ => {}
+        }
+    }
+
+    /// Shows a card and sends the answer when there is one.
+    fn asked(self: &Arc<Self>, request: Value, params: &Value) {
+        let call = &params["toolCall"];
+        let option = |kind: &str| {
+            let options = params["options"].as_array().into_iter().flatten();
+            options.into_iter().find(|o| o["kind"] == kind).cloned()
+        };
+        let (once, always) = (option("allow_once"), option("allow_always"));
+        let reject = option("reject_once").or_else(|| option("reject_always"));
+        let tool = tool_of(call);
+        let risky = command_risk::assess_tool_call(&tool.name, &tool.input)
+            .is_some_and(|risk| risk.is_risky());
+        let mut change = change_of(call, &self.cwd);
+        if let Some(change) = &mut change {
+            change.whole |= lock(&self.state).whole.contains(&tool.id);
+        }
+        let pending = PendingApproval {
+            id: self.next.fetch_add(1, Ordering::Relaxed),
+            risk: risk(call["kind"].as_str().unwrap_or_default()).into(),
+            warnings: texts(call)
+                .into_iter()
+                .filter(|text| !text.starts_with("```"))
+                .collect(),
+            always: always.as_ref().filter(|_| !risky).map(covers),
+            change,
+            tool: tool.name,
+            input: tool.input,
+        };
+        let call_id = tool.id;
+        let (reply, answer) = oneshot::channel();
+        self.news(News::Asked(call.clone()));
+        let _ = self.tx.send(Msg::Approval(pending, reply));
+        let inner = self.clone();
+        tokio::spawn(async move {
+            // A dropped reply is a turn that was stopped.
+            let answer = answer.await.ok();
+            let chosen = match answer {
+                Some(Answer::Allow) => once,
+                Some(Answer::Always) => always,
+                Some(Answer::Deny) => reject,
+                None => None,
+            };
+            if let Some(answer) = answer {
+                inner.news(News::Answered(call_id, answer != Answer::Deny));
+            }
+            let outcome = match chosen {
+                Some(option) => json!({ "outcome": "selected", "optionId": option["optionId"] }),
+                None => json!({ "outcome": "cancelled" }),
+            };
+            inner.send(&json!({
+                "jsonrpc": "2.0", "id": request, "result": { "outcome": outcome },
+            }));
+        });
+    }
+
+    async fn prompt(&self, text: String, images: Vec<Attachment>) {
+        let session = lock(&self.state).session.clone();
+        let mut blocks = vec![json!({ "type": "text", "text": text })];
+        let encode = |data: &[u8]| base64::engine::general_purpose::STANDARD.encode(data);
+        blocks.extend(images.iter().map(|image| {
+            json!({ "type": "image", "mimeType": image.media_type, "data": encode(&image.data) })
+        }));
+        let params = json!({ "sessionId": session, "prompt": blocks });
+        let answer = self.request("session/prompt", params).await;
+        let ended = answer.map(|a| a["stopReason"].as_str().unwrap_or("end_turn").to_owned());
+        self.news(News::Ended(ended));
+        // The first prompt gives the session its title.
+        if let Err(error) = self.list_sessions().await {
+            tracing::warn!(error, "the sessions are not listed");
+        }
+    }
+
+    /// Changes an option of the session, such as its model.
+    async fn set_option(&self, category: &str, value: String) -> Result<(), String> {
+        let (session, option) = {
+            let state = lock(&self.state);
+            let option = state.option(category).map(|option| option["id"].clone());
+            (state.session.clone(), option)
+        };
+        let option = option.ok_or(format!("this agent has no choice of {category}"))?;
+        let params = json!({ "sessionId": session, "configId": option, "value": value });
+        let answer = self.request("session/set_config_option", params).await?;
+        if let Some(options) = options(&answer) {
+            lock(&self.state).options = options;
+        }
+        Ok(())
+    }
+}
+
+impl Client {
+    /// Carries out an effect; one that is not the agent's comes back.
+    pub fn handle(&self, app: &mut App, effect: Effect) -> Option<Effect> {
+        let inner = self.inner.clone();
+        // The work that ends with the agent ready again, or not.
+        let reopen = |app: &mut App, work: Reopen| {
+            let inner = inner.clone();
+            app.phase = Phase::Starting;
+            tokio::spawn(async move {
+                let done = match work {
+                    Reopen::New => inner.new_session().await,
+                    Reopen::Load(id) => inner.load_session(id).await,
+                    Reopen::Option(category, value) => inner.set_option(category, value).await,
+                };
+                match done {
+                    Err(why) if lock(&inner.state).session.is_none() => {
+                        return inner.news(News::Gone(why));
+                    }
+                    Err(why) => {
+                        let _ = inner.tx.send(Msg::Error(why));
+                    }
+                    Ok(()) => {}
+                }
+                inner.news(News::Ready);
+            });
+        };
+        match effect {
+            Effect::Send(text, images) => {
+                if !images.is_empty() && !lock(&inner.state).can_see {
+                    app.toast("this agent cannot see images");
+                }
+                tokio::spawn(async move { inner.prompt(text, images).await });
+            }
+            Effect::Cancel => {
+                let session = lock(&inner.state).session.clone();
+                inner.notify("session/cancel", &json!({ "sessionId": session }));
+                // The loop drops the replies of the open cards.
+                return Some(Effect::Cancel);
+            }
+            Effect::SendNow(texts) => {
+                let (session, can_steer) = {
+                    let state = lock(&inner.state);
+                    (state.session.clone(), state.can_steer)
+                };
+                if !can_steer {
+                    // It hears nothing while it works: it stops, and what
+                    // waits is sent at once.
+                    return self.handle(app, Effect::Cancel);
+                }
+                // One that the turn does not read stays in the queue.
+                tokio::spawn(async move {
+                    for text in texts {
+                        let params = json!({ "sessionId": session, "text": text });
+                        if let Err(why) = inner.request("_agentos/steer", params).await {
+                            let _ = inner.tx.send(Msg::Error(why));
+                        }
+                    }
+                });
+            }
+            Effect::Background if !lock(&inner.state).can_steer => {
+                app.toast("this agent cannot move a command to the background");
+            }
+            Effect::Background => {
+                let session = lock(&inner.state).session.clone();
+                tokio::spawn(async move {
+                    let params = json!({ "sessionId": session });
+                    if let Err(why) = inner.request("_agentos/background", params).await {
+                        let _ = inner.tx.send(Msg::Error(why));
+                    }
+                });
+            }
+            Effect::Undo | Effect::Servers if !lock(&inner.state).is_agentos => {
+                app.overlay = None;
+                app.toast("this agent does not have this command");
+            }
+            Effect::Undo => self.command(app, "/undo"),
+            Effect::Servers | Effect::Server(..) => {
+                let mut params = json!({ "sessionId": lock(&inner.state).session });
+                if let Effect::Server(name, on) = effect {
+                    params["name"] = name.into();
+                    params["on"] = on.into();
+                }
+                tokio::spawn(async move {
+                    let answer = inner.request("_agentos/servers", params).await;
+                    let servers = answer.and_then(|mut answer| {
+                        serde_json::from_value(answer["servers"].take())
+                            .map_err(|error| error.to_string())
+                    });
+                    let _ = inner.tx.send(match servers {
+                        Ok(servers) => Msg::Servers(servers),
+                        Err(why) => Msg::Error(why),
+                    });
+                });
+            }
+            Effect::NewSession => reopen(app, Reopen::New),
+            Effect::OpenSession(id) => {
+                let (known, can_load) = {
+                    let state = lock(&inner.state);
+                    (state.ids.get(&id).cloned(), state.can_load)
+                };
+                match known.filter(|_| can_load) {
+                    Some(known) => {
+                        let summary = app.sessions.iter().find(|s| s.id == id).cloned();
+                        app.clear_session(summary);
+                        reopen(app, Reopen::Load(known));
+                    }
+                    None => app.toast("this agent cannot open earlier sessions"),
+                }
+            }
+            Effect::LoadSessions => {
+                tokio::spawn(async move {
+                    if let Err(why) = inner.list_sessions().await {
+                        let _ = inner.tx.send(Msg::Error(why));
+                    }
+                });
+            }
+            Effect::LoadModels => {
+                let models = lock(&inner.state).choices("model");
+                app.set_models(models.into_iter().map(|(value, _)| value).collect());
+            }
+            Effect::SetModel(model) => reopen(app, Reopen::Option("model", model)),
+            Effect::NextMode => {
+                let state = lock(&inner.state);
+                let modes = state.choices("mode");
+                let now = state.current("mode");
+                let at = modes
+                    .iter()
+                    .position(|(value, _)| Some(value.as_str()) == now);
+                drop(state);
+                if let Some((value, name)) =
+                    modes.get(at.map_or(0, |at| at + 1) % modes.len().max(1))
+                {
+                    app.mode = Some(name.clone());
+                    let value = value.clone();
+                    tokio::spawn(async move {
+                        if let Err(why) = inner.set_option("mode", value).await {
+                            let _ = inner.tx.send(Msg::Error(why));
+                        }
+                    });
+                }
+            }
+            // The TUI itself answers the cards.
+            Effect::SetAutoApprove(_) => {}
+            other => return Some(other),
+        }
+        None
+    }
+
+    /// A command that the agent answers like a prompt.
+    fn command(&self, app: &mut App, command: &str) {
+        app.start_command();
+        let (inner, command) = (self.inner.clone(), command.to_owned());
+        tokio::spawn(async move { inner.prompt(command, Vec::new()).await });
+    }
+
+    /// Shows what the agent has to say.
+    pub fn show(&self, app: &mut App, news: News) -> Vec<Effect> {
+        match news {
+            // It has stopped since, and `Gone` says so.
+            News::Ready | News::Ended(_) if self.inner.has_ended() => {}
+            News::Ready => {
+                self.settings(app);
+                let model = app.model.clone();
+                return app.agent_ready(Ok(model));
+            }
+            News::Gone(why) => {
+                if app.running() {
+                    app.queue.clear();
+                    app.run_ended(Some(why.clone()));
+                }
+                // The first reason says more than that it has stopped.
+                if !matches!(app.phase, Phase::Unavailable(_)) {
+                    app.phase = Phase::Unavailable(why);
+                    self.settings(app);
+                }
+            }
+            News::Update(update) => {
+                self.settings(app);
+                show_update(app, &update, &self.inner.cwd);
+            }
+            News::Asked(call) => {
+                let id = show_call(app, &call, &self.inner.cwd, false);
+                app.transcript
+                    .update_tool(&id, |t| t.status = ToolStatus::Approval);
+            }
+            News::Answered(id, allowed) => app.transcript.update_tool(&id, |t| {
+                t.status = match allowed {
+                    true => ToolStatus::Requested,
+                    false => ToolStatus::Denied,
+                }
+            }),
+            News::Ended(Ok(reason)) => {
+                app.run_stopped(&reason);
+                return app.run_ended(None);
+            }
+            News::Ended(Err(why)) => return app.run_ended(Some(why)),
+            News::Sessions(sessions, open) => {
+                if let Some(open) = sessions.iter().find(|s| Some(s.id) == open) {
+                    app.session = Some(open.clone());
+                }
+                app.set_sessions(sessions);
+            }
+        }
+        Vec::new()
+    }
+
+    /// The names of the agent, its model and its mode.
+    fn settings(&self, app: &mut App) {
+        let state = lock(&self.inner.state);
+        app.transcript.agent = Some(state.agent.clone()).filter(|_| !state.is_agentos);
+        let model = state.current("model").unwrap_or(&state.agent);
+        if app.model != model {
+            app.model = model.to_owned();
+        }
+        let mode = state.current("mode");
+        let modes = state.choices("mode");
+        app.mode = modes
+            .into_iter()
+            .find(|(value, _)| Some(value.as_str()) == mode)
+            .map(|(_, name)| name);
+    }
+
+    /// Ends the agent: it gets a moment to store what it has.
+    pub async fn end(mut self) {
+        lock(&self.inner.out).take();
+        if let Some(child) = &mut self.child {
+            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+        }
+    }
+}
+
+enum Reopen {
+    New,
+    Load(String),
+    Option(&'static str, String),
+}
+
+fn options(answer: &Value) -> Option<Vec<Value>> {
+    answer["configOptions"].as_array().cloned()
+}
+
+fn risk(kind: &str) -> &'static str {
+    match kind {
+        "read" | "search" => "reads only",
+        "edit" | "delete" | "move" => "changes files",
+        "execute" => "runs a program",
+        "fetch" => "uses the network",
+        _ => "uses a tool",
+    }
+}
+
+/// What "always" covers, from the words of the option.
+fn covers(option: &Value) -> String {
+    let name = option["name"].as_str().unwrap_or_default();
+    let name = name.strip_prefix("Always allow").unwrap_or(name);
+    let name = name.trim().trim_end_matches("in this session").trim();
+    match name {
+        "" => "calls like this".into(),
+        name => name.to_owned(),
+    }
+}
+
+fn show_update(app: &mut App, update: &Value, cwd: &std::path::Path) {
+    let text = || update["content"]["text"].as_str().unwrap_or_default();
+    match update["sessionUpdate"].as_str().unwrap_or_default() {
+        "agent_message_chunk" => {
+            let begins = !matches!(app.transcript.last(), Some(Entry::Assistant { .. }));
+            if begins && !app.running() && after_question(app) {
+                app.say(String::new());
+            }
+            let text = text().to_owned();
+            app.on_event(AgentEvent::ModelResponseChunk { text });
+        }
+        // The TUI shows what the person writes by itself; this is an
+        // earlier conversation.
+        "user_message_chunk" if !app.running() => match update["content"]["type"].as_str() {
+            Some("image") => app.transcript.push(Entry::User("[image]".into())),
+            _ => app.transcript.push(Entry::User(text().to_owned())),
+        },
+        "user_message_chunk" => app.joined(text()),
+        "tool_call" | "tool_call_update" => {
+            if !app.running() && after_question(app) {
+                app.say(String::new());
+            }
+            show_call(app, update, cwd, true);
+        }
+        "plan" => {
+            let entries = update["entries"].as_array().into_iter().flatten();
+            let tasks = entries.map(|entry| {
+                let status = match entry["status"].as_str() {
+                    Some("completed") => "done",
+                    Some("in_progress") => "in_progress",
+                    _ => "pending",
+                };
+                json!({ "title": entry["content"], "status": status })
+            });
+            let input = json!({ "tasks": tasks.collect::<Vec<_>>() });
+            let id = uuid::Uuid::now_v7().to_string();
+            let list = Tool::new(id, TASK_LIST.into(), input, ToolStatus::Done);
+            app.transcript.push(Entry::Tool(list.into()));
+        }
+        // Of this agent these are its skills, of another one its commands.
+        "available_commands_update" => {
+            let commands = update["availableCommands"].as_array().into_iter().flatten();
+            app.set_skills(commands.filter_map(|command| {
+                let about = command["description"].as_str().unwrap_or_default();
+                Some((command["name"].as_str()?.to_owned(), about.to_owned()))
+            }));
+        }
+        "usage_update" => {
+            if let Some(used) = update["used"].as_u64() {
+                app.used(used, update["size"].as_u64());
+            }
+        }
+        "notice" => {
+            let of = |key: &str| update[key].as_str().unwrap_or_default();
+            let level = match of("severity") {
+                "error" => Level::Error,
+                "warning" => Level::Warn,
+                _ => Level::Info,
+            };
+            app.notice(level, format!("{}: {}", of("title"), of("description")));
+        }
+        _ => {}
+    }
+}
+
+fn after_question(app: &App) -> bool {
+    matches!(
+        app.transcript.last(),
+        None | Some(Entry::User(_) | Entry::Images(_))
+    )
+}
+
+/// A call as the TUI knows its own ones.
+fn tool_of(call: &Value) -> Tool {
+    let id = call["toolCallId"].as_str().unwrap_or_default().to_owned();
+    let input = match &call["rawInput"] {
+        Value::Object(fields) => Value::Object(fields.clone()),
+        _ => json!({}),
+    };
+    let kind = call["kind"].as_str().unwrap_or("tool");
+    let name = match call["name"].as_str() {
+        Some(name) => name,
+        None if kind == "execute" && input["command"].is_string() => "shell",
+        None => kind,
+    };
+    let mut tool = Tool::new(id, name.to_owned(), input, ToolStatus::Requested);
+    if call["name"].is_null() {
+        tool.title = call["title"].as_str().map(str::to_owned);
+    }
+    tool
+}
+
+/// Shows a call, or what is new about it, and returns its id.
+fn show_call(app: &mut App, call: &Value, cwd: &std::path::Path, with_text: bool) -> String {
+    let id = call["toolCallId"].as_str().unwrap_or_default().to_owned();
+    if app.transcript.tool_index(&id).is_none() {
+        app.add_tool(tool_of(call));
+    }
+    let change = change_of(call, cwd);
+    let has_content = with_text && call["content"].is_array();
+    let text = texts(call);
+    let text = text.iter().map(|t| unfenced(t)).collect::<Vec<_>>();
+    let text = text.join("\n");
+    app.transcript.update_tool(&id, |t| {
+        if let Some(fields) = call["rawInput"].as_object().filter(|f| !f.is_empty()) {
+            t.input = Value::Object(fields.clone());
+        }
+        if let (Some(title), true) = (call["title"].as_str(), t.title.is_some()) {
+            t.title = Some(title.to_owned());
+        }
+        // Only the first update says at which line the change is.
+        if let Some(mut change) = change {
+            change.whole |= t.change.as_ref().is_some_and(|known| {
+                known.whole && known.old == change.old && known.new == change.new
+            });
+            t.change = Some(change);
+        }
+        let ended = match call["status"].as_str() {
+            Some("in_progress") => {
+                t.started.get_or_insert_with(std::time::Instant::now);
+                t.status = ToolStatus::Running;
+                None
+            }
+            Some("completed") => Some(ToolStatus::Done),
+            Some("failed") => Some(ToolStatus::Failed),
+            _ => None,
+        };
+        let Some(ended) = ended else {
+            if has_content && !text.is_empty() {
+                t.live = format!("{text}\n").into_bytes();
+            }
+            return;
+        };
+        t.duration_ms = t.started.map(|s| s.elapsed().as_millis() as u64);
+        t.live.clear();
+        // "Not run." says less than that the person refused.
+        if t.status == ToolStatus::Denied {
+            return;
+        }
+        t.status = ended;
+        match ended {
+            ToolStatus::Failed => t.error = Some(text).filter(|_| has_content),
+            _ if has_content => t.output = Some(text),
+            _ => {}
+        }
+    });
+    id
+}
+
+/// The texts in the content of a call.
+fn texts(call: &Value) -> Vec<String> {
+    let content = call["content"].as_array().into_iter().flatten();
+    content
+        .filter(|part| part["type"] == "content")
+        .filter_map(|part| part["content"]["text"].as_str())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `text` without the code fence around all of it.
+fn unfenced(text: &str) -> &str {
+    let inside = || {
+        let ticks = text.len() - text.trim_start_matches('`').len();
+        let (fence, rest) = text.split_at_checked(ticks).filter(|_| ticks >= 3)?;
+        let (_, body) = rest.split_once('\n')?;
+        let body = body.trim_end().strip_suffix(fence)?;
+        Some(body.strip_suffix('\n').unwrap_or(body))
+    };
+    inside().unwrap_or(text)
+}
+
+fn change_of(call: &Value, cwd: &std::path::Path) -> Option<Change> {
+    let content = call["content"].as_array()?;
+    let diff = content.iter().find(|part| part["type"] == "diff")?;
+    let path = std::path::Path::new(diff["path"].as_str()?);
+    let old = diff["oldText"].as_str();
+    let new = diff["newText"].as_str()?;
+    // The agent says at which line the change is. When that is where the
+    // texts first differ, they start at line 1 of the file.
+    let same = |old: &str| {
+        let pairs = old.lines().zip(new.lines());
+        pairs.take_while(|(old, new)| old == new).count() as u64 + 1
+    };
+    let line = call["locations"][0]["line"].as_u64();
+    Some(Change {
+        path: path.strip_prefix(cwd).unwrap_or(path).display().to_string(),
+        whole: old.is_none_or(|old| line == Some(same(old))),
+        old: old.unwrap_or_default().to_owned(),
+        new: new.to_owned(),
+    })
+}
+
+/// Milliseconds since 1970 of an RFC 3339 time in UTC.
+pub fn millis(text: &str) -> Option<u64> {
+    let part = |range: std::ops::Range<usize>| text.get(range)?.parse::<u64>().ok();
+    let (year, month, day) = (part(0..4)?, part(5..7)?, part(8..10)?);
+    let seconds = part(11..13)? * 3600 + part(14..16)? * 60 + part(17..19)?;
+    // Howard Hinnant's `days_from_civil`.
+    let year = year.checked_sub(u64::from(month <= 2))?;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day.checked_sub(1)?;
+    let days = 365 * year + year / 4 - year / 100 + year / 400 + day_of_year;
+    Some((days.checked_sub(719_468)? * 86_400 + seconds) * 1000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app() -> App {
+        let mut app = App::new("~/p".into(), None, "m/x".into(), None);
+        app.agent_ready(Ok("m/x".into()));
+        app
+    }
+
+    fn cwd() -> &'static std::path::Path {
+        std::path::Path::new("/p")
+    }
+
+    fn last_tool(app: &App) -> Tool {
+        match app.transcript.last() {
+            Some(Entry::Tool(tool)) => Tool::clone(tool),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_edit_keeps_its_diff_and_its_line_numbers() {
+        let mut app = app();
+        let diff = json!({
+            "type": "diff", "path": "/p/src/a.rs", "oldText": "a\nb\n", "newText": "a\nc\n",
+        });
+        let call = json!({
+            "sessionUpdate": "tool_call", "toolCallId": "1", "name": "edit_file",
+            "title": "Edit src/a.rs", "kind": "edit", "status": "pending",
+            "rawInput": { "path": "src/a.rs" },
+            "locations": [{ "path": "/p/src/a.rs", "line": 2 }], "content": [diff],
+        });
+        show_update(&mut app, &call, cwd());
+        let change = last_tool(&app).change.unwrap();
+        assert_eq!((change.path.as_str(), change.whole), ("src/a.rs", true));
+        // The last update has the diff again, without its line.
+        let done = json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "1", "status": "completed",
+            "content": call["content"],
+        });
+        show_update(&mut app, &done, cwd());
+        let tool = last_tool(&app);
+        assert_eq!(tool.status, ToolStatus::Done);
+        assert!(tool.change.is_some_and(|change| change.whole));
+    }
+
+    #[test]
+    fn a_command_of_another_agent_reads_like_our_own() {
+        let mut app = app();
+        let call = json!({
+            "sessionUpdate": "tool_call", "toolCallId": "1", "title": "bash", "kind": "execute",
+            "status": "in_progress", "rawInput": { "command": "ls" },
+        });
+        show_update(&mut app, &call, cwd());
+        let output = |text: &str| json!([{ "type": "content", "content": { "type": "text", "text": text } }]);
+        let mut update = json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "1",
+            "content": output("```\none\n```"),
+        });
+        show_update(&mut app, &update, cwd());
+        assert_eq!(last_tool(&app).live, b"one\n");
+        update["status"] = json!("completed");
+        update["content"] = output("````\none\n```\ntwo\n````");
+        show_update(&mut app, &update, cwd());
+        let tool = last_tool(&app);
+        assert_eq!(tool.name, "shell");
+        assert_eq!(tool.output.as_deref(), Some("one\n```\ntwo"));
+    }
+
+    #[test]
+    fn a_loaded_answer_comes_together() {
+        let mut app = app();
+        for (kind, text) in [
+            ("user_message_chunk", "hi"),
+            ("agent_message_chunk", "hel"),
+            ("agent_message_chunk", "lo"),
+        ] {
+            let update = json!({
+                "sessionUpdate": kind, "content": { "type": "text", "text": text },
+            });
+            show_update(&mut app, &update, cwd());
+        }
+        assert!(matches!(
+            app.transcript.last(),
+            Some(Entry::Assistant { text }) if text == "hello"
+        ));
+    }
+
+    #[test]
+    fn always_says_what_it_covers() {
+        let named = |name: &str| covers(&json!({ "name": name }));
+        assert_eq!(
+            named("Always allow file edits in this session"),
+            "file edits"
+        );
+        assert_eq!(named("Always allow"), "calls like this");
+    }
+
+    #[test]
+    fn times_are_read() {
+        assert_eq!(millis("1970-01-02T00:00:01Z"), Some(86_401_000));
+        assert_eq!(millis("2026-12-29T13:18:05.123Z"), Some(1_798_550_285_000));
+        assert_eq!(millis("yesterday"), None);
+    }
+}

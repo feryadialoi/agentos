@@ -3,8 +3,12 @@
 use std::path::Path;
 
 use agentos::Agent;
-use agentos::mcp_hub::ServerHealth;
+use agentos::config::McpServerEntry;
+use agentos::mcp_hub::{HubSource, ServerHealth};
+use agentos_codemode::McpCapabilitySource;
 use agentos_core::secrets::{redact, redact_owned};
+
+use crate::config_resolve::ResolvedConfig;
 
 /// How much of a running command's output is shown: its end.
 const MAX_LIVE: usize = 16 * 1024;
@@ -27,6 +31,35 @@ pub fn whole_lines(bytes: &[u8]) -> Option<String> {
     let end = bytes.iter().rposition(|byte| *byte == b'\n')?;
     let text = String::from_utf8_lossy(&bytes[..end]);
     Some(redact_owned(text.into_owned())).filter(|text| !text.is_empty())
+}
+
+/// Name and description of each skill an agent with these settings has.
+pub fn skills(resolved: &ResolvedConfig) -> Vec<(String, String)> {
+    if !resolved.skills_enabled {
+        return Vec::new();
+    }
+    let roots = crate::skill_roots_of(resolved);
+    let roots: Vec<(agentos_skills::SkillSource, &Path)> = roots
+        .iter()
+        .map(|(source, path)| (*source, path.as_path()))
+        .collect();
+    agentos_skills::discover(&roots)
+        .into_iter()
+        .filter(|skill| skill.shadowed_by.is_none())
+        .map(|skill| (skill.name, skill.description))
+        .collect()
+}
+
+/// What the model is told when a message begins with the command of a skill.
+pub fn skill_note(text: &str, skills: &[(String, String)]) -> Option<String> {
+    let name = text.trim_start().strip_prefix('/')?;
+    let name = name.split_whitespace().next()?;
+    skills.iter().any(|(skill, _)| skill == name).then(|| {
+        format!(
+            "The person used the command /{name}. Load the skill {name:?} with \
+             load_skill and follow it; the text after the command says what for."
+        )
+    })
 }
 
 /// Takes back the file changes of the last run in `folder` that made any, and
@@ -71,6 +104,61 @@ pub fn servers<'a>(
             Some((name.clone(), health))
         })
         .collect()
+}
+
+/// An MCP server as the chat lists it.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Server {
+    pub name: String,
+    /// "connected", or why it is not.
+    pub state: String,
+    pub connected: bool,
+    /// `false`: a person switched it off.
+    pub on: bool,
+    /// Name and description of each tool.
+    pub tools: Vec<(String, String)>,
+}
+
+/// The MCP servers in `names` with their tools.
+pub async fn server_list<'a>(
+    agent: &Agent,
+    names: impl Iterator<Item = &'a String>,
+) -> Vec<Server> {
+    let Some(hub) = agent.mcp_hub() else {
+        return Vec::new();
+    };
+    // Also connects again what is down and due for another try.
+    let known = HubSource(hub.clone()).list().await;
+    let tools_of = |server: &str| {
+        let own = known.iter().filter(|tool| tool.server == server);
+        own.map(|tool| (tool.name.clone(), tool.description.clone()))
+            .collect()
+    };
+    servers(agent, names)
+        .into_iter()
+        .map(|(name, health)| Server {
+            connected: health.is_ok(),
+            on: hub.is_enabled(&name),
+            tools: tools_of(&name),
+            state: match health {
+                Ok(_) => "connected".into(),
+                Err(why) => redact(&why).into_owned(),
+            },
+            name,
+        })
+        .collect()
+}
+
+/// Connects a server again, or switches it off for this agent.
+pub async fn switch_server(agent: &Agent, name: &str, entry: &McpServerEntry, on: bool) {
+    let Some(hub) = agent.mcp_hub() else {
+        return;
+    };
+    hub.set_enabled(name, on);
+    if on {
+        // How it went shows in the health of the server.
+        hub.reconnect(name, entry).await;
+    }
 }
 
 /// What [`servers`] found, as Markdown.

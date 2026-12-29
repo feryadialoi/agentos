@@ -3,6 +3,9 @@
 //! show a card in the TUI; sessions are the same SQLite/PostgreSQL store
 //! `agentos run --session` uses.
 //!
+//! `agentos code` is the same screen in front of an agent in a process of
+//! its own, reached over ACP (`client.rs`).
+//!
 //! Design notes:
 //! - The screen only changes in response to an event (a key, a mouse
 //!   action, a runtime event); the loop ticks only while something
@@ -13,11 +16,17 @@
 //!   and MCP server output never draw over the screen.
 
 mod app;
+mod charts;
+mod client;
+mod code;
 mod composer;
 mod diacritics;
+mod diff;
+mod dragon;
 mod graphics;
 mod images;
 mod markdown;
+mod pictures;
 mod theme;
 mod transcript;
 mod view;
@@ -43,16 +52,19 @@ use crossterm::event::{
     EventStream, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
-use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::terminal::{
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+};
 use futures::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::approval::{Grant, card_answer, grant_of, warnings};
 use crate::chat_text;
 use crate::config_resolve::ResolvedConfig;
+use crate::settings::{self, Setting, Settings};
 use app::{Answer, App, Effect, PendingApproval};
 
 /// Messages from background tasks to the event loop.
@@ -68,6 +80,7 @@ enum Msg {
     SessionLoaded(SessionSummary, Vec<Message>),
     ToolOutputs(SessionId, Vec<Message>),
     Models(Vec<String>),
+    Servers(Vec<chat_text::Server>),
     Approval(PendingApproval, oneshot::Sender<Answer>),
     /// A command printed this while it runs.
     Printed(String, Vec<u8>),
@@ -80,6 +93,22 @@ enum Msg {
     Attach(Result<(String, images::Prepared), String>),
     /// A thumbnail is ready to upload: key, RGBA, pixel and cell size.
     Thumb(u64, Vec<u8>, (u32, u32), (u16, u16)),
+    /// A diagram is drawn, or why it is not: key and the width it is for.
+    Picture(u64, Result<pictures::Image, String>),
+    /// The ACP agent of `agentos code` says something.
+    Acp(client::News),
+}
+
+/// Where the agent of the TUI runs.
+pub enum Behind {
+    /// In this process.
+    Here,
+    /// In a process of its own that speaks ACP: this command, or else
+    /// `agentos acp`; with this model, when one is given.
+    Acp {
+        agent: Option<String>,
+        model: Option<String>,
+    },
 }
 
 /// Asks the TUI about tool calls the policy marks `ask`.
@@ -132,6 +161,7 @@ impl TuiApproval {
             risk: risk(request.side_effect).to_owned(),
             warnings: warnings(request, note.as_ref()),
             always: grant.map(|grant| grant.covers.clone()),
+            change: diff::Change::of_call(&request.tool, &request.input),
         };
         // A dropped reply (TUI closed, run stopped) is no answer.
         let answer = match self.tx.send(Msg::Approval(pending, reply)) {
@@ -164,11 +194,15 @@ impl ApprovalHandler for TuiApproval {
 /// Sends what the events do not carry: what commands print while they run,
 /// and the results of the calls.
 #[derive(Debug)]
-struct Watching(mpsc::UnboundedSender<Msg>);
+struct Watching(mpsc::UnboundedSender<Msg>, Arc<Notify>);
 
 impl OutputView for Watching {
     fn printed(&self, call: &String, bytes: &[u8]) {
         let _ = self.0.send(Msg::Printed(call.clone(), bytes.to_vec()));
+    }
+
+    fn leave(&self) -> Option<Arc<Notify>> {
+        Some(self.1.clone())
     }
 }
 
@@ -343,7 +377,7 @@ fn copy_to_clipboard(text: &str) -> bool {
         && out.flush().is_ok()
 }
 
-fn home_relative(path: &std::path::Path) -> String {
+pub fn home_relative(path: &std::path::Path) -> String {
     let p = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let s = p.display().to_string();
     match std::env::var("HOME") {
@@ -439,6 +473,8 @@ fn load_models(resolved: &ResolvedConfig, current: String, tx: &mpsc::UnboundedS
 
 struct Run {
     cancel: CancellationToken,
+    /// Moves its running commands to the background.
+    leave: Arc<Notify>,
 }
 
 /// What the event loop holds between events.
@@ -450,6 +486,58 @@ struct LoopState {
     replies: HashMap<u64, oneshot::Sender<Answer>>,
     /// Kitty image ids uploaded, freed when the TUI ends.
     uploaded: Vec<u32>,
+    /// Images that a newer one replaces, freed once the next frame is drawn
+    /// without them.
+    replaced: Vec<u32>,
+}
+
+impl LoopState {
+    /// Uploads an image to the terminal.
+    fn upload(&mut self, image: &pictures::Image) -> Option<images::Thumb> {
+        let id = graphics::alloc_id();
+        let ((w, h), (cols, rows)) = (image.size, image.cells);
+        let mut out = std::io::stdout();
+        out.write_all(&graphics::kitty_upload(id, &image.rgba, w, h, cols, rows))
+            .and_then(|()| out.flush())
+            .ok()?;
+        self.uploaded.push(id);
+        Some(images::Thumb { id, cols, rows })
+    }
+
+    fn free_replaced(&mut self) {
+        let mut out = std::io::stdout();
+        for id in self.replaced.drain(..) {
+            let _ = out.write_all(&graphics::kitty_delete(id));
+            self.uploaded.retain(|uploaded| *uploaded != id);
+        }
+        let _ = out.flush();
+    }
+
+    /// Draws the chart of token use for the place it has on the screen.
+    /// Returns whether there is a new one to show.
+    fn draw_chart(&mut self, app: &mut App, cell: (u16, u16)) -> bool {
+        let Some(place) = app.regions.chart else {
+            return false;
+        };
+        let cells = (place.width, place.height);
+        let calls = app.calls.len();
+        if app
+            .chart
+            .as_ref()
+            .is_some_and(|c| c.calls == calls && (c.thumb.cols, c.thumb.rows) == cells)
+        {
+            return false;
+        }
+        let limit = app.context_size.unwrap_or_default();
+        let image = pictures::chart(&app.calls, limit, cell, cells);
+        let Some(thumb) = image.and_then(|image| self.upload(&image)) else {
+            return false;
+        };
+        let chart = app::Chart { thumb, calls };
+        self.replaced
+            .extend(app.chart.replace(chart).map(|old| old.thumb.id));
+        true
+    }
 }
 
 /// The session store, or in words for the person why there is none.
@@ -473,11 +561,11 @@ async fn open_store(resolved: &ResolvedConfig) -> Result<Arc<dyn SessionStore>, 
     })
 }
 
-pub async fn run(resolved: ResolvedConfig) -> Result<()> {
+pub async fn run(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
     // From here on logs go to the log file, so the store's own error lands
     // there too.
     let guard = TerminalGuard::enter()?;
-    let caps = guard.caps;
+    let mut caps = guard.caps;
     tracing::info!(
         kitty = caps.kitty,
         cell_w = caps.cell_w,
@@ -485,15 +573,18 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
         "terminal graphics"
     );
     // Without its store the chat still works, but it is only in memory.
-    let (store, sessions_off) = match open_store(&resolved).await {
-        Ok(store) => (store, None),
-        Err(why) => {
-            tracing::error!("sessions unavailable: {why}");
-            let memory: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
-            (memory, Some(why))
-        }
+    // An agent in a process of its own keeps its sessions itself.
+    let (store, sessions_off) = match behind {
+        Behind::Acp { .. } => (None, None),
+        Behind::Here => match open_store(&resolved).await {
+            Ok(store) => (Some(store), None),
+            Err(why) => {
+                tracing::error!("sessions unavailable: {why}");
+                let memory: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+                (Some(memory), Some(why))
+            }
+        },
     };
-    let store = Some(store);
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let approval = Arc::new(TuiApproval {
         tx: tx.clone(),
@@ -515,18 +606,34 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
             .unwrap_or_else(|| "no model set".into()),
         sessions_off,
     );
+    app.transcript.pictures.on = caps.kitty;
     let mut resolved = resolved;
-    spawn_build(
-        resolved.clone(),
-        store.clone(),
-        approval.clone(),
-        tx.clone(),
-    );
-    load_sessions(&store, &tx);
+    let client = match behind {
+        Behind::Acp { agent, model } => {
+            app.model = model.clone().unwrap_or_else(|| "connecting…".into());
+            let folder = approval.folder.clone();
+            let (agent, tx) = (agent.as_deref(), tx.clone());
+            Some(client::start(agent, model, folder, caps.kitty, tx))
+        }
+        Behind::Here => {
+            app.set_skills(chat_text::skills(&resolved));
+            spawn_build(
+                resolved.clone(),
+                store.clone(),
+                approval.clone(),
+                tx.clone(),
+            );
+            load_sessions(&store, &tx);
+            None
+        }
+    };
 
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        restore_terminal();
+        // A diagram that fails costs only itself.
+        if !pictures::drawing() {
+            restore_terminal();
+        }
         default_hook(info);
     }));
     /// One terminal input event: keys, pastes (an image file attaches) and
@@ -587,18 +694,36 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
         }
     }
 
+    /// Draws a frame, which the terminal shows at once and not in pieces.
+    fn paint(
+        terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+        app: &mut App,
+        info: &mut Option<view::FrameInfo>,
+    ) -> std::io::Result<()> {
+        let mut out = std::io::stdout();
+        crossterm::queue!(out, BeginSynchronizedUpdate)?;
+        let drawn = terminal
+            .draw(|f| *info = Some(view::draw(f, app)))
+            .map(drop);
+        // The hidden cursor of the terminal waits where text is typed: the
+        // window of an input method opens there.
+        if let Some((x, y)) = app.regions.cursor {
+            crossterm::queue!(out, crossterm::cursor::MoveTo(x, y))?;
+        }
+        crossterm::execute!(out, EndSynchronizedUpdate)?;
+        drawn
+    }
+
     let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
     terminal.clear()?;
 
     let mut st = LoopState::default();
     let mut input = EventStream::new();
     let mut info = None::<view::FrameInfo>;
-    terminal.draw(|f| info = Some(view::draw(f, &mut app)))?;
+    paint(&mut terminal, &mut app, &mut info)?;
 
     loop {
-        let tick = app
-            .animating()
-            .then(|| tokio::time::sleep(Duration::from_millis(120)));
+        let tick = app.moves_in().map(tokio::time::sleep);
         let mut effects: Vec<Effect> = Vec::new();
         tokio::select! {
             ev = input.next() => {
@@ -622,10 +747,14 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
             }
             msg = rx.recv() => {
                 if let Some(msg) = msg {
-                    effects = handle_msg(&mut app, msg, &mut st, &store, &tx);
+                    let mut handle = |app: &mut App, msg| match (msg, &client) {
+                        (Msg::Acp(news), Some(client)) => client.show(app, news),
+                        (msg, _) => handle_msg(app, msg, &mut st, &store, &tx),
+                    };
+                    effects = handle(&mut app, msg);
                     // Take everything else already waiting, then draw once.
                     while let Ok(msg) = rx.try_recv() {
-                        effects.extend(handle_msg(&mut app, msg, &mut st, &store, &tx));
+                        effects.extend(handle(&mut app, msg));
                     }
                 }
             }
@@ -638,8 +767,15 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
         while !effects.is_empty() {
             let mut next = Vec::new();
             for effect in effects {
+                let effect = match &client {
+                    Some(client) => client.handle(&mut app, effect),
+                    None => Some(effect),
+                };
+                let Some(effect) = effect else { continue };
                 match effect {
                     Effect::Quit => quit = true,
+                    // Only an agent behind ACP has modes.
+                    Effect::NextMode => {}
                     Effect::Send(prompt, attachments) => match st.agent.clone() {
                         Some(a) => {
                             st.run = Some(start_run(
@@ -681,7 +817,14 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
                             let _ = tx.send(Msg::Attach(r));
                         });
                     }
-                    Effect::Cancel => {
+                    Effect::Background => {
+                        if let Some(r) = &st.run {
+                            r.leave.notify_waiters();
+                        }
+                    }
+                    // This chat has no way into the turn: it stops, and what
+                    // waits is sent at once.
+                    Effect::Cancel | Effect::SendNow(_) => {
                         if let Some(r) = &st.run {
                             r.cancel.cancel();
                         }
@@ -738,13 +881,60 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
                             });
                         });
                     }
-                    Effect::Servers => match &st.agent {
+                    effect @ (Effect::Servers | Effect::Server(..)) => match &st.agent {
                         Some(agent) => {
-                            let servers = chat_text::servers(agent, resolved.mcp_servers.keys());
-                            app.say(chat_text::servers_text(servers));
+                            let (agent, tx) = (agent.clone(), tx.clone());
+                            let known = resolved.mcp_servers.clone();
+                            tokio::spawn(async move {
+                                if let Effect::Server(name, on) = effect {
+                                    if let Some(entry) = known.get(&name) {
+                                        chat_text::switch_server(&agent, &name, entry, on).await;
+                                    }
+                                }
+                                let servers = chat_text::server_list(&agent, known.keys()).await;
+                                let _ = tx.send(Msg::Servers(servers));
+                            });
                         }
-                        None => app.toast("the agent is not ready yet"),
+                        None => {
+                            app.overlay = None;
+                            app.toast("the agent is not ready yet");
+                        }
                     },
+                    Effect::Settings => match Settings::read(&resolved.workspace) {
+                        Ok(settings) => app.set_settings(settings),
+                        Err(error) => app.toast(format!("{error:#}")),
+                    },
+                    Effect::SaveSetting(setting, value) => {
+                        let saved = settings::save(setting, value.as_deref())
+                            .and_then(|()| Settings::read(&resolved.workspace));
+                        match saved {
+                            Err(error) => app.toast(format!("not saved: {error:#}")),
+                            Ok(now) => {
+                                let counts =
+                                    value.is_none() || now.get(setting) == value.as_deref();
+                                app.toast(match (counts, setting) {
+                                    (false, _) => {
+                                        "saved, but this project or the environment sets another one"
+                                    }
+                                    (true, Setting::Model) => "saved, for new sessions",
+                                    (true, _) => "saved, from your next message on",
+                                });
+                                // An agent behind ACP reads them by itself.
+                                if client.is_none() && setting != Setting::Model {
+                                    resolved.user_nickname = now.user_nickname.clone();
+                                    resolved.agent_name =
+                                        now.agent_nickname.clone().unwrap_or_default();
+                                    spawn_build(
+                                        resolved.clone(),
+                                        store.clone(),
+                                        approval.clone(),
+                                        tx.clone(),
+                                    );
+                                }
+                                app.set_settings(now);
+                            }
+                        }
+                    }
                     Effect::Copy(text) => {
                         let n = text.chars().count();
                         if copy_to_clipboard(&text) {
@@ -760,7 +950,24 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
         if quit {
             break;
         }
-        terminal.draw(|f| info = Some(view::draw(f, &mut app)))?;
+        // Another font size, or a pane that had no size yet at the start.
+        if caps.kitty && caps.update_cell() {
+            app.transcript.pictures.redraw();
+            st.replaced.extend(app.chart.take().map(|old| old.thumb.id));
+        }
+        paint(&mut terminal, &mut app, &mut info)?;
+        let cell = (caps.cell_w, caps.cell_h);
+        if caps.kitty && st.draw_chart(&mut app, cell) {
+            paint(&mut terminal, &mut app, &mut info)?;
+        }
+        st.free_replaced();
+        for wanted in app.transcript.pictures.take_wanted() {
+            let tx = tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let image = pictures::draw(&wanted, cell);
+                let _ = tx.send(Msg::Picture(wanted.key, image));
+            });
+        }
     }
 
     if let Some(r) = st.run {
@@ -772,6 +979,10 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
     }
     let _ = out.flush();
     drop(terminal);
+    drop(guard);
+    if let Some(client) = client {
+        client.end().await;
+    }
     Ok(())
 }
 
@@ -843,23 +1054,29 @@ fn handle_msg(
             app.toast(e);
             Vec::new()
         }
-        Msg::Thumb(key, rgba, (w, h), (cols, rows)) => {
-            let id = graphics::alloc_id();
-            let mut out = std::io::stdout();
-            if out
-                .write_all(&graphics::kitty_upload(id, &rgba, w, h, cols, rows))
-                .and_then(|_| out.flush())
-                .is_ok()
-            {
-                st.uploaded.push(id);
-                app.set_thumb(key, images::Thumb { id, cols, rows });
+        Msg::Thumb(key, rgba, size, cells) => {
+            if let Some(thumb) = st.upload(&pictures::Image { rgba, size, cells }) {
+                app.set_thumb(key, thumb);
             }
             Vec::new()
         }
+        Msg::Picture(key, image) => {
+            let failed = || "the terminal does not take it".to_owned();
+            let drawn = image.and_then(|image| st.upload(&image).ok_or_else(failed));
+            let old = app.transcript.pictures.drawn(key, drawn);
+            st.replaced.extend(old.map(|old| old.id));
+            Vec::new()
+        }
+        // The loop hands these to the client.
+        Msg::Acp(_) => Vec::new(),
         Msg::ToolOutputs(id, m) => {
             if app.session.as_ref().is_some_and(|s| s.id == id) {
                 app.tool_outputs(&m);
             }
+            Vec::new()
+        }
+        Msg::Servers(servers) => {
+            app.set_servers(servers);
             Vec::new()
         }
         Msg::Models(list) => {
@@ -901,13 +1118,15 @@ fn start_run(
     let tx = cards.tx.clone();
     let cancel = CancellationToken::new();
     let token = cancel.clone();
-    let watching = Arc::new(Watching(tx.clone()));
+    let leave = Arc::new(Notify::new());
+    let watching = Arc::new(Watching(tx.clone(), leave.clone()));
     let mut options = RunOptions {
         tool_policy: RunToolPolicy {
             // Whoever sits at this terminal runs agentos as themselves.
             owner: true,
             journal: Some(watching.clone()),
             output: Some(watching),
+            ephemeral_context: chat_text::skill_note(&prompt, &chat_text::skills(&resolved)),
             ..RunToolPolicy::default()
         },
         images: attachments
@@ -985,5 +1204,5 @@ fn start_run(
         }
         let _ = tx.send(Msg::RunEnded { session, error });
     });
-    Run { cancel }
+    Run { cancel, leave }
 }

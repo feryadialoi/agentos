@@ -4,8 +4,8 @@
 mod content;
 mod describe;
 pub mod host;
-mod records;
-mod rpc;
+pub(crate) mod records;
+pub(crate) mod rpc;
 mod session;
 mod setup;
 mod turn;
@@ -188,6 +188,20 @@ impl Server {
                 });
                 return Done::Now(done);
             }
+            // Not in the protocol: `_meta` of the capabilities names them.
+            "_agentos/steer" => {
+                let done = self.live_of(&params).and_then(|session| {
+                    Ok(json!({ "taken": session.steer(text(&params, "text")?) }))
+                });
+                return Done::Now(done);
+            }
+            "_agentos/background" => {
+                let done = self.live_of(&params).map(|session| {
+                    session.leave_commands();
+                    json!({})
+                });
+                return Done::Now(done);
+            }
             _ => {}
         }
 
@@ -209,7 +223,7 @@ impl Server {
             }
             "session/new" | "session/load" | "session/resume" | "session/list"
             | "session/close" | "session/delete" | "session/set_title" | "session/options"
-            | "authenticate" | "auth/status" => None,
+            | "authenticate" | "auth/status" | "_agentos/servers" => None,
             _ => {
                 return Done::Now(Err(RpcError::new(
                     METHOD_NOT_FOUND,
@@ -296,6 +310,10 @@ impl Server {
                 }
             }
             "auth/status" => Ok(sign_in().await.status()),
+            "_agentos/servers" => {
+                let change = params["name"].as_str().zip(params["on"].as_bool());
+                self.live_of(params)?.manage_servers(change).await
+            }
             _ => Err(RpcError::internal("unhandled method")),
         }
     }
@@ -334,6 +352,7 @@ impl Server {
                     "systemPrompt": { "mode": { "override": {} } },
                 },
                 "auth": { "status": {} },
+                "_meta": { "agentos": { "steer": true, "background": true, "servers": true } },
             },
             "authMethods": methods,
         }))

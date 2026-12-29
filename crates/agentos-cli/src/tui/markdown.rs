@@ -3,16 +3,22 @@
 //! quotes, rules, links (target kept visible so it can be copied) and
 //! tables (aligned when they fit, one row per line when they do not).
 
-use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use super::code::{self, Language};
+use super::graphics::{id_color, placeholder};
+use super::images::Thumb;
+use super::pictures::{Kind, Pictures, Shown};
 use super::theme;
-use super::wrap::{width, wrap};
+use super::wrap::{truncate, width, wrap};
 
-pub fn render(md: &str, cols: usize, indent: usize) -> Vec<Line<'static>> {
+pub fn render(md: &str, cols: usize, indent: usize, pictures: &Pictures) -> Vec<Line<'static>> {
     let mut r = Renderer {
         cols,
+        pictures,
+        language: String::new(),
         indent: " ".repeat(indent),
         out: Vec::new(),
         spans: Vec::new(),
@@ -29,8 +35,11 @@ pub fn render(md: &str, cols: usize, indent: usize) -> Vec<Line<'static>> {
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_TASKLISTS);
-    for event in Parser::new_ext(md, opts) {
-        r.event(event);
+    for (event, range) in Parser::new_ext(md, opts).into_offset_iter() {
+        match event {
+            Event::End(TagEnd::CodeBlock) => r.end_code(is_closed(&md[range])),
+            event => r.event(event),
+        }
     }
     r.flush();
     if r.out.is_empty() {
@@ -39,14 +48,59 @@ pub fn render(md: &str, cols: usize, indent: usize) -> Vec<Line<'static>> {
     r.out
 }
 
+/// Whether a fenced block has its closing fence: while an answer comes in,
+/// the last block has not.
+fn is_closed(block: &str) -> bool {
+    let block = block.trim_end();
+    let last = block.lines().skip(1).last().unwrap_or_default();
+    let last = last.trim_start_matches([' ', '>']);
+    last.len() >= 3 && (last.chars().all(|c| c == '`') || last.chars().all(|c| c == '~'))
+}
+
+/// `line` on the surface that code stands on, across all columns.
+pub fn on_surface(mut line: Line<'static>, cols: usize) -> Line<'static> {
+    let used: usize = line.spans.iter().map(|s| width(&s.content)).sum();
+    line.spans
+        .push(Span::raw(" ".repeat(cols.saturating_sub(used))));
+    for span in &mut line.spans {
+        span.style = theme::on_surface().patch(span.style);
+    }
+    line
+}
+
+/// The cells that show an uploaded picture.
+pub fn picture_rows(thumb: Thumb) -> impl Iterator<Item = Vec<Span<'static>>> {
+    let style = Style::default().fg(id_color(thumb.id));
+    (0..thumb.rows).map(move |row| {
+        let cells = (0..thumb.cols).map(|col| Span::styled(placeholder(row, col), style));
+        cells.collect()
+    })
+}
+
 struct Table {
-    rows: Vec<Vec<String>>,
+    rows: Vec<Vec<Vec<Span<'static>>>>,
+    align: Vec<Alignment>,
     head_rows: usize,
     in_head: bool,
 }
 
-struct Renderer {
+/// Whether a cell is a number, maybe with a unit: `-12.5%`, `$3`, `685ms`.
+fn is_amount(cell: &str) -> bool {
+    let cell = cell
+        .trim()
+        .trim_start_matches(['+', '-', '−', '~', '$', '€']);
+    let unit = cell.trim_start_matches(|c: char| c.is_ascii_digit() || ".,-–".contains(c));
+    let unit = unit.trim_start();
+    cell.starts_with(|c: char| c.is_ascii_digit())
+        && unit.chars().count() <= 3
+        && unit.chars().all(|c| c.is_alphabetic() || "%/".contains(c))
+}
+
+struct Renderer<'a> {
     cols: usize,
+    pictures: &'a Pictures,
+    /// What the fence of the open code block says.
+    language: String,
     indent: String,
     out: Vec<Line<'static>>,
     spans: Vec<Span<'static>>,
@@ -62,7 +116,53 @@ struct Renderer {
     need_blank: bool,
 }
 
-impl Renderer {
+impl Renderer<'_> {
+    /// The code of a block in its colors, or the picture it describes.
+    fn end_code(&mut self, closed: bool) {
+        let code = self.code.take().unwrap_or_default();
+        let mut first = self.base_prefix();
+        if !self.lists.is_empty() {
+            first.push(Span::raw("  "));
+        }
+        self.need_blank = true;
+        let before: usize = first.iter().map(|s| width(&s.content)).sum();
+        let room = self.cols.saturating_sub(before);
+        let kind = Kind::of(&self.language, &code).filter(|_| closed);
+        let shown = kind.map(|kind| self.pictures.show(kind, &code, room as u16));
+        if let Some(Shown::Thumb(thumb)) = shown {
+            // In the middle.
+            first.push(Span::raw(" ".repeat((room - thumb.cols as usize) / 2)));
+            for cells in picture_rows(thumb) {
+                self.out.push(Line::from([first.clone(), cells].concat()));
+            }
+            return;
+        }
+        let prefix = first.clone();
+        first.push(Span::styled("▏ ", theme::faint()));
+        let language = Language::named(&self.language);
+        let mut lines = code::lines(language, code.trim_end_matches('\n'));
+        if lines.is_empty() {
+            lines.push(Vec::new());
+        }
+        for spans in lines {
+            let rows = wrap(&spans, self.cols, &first, &first);
+            self.out
+                .extend(rows.into_iter().map(|row| on_surface(row, self.cols)));
+        }
+        let note = match shown {
+            Some(Shown::Failed(why)) => {
+                let why = why.lines().next().unwrap_or_default().to_owned();
+                Span::styled(
+                    truncate(&format!("⚠ not drawn: {why}"), room),
+                    Style::default().fg(theme::WARN),
+                )
+            }
+            Some(Shown::Drawing) => Span::styled("drawing…", theme::faint()),
+            _ => return,
+        };
+        self.out.push(Line::from([prefix, vec![note]].concat()));
+    }
+
     fn style(&self) -> Style {
         *self.styles.last().expect("base style")
     }
@@ -125,14 +225,20 @@ impl Renderer {
             code.push_str(t);
             return;
         }
-        if let Some(table) = self.table.as_mut() {
-            if let Some(cell) = table.rows.last_mut().and_then(|r| r.last_mut()) {
-                cell.push_str(t);
-            }
-            return;
-        }
         let style = self.style();
-        self.spans.push(Span::styled(t.to_owned(), style));
+        self.put(Span::styled(t.to_owned(), style));
+    }
+
+    /// Adds to the open cell of a table, else to the paragraph.
+    fn put(&mut self, span: Span<'static>) {
+        match self.table.as_mut() {
+            Some(table) => {
+                if let Some(cell) = table.rows.last_mut().and_then(|r| r.last_mut()) {
+                    cell.push(span);
+                }
+            }
+            None => self.spans.push(span),
+        }
     }
 
     fn event(&mut self, event: Event<'_>) {
@@ -141,16 +247,8 @@ impl Renderer {
             Event::End(tag) => self.end(tag),
             Event::Text(t) => self.text(&t),
             Event::Code(t) => {
-                if let Some(table) = self.table.as_mut() {
-                    if let Some(cell) = table.rows.last_mut().and_then(|r| r.last_mut()) {
-                        cell.push_str(&t);
-                    }
-                } else {
-                    self.spans.push(Span::styled(
-                        t.into_string(),
-                        Style::default().fg(theme::CODE),
-                    ));
-                }
+                let style = Style::default().fg(theme::CODE);
+                self.put(Span::styled(t.into_string(), style));
             }
             Event::SoftBreak => self.text(" "),
             Event::HardBreak => self.text("\n"),
@@ -196,9 +294,16 @@ impl Renderer {
                 self.quote += 1;
                 self.push_style(theme::dim().add_modifier(Modifier::ITALIC));
             }
-            Tag::CodeBlock(_) => {
+            Tag::CodeBlock(kind) => {
                 self.flush();
                 self.blank();
+                self.language = match kind {
+                    CodeBlockKind::Fenced(info) => {
+                        let first = info.split([' ', ',', '{']).next();
+                        first.unwrap_or_default().to_owned()
+                    }
+                    CodeBlockKind::Indented => String::new(),
+                };
                 self.code = Some(String::new());
             }
             Tag::List(start) => {
@@ -233,11 +338,12 @@ impl Renderer {
                 self.spans
                     .push(Span::styled(format!("[image {dest_url}] "), theme::dim()));
             }
-            Tag::Table(_) => {
+            Tag::Table(align) => {
                 self.flush();
                 self.blank();
                 self.table = Some(Table {
                     rows: Vec::new(),
+                    align,
                     head_rows: 0,
                     in_head: false,
                 });
@@ -255,7 +361,7 @@ impl Renderer {
             }
             Tag::TableCell => {
                 if let Some(row) = self.table.as_mut().and_then(|t| t.rows.last_mut()) {
-                    row.push(String::new());
+                    row.push(Vec::new());
                 }
             }
             _ => {}
@@ -279,20 +385,6 @@ impl Renderer {
                 self.pop_style();
                 self.need_blank = true;
             }
-            TagEnd::CodeBlock => {
-                let code = self.code.take().unwrap_or_default();
-                let mut first = self.base_prefix();
-                if !self.lists.is_empty() {
-                    first.push(Span::raw("  "));
-                }
-                first.push(Span::styled("▏ ", theme::faint()));
-                let style = Style::default().fg(theme::CODE);
-                for line in code.trim_end_matches('\n').split('\n') {
-                    let spans = [Span::styled(line.to_owned(), style)];
-                    self.out.extend(wrap(&spans, self.cols, &first, &first));
-                }
-                self.need_blank = true;
-            }
             TagEnd::List(_) => {
                 self.flush();
                 self.lists.pop();
@@ -305,13 +397,15 @@ impl Renderer {
             TagEnd::Link => {
                 self.pop_style();
                 if let Some((dest, at)) = self.link.take() {
-                    let shown: String = self.spans[at.min(self.spans.len())..]
+                    let cell = self.table.as_ref().and_then(|t| t.rows.last()?.last());
+                    let shown: String = cell
+                        .unwrap_or(&self.spans)
                         .iter()
+                        .skip(if cell.is_some() { 0 } else { at })
                         .map(|s| s.content.as_ref())
                         .collect();
                     if !dest.is_empty() && shown != dest && !dest.starts_with('#') {
-                        self.spans
-                            .push(Span::styled(format!(" ({dest})"), theme::dim()));
+                        self.put(Span::styled(format!(" ({dest})"), theme::dim()));
                     }
                 }
             }
@@ -331,61 +425,114 @@ impl Renderer {
         }
     }
 
+    /// A thin frame with a rule under the head and between the columns; on
+    /// every other row lies the surface. Cells wrap in their column when the
+    /// table is wider than the screen.
     fn render_table(&mut self, t: Table) {
         let ncols = t.rows.iter().map(|r| r.len()).max().unwrap_or(0);
+        let base = self.base_prefix();
+        let before: usize = base.iter().map(|s| width(&s.content)).sum();
+        // Air at both sides of a cell, and the lines.
+        let around = 3 * ncols + 1;
+        let room = self.cols.saturating_sub(before + around).max(ncols);
         if ncols == 0 {
             return;
         }
-        let mut widths = vec![0usize; ncols];
-        for row in &t.rows {
+        let text = |cell: &[Span]| -> String { cell.iter().map(|s| s.content.as_ref()).collect() };
+        let mut widths = vec![1usize; ncols];
+        for (i, cell) in t.rows.iter().flat_map(|row| row.iter().enumerate()) {
+            widths[i] = widths[i].max(width(&text(cell)));
+        }
+        // What a column needs when its head takes two rows.
+        let mut needs = vec![1usize; ncols];
+        for (ri, row) in t.rows.iter().enumerate() {
             for (i, cell) in row.iter().enumerate() {
-                widths[i] = widths[i].max(width(cell.trim()));
+                let all = width(&text(cell));
+                let two_rows = |w: &usize| wrap(cell, *w, &[], &[]).len() <= 2;
+                // Never inside a word.
+                let word = text(cell).split_whitespace().map(width).max();
+                let least = all.div_ceil(2).max(word.unwrap_or(0));
+                let need = match ri < t.head_rows {
+                    true => (least..all).find(two_rows).unwrap_or(all),
+                    false => all,
+                };
+                needs[i] = needs[i].max(need);
             }
         }
-        let base = self.base_prefix();
-        let total: usize = widths.iter().sum::<usize>() + 3 * (ncols - 1) + width(&self.indent);
-        if total <= self.cols {
-            for (ri, row) in t.rows.iter().enumerate() {
-                let head = ri < t.head_rows;
-                let mut spans = base.clone();
+        // What is too much goes from the heads first, then from the widest.
+        while widths.iter().sum::<usize>() > room {
+            let spare = (0..ncols).filter(|&i| widths[i] > needs[i]);
+            let most = spare.max_by_key(|&i| widths[i] - needs[i]);
+            let most = most.or((0..ncols).max_by_key(|&i| widths[i]));
+            widths[most.unwrap_or(0)] -= 1;
+        }
+        let amounts = |i: usize| {
+            let body = t.rows.iter().skip(t.head_rows);
+            let cells = body.filter_map(|row| row.get(i)).map(|cell| text(cell));
+            let none = |cell: &String| matches!(cell.trim(), "" | "-" | "–" | "—" | "n/a" | "N/A");
+            let cells: Vec<String> = cells.filter(|cell| !none(cell)).collect();
+            !cells.is_empty() && cells.iter().all(|cell| is_amount(cell))
+        };
+        // Words at the right are hard to read, even where the text asks for it.
+        let to_right: Vec<bool> = (0..ncols)
+            .map(|i| match t.align.get(i) {
+                Some(Alignment::Right | Alignment::None) => amounts(i),
+                _ => false,
+            })
+            .collect();
+        let line = theme::faint();
+        let rule = |left: &str, between: &str, right: &str| {
+            let parts: Vec<String> = widths.iter().map(|w| "─".repeat(w + 2)).collect();
+            let rule = format!("{left}{}{right}", parts.join(between));
+            Line::from([base.clone(), vec![Span::styled(rule, line)]].concat())
+        };
+        self.out.push(rule("╭", "┬", "╮"));
+        for (ri, row) in t.rows.iter().enumerate() {
+            let head = ri < t.head_rows;
+            let ground = match ri.checked_sub(t.head_rows) {
+                None => theme::bold(),
+                Some(n) if n % 2 == 1 => theme::on_surface(),
+                Some(_) => Style::default(),
+            };
+            let cell = |i: usize| row.get(i).map_or(&[][..], Vec::as_slice);
+            let cells: Vec<Vec<Line>> = widths
+                .iter()
+                .enumerate()
+                .map(|(i, w)| wrap(cell(i), *w, &[], &[]))
+                .collect();
+            let height = cells.iter().map(Vec::len).max().unwrap_or(1);
+            for at in 0..height {
+                let mut spans = vec![Span::raw(" ")];
                 for (i, w) in widths.iter().enumerate() {
-                    let cell = row.get(i).map(|c| c.trim()).unwrap_or("");
-                    let pad = w.saturating_sub(width(cell));
-                    let style = if head {
-                        theme::bold()
-                    } else {
-                        Style::default()
-                    };
-                    spans.push(Span::styled(cell.to_owned(), style));
+                    let cell = cells[i].get(at).map(|l| l.spans.clone());
+                    let cell = cell.unwrap_or_default();
+                    let used: usize = cell.iter().map(|s| width(&s.content)).sum();
+                    let pad = Span::raw(" ".repeat(w.saturating_sub(used)));
+                    match to_right[i] {
+                        true => spans.extend([pad].into_iter().chain(cell)),
+                        false => spans.extend(cell.into_iter().chain([pad])),
+                    }
+                    spans.push(Span::raw(" "));
                     if i + 1 < ncols {
-                        spans.push(Span::raw(" ".repeat(pad)));
-                        spans.push(Span::styled(" │ ", theme::faint()));
+                        spans.push(Span::styled("│", line));
+                        spans.push(Span::raw(" "));
                     }
                 }
-                self.out.push(Line::from(spans));
-                if head && ri + 1 == t.head_rows {
-                    let mut sep = base.clone();
-                    let rule: Vec<String> = widths.iter().map(|w| "─".repeat(*w)).collect();
-                    sep.push(Span::styled(rule.join("─┼─"), theme::faint()));
-                    self.out.push(Line::from(sep));
+                for span in &mut spans {
+                    span.style = match head && span.content != "│" {
+                        true => span.style.patch(ground),
+                        false => ground.patch(span.style),
+                    };
                 }
-            }
-        } else {
-            // Too wide: one row per line, cells joined, header bold.
-            for (ri, row) in t.rows.iter().enumerate() {
-                let head = ri < t.head_rows;
-                let text = row.iter().map(|c| c.trim()).collect::<Vec<_>>().join(" · ");
-                let style = if head {
-                    theme::bold()
-                } else {
-                    Style::default()
-                };
-                let mut rest = base.clone();
-                rest.push(Span::raw("  "));
+                let side = || vec![Span::styled("│", line)];
                 self.out
-                    .extend(wrap(&[Span::styled(text, style)], self.cols, &base, &rest));
+                    .push(Line::from([base.clone(), side(), spans, side()].concat()));
+            }
+            if head && ri + 1 == t.head_rows && t.rows.len() > t.head_rows {
+                self.out.push(rule("├", "┼", "┤"));
             }
         }
+        self.out.push(rule("╰", "┴", "╯"));
     }
 }
 
@@ -395,7 +542,27 @@ mod tests {
     use crate::tui::wrap::line_text;
 
     fn plain(md: &str, cols: usize) -> Vec<String> {
-        render(md, cols, 0).iter().map(line_text).collect()
+        let rows = render(md, cols, 0, &Pictures::default());
+        rows.iter()
+            .map(|row| line_text(row).trim_end().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_diagram_is_asked_for_only_when_it_is_complete() {
+        let mut pictures = Pictures::default();
+        pictures.on = true;
+        let open = "look:\n\n```mermaid\nflowchart LR\n  a --> b\n";
+        render(open, 40, 0, &pictures);
+        assert!(pictures.take_wanted().is_empty());
+        let rows = render(&format!("{open}```\n\nend"), 40, 0, &pictures);
+        assert!(rows.iter().any(|row| line_text(row) == "drawing…"));
+        let wanted = pictures.take_wanted();
+        assert_eq!(wanted.len(), 1);
+        pictures.drawn(wanted[0].key, Err("Unterminated node".into()));
+        let rows = render(&format!("{open}```\n\nend"), 40, 0, &pictures);
+        let why = "⚠ not drawn: Unterminated node";
+        assert!(rows.iter().any(|row| line_text(row) == why));
     }
 
     #[test]
@@ -429,13 +596,42 @@ mod tests {
 
     #[test]
     fn table_aligns_when_it_fits() {
-        let out = plain("| a | bb |\n|---|---|\n| ccc | d |", 40);
-        assert_eq!(out, vec!["a   │ bb", "────┼───", "ccc │ d"]);
+        let out = plain("| a | bb |\n|---|---|\n| ccc | 1 |\n| `d` | 12ms |", 40);
+        let table = [
+            "╭─────┬──────╮",
+            "│ a   │   bb │",
+            "├─────┼──────┤",
+            "│ ccc │    1 │",
+            "│ d   │ 12ms │",
+            "╰─────┴──────╯",
+        ];
+        assert_eq!(out, table);
+        // Words stay at the left, a missing number changes nothing.
+        let out = plain(
+            "| a | b |\n|--:|--:|\n| 1 | word |\n| - | 100 |\n| 10 | x |",
+            40,
+        );
+        assert_eq!(out[3..5], ["│  1 │ word │", "│  - │ 100  │"]);
+    }
+
+    #[test]
+    fn a_wide_table_wraps_in_its_cells() {
+        let out = plain("| a | b |\n|---|---|\n| one | two three four |", 20);
+        assert_eq!(out[3..5], ["│ one │ two three  │", "│     │ four       │"]);
+        // A long head wraps before the text under it does.
+        let out = plain("| build time | b |\n|---|---|\n| 1 | two three |", 21);
+        assert_eq!(out[4], "│     1 │ two three │");
+        // But not inside a word.
+        let text = "| Order | b |\n|---|---|\n| 3-11 | one two three four five |";
+        assert_eq!(plain(text, 28)[1], "│ Order │ b                │");
+        // Too narrow for anything: no panic.
+        plain("| a | b | c |\n|---|---|---|\n| one | two | x |", 5);
     }
 
     #[test]
     fn indent_applies_to_every_row() {
-        let out: Vec<String> = render("hello world", 9, 2).iter().map(line_text).collect();
+        let rows = render("hello world", 9, 2, &Pictures::default());
+        let out: Vec<String> = rows.iter().map(line_text).collect();
         assert_eq!(out, vec!["  hello", "  world"]);
     }
 }

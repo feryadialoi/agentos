@@ -39,6 +39,31 @@ Deterministic rules:
 - `claude-code` entries use the login of the `claude` program and take no
   key. See "Claude subscription" in [providers.md](providers.md).
 
+## Nicknames
+
+`/config` in the chat changes these and the default model. It writes them to
+`~/.config/agentos/agentos.jsonc` and keeps your comments there.
+
+```jsonc
+{
+  "user": { "nickname": "Aloi" },   // what the agent calls you
+  "agent": { "nickname": "Naga" }   // what you call the agent; goes before `agent.name`
+}
+```
+
+A server (`agentos serve`) does not use `user.nickname`: its bots talk with many people.
+
+## Skills
+
+Skills are read from `.agents/skills` in the project, then the folders in
+`skills.directories`, then `~/.agents/skills`. In a folder of plugins
+(`<plugin>/.claude-plugin/plugin.json`, `<plugin>/skills/<skill>/SKILL.md`) a skill is
+called `plugin:skill`, such as `pr:describe`.
+
+```jsonc
+"skills": { "directories": ["~/Project/skillos/plugins"] }
+```
+
 ## Reference example
 
 ```jsonc
@@ -877,24 +902,26 @@ orchestration in one execution.
 
 ```jsonc
 {
+  // The same form as in Claude Code and other agents. Servers under the
+  // older `mcp.servers` are still read; the same name here wins.
+  "mcpServers": {
+    "github": {
+      "type": "stdio",            // "stdio" (default) or "http"
+      "command": "github-mcp-server",
+      "args": ["stdio"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}" }
+    },
+    "remote": {
+      "type": "http",
+      "url": "https://mcp.example.com/mcp",
+      "headers": { "Authorization": "Bearer ${MCP_TOKEN}" },
+      "timeoutMs": 120000         // per-request deadline for this server
+    }
+  },
   "mcp": {
     // "code" (default) or "direct" (one registered tool per MCP tool,
     // the legacy path; kept for compatibility).
-    "executionMode": "code",
-    "servers": {
-      "github": {
-        "transport": "stdio",       // "stdio" (default) or "http"
-        "command": "github-mcp-server",
-        "args": ["stdio"],
-        "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}" }
-      },
-      "remote": {
-        "transport": "http",
-        "url": "https://mcp.example.com/mcp",
-        "headers": { "Authorization": "Bearer ${MCP_TOKEN}" },
-        "timeoutMs": 120000         // per-request deadline for this server
-      }
-    }
+    "executionMode": "code"
   },
   "codeMode": {
     "timeoutSeconds": 30,      // JS execution only; time awaiting tools or approvals does not count
@@ -997,7 +1024,7 @@ restart the next call asks again.
       // Catch-all for unmatched tools. Absent → session default.
       "default": "ask",
       // Trust decision per server namespace (must name a configured
-      // `mcp.servers` entry; unknown names warn at startup).
+      // `mcpServers` entry; unknown names warn at startup).
       "servers": {
         "gateos": "allow",    // this whole server is operator-trusted
         "playwright": "ask"

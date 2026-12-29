@@ -1,7 +1,7 @@
 //! One session of the editor: its folder, settings, conversation and agent.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,7 +9,7 @@ use std::time::Duration;
 use agentos::auto_mode;
 use agentos::policies::ApprovalChoice;
 use agentos::session::SessionStore;
-use agentos::{Agent, SessionId};
+use agentos::{Agent, SessionId, SteerQueue};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -232,6 +232,15 @@ pub struct Conversation {
     pub title_is_theirs: bool,
 }
 
+/// What the agent of a session was built with; another one is built when it
+/// changes.
+#[derive(PartialEq)]
+struct BuiltWith {
+    model: Option<String>,
+    agent_name: String,
+    user_nickname: Option<String>,
+}
+
 pub struct Session {
     pub id: String,
     /// The folder as the editor names it.
@@ -251,9 +260,8 @@ pub struct Session {
     pub grants: Mutex<HashSet<String>>,
     /// Name and description of each skill.
     pub skills: Vec<(String, String)>,
-    /// The agent and the model it was built for.
-    agent: tokio::sync::Mutex<Option<(Option<String>, Agent)>>,
-    turn: Mutex<Option<CancellationToken>>,
+    agent: tokio::sync::Mutex<Option<(BuiltWith, Agent)>>,
+    turn: Mutex<Option<(CancellationToken, Reach)>>,
     ended: Notify,
 }
 
@@ -261,6 +269,16 @@ pub struct Session {
 pub struct Turn {
     session: Arc<Session>,
     pub cancel: CancellationToken,
+    pub reach: Reach,
+}
+
+/// What reaches a running turn from outside.
+#[derive(Clone, Default)]
+pub struct Reach {
+    /// Messages for its next step.
+    pub steer: Arc<SteerQueue>,
+    /// Moves its running commands to the background.
+    pub leave: Arc<Notify>,
 }
 
 impl Drop for Turn {
@@ -429,13 +447,25 @@ impl Session {
     pub async fn agent(&self) -> Result<Agent, RpcError> {
         let model = lock(&self.settings).model.clone();
         let mut held = self.agent.lock().await;
-        if let Some((built_for, agent)) = &*held {
-            if *built_for == model {
+        // The nicknames as they are now: `/config` changes them while this
+        // session is open. A file that does not load changes nothing.
+        let folder = Some(self.resolved.workspace.clone());
+        let now = ResolvedConfig::resolve(folder, None, None, false, false);
+        let now = now.as_ref().unwrap_or(&self.resolved);
+        let built_with = BuiltWith {
+            model: model.clone(),
+            agent_name: now.agent_name.clone(),
+            user_nickname: now.user_nickname.clone(),
+        };
+        if let Some((with, agent)) = &*held {
+            if *with == built_with {
                 return Ok(agent.clone());
             }
         }
         let resolved = ResolvedConfig {
-            model: model.clone(),
+            model,
+            agent_name: built_with.agent_name.clone(),
+            user_nickname: built_with.user_nickname.clone(),
             ..self.resolved.clone()
         };
         let builder = crate::build_agent_builder(
@@ -454,7 +484,7 @@ impl Session {
             .owner_runs(true)
             .build()
             .map_err(|error| RpcError::internal(format!("building the agent: {error}")))?;
-        if let Some((_, old)) = held.replace((model, agent.clone())) {
+        if let Some((_, old)) = held.replace((built_with, agent.clone())) {
             stop_servers(&old).await;
         }
         for (name, health) in self.servers(&agent) {
@@ -472,6 +502,22 @@ impl Session {
         crate::chat_text::servers(agent, own.chain(self.host.servers.servers.keys()))
     }
 
+    /// The tool servers for a client that manages them. `change` first
+    /// connects one again (`true`) or switches it off.
+    pub async fn manage_servers(&self, change: Option<(&str, bool)>) -> Result<Value, RpcError> {
+        let agent = self.agent().await?;
+        let hosted = &self.host.servers.servers;
+        if let Some((name, on)) = change {
+            let entry = hosted.get(name).or(self.resolved.mcp_servers.get(name));
+            let entry = entry
+                .ok_or_else(|| RpcError::invalid(format!("there is no MCP server {name:?}")))?;
+            crate::chat_text::switch_server(&agent, name, entry, on).await;
+        }
+        let names = self.resolved.mcp_servers.keys().chain(hosted.keys());
+        let servers = crate::chat_text::server_list(&agent, names).await;
+        Ok(json!({ "servers": servers }))
+    }
+
     /// Starts a turn; an error while another one runs.
     pub fn begin(self: &Arc<Self>) -> Result<Turn, RpcError> {
         let mut turn = lock(&self.turn);
@@ -482,16 +528,32 @@ impl Session {
             ));
         }
         let cancel = CancellationToken::new();
-        *turn = Some(cancel.clone());
+        let reach = Reach::default();
+        *turn = Some((cancel.clone(), reach.clone()));
         Ok(Turn {
             session: self.clone(),
             cancel,
+            reach,
         })
     }
 
     pub fn cancel(&self) {
-        if let Some(turn) = &*lock(&self.turn) {
-            turn.cancel();
+        if let Some((cancel, _)) = &*lock(&self.turn) {
+            cancel.cancel();
+        }
+    }
+
+    /// Gives a message to the running turn. `false`: none reads it any more.
+    pub fn steer(&self, text: &str) -> bool {
+        let turn = lock(&self.turn);
+        turn.as_ref()
+            .is_some_and(|(_, reach)| reach.steer.push(text))
+    }
+
+    /// Moves the running commands to the background.
+    pub fn leave_commands(&self) {
+        if let Some((_, reach)) = &*lock(&self.turn) {
+            reach.leave.notify_waiters();
         }
     }
 
@@ -554,21 +616,10 @@ fn title_of(prompt: &str) -> String {
 }
 
 fn skills(resolved: &ResolvedConfig) -> Vec<(String, String)> {
-    if !resolved.skills_enabled {
-        return Vec::new();
-    }
-    let roots = crate::skill_roots_of(resolved);
-    let roots: Vec<(agentos_skills::SkillSource, &Path)> = roots
-        .iter()
-        .map(|(source, path)| (*source, path.as_path()))
-        .collect();
-    agentos_skills::discover(&roots)
-        .into_iter()
-        .filter(|skill| skill.shadowed_by.is_none())
-        // The commands of this program come first.
-        .filter(|skill| !matches!(skill.name.as_str(), "undo" | "mcp"))
-        .map(|skill| (skill.name, skill.description))
-        .collect()
+    let mut skills = crate::chat_text::skills(resolved);
+    // The commands of this program come first.
+    skills.retain(|(name, _)| !matches!(name.as_str(), "undo" | "mcp"));
+    skills
 }
 
 #[cfg(test)]

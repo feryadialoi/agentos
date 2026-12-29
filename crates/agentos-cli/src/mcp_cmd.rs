@@ -1,7 +1,7 @@
 //! MCP server inspection commands: `agentos mcp list|status|tools|inspect|test`.
 //!
 //! Read-only surface over the configured MCP servers
-//! (`[mcp.servers]` in agentos.toml / agentos.jsonc): it connects with
+//! (`mcpServers` in agentos.jsonc): it connects with
 //! the same client path the agent uses and reports transports, tools,
 //! capabilities and timing. Nothing here mutates server state; tools are
 //! never executed from the CLI.
@@ -89,25 +89,31 @@ async fn connect_entry(
 /// `agentos mcp list`: one row per configured server + transport summary.
 fn list(servers: &BTreeMap<String, McpServerEntry>) -> Result<()> {
     if servers.is_empty() {
-        println!("no MCP servers configured ([mcp.servers] in agentos.toml)");
+        println!("{NONE}");
         return Ok(());
     }
-    println!("{} MCP server(s) configured:", servers.len());
-    for (name, entry) in servers.iter() {
-        let env_note = if entry.env.is_empty() {
-            String::new()
-        } else {
-            format!("; env({} entry/entries)", entry.env.len())
+    let names = servers.keys().map(|name| name.chars().count()).max();
+    let names = names.unwrap_or_default();
+    for (name, entry) in servers {
+        let runs = match (&entry.url, &entry.command) {
+            (Some(url), _) => url.clone(),
+            (None, Some(command)) => [std::slice::from_ref(command), &entry.args]
+                .concat()
+                .join(" "),
+            (None, None) => "has no command and no url".into(),
         };
-        let origin = match (&entry.url, &entry.command) {
-            (Some(url), _) => format!("http: {url}"),
-            (None, Some(command)) => format!("stdio: {command}"),
-            (None, None) => "unconfigured".into(),
-        };
-        println!("  {name} — {origin}{env_note}");
+        println!("{name:names$}  {}", agentos_core::secrets::redact(&runs));
     }
     Ok(())
 }
+
+/// What to do when there is no server yet.
+const NONE: &str = r#"No MCP servers yet. Add them to ./agentos.jsonc or ~/.config/agentos/agentos.jsonc:
+
+  "mcpServers": {
+    "codeos": { "command": "codeos", "args": ["mcp"] },
+    "remote": { "url": "https://example.com/mcp" }
+  }"#;
 
 /// `agentos mcp status`: connects every server and summarizes.
 ///
@@ -115,12 +121,12 @@ fn list(servers: &BTreeMap<String, McpServerEntry>) -> Result<()> {
 /// blocks the rest of the run.
 async fn status(servers: &BTreeMap<String, McpServerEntry>) -> Result<()> {
     if servers.is_empty() {
-        println!("no MCP servers configured ([mcp.servers] in agentos.toml)");
+        println!("{NONE}");
         return Ok(());
     }
     for name in servers.keys() {
         match status_of(servers, name).await {
-            Ok(line) => println!("{name}: connected — {line}"),
+            Ok(line) => println!("{name}: connected, {line}"),
             Err(e) => println!("{name}: {e}"),
         }
     }

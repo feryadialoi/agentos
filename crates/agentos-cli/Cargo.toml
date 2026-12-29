@@ -35,6 +35,8 @@ clap.workspace = true
 futures.workspace = true
 json5.workspace = true
 libc.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -50,6 +52,23 @@ unicode-width.workspace = true
 unicode-segmentation.workspace = true
 flate2.workspace = true
 image.workspace = true
+merman = { version = "0.14", features = ["parity-svg"] }
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts"] }
+similar = { version = "2", features = ["inline"] }
+tree-sitter = "0.27"
+tree-sitter-highlight = "0.27"
+tree-sitter-bash = "0.25"
+tree-sitter-css = "0.25"
+tree-sitter-go = "0.25"
+tree-sitter-html = "0.23"
+tree-sitter-javascript = "0.25"
+tree-sitter-json = "0.24"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-toml-ng = "0.7"
+tree-sitter-typescript = "0.23"
+tree-sitter-yaml = "0.7"
+jsonc-parser = { version = "0.35.0", features = ["cst"] }
 
 [dev-dependencies]
 jsonschema.workspace = true

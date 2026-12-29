@@ -66,7 +66,7 @@ use std::sync::Arc;
 /// enabled = true
 /// global = true                # also read ~/.agents/skills
 ///
-/// [mcp.servers.stdio-echo]
+/// [mcpServers.stdio-echo]
 /// command = "/path/to/server"
 /// args = ["--flag"]
 /// env = { "KEY" = "value" }
@@ -78,6 +78,7 @@ pub struct Config {
     /// interpreted.
     #[serde(rename = "$schema")]
     pub json_schema: Option<String>,
+    pub user: Option<UserSection>,
     pub agent: Option<AgentSection>,
     /// A bare model spec (`..."openai/gpt-5"`) or a `[model]` section
     /// (`name = "..."`).
@@ -103,6 +104,10 @@ pub struct Config {
     pub knowledge: Option<KnowledgeSection>,
     /// Conversational memory backend (v0.15, ADR 0040).
     pub memory: Option<MemorySection>,
+    /// MCP servers by name, in the form other agents use too. Read into
+    /// `mcp.servers`, the older place for them.
+    #[serde(rename = "mcpServers")]
+    pub mcp_servers: Option<std::collections::BTreeMap<String, McpServerEntry>>,
     pub mcp: Option<McpSection>,
     /// Sandbox budget for Code Mode MCP execution (ADR 0027).
     #[serde(alias = "codeMode")]
@@ -201,10 +206,20 @@ where
     }
 }
 
+/// `user`: the person at this machine. Bots for other people do not use it.
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct UserSection {
+    /// What the agent calls you.
+    pub nickname: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct AgentSection {
     pub name: Option<String>,
+    /// What you call the agent. Goes before `name`.
+    pub nickname: Option<String>,
     pub max_turns: Option<u32>,
     /// What the agent is for: `"coding"` (default) works on the
     /// repository in its workspace; `"assistant"` is a day-to-day helper
@@ -753,7 +768,8 @@ pub struct SkillsSection {
     pub global: Option<bool>,
     /// Additional search roots for skill packages (alternating with the
     /// built-ins `.agents/skills` and `~/.agents/skills`). Relative paths
-    /// resolve against the config source root.
+    /// resolve against the config source root, `~/` is your home. In a
+    /// folder of plugins each skill is called `plugin:skill`.
     pub directories: Option<Vec<String>>,
 }
 
@@ -991,7 +1007,16 @@ fn merge_layered(
     }
     Ok(Config {
         json_schema: project.json_schema.or(global.json_schema),
-        agent: project.agent.clone().or_else(|| global.agent.clone()),
+        user: project.user.clone().or_else(|| global.user.clone()),
+        agent: match (project.agent.clone(), global.agent.clone()) {
+            // A project with settings of its own for the agent, but no name
+            // for it, leaves it the nickname it has everywhere.
+            (Some(mut agent), Some(everywhere)) if agent.name.is_none() => {
+                agent.nickname = agent.nickname.or(everywhere.nickname);
+                Some(agent)
+            }
+            (project, global) => project.or(global),
+        },
         model: project.model.clone().or_else(|| global.model.clone()),
         fallback_models: project
             .fallback_models
@@ -1025,6 +1050,8 @@ fn merge_layered(
             .knowledge
             .clone()
             .or_else(|| global.knowledge.clone()),
+        // Both files have theirs in `mcp` by now.
+        mcp_servers: None,
         mcp: project.mcp.clone().or_else(|| global.mcp.clone()),
         code_mode: project
             .code_mode
@@ -1278,7 +1305,8 @@ impl Config {
             (None, Some(path)) => {
                 let text = std::fs::read_to_string(&path)
                     .map_err(|e| ConfigError::Read(path.clone(), e))?;
-                toml::from_str(&text).map_err(ConfigError::Parse).map(Some)
+                let config: Config = toml::from_str(&text).map_err(ConfigError::Parse)?;
+                Ok(Some(config.with_servers_in_mcp()))
             }
             (None, None) => Ok(None),
         }
@@ -1367,10 +1395,20 @@ impl Config {
     fn read_jsonc(path: &Path) -> Result<Config, ConfigError> {
         let text =
             std::fs::read_to_string(path).map_err(|e| ConfigError::Read(path.to_owned(), e))?;
-        json5::from_str(&text).map_err(|e| ConfigError::InvalidJsonc {
+        let config: Config = json5::from_str(&text).map_err(|e| ConfigError::InvalidJsonc {
             path: path.to_owned(),
             message: e.to_string(),
-        })
+        })?;
+        Ok(config.with_servers_in_mcp())
+    }
+
+    /// Moves `mcpServers` into `mcp.servers`, over one with the same name.
+    fn with_servers_in_mcp(mut self) -> Self {
+        if let Some(servers) = self.mcp_servers.take() {
+            let mcp = self.mcp.get_or_insert_default();
+            mcp.servers.get_or_insert_default().extend(servers);
+        }
+        self
     }
 
     /// Resolves the model spec following the precedence chain.

@@ -397,6 +397,10 @@ impl Schema {
     }
 
     fn check(&mut self, method: &str, kind: &str, value: &Value) {
+        // The protocol leaves such names to extensions of an agent.
+        if method.starts_with('_') {
+            return;
+        }
         let types = self.whole["$defs"].as_object().unwrap();
         let found = types
             .iter()

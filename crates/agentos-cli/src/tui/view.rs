@@ -1,21 +1,28 @@
-//! Drawing. Layout, top to bottom: the conversation card, queued
-//! messages, the approval card, the input card and a status line.
-//! Overlays (pickers, help) draw on top.
+//! Drawing. Layout, top to bottom: the conversation, queued messages, one
+//! panel (the input, or the question about a tool call) and a status line.
+//! Lists grow upwards out of the input; help and usage lie over it. There are
+//! no boxes: a panel is a surface with a colored bar at its left.
 
 use std::time::Instant;
 
+use agentos_codemode::tools::EXECUTE_TOOL_NAME;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Layout, Margin, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 use serde_json::Value;
 
-use super::app::{Answer, App, COMMANDS, Overlay, Phase, PickerKind, Selection, tokens};
-use super::theme;
-use super::transcript::Rendered;
+use super::app::{
+    Answer, App, Overlay, Phase, PickerKind, SETTINGS, Selection, short_model, tokens,
+};
+use super::code::{self, Language};
+use super::markdown::picture_rows;
+use super::transcript::{NOBODY, Rendered};
 use super::wrap::{truncate, width, wrap};
+use super::{dragon, theme};
+use crate::settings::Setting;
 
 /// What the event loop needs from the last frame for mouse handling.
 pub struct FrameInfo {
@@ -44,7 +51,11 @@ pub fn screen_lines(screen: &Buffer, area: Rect) -> Vec<Line<'static>> {
         .collect()
 }
 
-const MAX_TEXT: usize = 120;
+/// Wide enough for changes side by side.
+const MAX_WIDTH: u16 = 164;
+/// A narrower conversation has no room for the dragon.
+const DRAGON_FROM: u16 = 46;
+const SHIFT_TAB: &str = "next mode, or auto-approve on and off";
 const SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
 
 fn spin(since: Instant) -> &'static str {
@@ -52,150 +63,76 @@ fn spin(since: Instant) -> &'static str {
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
-    let area = f.area();
+    let screen = f.area();
     app.regions.buttons.clear();
     app.regions.jump = None;
     app.regions.texts.clear();
+    app.regions.commands = None;
+    app.regions.chart = None;
+    app.regions.dragon = None;
+    app.regions.cursor = None;
 
-    // Panels are rounded cards with their title in the top border, as in
-    // CodeOS: the conversation card, the input card under it, and one
-    // status line at the bottom. Sessions open from Ctrl+P.
-    let [body, status] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
-    let main = body;
-    // Text sits one column inside a card's border; cards stack with no
-    // gap between them, as CodeOS's panels do.
-    let text_w = (main.width.saturating_sub(4) as usize).min(MAX_TEXT);
+    // A very wide window has everything in a column in its middle.
+    let w = screen.width.min(MAX_WIDTH);
+    let area = Rect {
+        x: screen.x + (screen.width - w) / 2,
+        width: w,
+        ..screen
+    };
+    let [main, status] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
+    // Text of the conversation and of the panels starts in the same column.
+    let text_w = main.width.saturating_sub(4).max(1) as usize;
     let comp_cols = text_w.max(10);
     app.composer_cols = comp_cols;
-    // Input box height follows its text, up to 8 rows.
-    let comp_layout = app.composer.layout(comp_cols);
-    let comp_rows = comp_layout.rows.len().clamp(1, 8) as u16;
 
-    let card = app.approvals.front().map(|a| approval_lines(a, text_w));
-    let card_h = card.as_ref().map(|l| l.len() as u16 + 2).unwrap_or(0);
+    // At the bottom is one panel: the question about a tool call, or the
+    // input, which is as high as its text.
+    let picking = matches!(app.overlay, Some(Overlay::Picker(_)));
+    let comp_layout = app.composer.layout(comp_cols);
+    let most = (main.height / 3).clamp(1, 8);
+    let comp_rows = match picking {
+        true => 1,
+        false => (comp_layout.rows.len() as u16).clamp(1, most),
+    };
+    // An empty row above the input, instead of half of one, and one below
+    // it, where there is room.
+    let room = u16::from(main.height >= 20);
+    let asked = app.approvals.front().filter(|_| !picking);
+    let asked = asked.map(|a| {
+        let waiting = app.approvals.len() - 1;
+        approval_lines(a, waiting, text_w, main.height as usize)
+    });
+    let panel_h = match &asked {
+        Some((lines, _)) => lines.len() as u16 + 2,
+        None => comp_rows + 3 + room,
+    };
     let chips_h = u16::from(!app.attachments.is_empty());
     let queue_h = app.queue.len().min(3) as u16 + chips_h;
-
-    let rows = Layout::vertical([
-        Constraint::Min(3),
+    let [talk, _, queue, panel] = Layout::vertical([
+        Constraint::Min(0),
+        // The conversation does not touch the panel.
+        Constraint::Length(room),
         Constraint::Length(queue_h),
-        Constraint::Length(card_h),
-        Constraint::Length(comp_rows + 2),
+        Constraint::Length(panel_h),
     ])
-    .split(main);
+    .areas(main);
 
-    let (top, rendered) = draw_transcript(f, app, rows[0], text_w);
-
-    let lower_x = main.x;
-    let lower_w = main.width;
+    let (top, rendered) = draw_transcript(f, app, talk);
     if queue_h > 0 {
-        let mut lines: Vec<Line> = app
-            .queue
-            .iter()
-            .take(3)
-            .map(|q| {
-                let images = match q.attachments.len() {
-                    0 => String::new(),
-                    n => format!(" +{n} image{}", if n == 1 { "" } else { "s" }),
-                };
-                let room = text_w.saturating_sub(9 + images.len());
-                Line::from(vec![
-                    Span::styled("  queued ", Style::default().fg(theme::WARN)),
-                    Span::styled(truncate(&q.text.replace('\n', " ⏎ "), room), theme::dim()),
-                    Span::styled(images, theme::faint()),
-                ])
-            })
-            .collect();
-        if !app.attachments.is_empty() {
-            let mut spans = vec![Span::raw("  ")];
-            for a in &app.attachments {
-                spans.push(Span::styled(
-                    format!(" ▣ {} {}×{} ", truncate(&a.label, 24), a.dims.0, a.dims.1),
-                    Style::default()
-                        .fg(theme::ACCENT)
-                        .add_modifier(Modifier::REVERSED),
-                ));
-                spans.push(Span::raw(" "));
-            }
-            spans.push(Span::styled("Backspace removes", theme::faint()));
-            lines.push(Line::from(spans));
-        }
-        f.render_widget(
-            Paragraph::new(lines),
-            Rect {
-                x: lower_x,
-                width: lower_w,
-                ..rows[1]
-            },
-        );
+        draw_queue(f, app, queue, text_w);
     }
-    if let Some(lines) = card {
-        draw_card(
-            f,
-            app,
-            Rect {
-                x: lower_x,
-                width: lower_w,
-                ..rows[2]
-            },
-            lines,
-        );
+    match asked {
+        Some((lines, buttons)) => draw_approval(f, app, panel, lines, buttons),
+        None => draw_composer(f, app, panel, room, comp_layout, comp_rows),
     }
-    draw_composer(
-        f,
-        app,
-        Rect {
-            x: lower_x,
-            width: lower_w,
-            ..rows[3]
-        },
-        comp_layout,
-        comp_rows,
-    );
     draw_status(f, app, status);
     app.regions.texts.push(status);
 
-    // Slash command popup above the input box.
-    let matches = app.slash_matches();
-    if !matches.is_empty() && app.overlay.is_none() {
-        let h = matches.len() as u16 + 2;
-        let y = rows[3].y.saturating_sub(h);
-        let r = Rect {
-            x: lower_x,
-            y,
-            width: lower_w.min(56),
-            height: h,
-        };
-        f.render_widget(Clear, r);
-        let sel = app.slash_selected.min(matches.len() - 1);
-        let lines: Vec<Line> = matches
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let style = if i == sel {
-                    theme::key().add_modifier(Modifier::REVERSED)
-                } else {
-                    theme::accent()
-                };
-                Line::from(vec![
-                    Span::styled(format!(" {:<10}", c.name), style),
-                    Span::styled(format!(" {}", c.help), theme::dim()),
-                ])
-            })
-            .collect();
-        f.render_widget(
-            Paragraph::new(lines).block(
-                Block::bordered()
-                    .border_type(BorderType::Rounded)
-                    .border_style(theme::faint()),
-            ),
-            r,
-        );
-    }
-
     match &mut app.overlay {
-        Some(Overlay::Help(scroll)) => *scroll = draw_help(f, area, *scroll),
-        Some(Overlay::Picker(_)) => draw_picker(f, app, area),
+        Some(Overlay::Help(scroll)) => *scroll = draw_help(f, main, *scroll),
+        Some(Overlay::Usage) => app.regions.chart = draw_usage(f, app, main),
+        Some(Overlay::Picker(_)) => draw_picker(f, app, panel, room),
+        None if app.approvals.is_empty() => app.regions.commands = draw_commands(f, app, panel),
         None => {}
     }
     let screen = f.buffer_mut().clone();
@@ -207,6 +144,45 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
         rendered,
         screen,
     }
+}
+
+/// The messages that wait for the running turn, and the images that go with
+/// the next one.
+fn draw_queue(f: &mut Frame, app: &App, r: Rect, text_w: usize) {
+    let mut lines: Vec<Line> = app
+        .queue
+        .iter()
+        .take(3)
+        .map(|q| {
+            let images = match q.attachments.len() {
+                0 => String::new(),
+                n => format!(" +{n} image{}", if n == 1 { "" } else { "s" }),
+            };
+            let (state, color) = match q.now {
+                true => ("  at the next step ", theme::ACCENT),
+                false => ("  queued ", theme::WARN),
+            };
+            let room = text_w.saturating_sub(state.len() - 2 + images.len());
+            Line::from(vec![
+                Span::styled(state, Style::default().fg(color)),
+                Span::styled(truncate(&q.text.replace('\n', " ⏎ "), room), theme::dim()),
+                Span::styled(images, theme::faint()),
+            ])
+        })
+        .collect();
+    if !app.attachments.is_empty() {
+        let mut spans = vec![Span::raw("  ")];
+        for a in &app.attachments {
+            spans.push(Span::styled(
+                format!(" ▣ {} {}×{} ", truncate(&a.label, 24), a.dims.0, a.dims.1),
+                theme::button(theme::ACCENT),
+            ));
+            spans.push(Span::raw(" "));
+        }
+        spans.push(Span::styled("backspace removes", theme::faint()));
+        lines.push(Line::from(spans));
+    }
+    f.render_widget(Paragraph::new(lines), r);
 }
 
 /// Marks a selection of the rows shown in `area`, the first of which is row
@@ -223,77 +199,43 @@ fn highlight(f: &mut Frame, area: Rect, top: usize, sel: Selection) {
             if let Some(cell) = buf.cell_mut((area.x + x as u16, y)) {
                 // Image cells carry the image id in their color.
                 if !cell.symbol().starts_with('\u{10EEEE}') {
-                    cell.modifier.insert(Modifier::REVERSED);
+                    cell.set_style(theme::selected());
                 }
             }
         }
     }
 }
 
-/// A rounded card with its title set into the top border, as in CodeOS.
-fn card(title: &str, focused: bool) -> Block<'static> {
-    let border = if focused {
-        Style::default().fg(theme::FOCUS)
-    } else {
-        theme::dim()
-    };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(border);
-    if title.is_empty() {
-        return block;
-    }
-    block.title(Span::styled(
-        format!(" {title} "),
-        if focused {
-            theme::bold().fg(theme::FOCUS)
-        } else {
-            theme::dim().add_modifier(Modifier::BOLD)
-        },
-    ))
-}
-
 /// Draws the conversation and returns its rows and the first one shown.
-fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect, text_w: usize) -> (usize, Rendered) {
-    let title = app
-        .session
-        .as_ref()
-        .map(|s| s.title.lines().next().unwrap_or("").trim().to_owned())
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| "new chat".to_owned());
-    let title = truncate(
-        &title,
-        (r.width as usize).saturating_sub(width(&app.model) + 12),
-    );
-    let block = card(&title, false).title_top(
-        Line::from(Span::styled(format!(" {} ", app.model), theme::dim())).right_aligned(),
-    );
-    let inner = block.inner(r);
-    f.render_widget(block, r);
-    // As in CodeOS: text starts on the first row, one column in from the
-    // border.
+fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect) -> (usize, Rendered) {
     let area = Rect {
-        x: inner.x + 1,
-        width: (text_w as u16).min(inner.width.saturating_sub(2)),
-        ..inner
+        x: r.x + 2,
+        width: r.width.saturating_sub(4),
+        ..r
     };
     app.regions.transcript = area;
     let mut rendered = app.transcript.render(area.width as usize);
     if !rendered.lines.is_empty() {
         // The header leads the conversation. Its rows belong to no entry,
         // so a click on them toggles nothing.
-        let header = header_lines(app);
+        let header = header_lines(app, area.width as usize);
         rendered
             .owner
-            .splice(0..0, std::iter::repeat_n(usize::MAX, header.len()));
+            .splice(0..0, std::iter::repeat_n(NOBODY, header.len()));
         rendered.lines.splice(0..0, header);
     }
     let total = rendered.lines.len();
     let h = area.height as usize;
+    let first_of = |entry: usize| rendered.owner.iter().position(|o| *o == entry);
 
     if let Some(top) = app.hold_top.take() {
         // Keep the same first row after a tool was expanded or collapsed.
+        app.scroll = total.saturating_sub(h + top);
+    } else if app.scroll > 0 && app.reading.0 != area.width {
+        // Another width breaks lines elsewhere: stay at the same entry.
+        let (entry, row) = app.reading.1.unwrap_or_default();
+        let rows = rendered.owner.iter().filter(|o| **o == entry).count();
+        let top = first_of(entry).unwrap_or(0) + row.min(rows.saturating_sub(1));
         app.scroll = total.saturating_sub(h + top);
     } else if app.scroll > 0 && total > app.last_total {
         // Hold the view still while scrolled up and new rows arrive.
@@ -303,6 +245,20 @@ fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect, text_w: usize) -> (usi
     let max_scroll = total.saturating_sub(h);
     app.scroll = app.scroll.min(max_scroll);
     let top = total.saturating_sub(h + app.scroll);
+    let reading = (top..total).find(|row| rendered.owner[*row] != NOBODY);
+    let reading = reading.and_then(|row| {
+        let entry = rendered.owner[row];
+        Some((entry, row - first_of(entry)?))
+    });
+    app.reading = (area.width, reading);
+    if area.width >= DRAGON_FROM && top < dragon::ROWS as usize {
+        let dragon = Rect {
+            width: dragon::COLS,
+            height: dragon::ROWS - top as u16,
+            ..area
+        };
+        app.regions.dragon = Some(dragon.intersection(area));
+    }
 
     if total == 0 {
         draw_welcome(f, app, area);
@@ -310,32 +266,31 @@ fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect, text_w: usize) -> (usi
         return (0, rendered);
     }
 
-    let visible: Vec<Line> = rendered.lines[top..(top + h).min(total)].to_vec();
-    f.render_widget(Paragraph::new(visible), area);
+    let last = (top + h).min(total);
+    for (y, owner) in (area.y..).zip(&rendered.owner[top..last]) {
+        if app.transcript.is_message(*owner) {
+            draw_row(f.buffer_mut(), r, y, theme::ACCENT);
+        }
+    }
+    f.render_widget(Paragraph::new(rendered.lines[top..last].to_vec()), area);
 
     // Selection highlight.
     if let Some(sel) = app.selection {
         highlight(f, area, top, sel);
     }
 
-    if app.scroll > 0 {
-        let below = app.scroll;
-        let label = format!(" ↓ {below} more rows · click or Ctrl+End ");
-        let w = width(&label) as u16;
+    if app.scroll > 0 && h > 0 {
+        let label = format!(" ↓ {} more rows ", app.scroll);
+        let w = (width(&label) as u16).min(area.width);
         let jr = Rect {
-            x: area.x + area.width.saturating_sub(w + 1),
-            y: area.y + area.height - 1,
+            x: area.right() - w,
+            y: area.bottom() - 1,
             width: w,
             height: 1,
         };
         f.render_widget(Clear, jr);
         f.render_widget(
-            Paragraph::new(Span::styled(
-                label,
-                Style::default()
-                    .fg(theme::ACCENT)
-                    .add_modifier(Modifier::REVERSED),
-            )),
+            Paragraph::new(Span::styled(label, theme::button(theme::ACCENT))),
             jr,
         );
         app.regions.jump = Some(jr);
@@ -343,82 +298,58 @@ fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect, text_w: usize) -> (usi
     (top, rendered)
 }
 
-/// The header at the top of every conversation, as in Claude Code: the
-/// AgentOS mark, then the name and version, the model and the folder.
-/// It scrolls up with the messages. A blank row follows it.
-pub(super) fn header_lines(app: &App) -> Vec<Line<'static>> {
-    let mut place = app.workspace.clone();
-    if let Some(b) = &app.branch {
-        place.push_str(&format!(" · {b}"));
-    }
-    let text = [
+/// The header at the top of every conversation: the dragon, then the name
+/// and version, the model and the folder. It scrolls up with the messages.
+/// A blank row follows it. A narrow window has no room for the dragon.
+fn header_lines(app: &App, cols: usize) -> Vec<Line<'static>> {
+    let dragon = match cols < DRAGON_FROM as usize {
+        true => Vec::new(),
+        false => app.dragon.rows(app.running()),
+    };
+    let beside = if dragon.is_empty() {
+        0
+    } else {
+        dragon::COLS as usize + 2
+    };
+    let room = cols.saturating_sub(beside);
+    let place = short_place(&app.workspace, app.branch.as_deref(), room);
+    let mut text = vec![
         vec![
             Span::styled("AgentOS", theme::bold()),
             Span::styled(format!(" {}", crate::VERSION), theme::dim()),
         ],
-        vec![Span::styled(app.model.clone(), theme::dim())],
+        vec![Span::styled(truncate(&app.model, room), theme::dim())],
         vec![Span::styled(place, theme::dim())],
     ];
-    let mut lines: Vec<Line<'static>> = icon_rows()
+    if !dragon.is_empty() {
+        // At the height of its face.
+        text.insert(0, Vec::new());
+        text.resize(dragon.len(), Vec::new());
+    }
+    let mut dragon = dragon.into_iter();
+    let mut lines: Vec<Line<'static>> = text
         .into_iter()
-        .zip(text)
-        .map(|(mut spans, rest)| {
-            spans.push(Span::raw("  "));
-            spans.extend(rest);
-            Line::from(spans)
+        .map(|text| match dragon.next() {
+            Some(mut spans) => {
+                spans.push(Span::raw("  "));
+                spans.extend(text);
+                Line::from(spans)
+            }
+            None => Line::from(text),
         })
         .collect();
     lines.push(Line::default());
     lines
 }
 
-/// The AgentOS mark: a small terminal window, blue title bar over a black
-/// body, with a cyan prompt and cursor. Drawn on a pixel grid of 10 by 6;
-/// each cell holds two pixels stacked with a half block, so pixels are
-/// square. Colors come from the terminal's own palette.
-const ICON: [&str; 6] = [
-    "bbbbbbbbbb",
-    "gggggggggg",
-    "gcgggggggg",
-    "ggcggggggg",
-    "gcgggccggg",
-    "gggggggggg",
-];
-
-fn icon_rows() -> Vec<Vec<Span<'static>>> {
-    // Bright blue over black with a bright cyan prompt: the plain blue,
-    // cyan and dark gray read muddy as a filled shape.
-    let color = |p: u8| match p {
-        b'b' => Some(Color::LightBlue),
-        b'g' => Some(Color::Black),
-        b'c' => Some(Color::LightCyan),
-        _ => None,
-    };
-    ICON.chunks(2)
-        .map(|pair| {
-            let (top, bottom) = (pair[0].as_bytes(), pair[1].as_bytes());
-            top.iter()
-                .zip(bottom)
-                .map(|(&t, &b)| match (color(t), color(b)) {
-                    (Some(t), Some(b)) if t == b => Span::styled("█", Style::default().fg(t)),
-                    (Some(t), Some(b)) => Span::styled("▀", Style::default().fg(t).bg(b)),
-                    (Some(t), None) => Span::styled("▀", Style::default().fg(t)),
-                    (None, Some(b)) => Span::styled("▄", Style::default().fg(b)),
-                    (None, None) => Span::raw(" "),
-                })
-                .collect()
-        })
-        .collect()
-}
-
 fn draw_welcome(f: &mut Frame, app: &App, r: Rect) {
-    // Same column as messages: no indent of its own.
-    let mut lines = header_lines(app);
+    let cols = r.width as usize;
+    let mut lines = header_lines(app, cols);
     match &app.phase {
         Phase::Unavailable(why) => {
             lines.extend(wrap(
                 &[Span::styled(why.clone(), Style::default().fg(theme::ERR))],
-                r.width as usize,
+                cols,
                 &[Span::raw("✕ ")],
                 &[Span::raw("  ")],
             ));
@@ -433,21 +364,15 @@ fn draw_welcome(f: &mut Frame, app: &App, r: Rect) {
         }
         _ => {}
     }
-    for (k, v) in [
-        ("Enter", "send   ·   Shift+Enter or Ctrl+J for a new line"),
-        ("Esc", "stop the answer while it runs"),
-        ("/", "commands: /model /sessions /new /copy"),
-        ("/help", "every key and command"),
-        ("Shift+Tab", "auto-approve tool calls on or off"),
-        (
-            "drag",
-            "select text to copy it   ·   click a tool row for details",
-        ),
+    for (key, what) in [
+        ("/", "commands"),
+        ("ctrl+p", "open an earlier session"),
+        ("shift+tab", SHIFT_TAB),
+        ("/help", "every key"),
     ] {
-        lines.push(Line::from(vec![
-            Span::styled(format!("{k:<10}"), theme::key()),
-            Span::styled(v, theme::dim()),
-        ]));
+        let name = Span::styled(format!("{key:<11}"), theme::key());
+        let what = Span::styled(what, theme::dim());
+        lines.extend(wrap(&[what], cols, &[name], &[Span::raw(" ".repeat(11))]));
     }
     if let Some(why) = &app.sessions_off {
         lines.push(Line::default());
@@ -456,7 +381,7 @@ fn draw_welcome(f: &mut Frame, app: &App, r: Rect) {
                 format!("This chat is not saved: {why}."),
                 Style::default().fg(theme::WARN),
             )],
-            r.width as usize,
+            cols,
             &[Span::raw("⚠ ")],
             &[Span::raw("  ")],
         ));
@@ -464,191 +389,439 @@ fn draw_welcome(f: &mut Frame, app: &App, r: Rect) {
     f.render_widget(Paragraph::new(lines), r);
 }
 
-/// The approval card body: what the tool wants to do, then the buttons.
-fn approval_lines(a: &super::app::PendingApproval, w: usize) -> Vec<Line<'static>> {
-    let mut out = Vec::new();
-    let inner = w.saturating_sub(2);
+/// What a tool wants to do and the answers to it, with the columns of each
+/// answer in the last row. `height` is that of the whole window.
+fn approval_lines(
+    a: &super::app::PendingApproval,
+    waiting: usize,
+    w: usize,
+    height: usize,
+) -> (Vec<Line<'static>>, Vec<(Answer, usize, usize)>) {
     let get = |k: &str| a.input.get(k).and_then(Value::as_str);
-    let text = match a.tool.as_str() {
-        "shell" => format!("$ {}", get("command").unwrap_or("")),
-        "edit_file" | "write_file" | "read_file" => get("path").unwrap_or("").to_owned(),
-        "git_commit" => format!("commit: {}", get("message").unwrap_or("")),
-        _ => serde_json::to_string_pretty(&a.input).unwrap_or_default(),
+    let (text, language) = match (a.tool.as_str(), &a.change) {
+        (_, Some(change)) => (change.path.clone(), None),
+        ("shell", _) => (
+            format!("$ {}", get("command").unwrap_or("")),
+            Some(Language::Shell),
+        ),
+        ("read_file", _) => (get("path").unwrap_or("").to_owned(), None),
+        (EXECUTE_TOOL_NAME, _) => (
+            get("code").unwrap_or("").to_owned(),
+            Some(Language::JavaScript),
+        ),
+        ("git_commit", _) => (format!("commit: {}", get("message").unwrap_or("")), None),
+        _ => (
+            serde_json::to_string_pretty(&a.input).unwrap_or_default(),
+            Some(Language::Json),
+        ),
     };
-    for l in text.lines().take(8) {
-        out.extend(wrap(
-            &[Span::styled(l.to_owned(), theme::bold())],
-            inner,
-            &[Span::raw(" ")],
-            &[Span::raw(" ")],
-        ));
+    let warn = Style::default().fg(theme::WARN);
+    let warnings: Vec<Line> = a
+        .warnings
+        .iter()
+        .flat_map(|warning| wrap(&[Span::styled(warning.clone(), warn)], w, &[], &[]))
+        .collect();
+
+    // The answers always fit, and some of the conversation with them.
+    let room = height.saturating_sub(warnings.len() + 8).clamp(1, 26);
+    let lines = code::lines(language, &text);
+    let mut hidden = lines.len().saturating_sub(8);
+    let mut body: Vec<Line> = lines
+        .iter()
+        .take(8)
+        .flat_map(|line| wrap(line, w, &[], &[]))
+        .collect();
+    if let Some(change) = &a.change {
+        let (rows, rest) = change.render(w, room.saturating_sub(body.len()).max(1));
+        body.extend(rows);
+        hidden += rest;
     }
     // What is cut off is said, so nobody allows lines they did not see.
-    let more = |out: &mut Vec<Line<'static>>, lines: usize, shown: usize| {
-        if lines > shown {
-            let rest = lines - shown;
-            let s = if rest == 1 { "" } else { "s" };
-            out.push(Line::from(Span::styled(
-                format!("   … {rest} more line{s}"),
-                Style::default().fg(theme::WARN),
-            )));
-        }
+    if body.len() > room {
+        hidden += body.len() - room;
+        body.truncate(room);
+    }
+    if hidden > 0 {
+        let s = if hidden == 1 { "" } else { "s" };
+        body.push(Line::styled(format!("… {hidden} more line{s}"), warn));
+    }
+
+    let more = match waiting {
+        0 => String::new(),
+        n => format!(" · {n} more waiting"),
     };
-    more(&mut out, text.lines().count(), 8);
-    let changes: &[(&str, &str, Color)] = match a.tool.as_str() {
-        "write_file" => &[("content", "+ ", theme::ADD)],
-        "edit_file" => &[
-            ("old_string", "- ", theme::DEL),
-            ("new_string", "+ ", theme::ADD),
-        ],
-        _ => &[],
-    };
-    for (k, mark, color) in changes {
-        let content = get(k).unwrap_or("");
-        for l in content.lines().take(6) {
-            out.push(Line::from(Span::styled(
-                truncate(&format!(" {mark}{l}"), inner),
-                Style::default().fg(*color),
-            )));
-        }
-        more(&mut out, content.lines().count(), 6);
-    }
-    for warning in &a.warnings {
-        out.extend(wrap(
-            &[Span::styled(
-                warning.clone(),
-                Style::default().fg(theme::WARN),
-            )],
-            inner,
-            &[Span::raw(" ")],
-            &[Span::raw(" ")],
-        ));
-    }
-    out.push(Line::default());
-    let mut buttons = vec![
-        Span::styled(" y ", theme::key().add_modifier(Modifier::REVERSED)),
-        Span::raw(" allow   "),
-    ];
-    if let Some(always) = always_text(a) {
-        buttons.push(Span::styled(
-            " a ",
-            theme::key().add_modifier(Modifier::REVERSED),
-        ));
-        buttons.push(Span::raw(always));
-    }
-    buttons.extend([
+    let about = format!(" wants to run · {}{more}", a.risk);
+    let mut out = vec![Line::from(vec![
+        Span::styled(a.tool.clone(), warn.add_modifier(Modifier::BOLD)),
         Span::styled(
-            " n ",
-            Style::default()
-                .fg(theme::ERR)
-                .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+            truncate(&about, w.saturating_sub(width(&a.tool))),
+            theme::dim(),
         ),
-        Span::raw(" deny"),
-    ]);
-    out.push(Line::from(buttons));
-    out
-}
+    ])];
+    out.extend(body);
+    out.extend(warnings);
+    out.push(Line::default());
 
-/// The words of the "always" button, for a call that may be allowed for good.
-fn always_text(a: &super::app::PendingApproval) -> Option<String> {
-    let covers = a.always.as_ref()?;
-    Some(format!(" always allow {}   ", truncate(covers, 36)))
-}
-
-fn draw_card(f: &mut Frame, app: &mut App, r: Rect, lines: Vec<Line<'static>>) {
-    let a = app
-        .approvals
-        .front()
-        .expect("card drawn for a pending approval");
-    let more = match app.approvals.len() {
-        1 => String::new(),
-        n => format!(" · {} more waiting", n - 1),
-    };
-    let title = format!(" {} wants to run · {}{more} ", a.tool, a.risk);
-    // Button hit areas on the last row, matching approval_lines.
-    let y = r.y + r.height.saturating_sub(2);
-    let x = r.x + 1;
-    // 3 for the key, then the words with the gap after them.
-    let always = always_text(a).map_or(0, |text| 3 + width(&text) as u16);
-    let mut buttons = vec![
+    let always = a.always.as_ref().map(|covers| {
+        // The rest of the row: three keys, the other words and the gaps.
+        let room = w.saturating_sub(42);
+        let covers = if room < 8 {
+            String::new()
+        } else {
+            format!(" {}", truncate(covers, room))
+        };
         (
-            Rect {
-                x,
-                y,
-                width: 10,
-                height: 1,
-            },
-            Answer::Allow,
-        ),
-        (
-            Rect {
-                x: x + 12,
-                y,
-                width: always,
-                height: 1,
-            },
             Answer::Always,
-        ),
-        (
-            Rect {
-                x: x + 12 + always,
-                y,
-                width: 8,
-                height: 1,
-            },
-            Answer::Deny,
-        ),
+            "a",
+            format!("always allow{covers}"),
+            theme::ACCENT,
+        )
+    });
+    let answers = [
+        Some((Answer::Allow, "y", "allow".to_owned(), theme::OK)),
+        always,
+        Some((Answer::Deny, "n", "deny".to_owned(), theme::ERR)),
     ];
-    buttons.retain(|(area, _)| area.width > 0);
-    app.regions.buttons = buttons;
-    app.regions.texts.push(r.inner(Margin::new(1, 1)));
+    let (mut spans, mut buttons, mut x) = (Vec::new(), Vec::new(), 0);
+    for (answer, key, words, color) in answers.into_iter().flatten() {
+        let wide = 4 + width(&words);
+        buttons.push((answer, x, wide));
+        x += wide + 3;
+        spans.push(Span::styled(format!(" {key} "), theme::button(color)));
+        spans.push(Span::raw(format!(" {words}   ")));
+    }
+    out.push(Line::from(spans));
+    (out, buttons)
+}
+
+/// The question about a tool call, in the place of the input.
+fn draw_approval(
+    f: &mut Frame,
+    app: &mut App,
+    r: Rect,
+    lines: Vec<Line<'static>>,
+    buttons: Vec<(Answer, usize, usize)>,
+) {
+    draw_surface(f, r, theme::WARN, Edge::Plain);
+    let inner = Rect {
+        x: r.x + 2,
+        y: r.y + 1,
+        width: r.width.saturating_sub(4),
+        height: r.height.saturating_sub(2),
+    };
+    f.render_widget(Paragraph::new(lines), inner);
+    let row = Rect {
+        y: inner.bottom().saturating_sub(1),
+        height: 1,
+        ..inner
+    };
+    let place = |(answer, x, wide): (Answer, usize, usize)| {
+        let button = Rect {
+            x: row.x + x as u16,
+            width: wide as u16,
+            ..row
+        };
+        (button.intersection(row), answer)
+    };
+    app.regions.buttons = buttons.into_iter().map(place).collect();
+    app.regions.texts.push(inner);
+}
+
+/// The lower edge of a panel.
+#[derive(Clone, Copy, PartialEq)]
+enum Edge {
+    Plain,
+    /// The accent, which fades out to the right.
+    Fade,
+    /// A light at this part of the width.
+    Light(f32),
+}
+
+/// One row of a panel: the bar at its left and the surface.
+fn draw_row(buf: &mut Buffer, r: Rect, y: u16, color: Color) {
+    if r.width < 2 {
+        return;
+    }
+    buf[(r.x, y)]
+        .set_symbol("┃")
+        .set_style(Style::default().fg(color));
+    // Terminals run the color of the last column on to their border.
+    let row = Rect::new(r.x + 1, y, r.width - 2, 1);
+    buf.set_style(row, theme::on_surface());
+}
+
+/// A panel, the one shape everything on the screen has: a surface with half
+/// a row of it above and below, and a bar at its left in the color of what
+/// goes on.
+fn draw_surface(f: &mut Frame, r: Rect, color: Color, edge: Edge) {
+    if r.width < 2 || r.height < 2 {
+        return;
+    }
     f.render_widget(Clear, r);
+    let last = r.bottom() - 1;
+    let buf = f.buffer_mut();
+    for y in r.top() + 1..last {
+        draw_row(buf, r, y, color);
+    }
+    let bar = Style::default().fg(color);
+    buf[(r.x, r.y)].set_symbol("╻").set_style(bar);
+    buf[(r.x, last)].set_symbol("╹").set_style(bar);
+    for x in r.left() + 1..r.right() - 1 {
+        let at = f32::from(x - r.x) / f32::from(r.width);
+        let below = match edge {
+            Edge::Plain => theme::surface(),
+            Edge::Fade => theme::glow(1.0 - at * 1.6),
+            Edge::Light(light) => theme::glow(1.0 - (at - light).abs() * 4.0),
+        };
+        for (y, symbol, color) in [(r.y, "▄", theme::surface()), (last, "▀", below)] {
+            if let Some(color) = color {
+                buf[(x, y)].set_symbol(symbol).set_fg(color);
+            }
+        }
+    }
+}
+
+/// A panel for something to read, over the lower part of `area`, with its
+/// title. Returns the place of its `rows`, fewer when they do not fit.
+fn draw_sheet(f: &mut Frame, area: Rect, title: &str, rows: usize) -> Rect {
+    let height = (rows as u16).saturating_add(4).min(area.height);
+    let r = Rect {
+        y: area.bottom() - height,
+        height,
+        ..area
+    };
+    draw_surface(f, r, theme::ACCENT, Edge::Fade);
+    let head = Rect {
+        x: r.x + 2,
+        y: r.y + 1,
+        width: r.width.saturating_sub(4),
+        height: 1,
+    };
     f.render_widget(
-        Paragraph::new(lines).block(
-            Block::bordered()
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(theme::WARN))
-                .title(Span::styled(
-                    title,
-                    Style::default()
-                        .fg(theme::WARN)
-                        .add_modifier(Modifier::BOLD),
-                )),
-        ),
-        r,
+        Paragraph::new(Span::styled(title.to_owned(), theme::key())),
+        head.intersection(r),
     );
+    Rect {
+        y: head.y + 2,
+        height: height.saturating_sub(4),
+        ..head
+    }
+}
+
+/// A list to choose from, on the surface of the input, which grows upwards
+/// for it. `row` gives the spans of a row for so many columns. Returns where
+/// the list is and the first row it shows.
+fn draw_list(
+    f: &mut Frame,
+    input: Rect,
+    most: u16,
+    (count, chosen): (usize, usize),
+    row: impl Fn(usize, usize) -> Vec<Span<'static>>,
+) -> Option<(Rect, usize)> {
+    // Half a row of edge above it, and some of the conversation.
+    let shown = count.min(input.y.saturating_sub(3).min(most) as usize);
+    if shown == 0 || input.width < 8 {
+        return None;
+    }
+    let first = (chosen + 1).saturating_sub(shown);
+    let list = Rect {
+        y: input.y - shown as u16,
+        height: shown as u16,
+        ..input
+    };
+    let panel = Rect {
+        y: list.y - 1,
+        height: list.height + 1 + input.height,
+        ..list
+    };
+    // The upper edge of the input becomes a rule between the two.
+    let bar = theme::accent();
+    let buf = f.buffer_mut();
+    for x in panel.left() + 1..panel.right() - 1 {
+        buf[(x, panel.y)].reset();
+        if let Some(color) = theme::surface() {
+            buf[(x, panel.y)].set_symbol("▄").set_fg(color);
+        }
+        let rule = theme::on_surface().patch(theme::faint());
+        buf[(x, input.y)].set_symbol("─").set_style(rule);
+    }
+    buf[(panel.right() - 1, panel.y)].reset();
+    buf[(panel.x, panel.y)].set_symbol("╻").set_style(bar);
+    buf[(panel.x, input.y)].set_symbol("┃").set_style(bar);
+
+    f.render_widget(Clear, list);
+    let cols = list.width as usize - 4;
+    for (i, y) in (first..first + shown).zip(list.y..) {
+        let buf = f.buffer_mut();
+        draw_row(buf, list, y, theme::ACCENT);
+        if i == chosen {
+            buf.set_style(Rect::new(list.x + 1, y, list.width - 2, 1), theme::chosen());
+        }
+        let text = Rect::new(list.x + 2, y, cols as u16, 1);
+        f.render_widget(Paragraph::new(Line::from(row(i, cols))), text);
+    }
+    Some((list, first))
+}
+
+/// `left` and `right` with space between them, so that they take `cols`
+/// columns. Without room for both, `right` goes.
+fn apart(
+    mut left: Vec<Span<'static>>,
+    right: Vec<Span<'static>>,
+    cols: usize,
+) -> Vec<Span<'static>> {
+    let wide = |spans: &[Span]| spans.iter().map(|s| width(&s.content)).sum::<usize>();
+    let used = wide(&left) + wide(&right);
+    if used + 2 <= cols {
+        left.push(Span::raw(" ".repeat(cols - used)));
+        left.extend(right);
+    }
+    left
+}
+
+/// The commands that match what is typed.
+fn draw_commands(f: &mut Frame, app: &App, input: Rect) -> Option<(Rect, usize)> {
+    let matches = app.slash_matches();
+    let chosen = app.slash_selected.min(matches.len().saturating_sub(1));
+    // The names of skills can be long; the descriptions keep their column.
+    let names = matches.iter().map(|c| width(c.name)).max();
+    let names = names.unwrap_or_default().min(24);
+    let typed = app.composer.text();
+    draw_list(f, input, 12, (matches.len(), chosen), |i, cols| {
+        let c = &matches[i];
+        // The part that is typed already stands out.
+        let begin = if c.name.starts_with(typed) {
+            typed.len()
+        } else {
+            0
+        };
+        let (done, rest) = c.name.split_at(begin);
+        let rest = truncate(rest, names.max(width(done)) - width(done));
+        let used = width(done) + width(&rest);
+        let gap = names.saturating_sub(used) + 2;
+        let help = truncate(&c.help.replace('\n', " "), cols.saturating_sub(used + gap));
+        let left = vec![
+            Span::styled(done.to_owned(), theme::key()),
+            Span::styled(rest, theme::accent()),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(
+                help,
+                if i == chosen {
+                    Style::new()
+                } else {
+                    theme::dim()
+                },
+            ),
+        ];
+        let note = Span::styled(app.command_note(c.name), theme::dim());
+        apart(left, vec![note], cols)
+    })
+}
+
+/// The line under the input: mode and model, and how full the context is.
+fn info_line(app: &App, cols: usize) -> Line<'static> {
+    let mut left = Vec::new();
+    if let Some(mode) = &app.mode {
+        left.push(Span::styled(mode.clone(), theme::key()));
+        left.push(Span::styled(" · ", theme::faint()));
+    }
+    let model = short_model(&app.model);
+    let provider = app.model.strip_suffix(&model).unwrap_or_default();
+    left.push(Span::raw(model));
+    left.push(Span::styled(
+        format!(" {}", provider.trim_end_matches('/')),
+        theme::dim(),
+    ));
+    let mut right = Vec::new();
+    if app.context_tokens > 0 {
+        let used = tokens(app.context_tokens);
+        match app.context_size {
+            Some(size) => {
+                right = meter(app.context_tokens, size, 12);
+                let text = format!(" {used} of {}", tokens(size));
+                right.push(Span::styled(text, theme::dim()));
+            }
+            None => right.push(Span::styled(format!("context {used}"), theme::dim())),
+        }
+    }
+    let wide = |spans: &[Span]| spans.iter().map(|s| width(&s.content)).sum::<usize>();
+    // Narrow: the model matters more.
+    if wide(&left) + wide(&right) + 1 > cols {
+        right.clear();
+    }
+    let pad = cols.saturating_sub(wide(&left) + wide(&right));
+    left.push(Span::raw(" ".repeat(pad)));
+    left.extend(right);
+    Line::from(left)
+}
+
+/// A bar of `cells` cells that goes from teal to red as it fills.
+fn meter(used: u64, size: u64, cells: usize) -> Vec<Span<'static>> {
+    let part = used as f32 / size.max(1) as f32;
+    let full = ((part * cells as f32).ceil() as usize).min(cells);
+    (0..cells)
+        .map(|i| match i < full {
+            true => {
+                let color = theme::ramp(i as f32 / (cells - 1).max(1) as f32);
+                Span::styled("━", Style::default().fg(color))
+            }
+            false => Span::styled("━", theme::faint()),
+        })
+        .collect()
 }
 
 fn draw_composer(
     f: &mut Frame,
     app: &mut App,
     r: Rect,
+    room: u16,
     layout: super::composer::Layout,
     rows: u16,
 ) {
     app.regions.composer = r;
-    let blocked = !app.approvals.is_empty() || app.overlay.is_some();
-    // The input is where typing goes, so it is the focused card.
-    let block = card("", !blocked);
-    let inner = block.inner(r);
-    f.render_widget(block, r);
-    // The same one column as the conversation, so their text lines up.
-    let text_area = Rect {
-        x: inner.x + 1,
-        width: inner.width.saturating_sub(2),
-        ..inner
+    let blocked = app.overlay.is_some();
+    let (color, edge) = match &app.phase {
+        Phase::Running { since } => {
+            // There and back in 2.4 s.
+            let at = since.elapsed().as_secs_f32() / 1.2 % 2.0;
+            (
+                theme::WARN,
+                Edge::Light(if at > 1.0 { 2.0 - at } else { at }),
+            )
+        }
+        Phase::Unavailable(_) => (theme::ERR, Edge::Plain),
+        _ => (theme::ACCENT, Edge::Fade),
     };
+    draw_surface(f, r, color, edge);
+    if room > 0 {
+        draw_row(f.buffer_mut(), r, r.y, color);
+    }
+    // The same columns as the conversation, so their text lines up.
+    let text_area = Rect {
+        x: r.x + 2,
+        y: r.y + 1,
+        width: r.width.saturating_sub(4),
+        height: r.height.saturating_sub(3 + room),
+    };
+    let info = Rect {
+        y: text_area.bottom() + room,
+        height: 1,
+        ..text_area
+    };
+    f.render_widget(Paragraph::new(info_line(app, info.width as usize)), info);
     // Scroll the input so the cursor row stays visible.
     let first = layout.cursor_row.saturating_sub(rows as usize - 1);
     app.regions.composer_text = text_area;
     app.regions.composer_first = first;
     if app.composer.is_empty() {
         let hint = match &app.phase {
-            _ if !app.approvals.is_empty() => "answer the tool call above first",
-            _ if blocked => "",
             Phase::Starting => "starting… you can type already",
-            Phase::Unavailable(_) => "no agent: pick a model with /model",
-            Phase::Running { .. } => "working… Esc stops it, or type to queue a message",
+            Phase::Unavailable(_) if app.transcript.is_empty() => "no agent: the reason is above",
+            Phase::Unavailable(why) => why.lines().next().unwrap_or_default(),
+            Phase::Running { .. } if app.runs_command() => {
+                "working… esc stops it, ctrl+b moves the command to the background"
+            }
+            Phase::Running { .. } => "working… esc stops it, or type to queue a message",
             _ => "Ask anything   (/ for commands)",
         };
         f.render_widget(
@@ -659,7 +832,7 @@ fn draw_composer(
             text_area,
         );
         if !blocked {
-            f.set_cursor_position((text_area.x, text_area.y));
+            draw_cursor(f, app, text_area.x, text_area.y);
         }
         return;
     }
@@ -676,10 +849,7 @@ fn draw_composer(
                     let to = (b - start).min(row.len());
                     Line::from(vec![
                         Span::raw(row[..from].to_owned()),
-                        Span::styled(
-                            row[from..to].to_owned(),
-                            Style::default().add_modifier(Modifier::REVERSED),
-                        ),
+                        Span::styled(row[from..to].to_owned(), theme::selected()),
                         Span::raw(row[to..].to_owned()),
                     ])
                 }
@@ -689,247 +859,331 @@ fn draw_composer(
         .collect();
     f.render_widget(Paragraph::new(lines), text_area);
     if !blocked {
-        f.set_cursor_position((
-            text_area.x + layout.cursor_col as u16,
-            text_area.y + (layout.cursor_row - first) as u16,
-        ));
+        let x = text_area.x + layout.cursor_col as u16;
+        let y = text_area.y + (layout.cursor_row - first) as u16;
+        draw_cursor(f, app, x, y);
     }
 }
 
-/// The bottom line, as in CodeOS: a state badge, where you are (or a
-/// message), and on the right the help key and token use.
+/// Draws the cursor as a cell. The terminal's own cursor would run to
+/// everything that changes on the screen and back, many times a second.
+fn draw_cursor(f: &mut Frame, app: &mut App, x: u16, y: u16) {
+    if let Some(cell) = f.buffer_mut().cell_mut((x, y)) {
+        // In the color of the panel's edge, the letter in that of its ground.
+        let block = Style::reset().fg(theme::ACCENT).bg(cell.bg);
+        cell.set_style(block.add_modifier(Modifier::REVERSED));
+        app.regions.cursor = Some((x, y));
+    }
+}
+
+/// The bottom line: what goes on, which session this is (or a message), and
+/// on the right where it works.
 fn draw_status(f: &mut Frame, app: &App, r: Rect) {
-    let (badge, color) = match &app.phase {
-        Phase::Starting => ("starting".to_owned(), theme::DIM),
-        _ if !app.approvals.is_empty() => ("needs you".to_owned(), theme::WARN),
-        Phase::Ready => ("ready".to_owned(), theme::OK),
+    let (state, color) = match &app.phase {
+        Phase::Starting => ("● starting".to_owned(), theme::DIM),
+        _ if !app.approvals.is_empty() => ("● needs you".to_owned(), theme::WARN),
+        Phase::Ready => ("● ready".to_owned(), theme::OK),
         Phase::Running { since } => (
             format!("{} working {}s", spin(*since), since.elapsed().as_secs()),
             theme::WARN,
         ),
-        Phase::Unavailable(_) => ("no agent".to_owned(), theme::ERR),
+        Phase::Unavailable(_) => ("● no agent".to_owned(), theme::ERR),
     };
-    // The badge starts at column 0, under the cards' left border.
-    let mut left: Vec<Span> = vec![
-        Span::styled(
-            format!(" {badge} "),
-            Style::default()
-                .fg(color)
-                .add_modifier(Modifier::REVERSED | Modifier::BOLD),
-        ),
+    let warn = Style::default().fg(theme::WARN);
+    let title = app.session.as_ref().map(|s| s.title.trim());
+    let title = title.and_then(|t| t.lines().next()).unwrap_or_default();
+    let (text, style, is_title) = match &app.toast {
+        Some((t, _)) => (t.as_str(), Style::default().fg(theme::OK), false),
+        None if app.quit_armed.is_some() => ("press ctrl+c again to quit", warn, false),
+        None if app.auto_approve => ("auto-approve is on: only risky calls ask", warn, false),
+        None => (title, theme::dim(), true),
+    };
+    let cols = r.width.saturating_sub(4) as usize;
+    let room = cols.saturating_sub(width(&state) + 2);
+    // A title gives way to the place, a message does not.
+    let place = match is_title {
+        true => short_place(&app.workspace, app.branch.as_deref(), room.min(48)),
+        false => String::new(),
+    };
+    let room = match place.is_empty() {
+        true => room,
+        false => room.saturating_sub(width(&place) + 3),
+    };
+    let left = vec![
+        Span::styled(state, Style::default().fg(color)),
         Span::raw("  "),
+        Span::styled(truncate(text, room), style),
     ];
-    if let Some((t, _)) = &app.toast {
-        left.push(Span::styled(t.clone(), Style::default().fg(theme::OK)));
-    } else if app.quit_armed.is_some() {
-        left.push(Span::styled(
-            "press Ctrl+C again to quit",
-            Style::default().fg(theme::WARN),
-        ));
-    } else if app.auto_approve {
-        left.push(Span::styled(
-            "auto-approve is on: only risky calls ask",
-            Style::default().fg(theme::WARN),
-        ));
-    } else {
-        let mut place = app.workspace.clone();
-        if let Some(b) = &app.branch {
-            place.push_str(&format!(" · {b}"));
-        }
-        left.push(Span::styled(place, theme::dim()));
-    }
-    let mut right = Vec::new();
-    if app.context_tokens > 0 {
-        right.push(Span::styled(
-            format!(
-                "context {} · session {} tokens",
-                tokens(app.context_tokens),
-                tokens(app.session_tokens)
-            ),
-            theme::dim(),
-        ));
-    }
-    right.push(Span::raw(" "));
-    let total = r.width as usize;
-    let lw = |v: &Vec<Span>| v.iter().map(|s| width(&s.content)).sum::<usize>();
-    // Narrow: drop the tokens.
-    if lw(&left) + lw(&right) > total {
-        right.clear();
-    }
-    let pad = total.saturating_sub(lw(&left) + lw(&right));
-    left.push(Span::raw(" ".repeat(pad)));
-    left.extend(right);
-    f.render_widget(Paragraph::new(Line::from(left)), r);
+    let line = apart(left, vec![Span::styled(place, theme::dim())], cols);
+    let text = Rect {
+        x: r.x + 2,
+        width: cols as u16,
+        ..r
+    };
+    f.render_widget(Paragraph::new(Line::from(line)), text.intersection(r));
 }
 
-fn centered(area: Rect, w: u16, h: u16) -> Rect {
-    let w = w.min(area.width.saturating_sub(2));
-    let h = h.min(area.height.saturating_sub(2));
-    Rect {
-        x: area.x + (area.width - w) / 2,
-        y: area.y + (area.height - h) / 2,
-        width: w,
-        height: h,
+/// The folder and its branch in at most `room` columns: the last folders say
+/// the most. Empty when not even one fits.
+fn short_place(folder: &str, branch: Option<&str>, room: usize) -> String {
+    let branch = branch.map(|b| format!(" · {b}")).unwrap_or_default();
+    let all = format!("{folder}{branch}");
+    if width(&all) <= room {
+        return all;
     }
+    let cuts = folder.char_indices().filter(|(_, c)| *c == '/');
+    let mut short = cuts.map(|(at, _)| format!("…{}{branch}", &folder[at..]));
+    short.find(|s| width(s) <= room).unwrap_or_default()
 }
 
 /// Draws the help from row `scroll` on, or the last row that makes sense,
 /// and returns that row.
 fn draw_help(f: &mut Frame, area: Rect, scroll: usize) -> usize {
-    let rows: &[(&str, &str)] = &[
-        ("Enter", "send (queues while an answer runs)"),
-        ("Shift+Enter, Ctrl+J, \\ Enter", "new line"),
-        ("Esc", "stop the running answer"),
-        ("Ctrl+C", "copy selection, clear, stop, or quit (twice)"),
-        ("Shift+arrows, drag in input", "select in the input"),
-        ("Ctrl+X / Ctrl+Z / Ctrl+Shift+Z", "cut / undo / redo"),
-        ("Ctrl+D", "quit when the input is empty"),
-        ("↑ ↓", "move in the input, then history"),
-        ("PgUp PgDn, wheel", "scroll the conversation"),
-        ("Ctrl+Home / Ctrl+End", "top / latest"),
+    const KEYS: [(&str, &str); 20] = [
+        ("/", "all commands"),
+        ("enter", "send, or queue while an answer runs"),
+        (
+            "ctrl+enter",
+            "send into the running answer, without waiting for its end",
+        ),
+        ("shift+enter", "new line, also ctrl+j"),
+        ("esc", "stop the running answer"),
+        ("ctrl+b", "move the running command to the background"),
+        ("shift+tab", SHIFT_TAB),
+        ("ctrl+n", "new session"),
+        ("ctrl+p", "open an earlier session"),
+        ("ctrl+o", "show all, nothing or the start of tool calls"),
+        ("ctrl+v", "attach an image, or drop a file here"),
+        ("↑ ↓", "move in the input, then earlier messages"),
+        ("shift+arrows", "select in the input"),
+        ("ctrl+x", "cut; ctrl+z undoes, ctrl+shift+z does it again"),
+        ("ctrl+w", "delete a word; ctrl+u and ctrl+k up to an end"),
+        ("pgup pgdn", "scroll; ctrl+home and ctrl+end to the ends"),
+        ("click", "on a tool row: show or hide its details"),
         ("drag", "select text; it is copied on release"),
-        (
-            "double / triple click",
-            "copy a word or path / a whole line",
-        ),
-        ("click a tool row", "show or hide its input and output"),
-        ("Ctrl+O", "show or hide all tool details"),
-        ("Shift+Tab", "auto-approve tool calls on or off"),
-        (
-            "Ctrl+V, paste or drop a file",
-            "attach an image to the message",
-        ),
-        ("Ctrl+N / Ctrl+P", "new session / open a session"),
-        (
-            "Ctrl+A E U K W",
-            "line start, end, delete to start, end, word",
-        ),
+        ("double click", "copy a word or path; three clicks a line"),
+        ("ctrl+c", "copy, clear or stop; twice quits"),
     ];
-    let commands = COMMANDS
+    let cols = area.width.saturating_sub(4) as usize;
+    let lines: Vec<Line> = KEYS
         .iter()
-        .map(|c| (c.name, c.help, theme::accent(), theme::dim()));
-    let keys = rows
-        .iter()
-        .map(|(k, v)| (*k, *v, theme::key(), Style::new()));
-    let full = Rect {
-        height: u16::MAX,
-        ..area
-    };
-    let cols = centered(full, 86, u16::MAX).width.saturating_sub(2) as usize;
-    let mut lines = Vec::new();
-    for (name, help, name_style, help_style) in commands.chain(keys) {
-        lines.extend(wrap(
-            &[Span::styled(help, help_style)],
-            cols,
-            &[Span::styled(format!(" {name:<31}"), name_style)],
-            &[Span::raw(" ".repeat(32))],
-        ));
-    }
-    let r = centered(area, 86, lines.len() as u16 + 2);
+        .flat_map(|(key, what)| {
+            let name = Span::styled(format!("{key:<14}"), theme::key());
+            wrap(
+                &[Span::raw(*what)],
+                cols,
+                &[name],
+                &[Span::raw(" ".repeat(14))],
+            )
+        })
+        .collect();
+    let r = draw_sheet(f, area, "keys", lines.len());
     // Too low for all rows: the arrows and the wheel move through them.
-    let hidden = lines
-        .len()
-        .saturating_sub(r.height.saturating_sub(2) as usize);
+    let hidden = lines.len().saturating_sub(r.height as usize);
     let first = scroll.min(hidden);
-    let foot = if hidden > 0 {
-        " ↑ ↓ for more · any other key closes "
-    } else {
-        " any key closes "
-    };
-    f.render_widget(Clear, r);
-    f.render_widget(
-        Paragraph::new(lines.split_off(first)).block(
-            Block::bordered()
-                .border_type(BorderType::Rounded)
-                .border_style(theme::accent())
-                .title(" keys and commands ")
-                .title_bottom(foot),
-        ),
-        r,
-    );
+    if hidden > first {
+        let text = format!("↓ {} more", hidden - first);
+        let text = Line::styled(text, theme::dim()).right_aligned();
+        let head = Rect {
+            y: r.y.saturating_sub(2),
+            height: 1,
+            ..r
+        };
+        f.render_widget(Paragraph::new(text), head.intersection(area));
+    }
+    let rows: Vec<Line> = lines.into_iter().skip(first).collect();
+    f.render_widget(Paragraph::new(rows), r.intersection(area));
     first
 }
 
-fn draw_picker(f: &mut Frame, app: &mut App, area: Rect) {
+/// Draws the tokens of the session and returns where the chart belongs.
+fn draw_usage(f: &mut Frame, app: &App, area: Rect) -> Option<Rect> {
+    let rows = if app.calls.is_empty() { 1 } else { 13 };
+    let inner = draw_sheet(f, area, "tokens of this session", rows).intersection(area);
+    if app.calls.is_empty() {
+        let text = Span::styled("nothing used yet: send a message first", theme::dim());
+        f.render_widget(Paragraph::new(text), inner);
+        return None;
+    }
+    let [top, plot, bottom] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let mut now = vec![Span::styled(tokens(app.context_tokens), theme::bold())];
+    match app.context_size {
+        Some(size) => {
+            let part = app.context_tokens * 100 / size.max(1);
+            now.push(Span::styled(
+                format!(" of {} in the context ({part}%)  ", tokens(size)),
+                theme::dim(),
+            ));
+            let used: usize = now.iter().map(|s| width(&s.content)).sum();
+            let room = (top.width as usize).saturating_sub(used);
+            now.extend(meter(app.context_tokens, size, room.max(1)));
+        }
+        None => now.push(Span::styled(" in the context", theme::dim())),
+    }
+    f.render_widget(Paragraph::new(Line::from(now)), top);
+
+    let most = app.calls.iter().max().copied().unwrap_or_default();
+    let n = app.calls.len();
+    let s = if n == 1 { "" } else { "s" };
+    let text = format!(
+        "{n} model call{s} · at most {} · {} together",
+        tokens(most),
+        tokens(app.session_tokens)
+    );
+    f.render_widget(Paragraph::new(Span::styled(text, theme::dim())), bottom);
+    if plot.width == 0 || plot.height == 0 {
+        return None;
+    }
+
+    let thumb = app.chart.as_ref().map(|chart| chart.thumb);
+    let fits = |t: &super::images::Thumb| (t.cols, t.rows) == (plot.width, plot.height);
+    let rows: Vec<Line> = match thumb.filter(fits) {
+        Some(thumb) => picture_rows(thumb).map(Line::from).collect(),
+        None => bars(&app.calls, plot.width as usize, plot.height as usize),
+    };
+    f.render_widget(Paragraph::new(rows), plot);
+    Some(plot)
+}
+
+/// The newest values as columns of eighth blocks, for a terminal without
+/// pictures.
+fn bars(values: &[u64], cols: usize, rows: usize) -> Vec<Line<'static>> {
+    const EIGHTHS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+    let values = &values[values.len().saturating_sub(cols)..];
+    let most = values.iter().copied().max().unwrap_or_default().max(1);
+    let steps = rows * 8;
+    (0..rows)
+        .map(|row| {
+            let below = (rows - 1 - row) * 8;
+            let color = theme::ramp(1.0 - row as f32 / rows as f32);
+            let cells = values.iter().map(|value| {
+                let height = (*value as usize * steps).div_ceil(most as usize);
+                EIGHTHS[height.saturating_sub(below).min(8)]
+            });
+            Line::styled(cells.collect::<String>(), Style::default().fg(color))
+        })
+        .collect()
+}
+
+/// The sessions or models to choose from. The input takes the filter.
+fn draw_picker(f: &mut Frame, app: &mut App, input: Rect, room: u16) {
     let Some(Overlay::Picker(p)) = &app.overlay else {
         return;
     };
-    let rows = (p.visible().len().max(1) as u16 + 4).max(8);
-    let r = centered(area, 76, rows.min(area.height.saturating_sub(4)).min(24));
-    f.render_widget(Clear, r);
-    let title = match p.kind {
-        PickerKind::Sessions if app.sessions_off.is_some() => {
-            " open a session (not saved, gone when agentos closes) "
-        }
-        PickerKind::Sessions => " open a session ",
-        PickerKind::Models => " switch model ",
-    };
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(theme::accent())
-        .title(title);
-    let inner = block.inner(r);
-    f.render_widget(block, r);
-    let query = Line::from(vec![
-        Span::styled(" › ", theme::key()),
-        Span::raw(p.query.clone()),
-        Span::styled(
-            if p.query.is_empty() {
-                match p.kind {
-                    PickerKind::Sessions => "type to filter",
-                    PickerKind::Models => "type to filter, or type provider/model",
-                }
-            } else {
-                ""
-            },
-            theme::faint(),
+    let saved_in = format!("saved in {}", app.settings.file);
+    let (title, hint) = match p.kind {
+        PickerKind::Sessions if app.sessions_off.is_some() => (
+            "open a session (not saved, gone when agentos closes)",
+            "type to filter",
         ),
-    ]);
-    f.render_widget(Paragraph::new(query), Rect { height: 1, ..inner });
-    f.set_cursor_position((inner.x + 3 + width(&p.query) as u16, inner.y));
-    let list = Rect {
-        y: inner.y + 2,
-        height: inner.height.saturating_sub(2),
-        ..inner
+        PickerKind::Sessions => ("open a session", "type to filter"),
+        PickerKind::Models => ("switch the model", "type to filter, or type provider/model"),
+        PickerKind::Config => ("config", saved_in.as_str()),
+        PickerKind::Setting => {
+            let row = SETTINGS
+                .iter()
+                .find(|(setting, ..)| *setting == app.setting);
+            let name = row.map_or("", |(_, name, _)| name);
+            match app.setting {
+                Setting::Model => (name, "type to filter, or type provider/model"),
+                _ => (name, "type a name; empty takes it out"),
+            }
+        }
+        PickerKind::Skills => ("skills", "type to filter, enter puts it in your message"),
+        PickerKind::Servers => ("mcp servers", "type to filter"),
+        PickerKind::Server => (app.server.as_str(), "type to find a tool, esc goes back"),
+    };
+    draw_surface(f, input, theme::ACCENT, Edge::Fade);
+    let text = Rect {
+        x: input.x + 2,
+        y: input.y + 1,
+        width: input.width.saturating_sub(4),
+        height: 2 + room,
+    };
+    let query = match p.query.is_empty() {
+        true => Span::styled(hint, theme::faint().add_modifier(Modifier::ITALIC)),
+        false => Span::raw(p.query.clone()),
     };
     let visible = p.visible();
-    let h = list.height as usize;
-    let first = p.selected.saturating_sub(h.saturating_sub(1));
-    let mut lines = Vec::new();
-    if p.loading && visible.is_empty() {
-        lines.push(Line::styled(" loading…", theme::dim()));
-    } else if visible.is_empty() {
-        lines.push(Line::styled(" nothing matches", theme::dim()));
-    }
-    let w = list.width as usize;
-    for (row, &i) in visible.iter().enumerate().skip(first).take(h) {
-        let it = &p.items[i];
-        let sel = row == p.selected;
-        let detail_w = width(&it.detail);
-        let label = truncate(&it.label.replace('\n', " "), w.saturating_sub(detail_w + 5));
-        let pad = w.saturating_sub(width(&label) + detail_w + 4);
-        let style = if sel {
-            theme::key().add_modifier(Modifier::REVERSED)
+    let state = match visible.len() {
+        _ if p.loading && p.kind == PickerKind::Server => "asking the server…".to_owned(),
+        0 if p.loading => "loading…".to_owned(),
+        0 if p.kind == PickerKind::Servers && p.items.is_empty() => {
+            "none yet, add one under mcpServers in agentos.jsonc".to_owned()
+        }
+        0 if p.kind == PickerKind::Skills && p.items.is_empty() => {
+            "none yet, add one as .agents/skills/<name>/SKILL.md".to_owned()
+        }
+        _ if p.kind == PickerKind::Setting && app.setting != Setting::Model => {
+            "enter saves, esc goes back".to_owned()
+        }
+        0 => "nothing matches".to_owned(),
+        n => format!("{} of {n}", p.selected + 1),
+    };
+    let info = apart(
+        vec![Span::styled(title.to_owned(), theme::key())],
+        vec![Span::styled(state, theme::dim())],
+        text.width as usize,
+    );
+    let mut lines = vec![Line::from(query)];
+    lines.resize(1 + usize::from(room), Line::default());
+    lines.push(Line::from(info));
+    let text = text.intersection(input);
+    f.render_widget(Paragraph::new(lines), text);
+    let end = text.x + (width(&p.query) as u16).min(text.width.saturating_sub(1));
+
+    let names = p.items.iter().map(|it| width(&it.label)).max();
+    let names = names.unwrap_or_default().min(28);
+    let list = draw_list(f, input, 16, (visible.len(), p.selected), |i, cols| {
+        let it = &p.items[visible[i]];
+        let bold = if i == p.selected {
+            theme::bold()
         } else {
-            Style::default()
+            Style::new()
         };
-        lines.push(Line::from(vec![
-            Span::styled(if sel { " ▸ " } else { "   " }, theme::key()),
-            Span::styled(label, style),
-            Span::raw(" ".repeat(pad)),
-            Span::styled(it.detail.clone(), theme::dim()),
-            Span::raw(" "),
-        ]));
-    }
-    f.render_widget(Paragraph::new(lines), list);
-    app.regions.picker_list = list;
-    app.regions.picker_first = first;
+        // What a tool does stands behind its name, as far as it fits.
+        if matches!(
+            p.kind,
+            PickerKind::Server | PickerKind::Skills | PickerKind::Config
+        ) {
+            let name = truncate(&it.label, names.min(cols));
+            let about = truncate(&it.detail, cols.saturating_sub(names + 2));
+            let gap = " ".repeat(names.saturating_sub(width(&name)) + 2);
+            return vec![
+                Span::styled(name, bold),
+                Span::styled(format!("{gap}{about}"), theme::dim()),
+            ];
+        }
+        // A reason can be long; the name stays readable.
+        let detail = truncate(
+            &it.detail,
+            cols.saturating_sub(cols.min(width(&it.label)).min(24) + 2),
+        );
+        let room = cols.saturating_sub(width(&detail) + 2);
+        let label = truncate(&it.label.replace('\n', " "), room);
+        // The name of a model says more than who runs it.
+        let left = match (p.kind, label.rsplit_once('/')) {
+            (PickerKind::Models | PickerKind::Setting, Some((provider, name))) => vec![
+                Span::styled(name.to_owned(), bold),
+                Span::styled(format!(" {provider}"), theme::dim()),
+            ],
+            _ => vec![Span::styled(label, bold)],
+        };
+        apart(left, vec![Span::styled(detail, theme::dim())], cols)
+    });
+    (app.regions.picker_list, app.regions.picker_first) = list.unwrap_or_default();
+    draw_cursor(f, app, end, text.y);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::app::now_ms;
+    use crate::tui::app::{COMMANDS, now_ms};
     use crate::tui::transcript::{Entry, Tool, ToolStatus};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -974,20 +1228,13 @@ mod tests {
             .push(Entry::User("fix the failing test in parser.rs".into()));
         app.transcript.push(Entry::Assistant {
             text: String::new(),
-            label: Some("glm-5.3".into()),
         });
-        app.transcript.push(Entry::Tool(Tool {
-            duration_ms: Some(12),
-            ..Tool::new(
-                "1".into(),
-                "read_file".into(),
-                json!({"path": "src/parser.rs"}),
-                ToolStatus::Done,
-            )
-        }));
+        let input = json!({"path": "src/parser.rs"});
+        let mut tool = Tool::new("1".into(), "read_file".into(), input, ToolStatus::Done);
+        tool.duration_ms = Some(12);
+        app.transcript.push(Entry::Tool(tool.into()));
         app.transcript.push(Entry::Assistant {
             text: "The test expects a **trailing newline**. Fixed in `parse_line`:\n\n```rust\nfn parse_line() {}\n```".into(),
-            label: None,
         });
         app.transcript.push(Entry::Footer {
             text: "✓ done in 4.1s · 1 tool · 2 turns · 3.2k tokens".into(),
@@ -997,25 +1244,26 @@ mod tests {
     }
 
     #[test]
-    fn wide_screen_shows_conversation_card() {
+    fn a_wide_screen_has_the_conversation_the_input_and_the_status() {
         let mut app = sample();
         let s = screen(&mut app, 130, 24);
         if std::env::var("SHOW").is_ok() {
             println!("{}", s.join("\n"));
         }
-        assert!(
-            s[0].starts_with("╭ Fix the parser newline bug "),
-            "{}",
-            s[0]
-        );
-        assert!(s[0].contains("opencode/glm-5.3"));
-        assert!(s.iter().any(|l| l.contains("fix the failing test")));
+        assert!(s.iter().any(|l| l.starts_with("┃ glm-5.3 opencode")));
+        assert!(s.iter().any(|l| l == "┃ fix the failing test in parser.rs"));
         assert!(
             s.iter()
-                .any(|l| l.contains("✓ read_file  src/parser.rs") && l.contains("12ms"))
+                .any(|l| l.contains("✓ read_file  src/parser.rs") && l.ends_with("12ms ▸"))
         );
         let last = s.last().expect("status line");
-        assert!(last.contains(" ready ") && !last.contains("F1"), "{last}");
+        assert!(
+            last.starts_with("  ● ready  Fix the parser newline bug"),
+            "{last}"
+        );
+        assert!(last.ends_with("~/Project/app · main"), "{last}");
+        // No boxes.
+        assert!(!s.join("").contains(['╭', '╮', '╰', '╯']));
     }
 
     #[test]
@@ -1023,21 +1271,104 @@ mod tests {
         // A session: the header is the first rows, before the first message.
         let mut app = sample();
         let s = screen(&mut app, 130, 40);
-        // The mark: title bar over the body, then the prompt and cursor.
-        assert!(s[1].contains("▀▀▀▀▀▀▀▀▀▀  AgentOS "), "{}", s[1]);
-        assert!(s[2].contains("█▀▀███████  "), "{}", s[2]);
-        assert!(s[1].contains(crate::VERSION), "{}", s[1]);
+        assert!(
+            s[1].contains("AgentOS ") && s[1].contains(crate::VERSION),
+            "{}",
+            s[1]
+        );
+        assert!(s[1].contains('█'), "the dragon: {}", s[1]);
         assert!(s[2].contains("opencode/glm-5.3"), "{}", s[2]);
-        assert!(s[3].contains("█▀███▀▀███  "), "{}", s[3]);
-        let first_msg = s.iter().position(|l| l.contains("● you")).expect("message");
-        assert_eq!(first_msg, 5, "header, a blank row, then the messages");
+        assert!(s[3].contains("~/Project/app · main"), "{}", s[3]);
+        assert!(s[6].contains("fix the failing test"), "{}", s[6]);
 
-        // A new chat: the same header above the key list.
+        // A new chat: the same header above the key list. A narrow window
+        // keeps the words.
         let mut app = App::new("~/p".into(), None, "m/x".into(), None);
         let s = screen(&mut app, 100, 20);
         assert!(s[1].contains("AgentOS"), "{}", s[1]);
-        assert!(s[3].contains("~/p"), "{}", s[3]);
-        assert!(s.iter().any(|l| l.contains("Enter     send")));
+        assert!(s.iter().any(|l| l.contains("ctrl+p     open")));
+        let s = screen(&mut app, 40, 20);
+        assert!(s[0].starts_with("  AgentOS"), "{}", s[0]);
+    }
+
+    #[test]
+    fn every_screen_fits_every_size() {
+        let ask = |app: &mut App| {
+            app.approval_requested(crate::tui::app::PendingApproval {
+                id: 1,
+                tool: "shell".into(),
+                input: json!({"command": "echo one\n".repeat(12)}),
+                risk: "runs a program".into(),
+                warnings: vec!["Careful: this one runs as root on the server.".into()],
+                change: None,
+                always: Some("`echo`".into()),
+            });
+        };
+        let models = |app: &mut App| {
+            app.composer.insert("/model");
+            app.on_key(crossterm::event::KeyCode::Enter.into());
+            app.set_models((0..30).map(|n| format!("opencode/model-{n}")).collect());
+        };
+        type Open<'a> = &'a dyn Fn(&mut App);
+        let all: [(&str, Open); 7] = [
+            ("talk", &|_| {}),
+            ("commands", &|app| app.composer.insert("/")),
+            ("draft", &|app| {
+                app.composer.insert(&"many words ".repeat(90))
+            }),
+            ("models", &models),
+            ("help", &|app| app.overlay = Some(Overlay::Help(0))),
+            ("usage", &|app| {
+                app.calls = vec![5, 9, 3];
+                app.overlay = Some(Overlay::Usage);
+            }),
+            ("ask", &ask),
+        ];
+        for (name, open) in all {
+            let mut app = sample();
+            open(&mut app);
+            // One app through all sizes, as when a pane is dragged.
+            for w in [200, 90, 61, 44, 24, 9, 3, 1, 120] {
+                for h in [60, 24, 12, 7, 4, 2, 1, 30] {
+                    let s = screen(&mut app, w, h);
+                    let roomy = w >= 44 && h >= 12;
+                    if name == "ask" && roomy {
+                        assert_eq!(app.regions.buttons.len(), 3, "{w}x{h}");
+                        let keys = s.iter().find(|l| l.contains(" allow")).expect("answers");
+                        assert!(keys.contains("deny"), "{w}x{h}: {keys}");
+                    }
+                    if name == "models" && roomy {
+                        assert!(s.iter().any(|l| l.contains("switch the model")), "{w}x{h}");
+                        assert!(s.iter().any(|l| l.contains("model-0 opencode")), "{w}x{h}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_width_keeps_the_place_in_the_conversation() {
+        let mut app = sample();
+        for n in 0..40 {
+            let text = format!("answer {n} {}", "with many words ".repeat(12));
+            app.transcript.push(Entry::Assistant { text });
+        }
+        screen(&mut app, 120, 30);
+        app.scroll = 60;
+        let first = |s: Vec<String>| {
+            let row = s.iter().find(|l| l.contains("answer ")).expect("an answer");
+            row.split_whitespace().nth(1).map(str::to_owned)
+        };
+        let before = app.reading.1;
+        screen(&mut app, 120, 30);
+        assert_ne!(app.reading.1, before);
+        let entry = app.reading.1.map(|(entry, _)| entry);
+        let seen = first(screen(&mut app, 120, 30));
+        for w in [70, 50, 90, 120] {
+            first(screen(&mut app, w, 30));
+            assert_eq!(app.reading.1.map(|(entry, _)| entry), entry, "{w}");
+        }
+        assert_eq!(first(screen(&mut app, 120, 30)), seen);
     }
 
     #[test]
@@ -1060,6 +1391,7 @@ mod tests {
             input: json!({"command": "git commit -m 'fix'"}),
             risk: "runs a program".into(),
             warnings: Vec::new(),
+            change: None,
             always: Some("`git commit`".into()),
         });
         let s = screen(&mut app, 90, 24);
@@ -1109,6 +1441,33 @@ mod tests {
     }
 
     #[test]
+    fn a_click_on_a_listed_command_runs_it() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut app = sample();
+        app.composer.insert("/");
+        let s = screen(&mut app, 90, 30);
+        let row = s.iter().position(|l| l.starts_with("┃ /usage")).unwrap();
+        let model = s.iter().find(|l| l.starts_with("┃ /model")).unwrap();
+        assert!(model.ends_with("glm-5.3"), "{model}");
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 20,
+            row: row as u16,
+            modifiers: KeyModifiers::NONE,
+        };
+        let rendered = app.transcript.render(80);
+        app.on_mouse(click, 0, &rendered);
+        assert!(matches!(app.overlay, Some(Overlay::Usage)));
+        assert!(app.composer.is_empty());
+        // A low screen shows the commands around the chosen one.
+        app.overlay = None;
+        app.composer.insert("/");
+        app.slash_selected = COMMANDS.len() - 1;
+        let s = screen(&mut app, 60, 14);
+        assert!(s.iter().any(|l| l.starts_with("┃ /quit")), "{s:?}");
+    }
+
+    #[test]
     fn a_risky_call_says_why_and_offers_no_always() {
         let mut app = sample();
         let command: Vec<String> = (1..=10).map(|n| format!("echo {n}")).collect();
@@ -1117,6 +1476,7 @@ mod tests {
             tool: "shell".into(),
             input: json!({"command": command.join("\n")}),
             risk: "runs a program".into(),
+            change: None,
             warnings: vec!["Careful: runs as root.".into()],
             always: None,
         });

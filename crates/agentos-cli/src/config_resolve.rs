@@ -14,6 +14,9 @@ use agentos::policies::Decision;
 #[derive(Debug, Clone)]
 pub struct ResolvedConfig {
     pub agent_name: String,
+    /// What the agent calls the person at this machine. A server, which
+    /// talks to others, has none.
+    pub user_nickname: Option<String>,
     /// `agent.profile`: which base system prompt the agent gets.
     pub agent_profile: agentos::config::AgentProfile,
     /// `agent.finish_check`: must pass before a run that changed files ends.
@@ -88,7 +91,7 @@ impl ResolvedConfig {
         let agent_name = config
             .agent
             .as_ref()
-            .and_then(|a| a.name.clone())
+            .and_then(|a| a.nickname.clone().or_else(|| a.name.clone()))
             .unwrap_or_else(|| "AgentOS".into());
 
         let max_turns = max_turns_flag
@@ -145,7 +148,10 @@ impl ResolvedConfig {
             .and_then(|s| s.directories.clone())
             .unwrap_or_default()
             .into_iter()
-            .map(|d| resolve_relative(&workspace, &d))
+            .map(|d| match (d.strip_prefix("~/"), std::env::var_os("HOME")) {
+                (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+                _ => resolve_relative(&workspace, &d),
+            })
             .collect();
 
         let identity_package = config
@@ -155,6 +161,7 @@ impl ResolvedConfig {
             .map(|package| resolve_relative(&workspace, &package));
 
         Ok(Self {
+            user_nickname: config.user.as_ref().and_then(|u| u.nickname.clone()),
             agent_name,
             agent_profile: config
                 .agent

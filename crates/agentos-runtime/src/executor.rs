@@ -89,6 +89,12 @@ pub struct RunToolPolicy {
 pub trait OutputView: Send + Sync + std::fmt::Debug {
     /// `call` printed this. May be cut inside a character. Must not block.
     fn printed(&self, call: &ToolCallId, bytes: &[u8]);
+
+    /// Notifying it moves the shell commands that run now to the
+    /// background, so that the turn goes on without them.
+    fn leave(&self) -> Option<Arc<tokio::sync::Notify>> {
+        None
+    }
 }
 
 /// Messages waiting to join a running turn ("steer"). Once the run has
@@ -2268,9 +2274,10 @@ impl Executor {
                         match &tool_policy.output {
                             Some(view) => {
                                 let (view, id) = (view.clone(), id.clone());
+                                let leave = view.leave();
                                 let printed =
                                     Arc::new(move |bytes: &[u8]| view.printed(&id, bytes));
-                                agentos_tools::host::show_output(printed, fut).await
+                                agentos_tools::host::show_output(printed, leave, fut).await
                             }
                             None => fut.await,
                         }

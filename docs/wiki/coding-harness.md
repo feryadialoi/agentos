@@ -1,6 +1,6 @@
 ---
 title: Coding harness
-last_synthesized: 2026-12-27
+last_synthesized: 2026-12-29
 sources: [specs/coding-harness.md, ADR 0036, ADR 0052]
 ---
 
@@ -58,14 +58,14 @@ task list, background commands and undo.
 | Key | Default | Meaning |
 |---|---|---|
 | `agent.finishCheck` | none | Shell command, such as `cargo test` or `specos check`. Runs without an approval, up to 10 minutes |
-| `mcp.servers.<name>.trustReadOnly` | `false` | Believe the server's read-only marks |
+| `mcpServers.<name>.trustReadOnly` | `false` | Believe the server's read-only marks |
 | `agent.profile` | `coding` | `assistant` turns project rules, the task list and undo off |
 
 ```jsonc
 "agent": { "finishCheck": "specos check" },
-"mcp": { "servers": {
+"mcpServers": {
   "codeos":   { "command": "codeos",   "args": ["mcp"], "trustReadOnly": true },
-  "memoryos": { "command": "memoryos", "args": ["mcp"], "trustReadOnly": true } } }
+  "memoryos": { "command": "memoryos", "args": ["mcp"], "trustReadOnly": true } }
 ```
 
 ## Failure modes

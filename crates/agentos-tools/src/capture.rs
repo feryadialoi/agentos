@@ -22,12 +22,13 @@ struct Kept {
 }
 
 impl Capture {
-    pub(crate) fn new(max_bytes: usize) -> Self {
+    #[cfg(test)]
+    fn new(max_bytes: usize) -> Self {
         Self::notifying(max_bytes, Arc::default())
     }
 
-    /// Like [`Capture::new`], and wakes the waiters of `added` whenever
-    /// output arrives.
+    /// Keeps `max_bytes`, and wakes the waiters of `added` whenever output
+    /// arrives.
     pub(crate) fn notifying(max_bytes: usize, added: Arc<Notify>) -> Self {
         let max_start = max_bytes / 4;
         let kept = Kept {

@@ -345,6 +345,22 @@ fn name_is_valid(name: &str) -> bool {
         .is_match(name)
 }
 
+/// The plugin a skill belongs to. A plugin keeps its skills in
+/// `<plugin>/skills/<skill>/SKILL.md` and names itself in
+/// `<plugin>/.claude-plugin/plugin.json`; its skills are then called
+/// `plugin:skill`, so that two plugins can both have a skill `code`.
+fn plugin_of(skill_md: &Path) -> Option<String> {
+    let skills = skill_md.parent()?.parent()?;
+    if skills.file_name()? != "skills" {
+        return None;
+    }
+    let about = skills.parent()?.join(".claude-plugin").join("plugin.json");
+    let about: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(about).ok()?).ok()?;
+    let name = about["name"].as_str()?;
+    name_is_valid(name).then(|| name.to_owned())
+}
+
 /// Validates `SKILL.md` text: frontmatter only, no file or root in play.
 ///
 /// Required fields are enforced (`name` with the spec pattern,
@@ -436,6 +452,9 @@ pub fn parse_skill_md(
             ));
         }
     }
+    if let Some(plugin) = plugin_of(skill_md) {
+        metadata.name = format!("{plugin}:{}", metadata.name);
+    }
     let root = skill_md.parent().unwrap_or(Path::new(".")).to_path_buf();
     metadata.skill_md = skill_md.to_path_buf();
     metadata.source = source;
@@ -493,12 +512,15 @@ impl SkillScan {
     }
 }
 
+/// The name a skill has by its folder, for one whose file cannot be read.
 fn skill_dir_name(skill_md: &Path) -> String {
-    skill_md
-        .parent()
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
+    let dir = skill_md.parent().and_then(|p| p.file_name());
+    let dir = dir.map(|n| n.to_string_lossy().into_owned());
+    let dir = dir.unwrap_or_default();
+    match plugin_of(skill_md) {
+        Some(plugin) => format!("{plugin}:{dir}"),
+        None => dir,
+    }
 }
 
 /// Deepest directory level searched below a root. The real layouts are
@@ -669,7 +691,7 @@ pub fn load(
     roots: &[(SkillSource, &std::path::Path)],
     name: &str,
 ) -> Result<Option<Skill>, SkillError> {
-    if !name_is_valid(name) {
+    if !name.splitn(2, ':').all(name_is_valid) {
         return Ok(None);
     }
     let mut invalid = None;
@@ -874,6 +896,32 @@ mod tests {
         assert!(matches!(e, SkillError::MalformedFrontmatter(_)));
         let e = validate_skill("---\njust-a-word\n---\n").unwrap_err();
         assert!(matches!(e, SkillError::MalformedFrontmatter(_)));
+    }
+
+    #[test]
+    fn skills_of_a_plugin_carry_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        for plugin in ["backend", "frontend"] {
+            let skill = dir.path().join(plugin).join("skills/code");
+            let about = dir.path().join(plugin).join(".claude-plugin");
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::create_dir_all(&about).unwrap();
+            std::fs::write(skill.join("SKILL.md"), skill_text("code", plugin)).unwrap();
+            let about_text = format!("{{ \"name\": \"{plugin}\" }}");
+            std::fs::write(about.join("plugin.json"), about_text).unwrap();
+        }
+        let roots = [(SkillSource::Workspace, dir.path())];
+        let found = discover(&roots);
+        let names: Vec<&str> = found.iter().map(|skill| skill.name.as_str()).collect();
+        assert_eq!(names, ["backend:code", "frontend:code"]);
+        assert!(
+            found
+                .iter()
+                .all(|s| s.shadowed_by.is_none() && s.warnings.is_empty())
+        );
+        let loaded = load(&roots, "frontend:code").unwrap().unwrap();
+        assert_eq!(loaded.metadata.description, "frontend");
+        assert!(load(&roots, "code").unwrap().is_none());
     }
 
     #[test]

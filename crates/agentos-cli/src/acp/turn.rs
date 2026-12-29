@@ -18,7 +18,7 @@ use super::content::Prompt;
 use super::describe;
 use super::records::{now_ms, rfc3339};
 use super::rpc::{AUTH_REQUIRED, RpcError, lock};
-use super::session::{Mode, Session, Turn};
+use super::session::{Mode, Reach, Session, Turn};
 use crate::approval::{EDITS, Grant, card_answer, grant_of, warnings};
 use crate::chat_text::{self, keep_end, whole_lines};
 
@@ -56,16 +56,12 @@ async fn answer(
         match name {
             "undo" => return undo(session).await,
             "mcp" => return show_servers(session, turn).await,
-            name if session.skills.iter().any(|(skill, _)| skill == name) => {
-                prompt.attached.push(format!(
-                    "The person used the command /{name}. Load the skill {name:?} with \
-                     load_skill and follow it; the text after the command says what for."
-                ));
-            }
             // A path, or a command of something else: words for the model.
             _ => {}
         }
     }
+    let skill = chat_text::skill_note(&prompt.written, &session.skills);
+    prompt.attached.extend(skill);
 
     let agent = tokio::select! {
         agent = session.agent() => agent?,
@@ -82,10 +78,11 @@ async fn answer(
     .await
     .map_err(|error| RpcError::internal(format!("auto mode: {error:#}")))?;
 
-    let view = Arc::new(View::new(session.clone()));
+    let view = Arc::new(View::new(session.clone(), turn.reach.clone()));
     let policy = RunToolPolicy {
         journal: Some(Arc::new(Watching(view.clone()))),
         output: Some(view.clone()),
+        steer: Some(turn.reach.steer.clone()),
         owner: true,
         ephemeral_context: (session.mode() == Mode::Plan).then(|| PLAN_NOTE.to_owned()),
         ..RunToolPolicy::default()
@@ -114,6 +111,8 @@ async fn answer(
         () = view.show_output() => {}
     }
     let result = events.result().await;
+    // Nothing reads messages any more; the client still has the unread ones.
+    turn.reach.steer.close();
     view.close_open("Did not finish.");
     if let Some(auto) = auto {
         auto.settle().await;
@@ -172,6 +171,9 @@ struct View {
     message_id: Mutex<String>,
     /// Tokens of the run until the latest model answer.
     counted: Mutex<u64>,
+    reach: Reach,
+    /// How many messages the run has read that joined it.
+    joined: Mutex<usize>,
 }
 
 impl std::fmt::Debug for View {
@@ -183,7 +185,7 @@ impl std::fmt::Debug for View {
 }
 
 impl View {
-    fn new(session: Arc<Session>) -> Self {
+    fn new(session: Arc<Session>, reach: Reach) -> Self {
         Self {
             session,
             calls: tokio::sync::Mutex::default(),
@@ -192,7 +194,23 @@ impl View {
             more: Notify::new(),
             message_id: Mutex::new(uuid::Uuid::new_v4().to_string()),
             counted: Mutex::new(0),
+            reach,
+            joined: Mutex::new(0),
         }
+    }
+
+    /// Shows the messages that joined the run where the model reads them.
+    fn show_joined(&self) {
+        let read = self.reach.steer.read_so_far();
+        let mut joined = lock(&self.joined);
+        for text in read.iter().skip(*joined) {
+            self.session.update(&json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": uuid::Uuid::new_v4().to_string(),
+                "content": super::content::text_block(text),
+            }));
+        }
+        *joined = read.len();
     }
 
     /// Shows a call that has not been shown, before it runs or is asked
@@ -292,6 +310,7 @@ impl View {
         let session = &self.session;
         match event {
             AgentEvent::TurnStarted { .. } => {
+                self.show_joined();
                 *lock(&self.message_id) = uuid::Uuid::new_v4().to_string();
             }
             AgentEvent::ModelResponseChunk { text } => {
@@ -393,6 +412,10 @@ impl OutputView for View {
         keep_end(kept, bytes);
         *changed = true;
         self.more.notify_one();
+    }
+
+    fn leave(&self) -> Option<Arc<Notify>> {
+        Some(self.reach.leave.clone())
     }
 }
 

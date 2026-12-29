@@ -8,6 +8,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -15,6 +16,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::process::Command;
+use tokio::sync::Notify;
 
 use agentos_core::ids::RunId;
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
@@ -265,18 +267,41 @@ impl Tool for ShellTool {
             .take()
             .ok_or_else(|| ToolError::Execution("stderr not captured".into()))?;
 
-        let captured = [(); 2].map(|()| Capture::new(self.config.max_output_bytes));
+        let changed = Arc::new(Notify::new());
+        let max_output = self.config.max_output_bytes;
+        let captured = [(); 2].map(|()| Capture::notifying(max_output, changed.clone()));
         let [out, err] = &captured;
-        let shown_to = crate::host::shown_to();
-        let shown_to = shown_to.as_ref();
+        // In the background nobody watches it any more.
+        let watched = Arc::new(AtomicBool::new(true));
+        let shown_to = crate::host::shown_to().map(|printed| -> crate::host::Printed {
+            let watched = watched.clone();
+            Arc::new(move |bytes| {
+                if watched.load(Ordering::Relaxed) {
+                    printed(bytes);
+                }
+            })
+        });
         let started = Instant::now();
 
-        let run = async move {
+        // Owns all it needs, so that it can go on in the background.
+        let (to_out, to_err) = (out.clone(), err.clone());
+        let mut run = Box::pin(async move {
+            let shown_to = shown_to.as_ref();
             tokio::join!(
-                out.read_showing(stdout, shown_to),
-                err.read_showing(stderr, shown_to),
+                to_out.read_showing(stdout, shown_to),
+                to_err.read_showing(stderr, shown_to),
                 async { child.wait().await }
             )
+        });
+        let leave = self.jobs.as_ref().zip(crate::host::leave());
+        let leaving = async {
+            match &leave {
+                Some((jobs, leave)) => {
+                    leave.notified().await;
+                    *jobs
+                }
+                None => std::future::pending().await,
+            }
         };
 
         // On cancel or timeout, returning drops `group`, which kills the
@@ -295,7 +320,20 @@ impl Tool for ShellTool {
                     err.text()
                 )));
             }
-            result = run => result,
+            result = &mut run => result,
+            jobs = leaving => {
+                watched.store(false, Ordering::Relaxed);
+                let printed = [out.take_text(), err.take_text()].join("\n");
+                let ending = async move { run.await.2 };
+                let id = jobs.adopt(&parsed.command, captured.to_vec(), changed, group, ending);
+                return Ok(ToolOutput::text(format!(
+                    "The person moved this command to the background as {id}; it still runs. Go \
+                     on without waiting for it. You are told when it ends. Read its output or \
+                     stop it with `background_command`. It ends with your turn at the latest. It \
+                     printed so far:\n{}",
+                    printed.trim()
+                )));
+            }
         };
         // The child was reaped: its pid may be reused, so never signal it.
         group.armed = false;
@@ -514,9 +552,9 @@ fn names_private_state(word: &str) -> bool {
 /// Kills the command's process group when dropped while armed. The child
 /// is not `kill_on_drop`, and even that would reach only the group leader,
 /// so without this guard a dropped tool future leaves the tree running.
-struct GroupGuard {
+pub(crate) struct GroupGuard {
     pid: u32,
-    armed: bool,
+    pub(crate) armed: bool,
 }
 
 impl Drop for GroupGuard {

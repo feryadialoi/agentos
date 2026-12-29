@@ -1,0 +1,101 @@
+# `agentos code`
+
+A terminal client for coding agents. Asked by 兴来大人 on 2026-12-29: "aku sepertinya tetap butuh client acp custom",
+"jangan di codeos, aku butuh yg superpower", and that it beats OpenCode and Claude Code in the terminal. It was built
+in the same days with 兴来大人 watching each step. This text was written afterwards from what was built, and is
+waiting for review.
+
+Parts with a text of their own: `acp-server.md` (the agent's side), `plan-mode.md`, `hooks.md`, `extensions.md`,
+`web-fetch.md`.
+
+## Diagrams
+
+Who talks to whom:
+
+```mermaid
+flowchart LR
+    person(["Person"]) <--> chat["agentos code<br/>(the client)"]
+    chat <-->|"ACP over<br/>standard input and output"| agent["agentos acp"]
+    chat <-->|"ACP"| other["Another ACP agent"]
+    agent --> tools["Files, shell, web pages"]
+    agent <-->|"MCP"| servers["CodeOS, MemoryOS,<br/>FleetOS, GateOS"]
+    chat -->|"idle, working,<br/>blocked, done"| terminal["Terminal, such as Rex"]
+```
+
+A turn, as the person sees it:
+
+```mermaid
+stateDiagram-v2
+    [*] --> Ready
+    Ready --> Working: a message is sent
+    Working --> NeedsYou: a call needs an answer
+    NeedsYou --> Working: allow, always or deny
+    Working --> Working: ctrl+enter adds a message
+    Working --> Ready: the answer is complete
+    Working --> Ready: esc stops the turn
+    Ready --> [*]: ctrl+c twice
+```
+
+The screen. The panel is only there when it was opened:
+
+```text
+┌──────────────────────────────────────┬──────────────┐
+│ Conversation                         │ Panel, 30    │
+│ messages, calls, answers             │ columns:     │
+│                                      │ /memory,     │
+│                                      │ /fleet or    │
+│                                      │ /gate        │
+├──────────────────────────────────────┴──────────────┤
+│ A card with a question, or the input                │
+│ mode, model, how full the context is                │
+├─────────────────────────────────────────────────────┤
+│ what it does, session, folder, branch               │
+└─────────────────────────────────────────────────────┘
+```
+
+## Requirements
+
+### Agent
+
+- R-001: Without more, the client starts AgentOS. It can start any other agent that speaks ACP, whose own modes and
+  models it then offers. What only AgentOS has is not offered there.
+- R-002: The client keeps no conversation of its own. `/sessions` opens one that the agent has stored.
+
+### Conversation
+
+- R-003: A call is one row with its name, what it is about, how long it took and how it ended. A click or ctrl+o
+  opens it. A running command shows the end of what it prints.
+- R-004: Markdown shows as such: code with colors, tables with a thin frame, diagrams and charts as drawings.
+- R-005: Thinking folds away when the answer begins.
+- R-006: A new width keeps the place in the conversation. Each size of the window shows a usable screen.
+- R-007: Dragging selects and copies on every part of the screen.
+
+### Input
+
+- R-008: A message written while the agent works waits for the end of the turn. ctrl+enter gives it to the running
+  turn, and ctrl+b moves a running command to the background.
+- R-009: `! command` runs a command of the person. The agent reads its result with the next message.
+- R-010: `/` lists the commands and the skills, a skill as `plugin:skill`. `/` in the middle of a text is text.
+
+### Permission
+
+- R-011: The modes are manual, accept edits, plan and auto. shift+tab goes through them, and the input names the one
+  that is on.
+- R-012: A card says what the call does and what "always" covers. A dangerous call has no "always".
+- R-013: While a card is open, typing does not go into the input.
+
+### Look
+
+- R-014: The colors follow the light or dark background of the terminal, and `/theme` changes them.
+- R-015: The cursor stays in the input while the agent writes.
+- R-016: The terminal is told whether the agent is idle, works, is blocked or done (OSC 7501).
+
+## Success criteria
+
+- SC-001: 兴来大人 uses it for a whole working day in place of Claude Code, and every reason to go back is written
+  down here as a new requirement. Not measured yet.
+
+## Not included
+
+- An editor. CodeOS is that.
+- A tree of files, and tabs with several sessions in one window. A terminal such as Rex has tabs.

@@ -30,7 +30,10 @@ pub const EXIT_FAILED: i32 = 1;
 pub const EXIT_NOT_CONFIGURED: i32 = 2;
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// A reply this short or shorter is printed; a longer one only by length.
-const PRINT_LIMIT: usize = 80;
+const PRINT_LIMIT: usize = 200;
+/// How the status message of a turn that still works starts (`progress.line`
+/// in the message catalog). It shows that the bot is up, not that it answers.
+const STATUS_MARK: char = '\u{23f3}';
 
 /// What the command will do, decided from the configuration alone.
 #[derive(Debug, PartialEq, Eq)]
@@ -176,7 +179,10 @@ async fn find_reply(
                 && message
                     .get("content")
                     .and_then(Value::as_str)
-                    .is_some_and(|content| !content.trim().is_empty())
+                    .is_some_and(|content| {
+                        let content = content.trim();
+                        !content.is_empty() && !content.starts_with(STATUS_MARK)
+                    })
         });
         if let Some(reply) = reply {
             return reply
@@ -576,6 +582,28 @@ mod tests {
         .unwrap();
         assert!(matches!(outcome, Outcome::TimedOut { .. }), "{outcome:?}");
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn the_status_message_of_a_turn_is_not_its_answer() {
+        let status = "\u{23f3} Thinking… (1s elapsed)";
+        let fake = Arc::new(Fake::default());
+        let base = serve(fake.clone()).await;
+        script(&fake, "notify", Duration::ZERO, "extra", status);
+        script(&fake, "100", Duration::from_millis(150), "extra", "ok");
+        let outcome = execute(
+            api(&base),
+            &ping_plan("notify"),
+            "0.1.2",
+            Duration::from_secs(5),
+            FAST,
+        )
+        .await
+        .unwrap();
+        let Outcome::Replied { text, .. } = outcome else {
+            panic!("expected a reply, got {outcome:?}");
+        };
+        assert_eq!(text.as_deref(), Some("ok"));
     }
 
     #[tokio::test]

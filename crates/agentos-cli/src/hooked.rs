@@ -15,6 +15,9 @@ use crate::config_resolve::ResolvedConfig;
 /// How long the agent waits for the person before `idle_prompt`.
 const IDLE: Duration = Duration::from_secs(60);
 
+/// How long a session that closes waits for the hooks of its start.
+const START_BEFORE_END: Duration = Duration::from_millis(1500);
+
 pub type Tell = Box<dyn Fn(HookNote) + Send + Sync>;
 
 /// What SessionStart adds for the model.
@@ -152,9 +155,14 @@ impl Hooked {
         *lock(&self.waiting) = Some(waiting.abort_handle());
     }
 
-    /// The session closes.
+    /// The session closes. One that has just opened ends after the hooks of
+    /// its start, unless they take long.
     pub async fn end(&self, reason: &'static str) {
         self.works();
+        let started = lock(&self.started).take();
+        if let Some(started) = started {
+            let _ = tokio::time::timeout(START_BEFORE_END, started).await;
+        }
         self.at(HookEvent::SessionEnd { reason }).await;
     }
 }

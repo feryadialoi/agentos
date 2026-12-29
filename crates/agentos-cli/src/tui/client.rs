@@ -912,7 +912,7 @@ impl Client {
     /// The names of the agent, its model and its mode.
     fn settings(&self, app: &mut App) {
         let state = lock(&self.inner.state);
-        app.transcript.agent = Some(state.agent.clone()).filter(|_| !state.is_agentos);
+        app.transcript.agent = (!state.is_agentos).then(|| state.agent.clone());
         let model = state.current("model").unwrap_or(&state.agent);
         if app.model != model {
             app.model = model.to_owned();
@@ -1133,7 +1133,7 @@ fn show_call(app: &mut App, call: &Value, cwd: &std::path::Path, with_text: bool
         }
         t.status = ended;
         match ended {
-            ToolStatus::Failed => t.error = Some(text).filter(|_| has_content),
+            ToolStatus::Failed => t.error = has_content.then_some(text),
             _ if has_content => t.output = Some(text),
             _ => {}
         }

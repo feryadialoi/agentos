@@ -5,9 +5,12 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use agentos::hooks::HookInfo;
 use agentos::session::SessionSummary;
-use agentos_core::events::AgentEvent;
+use agentos_core::events::{AgentEvent, AutomaticOutcome};
+use agentos_core::hooks::HookNoteKind;
 use agentos_core::message::{ContentBlock, Message, Role};
+use agentos_core::model::Usage;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use serde_json::Value;
@@ -16,9 +19,19 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::composer::Composer;
+use super::diff::Change;
+use super::dragon::Dragon;
+use super::fleet;
+use super::gate;
 use super::images::{Attachment, Thumb};
-use super::transcript::{Entry, ImageRef, Level, Rendered, Tool, ToolStatus, Transcript};
-use crate::chat_text::{keep_end, whole_lines};
+use super::memory::{self, Panel};
+use super::shell::Exit;
+use super::status::Status;
+use super::themes::{AUTO, THEMES};
+use super::transcript::{Entry, Fold, ImageRef, Level, Rendered, Tool, ToolStatus, Transcript};
+use crate::acp::describe::title_and_kind;
+use crate::chat_text::{Server, keep_end, whole_lines};
+use crate::settings::{Setting, Settings};
 
 /// Something the event loop must do.
 #[derive(Debug, PartialEq)]
@@ -29,6 +42,10 @@ pub enum Effect {
     /// Attach the image on the clipboard.
     PasteImage,
     Cancel,
+    /// Give these messages to the running turn.
+    SendNow(Vec<String>),
+    /// Let the running commands go on in the background.
+    Background,
     Answer(u64, Answer),
     NewSession,
     OpenSession(agentos::SessionId),
@@ -39,8 +56,40 @@ pub enum Effect {
     Copy(String),
     /// Take back the file changes of the last run.
     Undo,
-    /// Show the MCP servers.
+    /// Ask how the MCP servers are.
     Servers,
+    /// Connect an MCP server again, or switch it off.
+    Server(String, bool),
+    /// List the hooks.
+    Hooks,
+    /// Read the settings of `/config`.
+    Settings,
+    /// Write one of them; nothing takes it out.
+    SaveSetting(Setting, Option<String>),
+    /// Go to the next mode of the agent.
+    NextMode,
+    /// Sign in to this MCP server.
+    SignIn(String),
+    /// Read what the agent offers for this option.
+    LoadChoices(&'static str),
+    /// Choose one of them.
+    Choose(&'static str, String),
+    /// Run what was typed after `!`: the id of its row and the command.
+    Shell(String, String),
+    StopShell,
+    /// Draw in the colors of this theme.
+    Theme(String),
+    /// Search the memory, once nothing more is typed.
+    Recall(String),
+    /// Start a turn for the messages of other agents that wait. With `true`
+    /// the person lets the agents go on.
+    ReadMail(bool),
+    /// Look at the other agents, and follow them from now on or no more.
+    Fleet(Option<bool>),
+    /// Send an agent a message of the person.
+    WriteTo(String, String),
+    /// Look at the connections behind the gateway, after doing this with one.
+    Gate(Option<(&'static str, String)>),
     Quit,
 }
 
@@ -49,6 +98,8 @@ pub enum Answer {
     Allow,
     Always,
     Deny,
+    /// The way to go on with this number, from 0.
+    Choice(usize),
 }
 
 /// A message typed while an answer runs, sent when it ends.
@@ -56,6 +107,8 @@ pub enum Answer {
 pub struct Queued {
     pub text: String,
     pub attachments: Vec<Attachment>,
+    /// The running turn has it, and reads it at its next step.
+    pub now: bool,
 }
 
 pub struct PendingApproval {
@@ -68,6 +121,25 @@ pub struct PendingApproval {
     /// What "always" covers, such as "`cargo test`" or "file edits". `None`
     /// for a call that only a person can allow, each time.
     pub always: Option<String>,
+    /// What the call changes in a file.
+    pub change: Option<Change>,
+    /// Set when there are several ways to go on, as after a plan, instead
+    /// of allowing a call.
+    pub question: Option<Question>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Question {
+    pub title: String,
+    pub about: String,
+    pub choices: Vec<String>,
+}
+
+/// The chart of token use, as uploaded to the terminal.
+pub struct Chart {
+    pub thumb: Thumb,
+    /// How many model calls it shows.
+    pub calls: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -86,7 +158,60 @@ pub enum Phase {
 pub enum PickerKind {
     Sessions,
     Models,
+    /// What `/config` can change.
+    Config,
+    /// One of them, `App::setting`: a text to type, or a model to choose.
+    Setting,
+    Skills,
+    Hooks,
+    Servers,
+    /// One MCP server, `App::server`: what can be done with it, its tools.
+    Server,
+    /// What the agent offers for an option: `MODE` or `EFFORT`.
+    Choice(&'static str),
+    /// The chosen row shows at once, before it is taken.
+    Theme,
 }
+
+/// How a turn ends whose message a hook stopped.
+pub const BLOCKED: &str = "blocked";
+
+/// The categories of options in ACP.
+pub const MODE: &str = "mode";
+pub const EFFORT: &str = "thought_level";
+
+/// One thing to choose for an option of the agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    pub value: String,
+    pub name: String,
+    pub about: String,
+}
+
+/// The rows of `/config`.
+pub const SETTINGS: [(Setting, &str, &str); 4] = [
+    (
+        Setting::UserNickname,
+        "user nickname",
+        "what the agent calls you",
+    ),
+    (
+        Setting::AgentNickname,
+        "agent nickname",
+        "what you call the agent",
+    ),
+    (
+        Setting::Model,
+        "default model",
+        "what a new session starts with",
+    ),
+    (Setting::Theme, "theme", "it follows your terminal"),
+];
+
+/// What the rows above the tools of an MCP server do.
+const CONNECT: &str = "connect";
+const SWITCH_OFF: &str = "off";
+const SIGN_IN: &str = "sign-in";
 
 pub struct PickItem {
     pub label: String,
@@ -123,6 +248,8 @@ pub enum Overlay {
     Picker(Picker),
     /// The keys and commands, from this row on.
     Help(usize),
+    /// The tokens of this session.
+    Usage,
 }
 
 /// A text selection in transcript rows and columns (start may be after
@@ -144,9 +271,9 @@ impl Selection {
     }
 }
 
-pub struct Command {
-    pub name: &'static str,
-    pub help: &'static str,
+pub struct Command<'a> {
+    pub name: &'a str,
+    pub help: &'a str,
 }
 
 pub const COMMANDS: &[Command] = &[
@@ -163,12 +290,24 @@ pub const COMMANDS: &[Command] = &[
         help: "switch the model",
     },
     Command {
+        name: "/mode",
+        help: "what the agent may do without asking",
+    },
+    Command {
+        name: "/effort",
+        help: "how much the model thinks",
+    },
+    Command {
         name: "/auto",
         help: "turn auto-approve of tool calls on or off",
     },
     Command {
         name: "/tools",
-        help: "show or hide tool call details",
+        help: "show all, nothing or the start of tool calls",
+    },
+    Command {
+        name: "/usage",
+        help: "show the tokens of this session as a chart",
     },
     Command {
         name: "/undo",
@@ -176,7 +315,35 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "/mcp",
-        help: "show the MCP servers and their state",
+        help: "show the MCP servers and switch them on or off",
+    },
+    Command {
+        name: "/skills",
+        help: "show the skills and use one",
+    },
+    Command {
+        name: "/hooks",
+        help: "show your commands that run at fixed moments",
+    },
+    Command {
+        name: "/memory",
+        help: "show or hide what the agent remembers",
+    },
+    Command {
+        name: "/fleet",
+        help: "show or hide the other agents, and write to them",
+    },
+    Command {
+        name: "/gate",
+        help: "show or hide the connections of the gateway",
+    },
+    Command {
+        name: "/theme",
+        help: "choose the colors, or let them follow your terminal",
+    },
+    Command {
+        name: "/config",
+        help: "nicknames, the default model and the theme",
     },
     Command {
         name: "/copy",
@@ -207,12 +374,36 @@ pub struct Regions {
     pub buttons: Vec<(Rect, Answer)>,
     pub picker_list: Rect,
     pub picker_first: usize,
+    /// The panel of `/memory`, `/fleet` or `/gate`, and where each row of its
+    /// list stands.
+    pub memory: Option<Rect>,
+    pub memories: Vec<(Rect, usize)>,
+    /// The list of commands over the input, and the first one it shows.
+    pub commands: Option<(Rect, usize)>,
+    /// Where the chart of token use stands, while it shows.
+    pub chart: Option<Rect>,
+    /// What shows of the dragon.
+    pub dragon: Option<Rect>,
+    /// Where text is typed.
+    pub cursor: Option<(u16, u16)>,
 }
 
 pub struct App {
     pub transcript: Transcript,
     pub composer: Composer,
     pub phase: Phase,
+    /// The name of the theme that was chosen.
+    pub theme: String,
+    /// The panel of `/memory`, while it shows.
+    pub memory: Option<Panel>,
+    /// The panel of `/fleet`; one panel shows at a time.
+    pub fleet: Option<fleet::Panel>,
+    /// The panel of `/gate`.
+    pub gate: Option<gate::Panel>,
+    /// Who wrote something that no turn has read, and whether it waits for
+    /// the person.
+    mail: Vec<String>,
+    mail_held: bool,
     pub model: String,
     pub workspace: String,
     pub branch: Option<String>,
@@ -220,6 +411,17 @@ pub struct App {
     pub sessions: Vec<SessionSummary>,
     /// Why sessions are not saved, when they are only in memory.
     pub sessions_off: Option<String>,
+    pub settings: Settings,
+    /// The setting that is being changed.
+    pub setting: Setting,
+    /// `/name` and description of each skill.
+    pub skills: Vec<(String, String)>,
+    /// Where the listed hooks come from.
+    pub hooks_file: String,
+    /// The MCP servers as they were when last asked.
+    pub servers: Vec<Server>,
+    /// The name of the one that is open.
+    pub server: String,
     pub approvals: VecDeque<PendingApproval>,
     pub queue: Vec<Queued>,
     /// Images to send with the next message.
@@ -233,6 +435,10 @@ pub struct App {
     /// Rows the transcript had at the last frame (to hold the view still
     /// while scrolled up and output keeps coming).
     pub last_total: usize,
+    /// The width of the conversation at the last frame, and its first row:
+    /// the entry it belongs to and which row of it. Another width breaks
+    /// lines elsewhere, and the view stays at that entry.
+    pub reading: (u16, Option<(usize, usize)>),
     /// Keep this first visible row at the next frame (after a click
     /// expands or collapses a tool, so the clicked row does not move).
     pub hold_top: Option<usize>,
@@ -247,15 +453,39 @@ pub struct App {
     pub selected: String,
     pub toast: Option<(String, Instant)>,
     pub auto_approve: bool,
+    /// The mode of the agent, when it has modes.
+    pub mode: Option<String>,
+    /// How much its model thinks, when that can be chosen.
+    pub effort: Option<String>,
+    /// `!` works: the agent can be told what a command printed.
+    pub has_shell: bool,
+    /// The row of the command that the person runs.
+    shell: Option<String>,
+    /// Commands and what they printed, for the next message.
+    shell_notes: Vec<(String, String)>,
+    /// Tokens of the newest model call, and how many fit.
     pub context_tokens: u64,
+    pub context_size: Option<u64>,
     pub session_tokens: u64,
+    /// Tokens of each model call.
+    pub calls: Vec<u64>,
+    pub chart: Option<Chart>,
+    /// What the run has used up to its last model call.
+    run_usage: Usage,
+    /// `session_tokens` when the run began.
+    run_from: u64,
+    /// The run is a command: it needs no summary.
+    is_command: bool,
     pub slash_selected: usize,
     pub quit_armed: Option<Instant>,
     pub regions: Regions,
+    pub dragon: Dragon,
     /// Width of the composer text area at the last frame.
     pub composer_cols: usize,
     run_tools: u32,
     run_ended: bool,
+    /// How the last run ended, until the person does something here.
+    unseen: Option<Status>,
 }
 
 impl App {
@@ -269,20 +499,34 @@ impl App {
             transcript: Transcript::default(),
             composer: Composer::default(),
             phase: Phase::Starting,
+            theme: AUTO.to_owned(),
+            memory: None,
+            fleet: None,
+            gate: None,
+            mail: Vec::new(),
+            mail_held: false,
             model,
             workspace,
             branch,
             session: None,
             sessions: Vec::new(),
             sessions_off,
+            settings: Settings::default(),
+            setting: Setting::UserNickname,
+            skills: Vec::new(),
+            hooks_file: String::new(),
+            servers: Vec::new(),
+            server: String::new(),
             approvals: VecDeque::new(),
             queue: Vec::new(),
+            dragon: Dragon::default(),
             attachments: Vec::new(),
             thumbs: HashMap::new(),
             next_key: 0,
             overlay: None,
             scroll: 0,
             last_total: 0,
+            reading: (0, None),
             hold_top: None,
             composer_drag: false,
             last_click: None,
@@ -291,15 +535,64 @@ impl App {
             selected: String::new(),
             toast: None,
             auto_approve: false,
+            mode: None,
+            effort: None,
+            has_shell: false,
+            shell: None,
+            shell_notes: Vec::new(),
             context_tokens: 0,
+            context_size: None,
             session_tokens: 0,
+            calls: Vec::new(),
+            chart: None,
+            run_usage: Usage::default(),
+            run_from: 0,
+            is_command: false,
             slash_selected: 0,
             quit_armed: None,
             regions: Regions::default(),
             composer_cols: 60,
             run_tools: 0,
             run_ended: true,
+            unseen: None,
         }
+    }
+
+    /// What this chat is doing, for the terminal to show.
+    pub fn status(&self) -> Status {
+        if let Some(asks) = self.approvals.front() {
+            if let Some(question) = &asks.question {
+                return Status::Asks(question.title.clone());
+            }
+            let (what, _) = title_and_kind(&asks.tool, &asks.input);
+            return Status::Asks(format!("Allow {what}?"));
+        }
+        match &self.phase {
+            Phase::Starting => Status::Working("Starting".into()),
+            Phase::Running { .. } => {
+                let command = self.shell.as_ref().and_then(|id| {
+                    self.transcript.entries().rev().find_map(|e| match e {
+                        Entry::Tool(t) if t.id == *id => t.input["command"].as_str(),
+                        _ => None,
+                    })
+                });
+                let asked = || {
+                    self.transcript.entries().rev().find_map(|e| match e {
+                        Entry::User(text) => Some(text.as_str()),
+                        _ => None,
+                    })
+                };
+                Status::Working(command.or_else(asked).unwrap_or_default().to_owned())
+            }
+            Phase::Unavailable(why) => Status::Failed(why.clone()),
+            Phase::Ready => self.unseen.clone().unwrap_or(Status::Idle),
+        }
+    }
+
+    /// The last run failed, and why.
+    fn failed(&mut self, why: String) {
+        self.unseen = Some(Status::Failed(why.clone()));
+        self.notice(Level::Error, why);
     }
 
     pub fn running(&self) -> bool {
@@ -313,25 +606,54 @@ impl App {
     /// Shows `text` (Markdown) as said by agentos itself, not by the model.
     pub fn say(&mut self, text: String) {
         self.scroll = 0;
-        self.transcript.push(Entry::Assistant {
-            text,
-            label: Some(String::new()),
-        });
+        self.transcript.push(Entry::Assistant { text });
     }
 
-    fn notice(&mut self, level: Level, text: impl Into<String>) {
+    /// Forgets the conversation and shows `session` instead.
+    pub fn clear_session(&mut self, session: Option<SessionSummary>) {
+        self.transcript.clear();
+        (self.mail, self.mail_held) = (Vec::new(), false);
+        self.session = session;
+        self.shell_notes.clear();
+        self.context_tokens = 0;
+        self.session_tokens = 0;
+        self.calls.clear();
+        self.scroll = 0;
+        self.selection = None;
+    }
+
+    /// A model call used this many tokens, of `size` that fit.
+    pub fn used(&mut self, tokens: u64, size: Option<u64>) {
+        self.context_tokens = tokens;
+        self.context_size = size.or(self.context_size);
+        self.session_tokens += tokens;
+        self.calls.push(tokens);
+    }
+
+    pub fn add_tool(&mut self, tool: Tool) {
+        self.run_tools += 1;
+        self.transcript.push(Entry::Tool(tool.into()));
+    }
+
+    pub fn notice(&mut self, level: Level, text: impl Into<String>) {
         self.transcript.push(Entry::Notice {
             level,
             text: text.into(),
         });
     }
 
-    /// Whether something on screen animates, so the loop knows to tick.
-    pub fn animating(&self) -> bool {
-        self.running()
+    /// When something on screen moves next. `None`: nothing does.
+    pub fn moves_in(&self) -> Option<Duration> {
+        let animates = self.running()
             || matches!(self.phase, Phase::Starting)
             || self.toast.is_some()
-            || self.quit_armed.is_some()
+            || self.quit_armed.is_some();
+        let dragon = self
+            .regions
+            .dragon
+            .map(|_| self.dragon.moves_in(self.running()));
+        let other = animates.then_some(Duration::from_millis(120));
+        dragon.into_iter().chain(other).min()
     }
 
     /// Drops expired toasts and the quit prompt. Returns true if anything
@@ -358,13 +680,62 @@ impl App {
 
     // ----- slash command popup -----
 
-    /// Commands matching what is typed, when the input is a lone `/word`.
-    pub fn slash_matches(&self) -> Vec<&'static Command> {
+    /// Commands and skills matching what is typed, when the input is a lone
+    /// `/word`.
+    pub fn slash_matches(&self) -> Vec<Command<'_>> {
         let t = self.composer.text();
         if !t.starts_with('/') || t.contains(char::is_whitespace) {
             return Vec::new();
         }
-        COMMANDS.iter().filter(|c| c.name.starts_with(t)).collect()
+        let own = COMMANDS.iter().map(|c| (c.name, c.help));
+        let skills = self
+            .skills
+            .iter()
+            .map(|(name, about)| (&name[..], &about[..]));
+        let all: Vec<(&str, &str)> = own.chain(skills).collect();
+        // The name itself, those that begin like this, then those that have
+        // it inside: `/mode` is not `/model`.
+        let exact = all.iter().filter(|(name, _)| *name == t);
+        let begin = all
+            .iter()
+            .filter(|(name, _)| *name != t && name.starts_with(t));
+        let inside = |(name, _): &&(&str, &str)| !name.starts_with(t) && name.contains(&t[1..]);
+        let found = exact.chain(begin).chain(all.iter().filter(inside));
+        found.map(|&(name, help)| Command { name, help }).collect()
+    }
+
+    /// The skills, or the commands of another agent. Each is used as
+    /// `/name what for`.
+    pub fn set_skills(&mut self, skills: impl IntoIterator<Item = (String, String)>) {
+        let skills = skills
+            .into_iter()
+            .map(|(name, about)| (format!("/{name}"), about));
+        let own = |name: &str| COMMANDS.iter().any(|c| c.name == name);
+        self.skills = skills.filter(|(name, _)| !own(name)).collect();
+        self.skills.sort();
+    }
+
+    /// Whether the text is `/name` of a skill; then it goes to the agent.
+    fn is_skill(&self, name: &str) -> bool {
+        self.skills.iter().any(|(skill, _)| skill == name)
+    }
+
+    /// What stands at the end of a command's row: what is set now, or the
+    /// key that does the same.
+    pub fn command_note(&self, name: &str) -> String {
+        match name {
+            "/new" => "ctrl+n".into(),
+            "/sessions" => "ctrl+p".into(),
+            "/tools" => "ctrl+o".into(),
+            "/model" => short_model(&self.model),
+            "/mode" => self.mode.clone().unwrap_or_default(),
+            "/effort" => self.effort.clone().unwrap_or_default(),
+            "/auto" if self.auto_approve => "on".into(),
+            "/auto" => "off".into(),
+            "/usage" if self.session_tokens > 0 => tokens(self.session_tokens),
+            "/quit" => "ctrl+d".into(),
+            _ => String::new(),
+        }
     }
 
     // ----- sending -----
@@ -374,28 +745,44 @@ impl App {
         if text.is_empty() {
             if !self.attachments.is_empty() {
                 self.toast("write a message to send with the image");
+                return Vec::new();
             }
+            return self.read_mail(true);
+        }
+        if self.has_shell && text == "!" {
+            self.toast("write a command after !");
             return Vec::new();
         }
-        if text.starts_with('/') && !text.contains(char::is_whitespace) {
+        let lone = text.starts_with('/') && !text.contains(char::is_whitespace);
+        if lone && !self.is_skill(&text) {
             let matches = self.slash_matches();
-            let name = match matches.get(self.slash_selected.min(matches.len().saturating_sub(1))) {
-                Some(c) => c.name,
-                None => {
-                    self.toast(format!("unknown command {text}; type / to see the list"));
-                    return Vec::new();
-                }
+            let chosen = self.slash_selected.min(matches.len().saturating_sub(1));
+            let Some(name) = matches.get(chosen).map(|c| c.name.to_owned()) else {
+                self.toast(format!("unknown command {text}; type / to see the list"));
+                return Vec::new();
             };
-            self.composer.submit();
             self.slash_selected = 0;
-            return self.command(name);
+            if self.is_skill(&name) {
+                // Room for what it is for; enter again sends it as it is.
+                self.composer.set(&format!("{name} "));
+                return Vec::new();
+            }
+            self.composer.submit();
+            return self.command(&name);
         }
+        let message = |app: &mut Self| {
+            app.composer.submit();
+            Queued {
+                text,
+                attachments: std::mem::take(&mut app.attachments),
+                now: false,
+            }
+        };
         match &self.phase {
             Phase::Starting => {
                 self.toast("still starting; your message is queued");
-                self.composer.submit();
-                let attachments = std::mem::take(&mut self.attachments);
-                self.queue.push(Queued { text, attachments });
+                let message = message(self);
+                self.queue.push(message);
                 Vec::new()
             }
             Phase::Unavailable(why) => {
@@ -404,21 +791,129 @@ impl App {
                 Vec::new()
             }
             Phase::Running { .. } => {
-                self.composer.submit();
-                let attachments = std::mem::take(&mut self.attachments);
-                self.queue.push(Queued { text, attachments });
+                let message = message(self);
+                self.queue.push(message);
                 Vec::new()
             }
             Phase::Ready => {
-                self.composer.submit();
-                let attachments = std::mem::take(&mut self.attachments);
-                self.start_run(Queued { text, attachments })
+                let message = message(self);
+                self.start_run(message)
             }
         }
     }
 
+    /// Sends the text in the input, and what waits already, into the
+    /// running turn.
+    fn send_now(&mut self) -> Vec<Effect> {
+        let effects = match self.composer.is_empty() && self.running() {
+            true => Vec::new(),
+            false => self.submit(),
+        };
+        if !self.running() || !effects.is_empty() {
+            return effects;
+        }
+        let mut texts = Vec::new();
+        let has_shell = self.has_shell;
+        for q in self.queue.iter_mut().filter(|q| !q.now) {
+            if q.attachments.is_empty() && !(has_shell && q.text.starts_with('!')) {
+                q.now = true;
+                texts.push(q.text.clone());
+            }
+        }
+        match (texts.is_empty(), self.queue.iter().any(|q| !q.now)) {
+            (true, true) => {
+                self.toast("commands and messages with an image wait until the answer ends");
+                Vec::new()
+            }
+            (true, false) => Vec::new(),
+            (false, _) => vec![Effect::SendNow(texts)],
+        }
+    }
+
+    /// The running turn has read this message.
+    pub fn joined(&mut self, text: &str) {
+        if let Some(at) = self.queue.iter().position(|q| q.now && q.text == text) {
+            self.queue.remove(at);
+            self.transcript.push(Entry::User(text.to_owned()));
+        }
+    }
+
+    /// Whether the person's own command runs.
+    pub fn runs_shell(&self) -> bool {
+        self.shell.is_some()
+    }
+
+    /// The command in the input, when it starts with `!`.
+    pub fn typed_shell(&self) -> bool {
+        self.has_shell && self.composer.text().starts_with('!')
+    }
+
+    fn run_shell(&mut self, command: String) -> Vec<Effect> {
+        let id = format!("shell-{}", self.new_key());
+        let input = serde_json::json!({ "command": command });
+        let mut tool = Tool::new(id.clone(), "shell".into(), input, ToolStatus::Running);
+        tool.started = Some(Instant::now());
+        self.begin_run(true);
+        self.add_tool(tool);
+        self.shell = Some(id.clone());
+        vec![Effect::Shell(id, command)]
+    }
+
+    /// The person's command has ended.
+    pub fn shell_ended(&mut self, id: &str, output: &[u8], exit: Exit) -> Vec<Effect> {
+        let output = String::from_utf8_lossy(output).trim_end().to_owned();
+        let failed = match &exit {
+            Exit::Code(0) => None,
+            Exit::Code(code) => Some(format!("exit code {code}")),
+            Exit::Stopped => Some("stopped".to_owned()),
+            Exit::NotStarted(why) => Some(format!("it did not start: {why}")),
+        };
+        let mut command = String::new();
+        self.transcript.update_tool(id, |t| {
+            command = t.input["command"].as_str().unwrap_or_default().to_owned();
+            t.duration_ms = t.started.map(|s| s.elapsed().as_millis() as u64);
+            t.live.clear();
+            t.status = match failed {
+                None => ToolStatus::Done,
+                Some(_) => ToolStatus::Failed,
+            };
+            t.output = Some(output.clone()).filter(|output| !output.is_empty());
+            t.error = failed.clone();
+        });
+        let mut note = output;
+        if let Some(failed) = failed {
+            note = format!("{note}\n[{failed}]").trim_start().to_owned();
+        }
+        self.shell_notes.push((command, note));
+        self.shell = None;
+        self.run_ended(None)
+    }
+
+    /// What the person ran since the last message, for the agent to read.
+    pub fn take_shell_notes(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.shell_notes)
+    }
+
+    /// Whether a shell command of the turn runs.
+    pub fn runs_command(&self) -> bool {
+        self.running()
+            && self.shell.is_none()
+            && self.transcript.entries().any(|entry| match entry {
+                Entry::Tool(tool) => tool.name == "shell" && tool.status == ToolStatus::Running,
+                _ => false,
+            })
+    }
+
     fn start_run(&mut self, q: Queued) -> Vec<Effect> {
-        let Queued { text, attachments } = q;
+        let Queued {
+            text, attachments, ..
+        } = q;
+        let command = text.strip_prefix('!').map(str::trim);
+        if let Some(command) = command.filter(|_| self.has_shell) {
+            // Images wait for the message that they belong to.
+            self.attachments.splice(0..0, attachments);
+            return self.run_shell(command.to_owned());
+        }
         self.transcript.push(Entry::User(text.clone()));
         if !attachments.is_empty() {
             let refs = attachments
@@ -433,19 +928,36 @@ impl App {
                 .collect();
             self.transcript.push(Entry::Images(refs));
         }
-        // The answer opens with the model label, before any tool call.
         self.transcript.push(Entry::Assistant {
             text: String::new(),
-            label: Some(short_model(&self.model)),
         });
+        self.begin_run(false);
+        vec![Effect::Send(text, attachments)]
+    }
+
+    fn begin_run(&mut self, is_command: bool) {
+        if !is_command {
+            // Every turn of the agent reads what waits.
+            self.mail.clear();
+            self.mail_held = false;
+        }
         self.phase = Phase::Running {
             since: Instant::now(),
         };
+        self.is_command = is_command;
+        self.unseen = None;
         self.run_tools = 0;
         self.run_ended = false;
+        self.run_usage = Usage::default();
+        self.run_from = self.session_tokens;
         self.scroll = 0;
         self.selection = None;
-        vec![Effect::Send(text, attachments)]
+    }
+
+    /// The agent carries out a command, such as `/undo`, and says how it went.
+    pub fn start_command(&mut self) {
+        self.say(String::new());
+        self.begin_run(true);
     }
 
     fn new_key(&mut self) -> u64 {
@@ -484,10 +996,16 @@ impl App {
             "/new" => self.new_session(),
             "/sessions" => self.open_picker(PickerKind::Sessions),
             "/model" => self.open_picker(PickerKind::Models),
+            "/mode" => self.open_picker(PickerKind::Choice(MODE)),
+            "/effort" => self.open_picker(PickerKind::Choice(EFFORT)),
             "/auto" => self.toggle_auto(),
             "/tools" => {
-                let expand = !self.transcript.any_expanded();
-                self.transcript.expand_all(expand);
+                let shows = match self.transcript.fold_next() {
+                    Fold::Full => "tool calls: everything shows",
+                    Fold::Closed => "tool calls: one row each",
+                    Fold::Preview => "tool calls: the first lines show",
+                };
+                self.toast(shows);
                 Vec::new()
             }
             "/copy" => match self.transcript.last_answer() {
@@ -501,12 +1019,54 @@ impl App {
                 self.overlay = Some(Overlay::Help(0));
                 Vec::new()
             }
-            "/undo" | "/mcp" if self.running() => {
-                self.toast("stop the running answer first (Esc)");
+            "/usage" => {
+                self.overlay = Some(Overlay::Usage);
+                Vec::new()
+            }
+            "/undo" if self.running() => {
+                self.toast("stop the running answer first (esc)");
                 Vec::new()
             }
             "/undo" => vec![Effect::Undo],
-            "/mcp" => vec![Effect::Servers],
+            "/mcp" => self.open_picker(PickerKind::Servers),
+            "/skills" => self.open_picker(PickerKind::Skills),
+            "/hooks" => self.open_picker(PickerKind::Hooks),
+            "/memory" => {
+                self.memory = match self.memory {
+                    Some(_) => None,
+                    None => Some(Panel {
+                        focused: true,
+                        ..Panel::default()
+                    }),
+                };
+                self.gate = None;
+                self.close_fleet()
+            }
+            "/fleet" if self.fleet.is_some() => self.close_fleet(),
+            "/fleet" => {
+                (self.memory, self.gate) = (None, None);
+                self.fleet = Some(fleet::Panel {
+                    focused: true,
+                    ..fleet::Panel::default()
+                });
+                vec![Effect::Fleet(Some(true))]
+            }
+            "/gate" if self.gate.is_some() => {
+                self.gate = None;
+                Vec::new()
+            }
+            "/gate" => {
+                self.memory = None;
+                self.gate = Some(gate::Panel {
+                    focused: true,
+                    ..gate::Panel::default()
+                });
+                let mut effects = self.close_fleet();
+                effects.push(Effect::Gate(None));
+                effects
+            }
+            "/theme" => self.open_picker(PickerKind::Theme),
+            "/config" => self.open_picker(PickerKind::Config),
             "/quit" => vec![Effect::Quit],
             _ => Vec::new(),
         }
@@ -514,16 +1074,20 @@ impl App {
 
     fn new_session(&mut self) -> Vec<Effect> {
         if self.running() {
-            self.toast("stop the running answer first (Esc)");
+            self.toast("stop the running answer first (esc)");
             return Vec::new();
         }
-        self.transcript.clear();
-        self.session = None;
-        self.context_tokens = 0;
-        self.session_tokens = 0;
-        self.scroll = 0;
-        self.selection = None;
+        self.clear_session(None);
         vec![Effect::NewSession]
+    }
+
+    /// Shift+Tab: the next mode of an agent that has modes, else
+    /// auto-approve on or off.
+    fn next_mode(&mut self) -> Vec<Effect> {
+        match self.mode {
+            Some(_) => vec![Effect::NextMode],
+            None => self.toggle_auto(),
+        }
     }
 
     fn toggle_auto(&mut self) -> Vec<Effect> {
@@ -559,15 +1123,560 @@ impl App {
             loading: true,
         };
         let effect = match kind {
+            PickerKind::Skills => {
+                let skills = self.skills.iter().map(|(name, about)| PickItem {
+                    label: name[1..].to_owned(),
+                    detail: about.replace('\n', " "),
+                    value: name.clone(),
+                });
+                picker.items = skills.collect();
+                picker.loading = false;
+                self.overlay = Some(Overlay::Picker(picker));
+                return Vec::new();
+            }
             PickerKind::Sessions => {
                 picker.items = self.session_items();
                 picker.loading = self.sessions.is_empty();
                 Effect::LoadSessions
             }
+            PickerKind::Theme => {
+                let auto = PickItem {
+                    label: AUTO.to_owned(),
+                    detail: "follows your terminal, light or dark".to_owned(),
+                    value: AUTO.to_owned(),
+                };
+                let others = THEMES.iter().map(|theme| PickItem {
+                    label: theme.name.to_owned(),
+                    detail: if theme.dark { "dark" } else { "light" }.to_owned(),
+                    value: theme.name.to_owned(),
+                });
+                picker.items = [auto].into_iter().chain(others).collect();
+                let is_now = |item: &PickItem| item.value == self.theme;
+                picker.selected = picker.items.iter().position(is_now).unwrap_or(0);
+                picker.loading = false;
+                self.overlay = Some(Overlay::Picker(picker));
+                return Vec::new();
+            }
+            PickerKind::Hooks => Effect::Hooks,
             PickerKind::Models => Effect::LoadModels,
+            PickerKind::Choice(option) => Effect::LoadChoices(option),
+            PickerKind::Config => {
+                picker.items = self.config_items();
+                picker.selected = SETTINGS
+                    .iter()
+                    .position(|(setting, ..)| *setting == self.setting)
+                    .unwrap_or(0);
+                Effect::Settings
+            }
+            PickerKind::Setting if self.setting == Setting::Model => Effect::LoadModels,
+            PickerKind::Setting => {
+                let now = self.settings.get(self.setting);
+                picker.query = now.unwrap_or_default().to_owned();
+                picker.loading = false;
+                self.overlay = Some(Overlay::Picker(picker));
+                return Vec::new();
+            }
+            PickerKind::Servers | PickerKind::Server => {
+                picker.items = self.server_items(kind);
+                Effect::Servers
+            }
         };
         self.overlay = Some(Overlay::Picker(picker));
         vec![effect]
+    }
+
+    /// Whether a panel stands beside the conversation.
+    pub fn has_panel(&self) -> bool {
+        self.memory.is_some() || self.fleet.is_some() || self.gate.is_some()
+    }
+
+    /// Whether what is typed goes to the panel of `/memory`.
+    pub fn in_memory(&self) -> bool {
+        let focused = self.memory.as_ref().is_some_and(|panel| panel.focused);
+        focused && self.overlay.is_none() && self.approvals.is_empty()
+    }
+
+    pub fn recalled(&mut self, query: &str, answer: Result<String, String>) {
+        // An answer to what was typed before says nothing now.
+        if let Some(panel) = self.memory.as_mut().filter(|p| p.query.trim() == query) {
+            panel.found = Some(answer.map(|answer| memory::recalled(&answer)));
+        }
+    }
+
+    fn search_memory(&mut self) -> Vec<Effect> {
+        let Some(panel) = &mut self.memory else {
+            return Vec::new();
+        };
+        (panel.selected, panel.open, panel.found) = (0, None, None);
+        match panel.query.trim() {
+            "" => Vec::new(),
+            query => vec![Effect::Recall(query.to_owned())],
+        }
+    }
+
+    fn move_in_memory(&mut self, by: isize) {
+        let Some(panel) = &mut self.memory else {
+            return;
+        };
+        let groups = panel.groups(&self.transcript);
+        let count: usize = groups.iter().map(|group| group.memories.len()).sum();
+        match &mut panel.open {
+            Some((_, row)) => *row = row.saturating_add_signed(by),
+            None => {
+                let to = panel.selected.saturating_add_signed(by);
+                panel.selected = to.min(count.saturating_sub(1));
+            }
+        }
+    }
+
+    fn open_memory(&mut self) {
+        if let Some(panel) = &mut self.memory {
+            let chosen = panel.at(&self.transcript, panel.selected);
+            panel.open = chosen.map(|memory| (memory, 0));
+        }
+    }
+
+    /// A key while the panel has the keys. `None`: it is not for it.
+    fn memory_key(&mut self, key: KeyEvent) -> Option<Vec<Effect>> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let panel = self.memory.as_mut()?;
+        match key.code {
+            KeyCode::Esc if panel.open.is_some() => panel.open = None,
+            KeyCode::Esc if !panel.query.is_empty() => {
+                panel.query.clear();
+                return Some(self.search_memory());
+            }
+            KeyCode::Esc => self.memory = None,
+            KeyCode::Tab => panel.focused = false,
+            KeyCode::Enter if panel.open.is_some() => panel.open = None,
+            KeyCode::Enter => self.open_memory(),
+            KeyCode::Up => self.move_in_memory(-1),
+            KeyCode::Down => self.move_in_memory(1),
+            KeyCode::PageUp => self.move_in_memory(-10),
+            KeyCode::PageDown => self.move_in_memory(10),
+            KeyCode::Backspace => {
+                panel.query.pop();
+                return Some(self.search_memory());
+            }
+            KeyCode::Char('u') if ctrl => {
+                panel.query.clear();
+                return Some(self.search_memory());
+            }
+            KeyCode::Char(c) if !ctrl => {
+                panel.query.push(c);
+                return Some(self.search_memory());
+            }
+            _ => return None,
+        }
+        Some(Vec::new())
+    }
+
+    /// Whether what is typed goes to the panel of `/fleet`.
+    pub fn in_fleet(&self) -> bool {
+        let focused = self.fleet.as_ref().is_some_and(|panel| panel.focused);
+        focused && self.overlay.is_none() && self.approvals.is_empty()
+    }
+
+    fn close_fleet(&mut self) -> Vec<Effect> {
+        match self.fleet.take() {
+            Some(_) => vec![Effect::Fleet(Some(false))],
+            None => Vec::new(),
+        }
+    }
+
+    /// The other agents as they are now.
+    pub fn set_fleet(&mut self, me: Option<String>, agents: Result<Vec<fleet::Agent>, String>) {
+        let Some(panel) = &mut self.fleet else { return };
+        // The chosen one stays chosen when others come before it.
+        let chosen = panel.chosen(&self.transcript);
+        panel.me = me.or(panel.me.take());
+        // What is known stays when one look at it fails.
+        if agents.is_ok() || !matches!(panel.agents, Some(Ok(_))) {
+            panel.agents = Some(agents);
+        }
+        let listed = panel.listed(&self.transcript);
+        let again = listed.iter().position(|a| Some(&a.name) == chosen.as_ref());
+        let last = listed.len().saturating_sub(1);
+        panel.selected = again.unwrap_or(panel.selected.min(last));
+    }
+
+    fn move_in_fleet(&mut self, by: isize) {
+        let Some(panel) = &mut self.fleet else { return };
+        match &mut panel.open {
+            // At the end it stays there when more is written.
+            Some((_, row)) => {
+                let to = row.unwrap_or(panel.end).saturating_add_signed(by);
+                *row = Some(to).filter(|to| *to < panel.end);
+            }
+            None => {
+                let last = panel.listed(&self.transcript).len().saturating_sub(1);
+                panel.selected = panel.selected.saturating_add_signed(by).min(last);
+            }
+        }
+    }
+
+    fn open_agent(&mut self) {
+        let Some(panel) = &mut self.fleet else { return };
+        if let Some(name) = panel.chosen(&self.transcript) {
+            panel.open = Some((name, None));
+            panel.typed.clear();
+        }
+    }
+
+    /// A key while the panel has the keys. `None`: it is not for it.
+    fn fleet_key(&mut self, key: KeyEvent) -> Option<Vec<Effect>> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let panel = self.fleet.as_mut()?;
+        match key.code {
+            KeyCode::Esc if !panel.typed.is_empty() => panel.typed.clear(),
+            KeyCode::Esc if panel.open.is_some() => panel.open = None,
+            KeyCode::Esc => return Some(self.close_fleet()),
+            KeyCode::Tab => panel.focused = false,
+            KeyCode::Enter => match &mut panel.open {
+                None => self.open_agent(),
+                Some((name, row)) if !panel.typed.trim().is_empty() => {
+                    *row = None;
+                    let text = std::mem::take(&mut panel.typed).trim().to_owned();
+                    return Some(vec![Effect::WriteTo(name.clone(), text)]);
+                }
+                Some(_) => {}
+            },
+            KeyCode::Up => self.move_in_fleet(-1),
+            KeyCode::Down => self.move_in_fleet(1),
+            KeyCode::PageUp => self.move_in_fleet(-10),
+            KeyCode::PageDown => self.move_in_fleet(10),
+            KeyCode::Backspace => {
+                panel.typed.pop();
+            }
+            KeyCode::Char('u') if ctrl => panel.typed.clear(),
+            KeyCode::Char(c) if !ctrl => {
+                panel.typed.push(c);
+                if panel.open.is_none() {
+                    panel.selected = 0;
+                }
+            }
+            _ => return None,
+        }
+        Some(Vec::new())
+    }
+
+    /// Whether keys go to the panel of `/gate`.
+    pub fn in_gate(&self) -> bool {
+        let focused = self.gate.as_ref().is_some_and(|panel| panel.focused);
+        focused && self.overlay.is_none() && self.approvals.is_empty()
+    }
+
+    /// The connections behind the gateway as they are now.
+    pub fn set_gate(&mut self, seen: Result<gate::Seen, String>) {
+        let why = self.gate.as_mut().and_then(|panel| panel.take(seen));
+        if let Some(why) = why {
+            self.toast(why);
+        }
+    }
+
+    /// Looks again while the panel shows, when something may have changed.
+    pub fn look_at_gate(&mut self) -> Vec<Effect> {
+        match &self.gate {
+            Some(panel) if panel.doing.is_none() => vec![Effect::Gate(None)],
+            _ => Vec::new(),
+        }
+    }
+
+    fn move_in_gate(&mut self, by: isize) {
+        if let Some(panel) = &mut self.gate {
+            let last = panel.listed().len().saturating_sub(1);
+            panel.selected = panel.selected.saturating_add_signed(by).min(last);
+        }
+    }
+
+    /// Does this with the chosen connection, one thing at a time.
+    fn do_at_gate(&mut self, action: fn(&gate::Panel) -> Option<&'static str>) -> Vec<Effect> {
+        let Some(panel) = self.gate.as_mut().filter(|p| p.doing.is_none()) else {
+            return Vec::new();
+        };
+        let slug = panel.chosen().map(|connection| connection.slug.clone());
+        panel.doing = action(panel).zip(slug);
+        let doing = panel.doing.clone();
+        doing
+            .map(|doing| Effect::Gate(Some(doing)))
+            .into_iter()
+            .collect()
+    }
+
+    /// A key while the panel has the keys. `None`: it is not for it.
+    fn gate_key(&mut self, key: KeyEvent) -> Option<Vec<Effect>> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.gate = None,
+            KeyCode::Tab => self.gate.as_mut()?.focused = false,
+            KeyCode::Enter => return Some(self.do_at_gate(gate::Panel::enter)),
+            KeyCode::Char(' ') => return Some(self.do_at_gate(gate::Panel::space)),
+            KeyCode::Up => self.move_in_gate(-1),
+            KeyCode::Down => self.move_in_gate(1),
+            KeyCode::PageUp => self.move_in_gate(-10),
+            KeyCode::PageDown => self.move_in_gate(10),
+            // Nothing is typed here, so this is for the message.
+            KeyCode::Char(_) if !ctrl => {
+                self.gate.as_mut()?.focused = false;
+                return None;
+            }
+            _ => return None,
+        }
+        Some(Vec::new())
+    }
+
+    /// The message to an agent went out, or why it did not.
+    pub fn written(&mut self, to: String, text: String, sent: Result<(), String>) {
+        match sent {
+            Ok(()) => self.transcript.push(Entry::Mail(fleet::Mail {
+                with: to,
+                kind: fleet::SENT.into(),
+                id: String::new(),
+                text,
+            })),
+            Err(why) => {
+                self.toast(format!("not sent to {to}: {why}"));
+                // Nothing that was written gets lost.
+                if let Some(panel) = &mut self.fleet {
+                    let same = panel.open.as_ref().is_some_and(|(name, _)| *name == to);
+                    if same && panel.typed.is_empty() {
+                        panel.typed = text;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Messages of these agents wait for a turn that reads them. When they
+    /// are `held`, only the person lets it start.
+    pub fn mail_waits(&mut self, from: Vec<String>, held: bool) -> Vec<Effect> {
+        let held = held && !from.is_empty();
+        if held && !self.mail_held {
+            let who = from.last().cloned().unwrap_or_default();
+            self.notice(
+                Level::Warn,
+                format!(
+                    "The agent read {} messages of other agents in a row without one from you, \
+                     so it stops here. {who} still waits: press enter with nothing typed to let \
+                     them go on, or write something.",
+                    crate::acp::mail::MOST_IN_A_ROW,
+                ),
+            );
+        }
+        (self.mail, self.mail_held) = (from, held);
+        let mut effects = self.read_mail(false);
+        if self.fleet.is_some() {
+            effects.push(Effect::Fleet(None));
+        }
+        effects
+    }
+
+    /// Starts a turn for what other agents wrote, when nothing else is on.
+    fn read_mail(&mut self, go_on: bool) -> Vec<Effect> {
+        let free = matches!(self.phase, Phase::Ready) && self.queue.is_empty();
+        if !free || self.mail.is_empty() || (self.mail_held && !go_on) {
+            return Vec::new();
+        }
+        self.begin_run(false);
+        vec![Effect::ReadMail(go_on)]
+    }
+
+    /// Shows the theme of the row the list is at.
+    fn preview_theme(&self) -> Vec<Effect> {
+        let Some(Overlay::Picker(p)) = &self.overlay else {
+            return Vec::new();
+        };
+        let at = p
+            .visible()
+            .get(p.selected)
+            .map(|&i| p.items[i].value.clone());
+        let at = at.filter(|_| p.kind == PickerKind::Theme);
+        at.map(Effect::Theme).into_iter().collect()
+    }
+
+    fn config_items(&self) -> Vec<PickItem> {
+        let rows = SETTINGS.iter().map(|(setting, name, about)| PickItem {
+            label: (*name).to_owned(),
+            detail: match self.settings.get(*setting) {
+                Some(value) => value.to_owned(),
+                None => format!("not set, {about}"),
+            },
+            value: (*name).to_owned(),
+        });
+        rows.collect()
+    }
+
+    pub fn set_settings(&mut self, settings: Settings) {
+        self.settings = settings;
+        let items = self.config_items();
+        if let Some(Overlay::Picker(p)) = &mut self.overlay {
+            if p.kind == PickerKind::Config {
+                p.items = items;
+                p.loading = false;
+            }
+        }
+    }
+
+    /// Opens a setting, or saves what was typed or chosen for it.
+    fn pick_setting(&mut self, chosen: Option<String>, typed: String) -> Vec<Effect> {
+        let kind = match &self.overlay {
+            Some(Overlay::Picker(p)) => p.kind,
+            _ => return Vec::new(),
+        };
+        if kind == PickerKind::Config {
+            let row = SETTINGS
+                .iter()
+                .find(|(_, name, _)| Some(*name) == chosen.as_deref());
+            let Some((setting, ..)) = row else {
+                return Vec::new();
+            };
+            self.setting = *setting;
+            return self.open_picker(match setting {
+                Setting::Theme => PickerKind::Theme,
+                _ => PickerKind::Setting,
+            });
+        }
+        let value = match self.setting {
+            // A typed `provider/model` not in the list is used as is.
+            Setting::Model => match chosen.or_else(|| typed.contains('/').then_some(typed)) {
+                Some(model) => Some(model),
+                None => return Vec::new(),
+            },
+            _ => Some(typed).filter(|name| !name.is_empty()),
+        };
+        let mut effects = Vec::new();
+        if value.as_deref() != self.settings.get(self.setting) {
+            effects.push(Effect::SaveSetting(self.setting, value));
+        }
+        // Back in the list, which reads them again after the change.
+        effects.extend(self.open_picker(PickerKind::Config));
+        effects
+    }
+
+    /// The rows for the MCP servers, or for the one that is open.
+    fn server_items(&self, kind: PickerKind) -> Vec<PickItem> {
+        let item = |label: &str, detail: String, value: &str| PickItem {
+            label: label.to_owned(),
+            detail,
+            value: value.to_owned(),
+        };
+        if kind == PickerKind::Servers {
+            let rows = self.servers.iter().map(|server| {
+                let state = match (server.connected, server.tools.len()) {
+                    (true, 1) => "connected, 1 tool".to_owned(),
+                    (true, tools) => format!("connected, {tools} tools"),
+                    _ if server.needs_sign_in => "needs a sign-in".to_owned(),
+                    _ => server.state.clone(),
+                };
+                let from = if server.of_extension {
+                    "extension · "
+                } else {
+                    ""
+                };
+                item(&server.name, format!("{from}{state}"), &server.name)
+            });
+            return rows.collect();
+        }
+        let Some(server) = self.servers.iter().find(|s| s.name == self.server) else {
+            return Vec::new();
+        };
+        let mut items = match server.on {
+            true => vec![
+                item("Reconnect", "start it again".into(), CONNECT),
+                item("Switch off", "for this session".into(), SWITCH_OFF),
+            ],
+            false => vec![item("Switch on", "connect it".into(), CONNECT)],
+        };
+        if server.on && server.needs_sign_in {
+            items.insert(0, item("Sign in", "opens your browser".into(), SIGN_IN));
+        }
+        let first_line = |text: &str| text.trim().lines().next().unwrap_or_default().to_owned();
+        let tools = server.tools.iter();
+        items.extend(tools.map(|(name, about)| item(name, first_line(about), "")));
+        items
+    }
+
+    /// The servers as they are now; an open list of them follows.
+    pub fn set_hooks(&mut self, hooks: Vec<HookInfo>) {
+        if let Some(hook) = hooks.first() {
+            self.hooks_file = super::home_relative(std::path::Path::new(&hook.from));
+        }
+        let Some(Overlay::Picker(p)) = &mut self.overlay else {
+            return;
+        };
+        if p.kind == PickerKind::Hooks {
+            let items = hooks.into_iter().map(|hook| PickItem {
+                label: format!("{} {}", hook.event, hook.matcher).trim().to_owned(),
+                detail: hook.command.replace('\n', " "),
+                value: String::new(),
+            });
+            p.items = items.collect();
+            p.loading = false;
+        }
+    }
+
+    pub fn set_servers(&mut self, servers: Vec<Server>) {
+        self.servers = servers;
+        self.show_servers(false);
+    }
+
+    fn show_servers(&mut self, loading: bool) {
+        let kind = match &self.overlay {
+            Some(Overlay::Picker(p)) => p.kind,
+            _ => return,
+        };
+        if !matches!(kind, PickerKind::Servers | PickerKind::Server) {
+            return;
+        }
+        let items = self.server_items(kind);
+        if let Some(Overlay::Picker(p)) = &mut self.overlay {
+            p.items = items;
+            p.loading = loading;
+            p.selected = p.selected.min(p.visible().len().saturating_sub(1));
+        }
+    }
+
+    /// Opens a server from the list, or does what was chosen with it.
+    fn pick_server(&mut self, kind: PickerKind, chosen: Option<String>) -> Vec<Effect> {
+        let Some(chosen) = chosen else {
+            return Vec::new();
+        };
+        if kind == PickerKind::Servers {
+            self.server = chosen;
+            return self.open_picker(PickerKind::Server);
+        }
+        let on = match chosen.as_str() {
+            SIGN_IN => {
+                let name = self.server.clone();
+                if let Some(server) = self.servers.iter_mut().find(|s| s.name == name) {
+                    server.needs_sign_in = false;
+                    server.state = "waiting for your browser…".into();
+                }
+                self.toast(format!("sign in to {name} in your browser"));
+                // The list tells when it is connected.
+                self.overlay = Some(Overlay::Picker(Picker {
+                    kind: PickerKind::Servers,
+                    query: String::new(),
+                    items: self.server_items(PickerKind::Servers),
+                    selected: 0,
+                    loading: false,
+                }));
+                return vec![Effect::SignIn(name)];
+            }
+            CONNECT => true,
+            SWITCH_OFF => false,
+            // A tool is there to be read.
+            _ => return Vec::new(),
+        };
+        let name = self.server.clone();
+        if let Some(server) = self.servers.iter_mut().find(|s| s.name == name) {
+            server.on = on;
+            server.connected = false;
+            server.tools.clear();
+            server.state = if on { "connecting…" } else { "switched off" }.into();
+        }
+        self.show_servers(true);
+        vec![Effect::Server(name, on)]
     }
 
     fn session_items(&self) -> Vec<PickItem> {
@@ -580,11 +1689,10 @@ impl App {
                 } else {
                     s.title.clone()
                 },
-                detail: format!(
-                    "{} · {} messages",
-                    ago(now, s.updated_at_ms),
-                    s.message_count
-                ),
+                detail: match s.message_count {
+                    0 => ago(now, s.updated_at_ms),
+                    n => format!("{} · {n} messages", ago(now, s.updated_at_ms)),
+                },
                 value: s.id.to_string(),
             })
             .collect()
@@ -604,29 +1712,72 @@ impl App {
         }
     }
 
-    pub fn set_models(&mut self, models: Vec<String>) {
-        if let Some(Overlay::Picker(p)) = &mut self.overlay {
-            if p.kind == PickerKind::Models {
-                p.items = models
-                    .into_iter()
-                    .map(|m| PickItem {
-                        detail: if m == self.model {
-                            "current".into()
-                        } else {
-                            String::new()
-                        },
-                        label: m.clone(),
-                        value: m,
-                    })
-                    .collect();
-                p.selected = p
-                    .items
-                    .iter()
-                    .position(|i| i.value == self.model)
-                    .unwrap_or(0);
-                p.loading = false;
-            }
+    /// The choices for the option that is open; `now` is the value it has.
+    pub fn set_choices(&mut self, choices: Vec<Choice>, now: Option<&str>) {
+        let Some(Overlay::Picker(p)) = &mut self.overlay else {
+            return;
+        };
+        if choices.is_empty() {
+            self.overlay = None;
+            self.toast("this agent has nothing to choose here");
+            return;
         }
+        let at = choices.iter().position(|c| Some(c.value.as_str()) == now);
+        p.selected = at.unwrap_or(0);
+        p.items = choices
+            .into_iter()
+            .enumerate()
+            .map(|(i, choice)| PickItem {
+                label: choice.name,
+                detail: match Some(i) == at {
+                    true => format!("{} (now)", choice.about),
+                    false => choice.about,
+                },
+                value: choice.value,
+            })
+            .collect();
+        p.loading = false;
+    }
+
+    /// The agent works like this from now on.
+    pub fn chosen(&mut self, option: &str, choice: &Choice) {
+        match option {
+            MODE => self.mode = Some(choice.name.clone()),
+            _ => self.effort = Some(choice.name.clone()),
+        }
+        self.toast(match choice.about.is_empty() {
+            true => choice.name.clone(),
+            false => format!("{}: {}", choice.name, choice.about),
+        });
+    }
+
+    pub fn set_models(&mut self, models: Vec<String>) {
+        let Some(Overlay::Picker(p)) = &mut self.overlay else {
+            return;
+        };
+        let current = match p.kind {
+            PickerKind::Models => &self.model,
+            PickerKind::Setting if self.setting == Setting::Model => {
+                self.settings.model.as_ref().unwrap_or(&self.model)
+            }
+            _ => return,
+        };
+        let items = models.into_iter().map(|m| PickItem {
+            detail: if m == *current {
+                "current".into()
+            } else {
+                String::new()
+            },
+            label: m.clone(),
+            value: m,
+        });
+        p.items = items.collect();
+        p.selected = p
+            .items
+            .iter()
+            .position(|i| i.value == *current)
+            .unwrap_or(0);
+        p.loading = false;
     }
 
     fn pick(&mut self) -> Vec<Effect> {
@@ -637,8 +1788,38 @@ impl App {
         let chosen = visible.get(p.selected).map(|&i| p.items[i].value.clone());
         let kind = p.kind;
         let typed = p.query.trim().to_owned();
+        if matches!(kind, PickerKind::Servers | PickerKind::Server) {
+            return self.pick_server(kind, chosen);
+        }
+        if matches!(kind, PickerKind::Config | PickerKind::Setting) {
+            return self.pick_setting(chosen, typed);
+        }
         self.overlay = None;
         match kind {
+            PickerKind::Config | PickerKind::Setting => Vec::new(),
+            PickerKind::Theme => match chosen {
+                Some(name) if name != self.theme => {
+                    self.theme = name.clone();
+                    let kept = Some(name.clone()).filter(|name| name != AUTO);
+                    vec![
+                        Effect::Theme(name),
+                        Effect::SaveSetting(Setting::Theme, kept),
+                    ]
+                }
+                _ => vec![Effect::Theme(self.theme.clone())],
+            },
+            PickerKind::Choice(option) => {
+                let effect = chosen.map(|value| Effect::Choose(option, value));
+                effect.into_iter().collect()
+            }
+            // The list of hooks is only to look at.
+            PickerKind::Servers | PickerKind::Server | PickerKind::Hooks => Vec::new(),
+            PickerKind::Skills => {
+                if let Some(name) = chosen {
+                    self.composer.set(&format!("{name} "));
+                }
+                Vec::new()
+            }
             PickerKind::Sessions => match chosen
                 .and_then(|v| uuid::Uuid::parse_str(&v).ok())
                 .map(agentos::SessionId::from_uuid)
@@ -648,7 +1829,7 @@ impl App {
                         return Vec::new();
                     }
                     if self.running() {
-                        self.toast("stop the running answer first (Esc)");
+                        self.toast("stop the running answer first (esc)");
                         return Vec::new();
                     }
                     vec![Effect::OpenSession(id)]
@@ -684,7 +1865,7 @@ impl App {
             }
             Err(why) => self.phase = Phase::Unavailable(why),
         }
-        Vec::new()
+        self.read_mail(false)
     }
 
     pub fn session_created(&mut self, summary: SessionSummary) {
@@ -706,17 +1887,33 @@ impl App {
                 });
                 if appended != Some(true) {
                     let text = text.trim_start_matches('\n').to_owned();
-                    self.transcript.push(Entry::Assistant { text, label: None });
+                    self.transcript.push(Entry::Assistant { text });
+                }
+            }
+            AgentEvent::ModelThinkingChunk { text } => {
+                let last = self.transcript.last();
+                if matches!(last, Some(Entry::Thinking { took: None, .. })) {
+                    self.transcript.update_last(|e| {
+                        if let Entry::Thinking { text: t, .. } = e {
+                            t.push_str(&text);
+                        }
+                    });
+                } else if !text.trim().is_empty() {
+                    self.transcript.push(Entry::Thinking {
+                        text,
+                        since: Instant::now(),
+                        took: None,
+                        open: self.transcript.fold == Fold::Full,
+                    });
                 }
             }
             AgentEvent::ToolCallRequested { call } => {
-                self.run_tools += 1;
-                self.transcript.push(Entry::Tool(Tool::new(
+                self.add_tool(Tool::new(
                     call.id,
                     call.tool,
                     call.input,
                     ToolStatus::Requested,
-                )));
+                ));
             }
             AgentEvent::ToolApprovalRequested { call } => {
                 self.transcript
@@ -749,9 +1946,25 @@ impl App {
                     t.error = Some(error);
                 });
             }
+            AgentEvent::AutomaticCall {
+                call_id,
+                tool,
+                about,
+                input,
+                outcome,
+            } => self.automatic(call_id, tool, about, input, outcome),
+            AgentEvent::Hook(note) if note.kind == HookNoteKind::Terminal => {
+                super::status::pass(&note.text);
+            }
+            AgentEvent::Hook(note) => {
+                let (title, is_warning) = crate::hooked::words(&note);
+                let level = if is_warning { Level::Warn } else { Level::Info };
+                self.notice(level, format!("{title}: {}", note.text));
+            }
             AgentEvent::TurnCompleted { usage, .. } => {
-                self.context_tokens = usage.input_tokens + usage.output_tokens;
-                self.session_tokens += usage.total();
+                // The event carries the sum of the run up to here.
+                let before = std::mem::replace(&mut self.run_usage, usage);
+                self.used(usage.total().saturating_sub(before.total()), None);
             }
             AgentEvent::ModelFallback {
                 from,
@@ -778,34 +1991,111 @@ impl App {
                 );
             }
             AgentEvent::RunCompleted { usage, turns, .. } => {
-                let secs = self.run_secs();
-                let tools = match self.run_tools {
-                    0 => String::new(),
-                    1 => " · 1 tool".into(),
-                    n => format!(" · {n} tools"),
-                };
-                let text = format!(
-                    "✓ done in {secs}{tools} · {turns} turn{} · {} tokens",
-                    if turns == 1 { "" } else { "s" },
-                    tokens(usage.total())
-                );
-                self.transcript.push(Entry::Footer { text, ok: true });
-                self.run_ended = true;
+                let s = if turns == 1 { "" } else { "s" };
+                self.run_completed(&format!(" · {turns} turn{s}"), usage.total());
             }
             AgentEvent::RunFailed { error, .. } => {
-                self.notice(Level::Error, humanize_error(&error));
+                self.failed(humanize_error(&error));
                 self.run_ended = true;
             }
-            AgentEvent::RunCancelled { .. } => {
-                let secs = self.run_secs();
-                self.transcript.push(Entry::Footer {
-                    text: format!("■ stopped after {secs}"),
-                    ok: false,
-                });
-                self.run_ended = true;
-            }
+            AgentEvent::RunCancelled { .. } => self.run_cancelled(),
             _ => {}
         }
+    }
+
+    /// A call that an extension makes by itself: a row like that of a tool.
+    fn automatic(
+        &mut self,
+        id: String,
+        name: String,
+        about: String,
+        input: serde_json::Value,
+        outcome: Option<AutomaticOutcome>,
+    ) {
+        let title = Some(crate::chat_text::automatic(&about, outcome.as_ref()));
+        let Some(outcome) = outcome else {
+            let mut tool = Tool::new(id, name, input, ToolStatus::Running);
+            tool.started = Some(Instant::now());
+            tool.title = title;
+            return self.add_tool(tool);
+        };
+        self.transcript.update_tool(&id, |t| {
+            t.duration_ms = t.started.map(|s| s.elapsed().as_millis() as u64);
+            t.title = title;
+            t.status = ToolStatus::Done;
+            match outcome {
+                AutomaticOutcome::Clean => {}
+                AutomaticOutcome::Said { text, problem } => {
+                    t.output = Some(text);
+                    t.problem = problem;
+                }
+                AutomaticOutcome::Failed { why } => {
+                    t.status = ToolStatus::Failed;
+                    t.error = Some(why);
+                }
+            }
+        });
+    }
+
+    /// The summary under a finished run.
+    fn run_completed(&mut self, turns: &str, used: u64) {
+        let secs = self.run_secs();
+        let tools = match self.run_tools {
+            0 => String::new(),
+            1 => " · 1 tool".into(),
+            n => format!(" · {n} tools"),
+        };
+        let used = match used {
+            0 => String::new(),
+            n => format!(" · {} tokens", tokens(n)),
+        };
+        let mut who = vec![short_model(&self.model), secs];
+        who.splice(0..0, self.transcript.agent.clone());
+        who.retain(|word| !word.is_empty());
+        let said = self.transcript.entries().rev().find_map(|e| match e {
+            Entry::Assistant { text } if !text.trim().is_empty() => Some(text.clone()),
+            _ => None,
+        });
+        self.unseen = Some(Status::Done(said.unwrap_or_default()));
+        let text = format!("✓ {}{tools}{turns}{used}", who.join(" · "));
+        self.transcript.push(Entry::Footer { text, ok: true });
+        self.run_ended = true;
+    }
+
+    fn run_cancelled(&mut self) {
+        let secs = self.run_secs();
+        self.transcript.push(Entry::Footer {
+            text: format!("■ stopped after {secs}"),
+            ok: false,
+        });
+        self.run_ended = true;
+    }
+
+    /// The turn of an ACP agent ended for this reason.
+    pub fn run_stopped(&mut self, reason: &str) {
+        let why = match reason {
+            "cancelled" => return self.run_cancelled(),
+            // The hook has said why.
+            BLOCKED => {
+                self.run_ended = true;
+                return;
+            }
+            "end_turn" if self.is_command => {
+                self.run_ended = true;
+                return;
+            }
+            "end_turn" => {
+                return self.run_completed("", self.session_tokens - self.run_from);
+            }
+            "max_turn_requests" => "it took too many steps; ask it to go on",
+            "max_tokens" => "the answer got too long; ask it to go on",
+            "refusal" => "the model refused to go on",
+            other => other,
+        };
+        let why = format!("the agent stopped: {why}");
+        self.unseen = Some(Status::Failed(why.clone()));
+        self.notice(Level::Warn, why);
+        self.run_ended = true;
     }
 
     fn run_secs(&self) -> String {
@@ -825,9 +2115,10 @@ impl App {
     /// The run task finished. `error` is set when it failed without a
     /// failure event (it could not start).
     pub fn run_ended(&mut self, error: Option<String>) -> Vec<Effect> {
+        self.transcript.end_thinking();
         if let Some(e) = error {
             if !self.run_ended {
-                self.notice(Level::Error, humanize_error(&e));
+                self.failed(humanize_error(&e));
             }
         }
         self.run_ended = true;
@@ -869,11 +2160,20 @@ impl App {
                 .update_tool(&id, |t| t.output = whole_lines(&t.live));
         }
         self.approvals.clear();
-        if !self.queue.is_empty() {
-            let next = self.queue.remove(0);
-            return self.start_run(next);
+        // What it did not read in time starts the next turn.
+        for q in &mut self.queue {
+            q.now = false;
         }
-        Vec::new()
+        // It may have called tools of the gateway.
+        let mut effects = self.look_at_gate();
+        effects.extend(match self.queue.is_empty() {
+            true => self.read_mail(false),
+            false => {
+                let next = self.queue.remove(0);
+                self.start_run(next)
+            }
+        });
+        effects
     }
 
     /// A running command printed this.
@@ -916,18 +2216,23 @@ impl App {
     /// Shows a stored session. Returns thumbnail work for its images.
     pub fn load_session(&mut self, summary: SessionSummary, messages: Vec<Message>) -> Vec<Effect> {
         let mut effects = Vec::new();
-        self.transcript.clear();
-        self.session = Some(summary);
-        self.scroll = 0;
-        self.selection = None;
-        self.context_tokens = 0;
-        self.session_tokens = 0;
+        self.clear_session(Some(summary));
         let mut last_user = true;
         for m in &messages {
+            let is_result = |b: &ContentBlock| matches!(b, ContentBlock::ToolResult { .. });
+            let has_results = m.content.iter().any(is_result);
             for b in &m.content {
                 match (m.role, b) {
                     (Role::User, ContentBlock::Text { text }) => {
-                        self.transcript.push(Entry::User(text.clone()));
+                        for letter in crate::acp::content::letters(text) {
+                            let note = &letter.update()["_meta"]["agentos.dev/mail"];
+                            if let Some(mail) = fleet::Mail::of(note) {
+                                self.transcript.push(Entry::Mail(mail));
+                            }
+                        }
+                        let text = crate::acp::content::persons_text(text, has_results);
+                        let Some(text) = text else { continue };
+                        self.transcript.push(Entry::User(text.to_owned()));
                         last_user = true;
                     }
                     (Role::User, ContentBlock::Image { media_type, data }) => {
@@ -959,26 +2264,19 @@ impl App {
                         effects.push(Effect::Thumbnail(key, Arc::new(data.clone())));
                     }
                     (Role::Assistant, ContentBlock::Text { text }) if !text.trim().is_empty() => {
-                        let label = last_user.then(String::new);
-                        self.transcript.push(Entry::Assistant {
-                            text: text.clone(),
-                            label,
-                        });
+                        self.transcript
+                            .push(Entry::Assistant { text: text.clone() });
                         last_user = false;
                     }
                     (Role::Assistant, ContentBlock::ToolUse { id, name, input }) => {
                         if last_user {
                             self.transcript.push(Entry::Assistant {
                                 text: String::new(),
-                                label: Some(String::new()),
                             });
                         }
-                        self.transcript.push(Entry::Tool(Tool::new(
-                            id.clone(),
-                            name.clone(),
-                            input.clone(),
-                            ToolStatus::Done,
-                        )));
+                        let (id, name) = (id.clone(), name.clone());
+                        let tool = Tool::new(id, name, input.clone(), ToolStatus::Done);
+                        self.transcript.push(Entry::Tool(tool.into()));
                         last_user = false;
                     }
                     _ => {}
@@ -1008,6 +2306,10 @@ impl App {
         }
         match self.approvals.pop_front() {
             Some(a) => {
+                // The plan was read further up; what follows is at the end.
+                if a.question.is_some() {
+                    self.scroll = 0;
+                }
                 if let (Answer::Always, Some(covers)) = (answer, &a.always) {
                     self.toast(format!("always allowed until you quit: {covers}"));
                 }
@@ -1019,16 +2321,33 @@ impl App {
 
     // ----- keys -----
 
-    pub fn on_paste(&mut self, text: &str) {
+    pub fn on_paste(&mut self, text: &str) -> Vec<Effect> {
+        self.unseen = None;
+        if self.in_memory() {
+            if let Some(panel) = &mut self.memory {
+                panel.query.push_str(text.lines().next().unwrap_or(""));
+            }
+            return self.search_memory();
+        }
+        if self.in_fleet() {
+            if let Some(panel) = &mut self.fleet {
+                panel
+                    .typed
+                    .push_str(&text.lines().collect::<Vec<_>>().join(" "));
+            }
+            return Vec::new();
+        }
         if self.overlay.is_none() && self.approvals.is_empty() {
             self.composer.insert(text);
         } else if let Some(Overlay::Picker(p)) = &mut self.overlay {
             p.query.push_str(text.lines().next().unwrap_or(""));
             p.selected = 0;
         }
+        Vec::new()
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        self.unseen = None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -1085,6 +2404,10 @@ impl App {
 
         if let Some(overlay) = &mut self.overlay {
             return match overlay {
+                Overlay::Usage => {
+                    self.overlay = None;
+                    Vec::new()
+                }
                 Overlay::Help(row) => {
                     match key.code {
                         KeyCode::Up => *row = row.saturating_sub(1),
@@ -1098,6 +2421,17 @@ impl App {
                 Overlay::Picker(p) => {
                     let n = p.visible().len();
                     match key.code {
+                        // Back to the list it was opened from.
+                        KeyCode::Esc if p.kind == PickerKind::Server => {
+                            return self.open_picker(PickerKind::Servers);
+                        }
+                        KeyCode::Esc if p.kind == PickerKind::Setting => {
+                            return self.open_picker(PickerKind::Config);
+                        }
+                        KeyCode::Esc if p.kind == PickerKind::Theme => {
+                            self.overlay = None;
+                            return vec![Effect::Theme(self.theme.clone())];
+                        }
                         KeyCode::Esc => self.overlay = None,
                         KeyCode::Enter => return self.pick(),
                         KeyCode::Up => p.selected = p.selected.saturating_sub(1),
@@ -1120,29 +2454,75 @@ impl App {
                         }
                         _ => {}
                     }
-                    Vec::new()
+                    self.preview_theme()
                 }
             };
         }
 
-        if !self.approvals.is_empty() {
+        if let Some(asks) = self.approvals.front() {
+            if let Some(question) = &asks.question {
+                let most = question.choices.len();
+                return match key.code {
+                    KeyCode::Esc => self.answer(Answer::Deny),
+                    KeyCode::Char(c @ '1'..='9') if (c as usize - '1' as usize) < most => {
+                        self.answer(Answer::Choice(c as usize - '1' as usize))
+                    }
+                    KeyCode::PageUp | KeyCode::Up => {
+                        self.scroll += if key.code == KeyCode::Up { 1 } else { 10 };
+                        Vec::new()
+                    }
+                    KeyCode::PageDown | KeyCode::Down => {
+                        let rows = if key.code == KeyCode::Down { 1 } else { 10 };
+                        self.scroll = self.scroll.saturating_sub(rows);
+                        Vec::new()
+                    }
+                    _ => {
+                        self.toast(format!("choose with 1 to {most}, or esc to leave it"));
+                        Vec::new()
+                    }
+                };
+            }
             return match key.code {
                 KeyCode::Char('y') | KeyCode::Enter => self.answer(Answer::Allow),
                 KeyCode::Char('a') => self.answer(Answer::Always),
                 KeyCode::Char('n') | KeyCode::Esc => self.answer(Answer::Deny),
-                KeyCode::BackTab => self.toggle_auto(),
+                KeyCode::BackTab => self.next_mode(),
                 _ => {
-                    self.toast("answer the tool call first: y allow · a always · n deny");
+                    self.toast("answer the tool call first");
                     Vec::new()
                 }
             };
         }
 
+        if self.in_memory() {
+            if let Some(effects) = self.memory_key(key) {
+                return effects;
+            }
+        }
+        if self.in_fleet() {
+            if let Some(effects) = self.fleet_key(key) {
+                return effects;
+            }
+        }
+        if self.in_gate() {
+            if let Some(effects) = self.gate_key(key) {
+                return effects;
+            }
+        }
+
         let slash = self.slash_matches();
+        let slash: Vec<String> = slash.into_iter().map(|c| c.name.to_owned()).collect();
         let cols = self.composer_cols;
         match key.code {
             KeyCode::Enter if shift || alt => self.composer.insert("\n"),
             KeyCode::Char('j') if ctrl => self.composer.insert("\n"),
+            KeyCode::Enter if ctrl => return self.send_now(),
+            KeyCode::Char('b') if ctrl => {
+                if self.runs_command() {
+                    return vec![Effect::Background];
+                }
+                self.toast("no command is running");
+            }
             KeyCode::Enter => {
                 // A trailing backslash continues the message on a new line.
                 if self.composer.text().ends_with('\\') {
@@ -1153,9 +2533,20 @@ impl App {
                 return self.submit();
             }
             KeyCode::Tab if !slash.is_empty() => {
-                let name = slash[self.slash_selected.min(slash.len() - 1)].name;
-                self.composer.set(name);
+                self.composer
+                    .set(&slash[self.slash_selected.min(slash.len() - 1)]);
                 self.slash_selected = 0;
+            }
+            KeyCode::Tab if self.has_panel() => {
+                if let Some(panel) = &mut self.gate {
+                    panel.focused = true;
+                }
+                if let Some(panel) = &mut self.memory {
+                    panel.focused = true;
+                }
+                if let Some(panel) = &mut self.fleet {
+                    panel.focused = true;
+                }
             }
             KeyCode::Up if !slash.is_empty() => {
                 self.slash_selected = self.slash_selected.saturating_sub(1);
@@ -1172,7 +2563,7 @@ impl App {
                     self.scroll = 0;
                 }
             }
-            KeyCode::BackTab => return self.toggle_auto(),
+            KeyCode::BackTab => return self.next_mode(),
             KeyCode::Char('d') if ctrl => {
                 if self.composer.is_empty() {
                     return vec![Effect::Quit];
@@ -1258,7 +2649,10 @@ impl App {
             self.composer.set(&text);
             self.queue.clear();
         }
-        vec![Effect::Cancel]
+        match self.shell {
+            Some(_) => vec![Effect::StopShell],
+            None => vec![Effect::Cancel],
+        }
     }
 
     fn page(&self) -> usize {
@@ -1304,6 +2698,10 @@ impl App {
         top: usize,
         rendered: &Rendered,
     ) -> (Vec<Effect>, bool) {
+        // A pointer that only passes over is no sign of a reader.
+        if m.kind != MouseEventKind::Moved {
+            self.unseen = None;
+        }
         let hit = |r: Rect| {
             m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height
         };
@@ -1317,8 +2715,19 @@ impl App {
                     } else {
                         (p.selected + 1).min(n.saturating_sub(1))
                     };
+                    return (self.preview_theme(), false);
                 } else if let Some(Overlay::Help(row)) = &mut self.overlay {
                     *row = if up { row.saturating_sub(1) } else { *row + 1 };
+                } else if self.regions.memory.is_some_and(hit) {
+                    self.move_in_memory(if up { -1 } else { 1 });
+                    self.move_in_fleet(if up { -1 } else { 1 });
+                    self.move_in_gate(if up { -1 } else { 1 });
+                } else if self.regions.commands.is_some_and(|(r, _)| hit(r)) {
+                    let last = self.slash_matches().len().saturating_sub(1);
+                    self.slash_selected = match up {
+                        true => self.slash_selected.saturating_sub(1),
+                        false => (self.slash_selected + 1).min(last),
+                    };
                 } else {
                     self.scroll_by(if up { 3 } else { -3 });
                 }
@@ -1337,13 +2746,44 @@ impl App {
                             p.selected = idx;
                         }
                     } else {
+                        let is_theme = p.kind == PickerKind::Theme;
                         self.overlay = None;
+                        let back = is_theme.then(|| Effect::Theme(self.theme.clone()));
+                        return (back.into_iter().collect(), false);
                     }
-                    return (Vec::new(), false);
+                    return (self.preview_theme(), false);
                 }
-                if matches!(self.overlay, Some(Overlay::Help(_))) {
+                if matches!(self.overlay, Some(Overlay::Help(_) | Overlay::Usage)) {
                     self.overlay = None;
                     return (Vec::new(), false);
+                }
+                let here = self.regions.memory.is_some_and(hit);
+                let row = self.regions.memories.iter().find(|(r, _)| hit(*r));
+                let row = row.filter(|_| here).map(|(_, place)| *place);
+                let press = |focused: &mut bool, selected: &mut usize, pressed: &mut bool| {
+                    let had_keys = std::mem::replace(focused, here);
+                    if let Some(place) = row {
+                        *pressed = had_keys && *selected == place;
+                        *selected = place;
+                    }
+                };
+                if let Some(p) = &mut self.memory {
+                    press(&mut p.focused, &mut p.selected, &mut p.pressed);
+                }
+                if let Some(p) = &mut self.fleet {
+                    press(&mut p.focused, &mut p.selected, &mut p.pressed);
+                }
+                if let Some(p) = &mut self.gate {
+                    press(&mut p.focused, &mut p.selected, &mut p.pressed);
+                }
+                if let Some((_, first)) = self.regions.commands.filter(|(r, _)| hit(*r)) {
+                    let at =
+                        first + (m.row - self.regions.commands.map_or(0, |(r, _)| r.y)) as usize;
+                    self.slash_selected = at;
+                    return (self.submit(), false);
+                }
+                if self.regions.dragon.is_some_and(hit) {
+                    self.dragon.wake();
                 }
                 for (r, a) in self.regions.buttons.clone() {
                     if hit(r) {
@@ -1373,6 +2813,9 @@ impl App {
                         dragging: true,
                     };
                     self.screen_selection = Some((area, sel));
+                    return (Vec::new(), false);
+                }
+                if here {
                     return (Vec::new(), false);
                 }
                 if let Some(pos) = self.transcript_pos(m.column, m.row, top, false) {
@@ -1433,8 +2876,21 @@ impl App {
                     sel.dragging = false;
                     sel.anchor != sel.head
                 });
+                // A click on the chosen memory opens it; a drag copies.
+                let memory = self.memory.as_mut().map(|p| std::mem::take(&mut p.pressed));
+                let agent = self.fleet.as_mut().map(|p| std::mem::take(&mut p.pressed));
+                let gate = self.gate.as_mut().map(|p| std::mem::take(&mut p.pressed));
                 if !some {
                     self.screen_selection = None;
+                    if gate == Some(true) {
+                        return (self.do_at_gate(gate::Panel::enter), false);
+                    }
+                    if memory == Some(true) {
+                        self.open_memory();
+                    }
+                    if agent == Some(true) {
+                        self.open_agent();
+                    }
                 }
                 return (Vec::new(), some);
             }
@@ -1460,14 +2916,11 @@ impl App {
                             // A click: toggle the tool under it.
                             self.selection = None;
                             if let Some(&i) = rendered.owner.get(sel.anchor.0) {
-                                let toggled = self.transcript.update(i, |e| match e {
-                                    Entry::Tool(t) => {
-                                        t.expanded = !t.expanded;
-                                        true
-                                    }
-                                    _ => false,
-                                });
-                                if toggled == Some(true) {
+                                let first = rendered.owner.iter().position(|o| *o == i);
+                                let rows = rendered.owner.iter().filter(|o| **o == i).count();
+                                let row = sel.anchor.0 - first.unwrap_or(sel.anchor.0);
+                                let cols = self.regions.transcript.width as usize;
+                                if self.transcript.click(i, row, rows, cols) {
                                     self.hold_top = Some(top);
                                 }
                             }
@@ -1610,6 +3063,34 @@ mod tests {
         app.agent_ready(Ok("x/m".into()));
         app
     }
+    #[test]
+    fn the_terminal_hears_what_the_chat_does() {
+        let mut app = ready();
+        assert_eq!(app.status(), Status::Idle);
+        typed(&mut app, "fix it");
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.status(), Status::Working("fix it".into()));
+        app.approvals.push_back(approval(1));
+        assert_eq!(app.status(), Status::Asks("Allow `ls`?".into()));
+        app.approvals.clear();
+        app.say("Fixed.".into());
+        app.run_stopped("end_turn");
+        app.run_ended(None);
+        assert_eq!(app.status(), Status::Done("Fixed.".into()));
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.status(), Status::Idle);
+
+        typed(&mut app, "again");
+        app.on_key(key(KeyCode::Enter));
+        app.run_ended(Some("no network".into()));
+        assert!(matches!(app.status(), Status::Failed(_)));
+        typed(&mut app, "again");
+        app.on_key(key(KeyCode::Enter));
+        app.run_stopped("cancelled");
+        app.run_ended(None);
+        assert_eq!(app.status(), Status::Idle);
+    }
+
     fn approval(id: u64) -> PendingApproval {
         PendingApproval {
             id,
@@ -1618,6 +3099,8 @@ mod tests {
             risk: "runs a command".into(),
             warnings: Vec::new(),
             always: Some("`ls`".into()),
+            change: None,
+            question: None,
         }
     }
 
@@ -1640,6 +3123,25 @@ mod tests {
     }
 
     #[test]
+    fn mail_starts_a_turn_when_nothing_else_is_on() {
+        let mut app = ready();
+        let from = || vec!["codex.a.1".to_owned()];
+        assert_eq!(app.mail_waits(from(), false), [Effect::ReadMail(false)]);
+        assert!(app.running());
+        // Another one during the turn starts the next, unless it was read.
+        assert!(app.mail_waits(from(), false).is_empty());
+        assert_eq!(app.run_ended(None), [Effect::ReadMail(false)]);
+        app.mail_waits(from(), false);
+        app.mail_waits(Vec::new(), false);
+        assert!(app.run_ended(None).is_empty());
+        // After too many the person decides: enter lets them go on.
+        assert!(app.mail_waits(from(), true).is_empty());
+        assert!(!app.running());
+        let go_on = app.on_key(key(KeyCode::Enter));
+        assert_eq!(go_on, [Effect::ReadMail(true)]);
+    }
+
+    #[test]
     fn enter_sends_and_shows_message() {
         let mut app = ready();
         typed(&mut app, "hello");
@@ -1651,7 +3153,7 @@ mod tests {
         assert!(matches!(app.transcript.entry(0), Some(Entry::User(t)) if t == "hello"));
         assert!(matches!(
             app.transcript.last(),
-            Some(Entry::Assistant { label: Some(_), .. })
+            Some(Entry::Assistant { text }) if text.is_empty()
         ));
         assert!(app.composer.is_empty());
     }
@@ -1667,7 +3169,8 @@ mod tests {
             app.queue,
             vec![Queued {
                 text: "two".into(),
-                attachments: vec![]
+                attachments: vec![],
+                now: false,
             }]
         );
         assert_eq!(app.on_key(key(KeyCode::Esc)), vec![Effect::Cancel]);
@@ -1686,6 +3189,46 @@ mod tests {
             app.run_ended(None),
             vec![Effect::Send("two".into(), vec![])]
         );
+    }
+
+    #[test]
+    fn ctrl_enter_sends_into_the_running_turn() {
+        let now = KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL);
+        let mut app = ready();
+        typed(&mut app, "one");
+        // Nothing runs: it sends as enter does.
+        assert_eq!(app.on_key(now), vec![Effect::Send("one".into(), vec![])]);
+        typed(&mut app, "two");
+        app.on_key(key(KeyCode::Enter));
+        typed(&mut app, "three");
+        let sent = vec![Effect::SendNow(vec!["two".into(), "three".into()])];
+        assert_eq!(app.on_key(now), sent);
+        // Each is given once.
+        assert!(app.on_key(now).is_empty());
+
+        app.joined("two");
+        assert!(matches!(app.transcript.last(), Some(Entry::User(t)) if t == "two"));
+        // What the turn did not read is sent after it.
+        let next = vec![Effect::Send("three".into(), vec![])];
+        assert_eq!(app.run_ended(None), next);
+        assert!(app.queue.is_empty());
+    }
+
+    #[test]
+    fn ctrl_b_needs_a_running_command() {
+        let away = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        let mut app = ready();
+        typed(&mut app, "one");
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.on_key(away).is_empty());
+        let input = serde_json::json!({ "command": "sleep 9" });
+        app.add_tool(Tool::new(
+            "1".into(),
+            "shell".into(),
+            input,
+            ToolStatus::Running,
+        ));
+        assert_eq!(app.on_key(away), vec![Effect::Background]);
     }
 
     #[test]
@@ -1738,7 +3281,10 @@ mod tests {
     #[test]
     fn slash_popup_completes_and_runs() {
         let mut app = ready();
-        typed(&mut app, "/mo");
+        typed(&mut app, "/mode");
+        let names: Vec<&str> = app.slash_matches().iter().map(|c| c.name).collect();
+        assert_eq!(names, ["/mode", "/model"]);
+        typed(&mut app, "l");
         assert_eq!(app.slash_matches().len(), 1);
         assert_eq!(app.on_key(key(KeyCode::Enter)), vec![Effect::LoadModels]);
         assert!(matches!(
@@ -1748,6 +3294,178 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn a_skill_is_chosen_and_sent_with_what_it_is_for() {
+        let mut app = ready();
+        let skill = |name: &str| (name.to_owned(), "Does it".to_owned());
+        // A skill cannot take the place of a command of the chat.
+        app.set_skills([skill("release-notes"), skill("mcp")]);
+        assert_eq!(app.skills.len(), 1);
+        typed(&mut app, "/rel");
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.composer.text(), "/release-notes ");
+        typed(&mut app, "v2");
+        let sent = app.on_key(key(KeyCode::Enter));
+        assert!(matches!(&sent[..], [Effect::Send(text, _)] if text == "/release-notes v2"));
+
+        let mut app = ready();
+        app.set_skills([skill("release-notes")]);
+        typed(&mut app, "/skills");
+        app.on_key(key(KeyCode::Enter));
+        app.on_key(key(KeyCode::Enter));
+        // And alone, without a word behind it.
+        let sent = app.on_key(key(KeyCode::Enter));
+        assert!(matches!(&sent[..], [Effect::Send(text, _)] if text == "/release-notes"));
+    }
+
+    #[test]
+    fn the_memory_is_searched_while_tab_goes_back_to_the_input() {
+        let mut app = ready();
+        app.command("/memory");
+        let searched = app.on_key(key(KeyCode::Char('t')));
+        assert_eq!(searched, [Effect::Recall("t".into())]);
+        app.on_key(key(KeyCode::Char('e')));
+        let answer = r#"{"facts":[{"fact":{"id":"1","statement":"tea"}}]}"#;
+        // What came for an earlier search is not shown.
+        app.recalled("t", Ok(answer.into()));
+        assert!(app.memory.as_ref().unwrap().found.is_none());
+        app.recalled("te", Ok(answer.into()));
+        app.on_key(key(KeyCode::Enter));
+        let open = app.memory.as_ref().unwrap().open.as_ref();
+        assert_eq!(open.unwrap().0.statement, "tea");
+
+        // The input has the keys, and the panel stays.
+        app.on_key(key(KeyCode::Tab));
+        app.on_key(key(KeyCode::Char('x')));
+        assert_eq!(app.composer.text(), "x");
+        app.on_key(key(KeyCode::Tab));
+        // Out of the text, the search and the panel.
+        for _ in 0..3 {
+            assert!(app.memory.is_some());
+            app.on_key(key(KeyCode::Esc));
+        }
+        assert!(app.memory.is_none());
+    }
+
+    #[test]
+    fn a_theme_shows_while_it_is_chosen_and_esc_takes_it_back() {
+        let shown = |name: &str| vec![Effect::Theme(name.into())];
+        let mut app = ready();
+        app.command("/theme");
+        assert_eq!(app.on_key(key(KeyCode::Down)), shown("dark"));
+        assert_eq!(app.on_key(key(KeyCode::Esc)), shown("auto"));
+        assert!(app.overlay.is_none());
+
+        app.command("/theme");
+        for c in "latte".chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        let name = "catppuccin-latte";
+        let kept = Effect::SaveSetting(Setting::Theme, Some(name.into()));
+        let taken = app.on_key(key(KeyCode::Enter));
+        assert_eq!(taken, [Effect::Theme(name.into()), kept]);
+
+        // The list opens where it is; back to auto takes the setting out.
+        app.command("/theme");
+        app.on_key(key(KeyCode::PageUp));
+        let taken = app.on_key(key(KeyCode::Enter));
+        let out = Effect::SaveSetting(Setting::Theme, None);
+        assert_eq!(taken, [Effect::Theme("auto".into()), out]);
+    }
+
+    #[test]
+    fn config_changes_a_nickname_and_the_default_model() {
+        let mut app = ready();
+        typed(&mut app, "/config");
+        assert_eq!(app.on_key(key(KeyCode::Enter)), vec![Effect::Settings]);
+        app.set_settings(Settings {
+            agent_nickname: Some("AgentOS".into()),
+            ..Settings::default()
+        });
+        app.on_key(key(KeyCode::Enter));
+        typed(&mut app, "Aloi");
+        let saved = Effect::SaveSetting(Setting::UserNickname, Some("Aloi".into()));
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter)),
+            vec![saved, Effect::Settings]
+        );
+
+        // What is set now can be changed; nothing changed is not saved.
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.on_key(key(KeyCode::Enter)), vec![Effect::Settings]);
+
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.on_key(key(KeyCode::Enter)), vec![Effect::LoadModels]);
+        app.set_models(vec!["x/m".into(), "x/other".into()]);
+        app.on_key(key(KeyCode::Down));
+        let saved = Effect::SaveSetting(Setting::Model, Some("x/other".into()));
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter)),
+            vec![saved, Effect::Settings]
+        );
+        // The model of this session stays.
+        assert_eq!(app.model, "x/m");
+    }
+
+    #[test]
+    fn mcp_lists_the_servers_and_manages_one() {
+        let mut app = ready();
+        typed(&mut app, "/mcp");
+        assert_eq!(app.on_key(key(KeyCode::Enter)), vec![Effect::Servers]);
+        let server = Server {
+            name: "codeos".into(),
+            state: "connected".into(),
+            connected: true,
+            on: true,
+            needs_sign_in: false,
+            of_extension: false,
+            tools: vec![("refs".into(), "Finds uses\nof a symbol".into())],
+        };
+        app.set_servers(vec![server]);
+        let rows = |app: &App| -> Vec<String> {
+            let Some(Overlay::Picker(p)) = &app.overlay else {
+                return Vec::new();
+            };
+            let rows = p.items.iter();
+            rows.map(|i| format!("{}: {}", i.label, i.detail)).collect()
+        };
+        assert_eq!(rows(&app), ["codeos: connected, 1 tool"]);
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(
+            rows(&app)[1..],
+            ["Switch off: for this session", "refs: Finds uses"]
+        );
+        app.on_key(key(KeyCode::Down));
+        let off = vec![Effect::Server("codeos".into(), false)];
+        assert_eq!(app.on_key(key(KeyCode::Enter)), off);
+        assert_eq!(rows(&app), ["Switch on: connect it"]);
+        // esc goes back to the list first.
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(rows(&app), ["codeos: switched off"]);
+        // One that wants to know who asks.
+        app.set_servers(vec![Server {
+            name: "gateos".into(),
+            state: "http status 401".into(),
+            connected: false,
+            on: true,
+            needs_sign_in: true,
+            of_extension: true,
+            tools: Vec::new(),
+        }]);
+        assert_eq!(rows(&app), ["gateos: extension · needs a sign-in"]);
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(rows(&app)[0], "Sign in: opens your browser");
+        let sign_in = vec![Effect::SignIn("gateos".into())];
+        assert_eq!(app.on_key(key(KeyCode::Enter)), sign_in);
+        assert_eq!(
+            rows(&app),
+            ["gateos: extension · waiting for your browser…"]
+        );
+        app.on_key(key(KeyCode::Esc));
+        assert!(app.overlay.is_none());
     }
 
     #[test]
@@ -1786,6 +3504,98 @@ mod tests {
         typed(&mut app, "/nope");
         assert!(app.on_key(key(KeyCode::Enter)).is_empty());
         assert_eq!(app.composer.text(), "/nope");
+    }
+
+    #[test]
+    fn a_command_of_the_person_runs_alone_and_the_agent_reads_it_later() {
+        let mut app = ready();
+        app.has_shell = true;
+        typed(&mut app, "! git status");
+        assert!(app.typed_shell());
+        let effects = app.on_key(key(KeyCode::Enter));
+        let [Effect::Shell(id, command)] = &effects[..] else {
+            panic!("{effects:?}");
+        };
+        assert_eq!(command, "git status");
+        assert!(app.runs_shell() && !app.runs_command());
+        // Another one waits for its turn, and is never told to the agent.
+        typed(&mut app, "!ls");
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.send_now().is_empty());
+        let next = app.shell_ended(id, b"clean\n", Exit::Code(1));
+        assert!(matches!(&next[..], [Effect::Shell(_, command)] if command == "ls"));
+        let Effect::Shell(second, _) = &next[0] else {
+            unreachable!()
+        };
+        assert_eq!(app.cancel(), vec![Effect::StopShell]);
+        app.shell_ended(second, b"a b\n", Exit::Code(0));
+        assert!(!app.running());
+        let notes = app.take_shell_notes();
+        assert_eq!(
+            notes[0],
+            ("git status".into(), "clean\n[exit code 1]".into())
+        );
+        assert_eq!(notes[1], ("ls".into(), "a b".into()));
+        assert!(app.take_shell_notes().is_empty());
+    }
+
+    #[test]
+    fn thinking_folds_when_the_answer_begins() {
+        let mut app = ready();
+        typed(&mut app, "q");
+        app.on_key(key(KeyCode::Enter));
+        // Some models send it all at once, after they have thought.
+        std::thread::sleep(Duration::from_millis(30));
+        for text in ["let me ", "see"] {
+            app.on_event(AgentEvent::ModelThinkingChunk { text: text.into() });
+        }
+        assert!(matches!(
+            app.transcript.last(),
+            Some(Entry::Thinking { text, took: None, since, .. })
+                if text == "let me see" && since.elapsed() >= Duration::from_millis(30)
+        ));
+        app.on_event(AgentEvent::ModelResponseChunk { text: "yes".into() });
+        let closed = |e: &Entry| {
+            matches!(
+                e,
+                Entry::Thinking {
+                    took: Some(_),
+                    open: false,
+                    ..
+                }
+            )
+        };
+        assert_eq!(app.transcript.entries().filter(|e| closed(e)).count(), 1);
+        // So does stopping it.
+        app.on_event(AgentEvent::ModelThinkingChunk {
+            text: "more".into(),
+        });
+        app.run_ended(None);
+        assert_eq!(app.transcript.entries().filter(|e| closed(e)).count(), 2);
+    }
+
+    #[test]
+    fn a_choice_shows_what_is_chosen_now() {
+        let mut app = ready();
+        assert_eq!(app.command("/mode"), vec![Effect::LoadChoices(MODE)]);
+        let choice = |value: &str| Choice {
+            value: value.into(),
+            name: value.to_uppercase(),
+            about: "about it".into(),
+        };
+        app.set_choices(vec![choice("a"), choice("b")], Some("b"));
+        let Some(Overlay::Picker(p)) = &app.overlay else {
+            panic!("no picker");
+        };
+        assert_eq!((p.selected, &p.items[1].detail[..]), (1, "about it (now)"));
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter)),
+            vec![Effect::Choose(MODE, "b".into())]
+        );
+        // An agent without it says so.
+        app.command("/effort");
+        app.set_choices(Vec::new(), None);
+        assert!(app.overlay.is_none());
     }
 
     #[test]
@@ -1830,21 +3640,16 @@ mod tests {
             .entries()
             .map(|e| match e {
                 Entry::User(_) => "user".to_string(),
-                Entry::Assistant { text, label } => format!("answer:{text}:{}", label.is_some()),
+                Entry::Assistant { text } => format!("answer:{text}"),
                 Entry::Tool(t) => format!("tool:{:?}", t.status),
                 _ => "other".into(),
             })
             .collect();
         assert_eq!(
             kinds,
-            vec![
-                "user",
-                "answer:Looking:true",
-                "tool:Done",
-                "answer:Done:false"
-            ]
+            vec!["user", "answer:Looking", "tool:Done", "answer:Done"]
         );
-        // An answer that starts with a tool call still opens with the label.
+        // An answer can start with a tool call.
         typed(&mut app, "again");
         app.run_ended(None);
         app.on_key(key(KeyCode::Enter));
@@ -1854,7 +3659,7 @@ mod tests {
         let n = app.transcript.entries().count();
         assert!(matches!(
             app.transcript.entry(n - 2),
-            Some(Entry::Assistant { label: Some(_), .. })
+            Some(Entry::Assistant { text }) if text.is_empty()
         ));
         app.on_event(AgentEvent::RunCompleted {
             run_id: agentos_core::ids::RunId::new(),
@@ -1870,6 +3675,26 @@ mod tests {
         );
         app.run_ended(None);
         assert_eq!(app.phase, Phase::Ready);
+    }
+
+    #[test]
+    fn tokens_are_counted_once_per_model_call() {
+        let mut app = ready();
+        let turn = |index, input_tokens| AgentEvent::TurnCompleted {
+            index,
+            usage: Usage {
+                input_tokens,
+                ..Usage::default()
+            },
+        };
+        for _ in 0..2 {
+            app.start_command();
+            // The second event includes the tokens of the first.
+            app.on_event(turn(1, 100));
+            app.on_event(turn(2, 250));
+        }
+        assert_eq!(app.calls, [100, 150, 100, 150]);
+        assert_eq!((app.context_tokens, app.session_tokens), (150, 500));
     }
 
     #[test]
@@ -1896,12 +3721,8 @@ mod tests {
     #[test]
     fn click_on_tool_row_toggles_it_and_drag_selects() {
         let mut app = ready();
-        app.transcript.push(Entry::Tool(Tool::new(
-            "c".into(),
-            "x".into(),
-            json!({}),
-            ToolStatus::Done,
-        )));
+        let tool = Tool::new("c".into(), "x".into(), json!({}), ToolStatus::Done);
+        app.transcript.push(Entry::Tool(tool.into()));
         app.regions.transcript = Rect::new(0, 1, 40, 10);
         let ev = |kind, column, row| MouseEvent {
             kind,
@@ -1912,7 +3733,7 @@ mod tests {
         let r = app.transcript.render(40);
         app.on_mouse(ev(MouseEventKind::Down(MouseButton::Left), 3, 1), 0, &r);
         app.on_mouse(ev(MouseEventKind::Up(MouseButton::Left), 3, 1), 0, &r);
-        assert!(matches!(app.transcript.entry(0), Some(Entry::Tool(t)) if t.expanded));
+        assert!(matches!(app.transcript.entry(0), Some(Entry::Tool(t)) if t.fold == Fold::Full));
         app.on_mouse(ev(MouseEventKind::Down(MouseButton::Left), 2, 1), 0, &r);
         app.on_mouse(ev(MouseEventKind::Drag(MouseButton::Left), 9, 1), 0, &r);
         let (_, done) = app.on_mouse(ev(MouseEventKind::Up(MouseButton::Left), 9, 1), 0, &r);

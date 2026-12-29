@@ -8,6 +8,7 @@
 pub mod compaction;
 mod error;
 mod executor;
+pub mod extension;
 mod finish_check;
 mod project_rules;
 

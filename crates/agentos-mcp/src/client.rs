@@ -262,7 +262,18 @@ impl Clone for HttpConn {
     }
 }
 
+/// Something a server said without being asked.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notice {
+    pub method: String,
+    pub params: Value,
+}
+
+pub type NoticeSender = tokio::sync::mpsc::UnboundedSender<Notice>;
+
 pub struct Client {
+    /// Who wants to hear what the server says unasked.
+    notices: Option<NoticeSender>,
     /// stdio-only state; empty on HTTP connections.
     child: Arc<StdMutex<Option<Child>>>,
     /// Shared so a cancellation notice can still be written after the
@@ -316,7 +327,7 @@ impl Client {
     /// Spawns the server process and performs the MCP initialize handshake
     /// plus a `tools/list` discovery, making the client immediately usable.
     pub async fn connect(config: &McpServerConfig) -> Result<(Arc<Client>, Vec<Value>), McpError> {
-        Self::connect_stdio(config, None).await
+        Self::connect_stdio(config, None, None).await
     }
 
     /// [`Client::connect`] with a request deadline that already applies to
@@ -324,8 +335,10 @@ impl Client {
     async fn connect_stdio(
         config: &McpServerConfig,
         request_timeout: Option<Duration>,
+        notices: Option<NoticeSender>,
     ) -> Result<(Arc<Client>, Vec<Value>), McpError> {
         let client = Arc::new(Self {
+            notices,
             child: Arc::new(StdMutex::new(None)),
             stdin: Arc::new(Mutex::new(None)),
             pending: StdMutex::new(Arc::new(Mutex::new(Pending::new()))),
@@ -414,6 +427,7 @@ impl Client {
             self.closed.clone(),
             self.spawn_generation.clone(),
             generation,
+            self.notices.clone(),
         ));
         *self.reader.lock().expect("reader lock poisoned") = Some(reader);
 
@@ -452,6 +466,7 @@ impl Client {
             closed: Arc::new(AtomicBool::new(true)),
             spawn_generation: Arc::new(AtomicU64::new(0)),
             epoch: AtomicU64::new(0),
+            notices: None,
             shut_down: AtomicBool::new(false),
             backoff: StdMutex::new(None),
             timeout_override_ms: AtomicU64::new(timeout_millis(options.request_timeout)),
@@ -528,8 +543,20 @@ impl Client {
         oauth: Option<Arc<crate::oauth::OAuthRuntime>>,
         request_timeout: Option<Duration>,
     ) -> Result<(Arc<Client>, Vec<Value>), McpError> {
+        Self::connect_listening(transport, oauth, request_timeout, None).await
+    }
+
+    /// [`Client::connect_transport_configured`], with what the server says
+    /// unasked going to `notices`, from its first moment on and also after a
+    /// restart. Only a stdio server can say something unasked.
+    pub async fn connect_listening(
+        transport: &Transport,
+        oauth: Option<Arc<crate::oauth::OAuthRuntime>>,
+        request_timeout: Option<Duration>,
+        notices: Option<NoticeSender>,
+    ) -> Result<(Arc<Client>, Vec<Value>), McpError> {
         match transport {
-            Transport::Stdio(config) => Self::connect_stdio(config, request_timeout).await,
+            Transport::Stdio(config) => Self::connect_stdio(config, request_timeout, notices).await,
             Transport::Http(config) => {
                 Self::connect_http(
                     config,
@@ -1582,7 +1609,7 @@ fn sse_event_reply(event_bytes: &[u8], id: u64) -> Option<Result<Value, McpError
 /// id resolves exactly one waiting request with the result (or server
 /// error). Parse failures are traced and dropped: they speak *about* a line,
 /// not the connection, and the connection stays alive for later responses.
-async fn demux(line: &[u8], pending: &PendingMap) {
+async fn demux(line: &[u8], pending: &PendingMap, notices: Option<&NoticeSender>) {
     let value: Value = match serde_json::from_slice(line) {
         Ok(value) => value,
         Err(e) => {
@@ -1596,7 +1623,19 @@ async fn demux(line: &[u8], pending: &PendingMap) {
     }
     let Some(id) = value.get("id").and_then(Value::as_u64) else {
         // Server notification (no id): nothing pending to resolve.
-        tracing::trace!(target: "agentos_mcp", "dropping server notification without id");
+        let method = value.get("method").and_then(Value::as_str);
+        match (notices, method, value.get("id")) {
+            (Some(notices), Some(method), None) => {
+                let params = value.get("params").cloned().unwrap_or(Value::Null);
+                let _ = notices.send(Notice {
+                    method: method.to_owned(),
+                    params,
+                });
+            }
+            _ => {
+                tracing::trace!(target: "agentos_mcp", "dropping server notification without id")
+            }
+        }
         return;
     };
     let sender = pending.lock().await.remove(&id);
@@ -1684,6 +1723,7 @@ async fn reader_task(
     closed: Arc<AtomicBool>,
     current_generation: Arc<AtomicU64>,
     generation: u64,
+    notices: Option<NoticeSender>,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
@@ -1695,7 +1735,7 @@ async fn reader_task(
                 failure = None;
                 break;
             }
-            Ok(_) => demux(&line, &pending).await,
+            Ok(_) => demux(&line, &pending, notices.as_ref()).await,
             Err(e) => {
                 // Cap exceeded or read failed — the stream is untrusted or
                 // broken; the connection cannot continue meaningfully.

@@ -74,6 +74,7 @@ async fn run_model(provider: &Arc<dyn Provider>) {
         tools: vec![],
         max_output_tokens: 8,
         temperature: None,
+        effort: None,
     };
     // `complete_stream` resolves to the stream; await it so the HTTP
     // request is issued, then swallow stream errors (the terse SSE body

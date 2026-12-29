@@ -3,12 +3,17 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use agentos_core::events::AutomaticOutcome;
 use agentos_tools::fs_safety;
 use agentos_tools::host::HostFiles;
 use agentos_tools::task_list::TASK_LIST;
+
+use super::plan;
+use crate::approval::shown_tool;
 use serde_json::{Value, json};
 
 use super::content::text_block;
+use crate::chat_text;
 
 /// Longest result shown; the model gets the whole one.
 const MAX_SHOWN: usize = 48 * 1024;
@@ -32,7 +37,7 @@ pub fn call(id: &str, tool: &str, input: &Value, cwd: &Path) -> Value {
     out
 }
 
-fn title_and_kind(tool: &str, input: &Value) -> (String, &'static str) {
+pub fn title_and_kind(tool: &str, input: &Value) -> (String, &'static str) {
     let text = |key: &str| input[key].as_str().map(one_line).unwrap_or_default();
     let within = || match text("path") {
         path if path.is_empty() || path == "." => String::new(),
@@ -66,9 +71,11 @@ fn title_and_kind(tool: &str, input: &Value) -> (String, &'static str) {
             format!("Delegate to {}", text("agent")).trim_end().into(),
             "other",
         ),
+        plan::HAND_IN => (format!("Hand in {}", text("spec")), "other"),
+        plan::FINISH => (format!("Check {}", text("task")), "execute"),
         "ask_user" => (format!("Ask: {}", text("question")), "other"),
         // `server.tool` of an MCP server, or a tool without a line above.
-        other => (other.replace('_', " "), "other"),
+        other => (shown_tool(other).replace('_', " "), "other"),
     }
 }
 
@@ -151,6 +158,46 @@ pub fn details(tool: &str, input: &Value) -> Option<Value> {
 
 pub fn note(text: &str) -> Value {
     content(text)
+}
+
+/// Where `agentos code` finds what an editor has no field for.
+pub const AUTOMATIC: &str = "agentos.dev/automatic";
+
+/// A call that an extension makes by itself, when it starts and when it
+/// ends.
+pub fn automatic(
+    id: &str,
+    tool: &str,
+    about: &str,
+    input: &Value,
+    outcome: Option<&AutomaticOutcome>,
+) -> Value {
+    let about = agentos_core::secrets::redact_owned(chat_text::automatic(about, outcome));
+    let problem = matches!(outcome, Some(AutomaticOutcome::Said { problem: true, .. }));
+    let mut out = json!({
+        "sessionUpdate": if outcome.is_some() { "tool_call_update" } else { "tool_call" },
+        "toolCallId": id,
+        "title": format!("{tool}: {about}"),
+        "status": match outcome {
+            None => "in_progress",
+            Some(AutomaticOutcome::Failed { .. }) => "failed",
+            Some(_) => "completed",
+        },
+        "_meta": { AUTOMATIC: { "about": about, "problem": problem } },
+    });
+    match outcome {
+        None => {
+            out["name"] = json!(tool);
+            out["kind"] = json!("other");
+            out["rawInput"] = redacted(input);
+        }
+        Some(AutomaticOutcome::Said { text, .. }) => {
+            out["content"] = json!([content(&fenced(text, ""))]);
+        }
+        Some(AutomaticOutcome::Failed { why }) => out["content"] = json!([content(why)]),
+        Some(AutomaticOutcome::Clean) => {}
+    }
+    out
 }
 
 /// The update of a call that ended with the result `text`.

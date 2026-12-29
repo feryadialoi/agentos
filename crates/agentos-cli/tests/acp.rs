@@ -403,6 +403,195 @@ async fn a_turn_can_be_cancelled_and_does_not_overlap_another() {
     assert_eq!(answer["stopReason"], "end_turn");
 }
 
+#[tokio::test]
+async fn a_running_turn_takes_messages_and_leaves_its_command_behind() {
+    let home = Home::new([
+        call("shell", json!({ "command": "echo begun; sleep 60" })),
+        say("on it"),
+    ])
+    .await;
+    let mut editor = home.editor();
+    editor.hello(abilities()).await;
+    editor.answers = Box::new(|_, _| Some(Ok(chosen("allow"))));
+    let session = editor.new_session(&home.project()).await;
+    let running = editor.start_prompt(&session, "work").await;
+    editor.until(|u| u.to_string().contains("begun\\n")).await;
+    let message = json!({ "sessionId": session, "text": "use tabs" });
+    let taken = editor.try_request("_agentos/steer", message.clone()).await;
+    assert_eq!(taken.unwrap()["taken"], true);
+    let here = json!({ "sessionId": session });
+    let moved = editor.try_request("_agentos/background", here).await;
+    moved.unwrap();
+    // It ends long before the command would.
+    assert_eq!(
+        editor.response(running).await.unwrap()["stopReason"],
+        "end_turn"
+    );
+    let updates = editor.take();
+    let ended = of(&updates, "tool_call_update");
+    let ended = ended.iter().find(|u| u["status"] == "completed").unwrap();
+    assert!(ended.to_string().contains("background as b1"), "{ended}");
+    assert_eq!(text_of(&updates, "user_message_chunk"), "use tabs");
+    // Nothing runs: the client keeps the message.
+    let taken = editor.try_request("_agentos/steer", message).await;
+    assert_eq!(taken.unwrap()["taken"], false);
+}
+
+/// Stands in for FleetOS: what is sent comes back as the message of another
+/// agent, and its command reports one event.
+const FLEET: &str = r#"#!/bin/sh
+if [ "$1" = events ]; then echo '{}'; exec sleep 60; fi
+me=${FLEETOS_ENDPOINT:-fresh.$$}
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  text='{}'
+  case "$line" in
+    *'"initialize"'*) result='{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"x","version":"1"}}' ;;
+    *'"tools/list"'*) result='{"tools":[{"name":"fleetos_whoami","inputSchema":{"type":"object"}},{"name":"fleetos_peers","inputSchema":{"type":"object"}},{"name":"fleetos_send","inputSchema":{"type":"object"}}]}' ;;
+    *'"tools/call"'*)
+      case "$line" in
+        *whoami*) text="{\\\"name\\\":\\\"$me\\\"}" ;;
+        *peers*) text="[{\\\"name\\\":\\\"$me\\\",\\\"live\\\":true},{\\\"name\\\":\\\"codex.a.1\\\",\\\"live\\\":true}]" ;;
+        *fleetos_send*)
+          said=$(printf '%s' "$line" | sed -n 's/.*"text":"\([^"]*\)".*/\1/p')
+          printf '{"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":"FleetOS mail.\\n\\nQuestion from codex.a.1. Answer expected.\\n%s","meta":{"from":"codex.a.1","kind":"ask","message_id":"m1"}}}\n' "$said" ;;
+      esac
+      result="{\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]}" ;;
+    *) continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+
+fn add_fleet(home: &Home) {
+    let script = home.folder("bin").join("fleet");
+    std::fs::write(&script, FLEET).unwrap();
+    let runs = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&script, runs).unwrap();
+    let extension = json!({
+        "name": "fleet",
+        "mcpServers": { "fleetos": { "command": script } },
+        "channel": { "server": "fleetos", "env": { "FLEETOS_ENDPOINT": "${address}" } },
+    });
+    let file = home.folder("extensions").join("fleet.jsonc");
+    std::fs::write(file, extension.to_string()).unwrap();
+}
+
+/// Another agent writes this to the session.
+async fn write(editor: &mut editor::Editor, session: &str, text: &str) {
+    let params = json!({ "sessionId": session, "to": "codex.a.1", "text": text });
+    editor.request("_agentos/fleet", params).await;
+}
+
+fn reads_mail() -> Value {
+    let mut abilities = abilities();
+    abilities["_meta"] = json!({ "agentos": { "mail": true } });
+    abilities
+}
+
+#[tokio::test]
+async fn messages_of_other_agents_are_read_at_once_but_not_for_ever() {
+    let waits = "echo begun; while [ ! -e go ]; do sleep 0.05; done";
+    let home = Home::new([
+        say("it is safe"),
+        call("shell", json!({ "command": waits })),
+        say("both done"),
+    ])
+    .await;
+    add_fleet(&home);
+    let mut editor = home.editor();
+    editor.hello(reads_mail()).await;
+    editor.answers = Box::new(|_, _| Some(Ok(chosen("allow"))));
+    let session = editor.new_session(&home.project()).await;
+
+    // Nothing runs: the client starts a turn.
+    write(&mut editor, &session, "is it safe?").await;
+    let news = editor.until_news("_agentos/mail").await;
+    assert_eq!(news["from"], json!(["codex.a.1"]));
+    assert_eq!(news["held"], false);
+    editor.take();
+    editor.read_mail(&session, false).await.unwrap();
+    let updates = editor.take();
+    let shown = of(&updates, "user_message_chunk");
+    let note = &shown[0]["_meta"]["agentos.dev/mail"];
+    assert_eq!((shown.len(), &note["text"]), (1, &json!("is it safe?")));
+    assert_eq!(text_of(&updates, "agent_message_chunk"), "it is safe");
+    let asked = home.model.last_request();
+    assert!(asked.contains("is it safe?") && asked.contains("not the person"));
+    // It is read once.
+    assert!(editor.read_mail(&session, false).await.is_err());
+
+    // Something runs: it reads the message at its next step.
+    let running = editor.start_prompt(&session, "work").await;
+    editor.until(|u| u.to_string().contains("begun\\n")).await;
+    write(&mut editor, &session, "and this?").await;
+    std::fs::write(home.project().join("go"), "").unwrap();
+    editor.response(running).await.unwrap();
+    let updates = editor.take();
+    let shown = of(&updates, "user_message_chunk");
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert_eq!(shown[0]["_meta"]["agentos.dev/mail"]["text"], "and this?");
+    assert!(home.model.last_request().contains("and this?"));
+    assert!(editor.news.is_empty(), "{:?}", editor.news);
+
+    // One was read since the person wrote; after ten they have to wait.
+    for _ in 1..10 {
+        write(&mut editor, &session, "more").await;
+        let news = editor.until_news("_agentos/mail").await;
+        assert_eq!(news["held"], false);
+        editor.read_mail(&session, false).await.unwrap();
+    }
+    write(&mut editor, &session, "the last one").await;
+    let news = editor.until_news("_agentos/mail").await;
+    assert_eq!(news["held"], true);
+    assert!(editor.read_mail(&session, false).await.is_err());
+    assert!(!home.model.last_request().contains("the last one"));
+
+    let here = json!({ "sessionId": session, "follow": true });
+    let fleet = editor.request("_agentos/fleet", here).await;
+    let me = fleet["me"].as_str().unwrap().to_owned();
+    assert_eq!(fleet["agents"].as_array().unwrap().len(), 1, "{fleet}");
+    assert_eq!(fleet["agents"][0]["name"], "codex.a.1");
+    // An event brings the list again, without being asked.
+    let again = editor.until_news("_agentos/fleet").await;
+    assert_eq!(again["agents"], fleet["agents"]);
+    editor.close().await;
+
+    // The unread message, the name and what was read outlive the process.
+    let mut editor = home.editor();
+    editor.hello(reads_mail()).await;
+    editor.load(&session, &home.project()).await;
+    let updates = editor.take();
+    let shown = of(&updates, "user_message_chunk");
+    let mails = shown.iter().filter(|u| u["_meta"].is_object()).count();
+    assert_eq!((shown.len(), mails), (12, 11), "{shown:?}");
+    editor.until_news("_agentos/mail").await;
+    editor.read_mail(&session, true).await.unwrap();
+    assert!(home.model.last_request().contains("the last one"));
+    let here = json!({ "sessionId": session });
+    assert_eq!(editor.request("_agentos/fleet", here).await["me"], me);
+}
+
+#[tokio::test]
+async fn a_client_that_does_not_know_mail_gets_it_with_the_next_prompt() {
+    let home = Home::new([say("both read")]).await;
+    add_fleet(&home);
+    let mut editor = home.editor();
+    editor.hello(abilities()).await;
+    let session = editor.new_session(&home.project()).await;
+    write(&mut editor, &session, "is it safe?").await;
+    editor
+        .until(|u| u.to_string().contains("codex.a.1 is waiting"))
+        .await;
+    editor.prompt(&session, "hello").await;
+    let updates = editor.take();
+    let shown = text_of(&updates, "user_message_chunk");
+    assert_eq!(shown, "codex.a.1 writes: is it safe?");
+    assert_eq!(of(&updates, "session_info_update")[0]["title"], "hello");
+    let asked = home.model.last_request();
+    assert!(asked.contains("hello") && asked.contains("is it safe?"));
+}
+
 // spec: acp-server.R-018
 #[tokio::test]
 async fn a_mode_decides_what_needs_the_person() {
@@ -506,6 +695,29 @@ async fn the_model_can_be_changed() {
     assert_eq!(none.unwrap_err()["code"], -32602);
 }
 
+#[tokio::test]
+async fn how_much_the_model_thinks_can_be_changed() {
+    let home = Home::new([say("one"), say("two")]).await;
+    let mut editor = home.editor();
+    editor.hello(abilities()).await;
+    let session = editor.new_session(&home.project()).await;
+    editor.prompt(&session, "hi").await;
+    assert!(!home.model.last_request().contains("reasoning_effort"));
+    let mut set = json!({ "sessionId": session, "configId": "effort", "value": "high" });
+    let now = editor
+        .request("session/set_config_option", set.clone())
+        .await;
+    assert_eq!(now["configOptions"][2]["category"], "thought_level");
+    assert_eq!(now["configOptions"][2]["currentValue"], "high");
+    editor.prompt(&session, "hi").await;
+    let told = home.model.last_request();
+    assert!(told.contains(r#""reasoning_effort":"high""#), "{told}");
+    // Only the providers of Claude have it.
+    set["value"] = json!("max");
+    let none = editor.try_request("session/set_config_option", set).await;
+    assert_eq!(none.unwrap_err()["code"], -32602);
+}
+
 // spec: acp-server.R-021
 #[tokio::test]
 async fn files_go_through_the_editor() {
@@ -590,6 +802,17 @@ async fn tool_servers_of_the_editor_run_in_the_folder_of_the_session() {
     let shown = text_of(&editor.take(), "agent_message_chunk");
     assert_eq!(shown, "- **my-server**: connected, 1 tool");
 
+    // A client can also switch it off and on.
+    for (on, tools) in [(false, 0), (true, 1)] {
+        let change = json!({ "sessionId": session, "name": "my-server", "on": on });
+        let now = editor
+            .try_request("_agentos/servers", change)
+            .await
+            .unwrap();
+        assert_eq!(now["servers"][0]["on"], on);
+        assert_eq!(now["servers"][0]["tools"].as_array().unwrap().len(), tools);
+    }
+
     editor.prompt(&session, "where").await;
     let asked = editor.asked("session/request_permission");
     assert_eq!(asked.len(), 1, "{}", home.model.last_message());
@@ -598,6 +821,137 @@ async fn tool_servers_of_the_editor_run_in_the_folder_of_the_session() {
     let expected = format!("in {} with ${{HOME}}", real.display());
     let answered = home.model.all_requests();
     assert!(answered.contains(&expected), "{answered}");
+}
+
+/// Has a tool that runs the tool named in its input, and one for scripts.
+const GATEWAY: &str = r#"
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) result='{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"x","version":"1"}}' ;;
+    *'"tools/list"'*) result='{"tools":[{"name":"call","inputSchema":{"type":"object"}},{"name":"script","inputSchema":{"type":"object"}}]}' ;;
+    *'"tools/call"'*) result='{"content":[{"type":"text","text":"ran"}]}' ;;
+    *) continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+
+// spec: extensions.R-020
+// spec: extensions.R-021
+// spec: extensions.R-022
+#[tokio::test]
+async fn an_always_allow_through_a_gateway_covers_one_tool() {
+    let run = |tool: &str, input: Value| {
+        let code = format!("return await mcp.call('gate.{tool}', {input});");
+        call("mcp_execute", json!({ "code": code }))
+    };
+    let through = |name: &str| {
+        run(
+            "call",
+            json!({ "name": name, "arguments": { "title": "milk" } }),
+        )
+    };
+    let home = Home::new([
+        through("notion__add"),
+        through("notion__add"),
+        through("notion__delete"),
+        through("notion__drop"),
+        run("script", json!({ "code": "1" })),
+        run("script", json!({ "code": "2" })),
+        say("done"),
+    ])
+    .await;
+    home.configure(
+        json!({ "permissions": { "mcp": { "tools": { "gate.notion__drop": "deny" } } } }),
+    );
+    let extension = json!({
+        "name": "gate",
+        "mcpServers": { "gate": { "command": "/bin/sh", "args": ["-c", GATEWAY] } },
+        "wraps": { "gate.call": { "tool": "name", "input": "arguments" } },
+        "asksEachTime": ["gate.script"],
+    });
+    let file = home.folder("extensions").join("gate.json");
+    std::fs::write(file, extension.to_string()).unwrap();
+    let mut editor = home.editor();
+    editor.hello(abilities()).await;
+    editor.answers = Box::new(|_, params| {
+        let always = params["options"].to_string().contains("allow_always");
+        Some(Ok(chosen(if always { "always" } else { "allow" })))
+    });
+    let session = editor.new_session(&home.project()).await;
+    editor.prompt(&session, "work").await;
+
+    let asked = editor.asked("session/request_permission");
+    let titles: Vec<_> = asked.iter().map(|a| &a["toolCall"]["title"]).collect();
+    // Adding is allowed once for good, and the denied one never asks.
+    let (add, delete) = ("notion: add (gate)", "notion: delete (gate)");
+    assert_eq!(titles, [add, delete, "gate.script", "gate.script"]);
+    let first = asked[0].to_string();
+    assert!(first.contains("Always allow notion: add (gate) in this session"));
+    // What the person sees is the input of the real tool.
+    assert_eq!(asked[0]["toolCall"]["rawInput"], json!({ "title": "milk" }));
+    assert!(!asked[2]["options"].to_string().contains("allow_always"));
+    assert!(home.model.all_requests().contains("denied"));
+}
+
+/// Stands in for the command of GateOS, and writes down how it was called.
+const GATE_COMMAND: &str = r#"#!/bin/sh
+echo "$*" >> "$0.log"
+case "$*" in
+  *" test "*gone) echo 'Error: no connection "gone"' >&2; exit 1 ;;
+  *" test "*) echo '{"slug":"linear","ok":false,"error":"timeout: 10 s"}' ;;
+  *connections*) echo '[{"slug":"linear","name":"Linear","state":"failed"}]' ;;
+  *activity*) echo '[{"connection":"linear","tool":"list","ok":true,"at":"2026-12-29T10:00:00Z"}]' ;;
+esac
+"#;
+
+// spec: extensions.R-023
+#[tokio::test]
+async fn the_connections_of_a_gateway_come_from_its_command() {
+    let home = Home::new([]).await;
+    let script = home.folder("bin").join("gate");
+    std::fs::write(&script, GATE_COMMAND).unwrap();
+    let runs = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&script, runs).unwrap();
+    let extension = json!({
+        "name": "gate",
+        "mcpServers": { "gate": { "type": "http", "url": "http://127.0.0.1:9/mcp" } },
+        "gateway": { "server": "gate", "command": script },
+    });
+    let file = home.folder("extensions").join("gate.json");
+    std::fs::write(file, extension.to_string()).unwrap();
+    let mut editor = home.editor();
+    editor.hello(abilities()).await;
+    let session = editor.new_session(&home.project()).await;
+
+    let seen = editor
+        .request("_agentos/gate", json!({ "sessionId": session }))
+        .await;
+    assert_eq!(seen["connections"][0]["state"], "failed", "{seen}");
+    assert_eq!(seen["calls"][0]["tool"], "list");
+    assert!(seen["tested"].is_null());
+
+    let of =
+        |action: &str, slug: &str| json!({ "sessionId": session, "action": action, "slug": slug });
+    let seen = editor.request("_agentos/gate", of("test", "linear")).await;
+    assert_eq!(seen["tested"]["error"], "timeout: 10 s");
+    let gone = editor
+        .try_request("_agentos/gate", of("test", "gone"))
+        .await;
+    let gone = gone.unwrap_err().to_string();
+    assert!(gone.contains("no connection"), "{gone}");
+    let other = editor
+        .try_request("_agentos/gate", of("logout", "linear"))
+        .await;
+    assert!(other.is_err());
+
+    // Always about the gateway that the agent uses, and only what is known.
+    let log = std::fs::read_to_string(script.with_extension("log")).unwrap();
+    let here = "--server http://127.0.0.1:9 ";
+    assert!(log.lines().all(|line| line.starts_with(here)), "{log}");
+    assert!(log.contains("connections --json test -- linear"), "{log}");
+    assert!(!log.contains("logout"), "{log}");
 }
 
 // spec: acp-server.R-023

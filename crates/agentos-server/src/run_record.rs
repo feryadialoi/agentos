@@ -98,6 +98,10 @@ impl SavedRun {
             journal: _,
             pause: _,
             output: _,
+            // Only a local session chooses it, and no right depends on it.
+            effort: _,
+            // A server has none.
+            hooks: _,
         } = policy.clone();
         Self {
             version: VERSION,
@@ -150,6 +154,8 @@ impl SavedRun {
             journal: None,
             pause: None,
             output: None,
+            effort: None,
+            hooks: None,
         }
     }
 }

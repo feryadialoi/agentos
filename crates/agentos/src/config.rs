@@ -66,7 +66,7 @@ use std::sync::Arc;
 /// enabled = true
 /// global = true                # also read ~/.agents/skills
 ///
-/// [mcp.servers.stdio-echo]
+/// [mcpServers.stdio-echo]
 /// command = "/path/to/server"
 /// args = ["--flag"]
 /// env = { "KEY" = "value" }
@@ -78,7 +78,11 @@ pub struct Config {
     /// interpreted.
     #[serde(rename = "$schema")]
     pub json_schema: Option<String>,
+    pub user: Option<UserSection>,
     pub agent: Option<AgentSection>,
+    /// Colors of the terminal chat: `"auto"` follows the terminal, light or
+    /// dark (the default); `/theme` in `agentos code` lists the others.
+    pub theme: Option<String>,
     /// A bare model spec (`..."openai/gpt-5"`) or a `[model]` section
     /// (`name = "..."`).
     #[serde(deserialize_with = "deserialize_model_spec")]
@@ -103,6 +107,10 @@ pub struct Config {
     pub knowledge: Option<KnowledgeSection>,
     /// Conversational memory backend (v0.15, ADR 0040).
     pub memory: Option<MemorySection>,
+    /// MCP servers by name, in the form other agents use too. Read into
+    /// `mcp.servers`, the older place for them.
+    #[serde(rename = "mcpServers")]
+    pub mcp_servers: Option<std::collections::BTreeMap<String, McpServerEntry>>,
     pub mcp: Option<McpSection>,
     /// Sandbox budget for Code Mode MCP execution (ADR 0027).
     #[serde(alias = "codeMode")]
@@ -121,6 +129,45 @@ pub struct Config {
     pub backup: Option<BackupSection>,
     /// Extra host paths the agent's tools must never read or write.
     pub security: Option<SecuritySection>,
+    /// Commands that run at fixed moments of a session on this computer, by
+    /// event, in the form of Claude Code. Only the user's own file counts.
+    pub hooks: Option<std::collections::BTreeMap<String, Vec<HookGroup>>>,
+    /// Switches all hooks off.
+    #[serde(rename = "disableAllHooks")]
+    pub disable_all_hooks: Option<bool>,
+}
+
+/// Hooks of one event for the same tools. What AgentOS does not know in it is
+/// named in a warning or ignored: such files are also written for Claude Code.
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct HookGroup {
+    /// The names of tools, separated by `|`, or a regular expression.
+    /// Without it: all.
+    pub matcher: Option<String>,
+    pub hooks: Vec<HookEntry>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(default, rename_all = "camelCase")]
+pub struct HookEntry {
+    /// Only `command` runs.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// A line for `sh`, or with `args` the program.
+    pub command: Option<String>,
+    pub args: Option<Vec<String>>,
+    /// Only for calls that match, such as `Bash(git *)` or `Edit(*.ts)`.
+    #[serde(rename = "if")]
+    pub condition: Option<String>,
+    /// Seconds it may take.
+    pub timeout: Option<f64>,
+    /// Runs while the agent goes on. It cannot stop anything then.
+    #[serde(rename = "async")]
+    pub background: bool,
+    pub async_rewake: bool,
+    /// `block`: what it checks is also stopped when the hook itself fails.
+    pub on_failure: Option<String>,
 }
 
 /// `security`: what the agent's own tools keep away from. The server
@@ -201,10 +248,20 @@ where
     }
 }
 
+/// `user`: the person at this machine. Bots for other people do not use it.
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct UserSection {
+    /// What the agent calls you.
+    pub nickname: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct AgentSection {
     pub name: Option<String>,
+    /// What you call the agent. Goes before `name`.
+    pub nickname: Option<String>,
     pub max_turns: Option<u32>,
     /// What the agent is for: `"coding"` (default) works on the
     /// repository in its workspace; `"assistant"` is a day-to-day helper
@@ -753,7 +810,8 @@ pub struct SkillsSection {
     pub global: Option<bool>,
     /// Additional search roots for skill packages (alternating with the
     /// built-ins `.agents/skills` and `~/.agents/skills`). Relative paths
-    /// resolve against the config source root.
+    /// resolve against the config source root, `~/` is your home. In a
+    /// folder of plugins each skill is called `plugin:skill`.
     pub directories: Option<Vec<String>>,
 }
 
@@ -883,6 +941,9 @@ pub struct McpServerEntry {
     /// process's environment.
     #[serde(skip)]
     pub literal: bool,
+    /// An extension brought this entry (`crate::extensions`).
+    #[serde(skip)]
+    pub of_extension: bool,
 }
 
 /// The `[code_mode]` section: sandbox runtime budget (ADR 0027).
@@ -991,7 +1052,17 @@ fn merge_layered(
     }
     Ok(Config {
         json_schema: project.json_schema.or(global.json_schema),
-        agent: project.agent.clone().or_else(|| global.agent.clone()),
+        user: project.user.clone().or_else(|| global.user.clone()),
+        agent: match (project.agent.clone(), global.agent.clone()) {
+            // A project with settings of its own for the agent, but no name
+            // for it, leaves it the nickname it has everywhere.
+            (Some(mut agent), Some(everywhere)) if agent.name.is_none() => {
+                agent.nickname = agent.nickname.or(everywhere.nickname);
+                Some(agent)
+            }
+            (project, global) => project.or(global),
+        },
+        theme: project.theme.clone().or_else(|| global.theme.clone()),
         model: project.model.clone().or_else(|| global.model.clone()),
         fallback_models: project
             .fallback_models
@@ -1025,7 +1096,20 @@ fn merge_layered(
             .knowledge
             .clone()
             .or_else(|| global.knowledge.clone()),
-        mcp: project.mcp.clone().or_else(|| global.mcp.clone()),
+        // Both files have theirs in `mcp` by now.
+        mcp_servers: None,
+        mcp: match (project.mcp.clone(), global.mcp.clone()) {
+            // The servers a person has everywhere, and those of the project;
+            // for one with the same name the project says how it runs.
+            (Some(mut mcp), Some(everywhere)) => {
+                let mut servers = everywhere.servers.unwrap_or_default();
+                servers.extend(mcp.servers.take().unwrap_or_default());
+                mcp.servers = Some(servers);
+                mcp.execution_mode = mcp.execution_mode.or(everywhere.execution_mode);
+                Some(mcp)
+            }
+            (project, global) => project.or(global),
+        },
         code_mode: project
             .code_mode
             .clone()
@@ -1039,6 +1123,9 @@ fn merge_layered(
         coding: project.coding.clone().or_else(|| global.coding.clone()),
         backup: project.backup.clone().or_else(|| global.backup.clone()),
         security: project.security.clone().or_else(|| global.security.clone()),
+        // A project that was cloned must not run its commands.
+        hooks: global.hooks.clone(),
+        disable_all_hooks: global.disable_all_hooks,
     })
 }
 
@@ -1278,13 +1365,14 @@ impl Config {
             (None, Some(path)) => {
                 let text = std::fs::read_to_string(&path)
                     .map_err(|e| ConfigError::Read(path.clone(), e))?;
-                toml::from_str(&text).map_err(ConfigError::Parse).map(Some)
+                let config: Config = toml::from_str(&text).map_err(ConfigError::Parse)?;
+                Ok(Some(config.with_servers_in_mcp()))
             }
             (None, None) => Ok(None),
         }
     }
 
-    fn project_config_path(root: &Path) -> Option<PathBuf> {
+    pub(crate) fn project_config_path(root: &Path) -> Option<PathBuf> {
         [
             root.join("agentos.jsonc"),
             root.join(".agentos/agentos.jsonc"),
@@ -1331,8 +1419,11 @@ impl Config {
     /// `load` reports that error.
     pub fn secret_values(root: &Path) -> Vec<String> {
         let files = [Self::project_config_path(root), Self::user_global_path()];
+        let extensions = Self::user_folder().map(|folder| folder.join("extensions"));
+        let extensions = extensions.map(|folder| crate::extensions::files(&folder));
+        let files = files.into_iter().flatten().filter(|path| path.is_file());
         let mut found = Vec::new();
-        for path in files.into_iter().flatten().filter(|path| path.is_file()) {
+        for path in files.chain(extensions.into_iter().flatten()) {
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
@@ -1364,13 +1455,28 @@ impl Config {
             .collect()
     }
 
-    fn read_jsonc(path: &Path) -> Result<Config, ConfigError> {
+    /// The folder of the user's configuration file.
+    pub fn user_folder() -> Option<PathBuf> {
+        Some(Self::user_global_path()?.parent()?.to_path_buf())
+    }
+
+    pub(crate) fn read_jsonc(path: &Path) -> Result<Config, ConfigError> {
         let text =
             std::fs::read_to_string(path).map_err(|e| ConfigError::Read(path.to_owned(), e))?;
-        json5::from_str(&text).map_err(|e| ConfigError::InvalidJsonc {
+        let config: Config = json5::from_str(&text).map_err(|e| ConfigError::InvalidJsonc {
             path: path.to_owned(),
             message: e.to_string(),
-        })
+        })?;
+        Ok(config.with_servers_in_mcp())
+    }
+
+    /// Moves `mcpServers` into `mcp.servers`, over one with the same name.
+    fn with_servers_in_mcp(mut self) -> Self {
+        if let Some(servers) = self.mcp_servers.take() {
+            let mcp = self.mcp.get_or_insert_default();
+            mcp.servers.get_or_insert_default().extend(servers);
+        }
+        self
     }
 
     /// Resolves the model spec following the precedence chain.

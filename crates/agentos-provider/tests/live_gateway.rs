@@ -95,6 +95,7 @@ async fn live_gateway_streams_and_parses_tool_call_input() {
         }],
         max_output_tokens: 1024,
         temperature: Some(0.0),
+        effort: None,
     };
 
     let mut stream = provider

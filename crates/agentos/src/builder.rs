@@ -247,6 +247,7 @@ pub struct AgentBuilder {
     read_file_elide_unchanged: bool,
     shell_block_internal_hosts: bool,
     mcp_hub: Option<Arc<crate::mcp_hub::McpHub>>,
+    extensions: Option<Arc<dyn agentos_runtime::extension::Extensions>>,
     owner_runs: bool,
     project_rules: bool,
     finish_check: Option<String>,
@@ -287,6 +288,7 @@ impl Default for AgentBuilder {
             read_file_elide_unchanged: false,
             shell_block_internal_hosts: false,
             mcp_hub: None,
+            extensions: None,
             owner_runs: false,
             project_rules: false,
             finish_check: None,
@@ -429,6 +431,15 @@ impl AgentBuilder {
     /// hosts can reach them through [`crate::Agent::mcp_hub`].
     pub fn with_mcp_hub(mut self, hub: Arc<crate::mcp_hub::McpHub>) -> Self {
         self.mcp_hub = Some(hub);
+        self
+    }
+
+    /// Lets extensions call their tools at fixed moments of every run.
+    pub fn with_extensions(
+        mut self,
+        extensions: Option<Arc<dyn agentos_runtime::extension::Extensions>>,
+    ) -> Self {
+        self.extensions = extensions;
         self
     }
 
@@ -768,7 +779,8 @@ impl AgentBuilder {
             },
             self.session_store,
             compactor,
-        );
+        )
+        .with_extensions(self.extensions);
 
         Ok(Agent {
             executor: Arc::new(executor),

@@ -3,6 +3,9 @@
 //! show a card in the TUI; sessions are the same SQLite/PostgreSQL store
 //! `agentos run --session` uses.
 //!
+//! `agentos code` is the same screen in front of an agent in a process of
+//! its own, reached over ACP (`client.rs`).
+//!
 //! Design notes:
 //! - The screen only changes in response to an event (a key, a mouse
 //!   action, a runtime event); the loop ticks only while something
@@ -13,12 +16,25 @@
 //!   and MCP server output never draw over the screen.
 
 mod app;
+mod appearance;
+mod charts;
+mod client;
+mod code;
 mod composer;
 mod diacritics;
+mod diff;
+mod dragon;
+mod fleet;
+mod gate;
 mod graphics;
 mod images;
 mod markdown;
+mod memory;
+mod pictures;
+mod shell;
+mod status;
 mod theme;
+mod themes;
 mod transcript;
 mod view;
 mod wrap;
@@ -31,6 +47,7 @@ use std::time::{Duration, Instant};
 use agentos::auto_mode::{AutoRun, CardAnswer, CardNote};
 use agentos::session::memory::MemoryStore;
 use agentos::session::{SessionStore, SessionSummary};
+use agentos::wraps::Wraps;
 use agentos::{Agent, OutputView, RunOptions, RunToolPolicy, SessionId};
 use agentos_core::events::AgentEvent;
 use agentos_core::message::Message;
@@ -39,20 +56,26 @@ use agentos_core::run_journal::{RunJournal, RunProgress};
 use agentos_core::tool::SideEffect;
 use anyhow::Result;
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, Event, EventStream, KeyEventKind,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
-use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::terminal::{
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+};
 use futures::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::approval::{Grant, card_answer, grant_of, warnings};
+use crate::acp::content::Prompt;
+use crate::approval::{Grant, card_answer, grant_of, note_of_hook, warnings};
 use crate::chat_text;
 use crate::config_resolve::ResolvedConfig;
+use crate::hooked::Hooked;
+use crate::mcp_sign_in;
+use crate::settings::{self, Setting, Settings};
 use app::{Answer, App, Effect, PendingApproval};
 
 /// Messages from background tasks to the event loop.
@@ -68,18 +91,48 @@ enum Msg {
     SessionLoaded(SessionSummary, Vec<Message>),
     ToolOutputs(SessionId, Vec<Message>),
     Models(Vec<String>),
+    Servers(Vec<chat_text::Server>),
+    Hooks(Vec<agentos::hooks::HookInfo>),
     Approval(PendingApproval, oneshot::Sender<Answer>),
     /// A command printed this while it runs.
     Printed(String, Vec<u8>),
+    /// The command of the person ended: its row, what it printed and how.
+    ShellEnded(String, Vec<u8>, shell::Exit),
     /// The result of a tool call.
     ToolResult(String, String),
     /// Something agentos itself has to say, as Markdown.
     Say(String),
     Error(String),
+    /// The system went from light to dark or back.
+    Appearance,
+    /// What the memory has for a search.
+    Recalled(String, Result<String, String>),
+    /// The name of this session among the agents, and the others.
+    Fleet(Option<String>, Result<Vec<fleet::Agent>, String>),
+    /// The connections behind the gateway.
+    Gate(Result<serde_json::Value, String>),
+    /// To whom the person wrote what, and whether it went out.
+    Written(String, String, Result<(), String>),
     /// An image is ready to attach (or why it is not).
     Attach(Result<(String, images::Prepared), String>),
     /// A thumbnail is ready to upload: key, RGBA, pixel and cell size.
     Thumb(u64, Vec<u8>, (u32, u32), (u16, u16)),
+    /// A diagram is drawn, or why it is not: key and the width it is for.
+    Picture(u64, Result<pictures::Image, String>),
+    /// The ACP agent of `agentos code` says something.
+    Acp(client::News),
+}
+
+/// Where the agent of the TUI runs.
+pub enum Behind {
+    /// In this process.
+    Here,
+    /// In a process of its own that speaks ACP: this command, or else
+    /// `agentos acp`; with this model, when one is given.
+    Acp {
+        agent: Option<String>,
+        model: Option<String>,
+    },
 }
 
 /// Asks the TUI about tool calls the policy marks `ask`.
@@ -91,6 +144,9 @@ struct TuiApproval {
     /// Auto-approve is on. A call that only a person can allow still asks.
     auto: std::sync::atomic::AtomicBool,
     folder: std::path::PathBuf,
+    wraps: Wraps,
+    /// Those of the open session.
+    hooks: Mutex<Option<Arc<Hooked>>>,
 }
 
 fn risk(side_effect: SideEffect) -> &'static str {
@@ -103,6 +159,40 @@ fn risk(side_effect: SideEffect) -> &'static str {
 }
 
 impl TuiApproval {
+    fn hooks(&self) -> Option<Arc<Hooked>> {
+        self.hooks.lock().expect("hooks").clone()
+    }
+
+    /// Starts the hooks of a session, and ends those of the one before for
+    /// this reason.
+    fn open_hooks(
+        self: &Arc<Self>,
+        resolved: &ResolvedConfig,
+        id: String,
+        source: &'static str,
+        reason: &'static str,
+    ) {
+        let cards = Arc::downgrade(self);
+        let is_auto = move || {
+            cards
+                .upgrade()
+                .is_some_and(|cards| cards.auto.load(std::sync::atomic::Ordering::Relaxed))
+        };
+        let mode = move || if is_auto() { "auto" } else { "default" };
+        let tx = self.tx.clone();
+        let tell = move |note| {
+            let _ = tx.send(Msg::Event(AgentEvent::Hook(note)));
+        };
+        let next = Hooked::new(resolved, id, [], Box::new(mode), Box::new(tell));
+        if let Some(next) = &next {
+            next.start(source);
+        }
+        let last = std::mem::replace(&mut *self.hooks.lock().expect("hooks"), next);
+        if let Some(last) = last {
+            tokio::spawn(async move { last.end(reason).await });
+        }
+    }
+
     /// Nothing needs to be asked: "always allow" or auto-approve covers it.
     fn covered(&self, grant: Option<&Grant>) -> bool {
         grant.is_some_and(|grant| {
@@ -118,6 +208,9 @@ impl TuiApproval {
         grant: Option<&Grant>,
         note: Option<CardNote>,
     ) -> CardAnswer {
+        if let Some(hooks) = self.hooks() {
+            hooks.asks(&request.tool);
+        }
         let grant = grant.filter(|_| !note.as_ref().is_some_and(|note| note.once_only));
         let id = {
             let mut n = self.next_id.lock().expect("approval id");
@@ -132,6 +225,8 @@ impl TuiApproval {
             risk: risk(request.side_effect).to_owned(),
             warnings: warnings(request, note.as_ref()),
             always: grant.map(|grant| grant.covers.clone()),
+            change: diff::Change::of_call(&request.tool, &request.input),
+            question: None,
         };
         // A dropped reply (TUI closed, run stopped) is no answer.
         let answer = match self.tx.send(Msg::Approval(pending, reply)) {
@@ -153,22 +248,34 @@ impl ApprovalHandler for TuiApproval {
     }
 
     async fn request_approval_outcome(&self, request: &PermissionRequest) -> ApprovalOutcome {
-        let grant = grant_of(request, &self.folder);
+        let request = &self.wraps.open_request(request);
+        let grant = grant_of(request, &self.folder, &self.wraps);
         if self.covered(grant.as_ref()) {
             return ApprovalOutcome::Approved;
         }
         self.card(request, grant.as_ref(), None).await.outcome
+    }
+
+    async fn request_from_person(&self, request: &PermissionRequest, why: &str) -> ApprovalOutcome {
+        let request = &self.wraps.open_request(request);
+        self.card(request, None, Some(note_of_hook(why)))
+            .await
+            .outcome
     }
 }
 
 /// Sends what the events do not carry: what commands print while they run,
 /// and the results of the calls.
 #[derive(Debug)]
-struct Watching(mpsc::UnboundedSender<Msg>);
+struct Watching(mpsc::UnboundedSender<Msg>, Arc<Notify>);
 
 impl OutputView for Watching {
     fn printed(&self, call: &String, bytes: &[u8]) {
         let _ = self.0.send(Msg::Printed(call.clone(), bytes.to_vec()));
+    }
+
+    fn leave(&self) -> Option<Arc<Notify>> {
+        Some(self.1.clone())
     }
 }
 
@@ -205,13 +312,19 @@ impl ApprovalHandler for AutoTuiApproval {
     }
 
     async fn request_approval_outcome(&self, request: &PermissionRequest) -> ApprovalOutcome {
-        let grant = grant_of(request, &self.cards.folder);
+        let wraps = &self.cards.wraps;
+        let request = &wraps.open_request(request);
+        let grant = grant_of(request, &self.cards.folder, wraps);
         let covered = self.cards.covered(grant.as_ref());
         self.run
             .resolve(request, covered, |note| {
                 self.cards.card(request, grant.as_ref(), note)
             })
             .await
+    }
+
+    async fn request_from_person(&self, request: &PermissionRequest, why: &str) -> ApprovalOutcome {
+        self.cards.request_from_person(request, why).await
     }
 }
 
@@ -231,7 +344,8 @@ impl TerminalGuard {
             out,
             EnterAlternateScreen,
             EnableMouseCapture,
-            EnableBracketedPaste
+            EnableBracketedPaste,
+            EnableFocusChange
         )?;
         if crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false) {
             // Tells Shift+Enter apart from Enter where the terminal can.
@@ -267,10 +381,24 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// Draws with this theme from now on. Returns whether anything changes.
+fn use_theme(name: &str) -> bool {
+    let changed = theme::has_true_color() && theme::choose(name);
+    if changed {
+        graphics::paint_ground(theme::chosen_theme().map(|theme| theme.ground));
+    }
+    changed
+}
+
 fn restore_terminal() {
+    status::clear();
+    if theme::chosen_theme().is_some() {
+        graphics::paint_ground(None);
+    }
     let mut out = std::io::stdout();
     let _ = crossterm::execute!(
         out,
+        DisableFocusChange,
         PopKeyboardEnhancementFlags,
         DisableBracketedPaste,
         DisableMouseCapture,
@@ -343,7 +471,7 @@ fn copy_to_clipboard(text: &str) -> bool {
         && out.flush().is_ok()
 }
 
-fn home_relative(path: &std::path::Path) -> String {
+pub fn home_relative(path: &std::path::Path) -> String {
     let p = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let s = p.display().to_string();
     match std::env::var("HOME") {
@@ -439,6 +567,8 @@ fn load_models(resolved: &ResolvedConfig, current: String, tx: &mpsc::UnboundedS
 
 struct Run {
     cancel: CancellationToken,
+    /// Moves its running commands to the background.
+    leave: Arc<Notify>,
 }
 
 /// What the event loop holds between events.
@@ -446,10 +576,64 @@ struct Run {
 struct LoopState {
     agent: Option<Arc<Agent>>,
     run: Option<Run>,
+    /// Stops the command that the person runs.
+    shell: Option<CancellationToken>,
     /// Waiting approvals: the reply channel of each.
     replies: HashMap<u64, oneshot::Sender<Answer>>,
     /// Kitty image ids uploaded, freed when the TUI ends.
     uploaded: Vec<u32>,
+    /// Images that a newer one replaces, freed once the next frame is drawn
+    /// without them.
+    replaced: Vec<u32>,
+}
+
+impl LoopState {
+    /// Uploads an image to the terminal.
+    fn upload(&mut self, image: &pictures::Image) -> Option<images::Thumb> {
+        let id = graphics::alloc_id();
+        let ((w, h), (cols, rows)) = (image.size, image.cells);
+        let mut out = std::io::stdout();
+        out.write_all(&graphics::kitty_upload(id, &image.rgba, w, h, cols, rows))
+            .and_then(|()| out.flush())
+            .ok()?;
+        self.uploaded.push(id);
+        Some(images::Thumb { id, cols, rows })
+    }
+
+    fn free_replaced(&mut self) {
+        let mut out = std::io::stdout();
+        for id in self.replaced.drain(..) {
+            let _ = out.write_all(&graphics::kitty_delete(id));
+            self.uploaded.retain(|uploaded| *uploaded != id);
+        }
+        let _ = out.flush();
+    }
+
+    /// Draws the chart of token use for the place it has on the screen.
+    /// Returns whether there is a new one to show.
+    fn draw_chart(&mut self, app: &mut App, cell: (u16, u16)) -> bool {
+        let Some(place) = app.regions.chart else {
+            return false;
+        };
+        let cells = (place.width, place.height);
+        let calls = app.calls.len();
+        if app
+            .chart
+            .as_ref()
+            .is_some_and(|c| c.calls == calls && (c.thumb.cols, c.thumb.rows) == cells)
+        {
+            return false;
+        }
+        let limit = app.context_size.unwrap_or_default();
+        let image = pictures::chart(&app.calls, limit, cell, cells);
+        let Some(thumb) = image.and_then(|image| self.upload(&image)) else {
+            return false;
+        };
+        let chart = app::Chart { thumb, calls };
+        self.replaced
+            .extend(app.chart.replace(chart).map(|old| old.thumb.id));
+        true
+    }
 }
 
 /// The session store, or in words for the person why there is none.
@@ -473,11 +657,18 @@ async fn open_store(resolved: &ResolvedConfig) -> Result<Arc<dyn SessionStore>, 
     })
 }
 
-pub async fn run(resolved: ResolvedConfig) -> Result<()> {
+pub async fn run(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::block_in_place(|| {
+        appearance::beside(|| runtime.block_on(run_here(resolved, behind)))
+    })
+}
+
+async fn run_here(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
     // From here on logs go to the log file, so the store's own error lands
     // there too.
     let guard = TerminalGuard::enter()?;
-    let caps = guard.caps;
+    let mut caps = guard.caps;
     tracing::info!(
         kitty = caps.kitty,
         cell_w = caps.cell_w,
@@ -485,15 +676,18 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
         "terminal graphics"
     );
     // Without its store the chat still works, but it is only in memory.
-    let (store, sessions_off) = match open_store(&resolved).await {
-        Ok(store) => (store, None),
-        Err(why) => {
-            tracing::error!("sessions unavailable: {why}");
-            let memory: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
-            (memory, Some(why))
-        }
+    // An agent in a process of its own keeps its sessions itself.
+    let (store, sessions_off) = match behind {
+        Behind::Acp { .. } => (None, None),
+        Behind::Here => match open_store(&resolved).await {
+            Ok(store) => (Some(store), None),
+            Err(why) => {
+                tracing::error!("sessions unavailable: {why}");
+                let memory: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+                (Some(memory), Some(why))
+            }
+        },
     };
-    let store = Some(store);
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let approval = Arc::new(TuiApproval {
         tx: tx.clone(),
@@ -504,7 +698,10 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
             .workspace
             .canonicalize()
             .unwrap_or_else(|_| resolved.workspace.clone()),
+        wraps: resolved.extensions.wraps(),
+        hooks: Mutex::default(),
     });
+    let new_id = || uuid::Uuid::new_v4().to_string();
 
     let mut app = App::new(
         home_relative(&resolved.workspace),
@@ -515,18 +712,39 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
             .unwrap_or_else(|| "no model set".into()),
         sessions_off,
     );
+    app.transcript.pictures.on = caps.kitty;
     let mut resolved = resolved;
-    spawn_build(
-        resolved.clone(),
-        store.clone(),
-        approval.clone(),
-        tx.clone(),
-    );
-    load_sessions(&store, &tx);
+    let client = match behind {
+        Behind::Acp { agent, model } => {
+            app.model = model.clone().unwrap_or_else(|| "connecting…".into());
+            app.has_shell = true;
+            let folder = approval.folder.clone();
+            let (agent, tx) = (agent.as_deref(), tx.clone());
+            Some(client::start(agent, model, folder, caps.kitty, tx))
+        }
+        Behind::Here => {
+            app.set_skills(chat_text::skills(&resolved));
+            for problem in &resolved.hooks.warnings {
+                app.notice(transcript::Level::Warn, problem);
+            }
+            approval.open_hooks(&resolved, new_id(), "startup", "other");
+            spawn_build(
+                resolved.clone(),
+                store.clone(),
+                approval.clone(),
+                tx.clone(),
+            );
+            load_sessions(&store, &tx);
+            None
+        }
+    };
 
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        restore_terminal();
+        // A diagram that fails costs only itself.
+        if !pictures::drawing() {
+            restore_terminal();
+        }
         default_hook(info);
     }));
     /// One terminal input event: keys, pastes (an image file attaches) and
@@ -539,6 +757,8 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
     ) -> Vec<Effect> {
         match ev {
             Event::Key(k) if k.kind != KeyEventKind::Release => app.on_key(k),
+            // Back from the browser, where a sign-in may have ended.
+            Event::FocusGained => app.look_at_gate(),
             Event::Paste(text) => match images::pasted_paths(&text) {
                 // A dropped or pasted image file attaches instead of
                 // pasting its path.
@@ -556,10 +776,7 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
                     }
                     Vec::new()
                 }
-                _ => {
-                    app.on_paste(&text);
-                    Vec::new()
-                }
+                _ => app.on_paste(&text),
             },
             Event::Mouse(m) => {
                 let empty = transcript::Rendered {
@@ -587,22 +804,68 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
         }
     }
 
+    /// Draws a frame, which the terminal shows at once and not in pieces.
+    fn paint(
+        terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+        app: &mut App,
+        info: &mut Option<view::FrameInfo>,
+    ) -> std::io::Result<()> {
+        let mut out = std::io::stdout();
+        crossterm::queue!(out, BeginSynchronizedUpdate)?;
+        let drawn = terminal
+            .draw(|f| {
+                *info = Some(view::draw(f, app));
+                if let Some(theme) = theme::chosen_theme() {
+                    theme.dress(f.buffer_mut());
+                }
+            })
+            .map(drop);
+        // The hidden cursor of the terminal waits where text is typed: the
+        // window of an input method opens there.
+        if let Some((x, y)) = app.regions.cursor {
+            crossterm::queue!(out, crossterm::cursor::MoveTo(x, y))?;
+        }
+        crossterm::execute!(out, EndSynchronizedUpdate)?;
+        drawn
+    }
+
     let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
     terminal.clear()?;
 
     let mut st = LoopState::default();
     let mut input = EventStream::new();
     let mut info = None::<view::FrameInfo>;
-    terminal.draw(|f| info = Some(view::draw(f, &mut app)))?;
+    if let Some(name) = &resolved.theme {
+        match themes::find(name) {
+            Some(theme) => app.theme = theme.name.to_owned(),
+            None if name == themes::AUTO => {}
+            None => app.toast(format!("there is no theme {name:?}; /theme lists them")),
+        }
+        use_theme(&app.theme);
+    }
+    // The terminal takes a moment to follow the system.
+    let (told, handle) = (tx.clone(), tokio::runtime::Handle::current());
+    appearance::watch(move || {
+        let told = told.clone();
+        handle.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = told.send(Msg::Appearance);
+        });
+    });
+    paint(&mut terminal, &mut app, &mut info)?;
+    let mut drawn_with = theme::rev();
+    let mut told = status::Told::default();
 
     loop {
-        let tick = app
-            .animating()
-            .then(|| tokio::time::sleep(Duration::from_millis(120)));
+        told.tell(app.status());
+        // Whether the terminal may have another background now.
+        let mut ask_ground = false;
+        let tick = app.moves_in().map(tokio::time::sleep);
         let mut effects: Vec<Effect> = Vec::new();
         tokio::select! {
             ev = input.next() => {
                 let Some(Ok(ev)) = ev else { break };
+                ask_ground = ev == Event::FocusGained;
                 effects = on_input(&mut app, ev, info.as_ref(), &tx);
                 // Take the input already waiting before drawing, so a burst
                 // of trackpad scroll events does not keep scrolling after
@@ -622,10 +885,16 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
             }
             msg = rx.recv() => {
                 if let Some(msg) = msg {
-                    effects = handle_msg(&mut app, msg, &mut st, &store, &tx);
+                    ask_ground = matches!(msg, Msg::Appearance);
+                    let mut handle = |app: &mut App, msg| match (msg, &client) {
+                        (Msg::Acp(news), Some(client)) => client.show(app, news),
+                        (msg, _) => handle_msg(app, msg, &mut st, &store, &tx),
+                    };
+                    effects = handle(&mut app, msg);
                     // Take everything else already waiting, then draw once.
                     while let Ok(msg) = rx.try_recv() {
-                        effects.extend(handle_msg(&mut app, msg, &mut st, &store, &tx));
+                        ask_ground |= matches!(msg, Msg::Appearance);
+                        effects.extend(handle(&mut app, msg));
                     }
                 }
             }
@@ -638,8 +907,29 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
         while !effects.is_empty() {
             let mut next = Vec::new();
             for effect in effects {
+                let effect = match &client {
+                    Some(client) => client.handle(&mut app, effect),
+                    None => Some(effect),
+                };
+                let Some(effect) = effect else { continue };
                 match effect {
                     Effect::Quit => quit = true,
+                    Effect::Theme(name) => {
+                        // What the terminal looked like may be long ago.
+                        ask_ground = use_theme(&name) && name == themes::AUTO;
+                    }
+                    // Only an agent behind ACP has modes.
+                    Effect::NextMode | Effect::Choose(..) => {}
+                    Effect::LoadChoices(_) => app.set_choices(Vec::new(), None),
+                    Effect::Shell(id, command) => {
+                        let folder = resolved.workspace.clone();
+                        st.shell = Some(shell::run(id, &command, folder, tx.clone()));
+                    }
+                    Effect::StopShell => {
+                        if let Some(stop) = &st.shell {
+                            stop.cancel();
+                        }
+                    }
                     Effect::Send(prompt, attachments) => match st.agent.clone() {
                         Some(a) => {
                             st.run = Some(start_run(
@@ -681,7 +971,14 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
                             let _ = tx.send(Msg::Attach(r));
                         });
                     }
-                    Effect::Cancel => {
+                    Effect::Background => {
+                        if let Some(r) = &st.run {
+                            r.leave.notify_waiters();
+                        }
+                    }
+                    // This chat has no way into the turn: it stops, and what
+                    // waits is sent at once.
+                    Effect::Cancel | Effect::SendNow(_) => {
                         if let Some(r) = &st.run {
                             r.cancel.cancel();
                         }
@@ -696,10 +993,12 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
                         .auto
                         .store(on, std::sync::atomic::Ordering::Relaxed),
                     Effect::NewSession => {
+                        approval.open_hooks(&resolved, new_id(), "startup", "clear");
                         app.toast("new session: your next message starts it");
                     }
                     Effect::OpenSession(id) => {
                         if let Some(store) = store.clone() {
+                            approval.open_hooks(&resolved, id.to_string(), "resume", "resume");
                             let tx = tx.clone();
                             tokio::spawn(async move {
                                 let loaded = async {
@@ -738,13 +1037,118 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
                             });
                         });
                     }
-                    Effect::Servers => match &st.agent {
+                    effect @ (Effect::Servers | Effect::Server(..)) => match &st.agent {
                         Some(agent) => {
-                            let servers = chat_text::servers(agent, resolved.mcp_servers.keys());
-                            app.say(chat_text::servers_text(servers));
+                            let (agent, tx) = (agent.clone(), tx.clone());
+                            let known = resolved.mcp_servers.clone();
+                            tokio::spawn(async move {
+                                if let Effect::Server(name, on) = effect {
+                                    if let Some(entry) = known.get(&name) {
+                                        chat_text::switch_server(&agent, &name, entry, on).await;
+                                    }
+                                }
+                                let servers = chat_text::server_list(&agent, known.keys()).await;
+                                let _ = tx.send(Msg::Servers(servers));
+                            });
                         }
-                        None => app.toast("the agent is not ready yet"),
+                        None => {
+                            app.overlay = None;
+                            app.toast("the agent is not ready yet");
+                        }
                     },
+                    Effect::Hooks => app.set_hooks(resolved.hooks.list()),
+                    // Only an agent behind ACP takes messages of others.
+                    Effect::ReadMail(_) | Effect::WriteTo(..) | Effect::Fleet(Some(false)) => {}
+                    Effect::Fleet(_) => {
+                        let why = "start `agentos code` to be among other agents".to_owned();
+                        app.set_fleet(None, Err(why));
+                    }
+                    Effect::Gate(action) => {
+                        let (resolved, tx) = (resolved.clone(), tx.clone());
+                        tokio::spawn(async move {
+                            let action = action.as_ref().map(|(what, slug)| (*what, &**slug));
+                            let _ = tx.send(Msg::Gate(crate::gate::look(&resolved, action).await));
+                        });
+                    }
+                    Effect::Recall(query) => {
+                        let (agent, tx) = (st.agent.clone(), tx.clone());
+                        let typed_out = memory::typed_out();
+                        tokio::spawn(async move {
+                            if !typed_out.await {
+                                return;
+                            }
+                            let answer = match agent {
+                                Some(agent) => chat_text::recall(&agent, &query).await,
+                                None => Err("the agent is not ready yet".to_owned()),
+                            };
+                            let _ = tx.send(Msg::Recalled(query, answer));
+                        });
+                    }
+                    Effect::SignIn(name) => {
+                        let entry = resolved.mcp_servers.get(&name).cloned();
+                        if let (Some(agent), Some(entry)) = (st.agent.clone(), entry) {
+                            let known = resolved.mcp_servers.clone();
+                            let tx = tx.clone();
+                            tokio::spawn(async move {
+                                let folder = agent.workspace();
+                                let failed = match mcp_sign_in::start(&name, &entry, folder).await {
+                                    Ok(begun) => {
+                                        if let Some(failed) = open_page(&begun.url) {
+                                            let _ = tx.send(failed);
+                                        }
+                                        begun.finish().await.err()
+                                    }
+                                    Err(why) => Some(why),
+                                };
+                                if let Some(why) = failed {
+                                    let _ = tx.send(Msg::Error(why));
+                                }
+                                chat_text::switch_server(&agent, &name, &entry, true).await;
+                                let servers = chat_text::server_list(&agent, known.keys()).await;
+                                let _ = tx.send(Msg::Servers(servers));
+                            });
+                        }
+                    }
+                    Effect::Settings => match Settings::read(&resolved.workspace) {
+                        Ok(settings) => app.set_settings(settings),
+                        Err(error) => app.toast(format!("{error:#}")),
+                    },
+                    Effect::SaveSetting(setting, value) => {
+                        let saved = settings::save(setting, value.as_deref())
+                            .and_then(|()| Settings::read(&resolved.workspace));
+                        match saved {
+                            Err(error) => app.toast(format!("not saved: {error:#}")),
+                            Ok(now) => {
+                                let counts =
+                                    value.is_none() || now.get(setting) == value.as_deref();
+                                app.toast(match (counts, setting) {
+                                    (false, _) => {
+                                        "saved, but this project or the environment sets another one"
+                                    }
+                                    (true, Setting::Theme) => "saved",
+                                    (true, Setting::Model) => "saved, for new sessions",
+                                    (true, _) => "saved, from your next message on",
+                                });
+                                // An agent behind ACP reads them by itself.
+                                let is_name = matches!(
+                                    setting,
+                                    Setting::UserNickname | Setting::AgentNickname
+                                );
+                                if client.is_none() && is_name {
+                                    resolved.user_nickname = now.user_nickname.clone();
+                                    resolved.agent_name =
+                                        now.agent_nickname.clone().unwrap_or_default();
+                                    spawn_build(
+                                        resolved.clone(),
+                                        store.clone(),
+                                        approval.clone(),
+                                        tx.clone(),
+                                    );
+                                }
+                                app.set_settings(now);
+                            }
+                        }
+                    }
                     Effect::Copy(text) => {
                         let n = text.chars().count();
                         if copy_to_clipboard(&text) {
@@ -760,7 +1164,37 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
         if quit {
             break;
         }
-        terminal.draw(|f| info = Some(view::draw(f, &mut app)))?;
+        if ask_ground && theme::chosen_theme().is_none() {
+            // The answer comes as input, so nothing else may wait for some:
+            // the next poll sees the thread of the old stream end.
+            drop(input);
+            let _ = crossterm::event::poll(Duration::from_millis(20));
+            graphics::probe_ground();
+            input = EventStream::new();
+        }
+        if theme::rev() != drawn_with {
+            drawn_with = theme::rev();
+            app.transcript.pictures.redraw();
+            st.replaced.extend(app.chart.take().map(|old| old.thumb.id));
+        }
+        // Another font size, or a pane that had no size yet at the start.
+        if caps.kitty && caps.update_cell() {
+            app.transcript.pictures.redraw();
+            st.replaced.extend(app.chart.take().map(|old| old.thumb.id));
+        }
+        paint(&mut terminal, &mut app, &mut info)?;
+        let cell = (caps.cell_w, caps.cell_h);
+        if caps.kitty && st.draw_chart(&mut app, cell) {
+            paint(&mut terminal, &mut app, &mut info)?;
+        }
+        st.free_replaced();
+        for wanted in app.transcript.pictures.take_wanted() {
+            let tx = tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let image = pictures::draw(&wanted, cell);
+                let _ = tx.send(Msg::Picture(wanted.key, image));
+            });
+        }
     }
 
     if let Some(r) = st.run {
@@ -772,6 +1206,13 @@ pub async fn run(resolved: ResolvedConfig) -> Result<()> {
     }
     let _ = out.flush();
     drop(terminal);
+    drop(guard);
+    if let Some(client) = client {
+        client.end().await;
+    }
+    if let Some(hooks) = approval.hooks() {
+        hooks.end("prompt_input_exit").await;
+    }
     Ok(())
 }
 
@@ -793,6 +1234,15 @@ fn selected_text(lines: &[ratatui::text::Line<'static>], sel: app::Selection) ->
         out.push(piece.trim_end().to_owned());
     }
     out.join("\n").trim_matches('\n').to_owned()
+}
+
+/// Opens `url` in the browser. Returns what to tell the person when that
+/// did not work.
+fn open_page(url: &str) -> Option<Msg> {
+    let failed = mcp_sign_in::open(url).err()?;
+    Some(Msg::Say(format!(
+        "Could not open your browser ({failed}). Sign in here:\n\n{url}"
+    )))
 }
 
 fn handle_msg(
@@ -843,23 +1293,33 @@ fn handle_msg(
             app.toast(e);
             Vec::new()
         }
-        Msg::Thumb(key, rgba, (w, h), (cols, rows)) => {
-            let id = graphics::alloc_id();
-            let mut out = std::io::stdout();
-            if out
-                .write_all(&graphics::kitty_upload(id, &rgba, w, h, cols, rows))
-                .and_then(|_| out.flush())
-                .is_ok()
-            {
-                st.uploaded.push(id);
-                app.set_thumb(key, images::Thumb { id, cols, rows });
+        Msg::Thumb(key, rgba, size, cells) => {
+            if let Some(thumb) = st.upload(&pictures::Image { rgba, size, cells }) {
+                app.set_thumb(key, thumb);
             }
             Vec::new()
         }
+        Msg::Picture(key, image) => {
+            let failed = || "the terminal does not take it".to_owned();
+            let drawn = image.and_then(|image| st.upload(&image).ok_or_else(failed));
+            let old = app.transcript.pictures.drawn(key, drawn);
+            st.replaced.extend(old.map(|old| old.id));
+            Vec::new()
+        }
+        // The loop hands these to the client.
+        Msg::Acp(_) => Vec::new(),
         Msg::ToolOutputs(id, m) => {
             if app.session.as_ref().is_some_and(|s| s.id == id) {
                 app.tool_outputs(&m);
             }
+            Vec::new()
+        }
+        Msg::Servers(servers) => {
+            app.set_servers(servers);
+            Vec::new()
+        }
+        Msg::Hooks(hooks) => {
+            app.set_hooks(hooks);
             Vec::new()
         }
         Msg::Models(list) => {
@@ -874,6 +1334,10 @@ fn handle_msg(
             app.tool_printed(&id, &bytes);
             Vec::new()
         }
+        Msg::ShellEnded(id, output, exit) => {
+            st.shell = None;
+            app.shell_ended(&id, &output, exit)
+        }
         Msg::ToolResult(id, content) => {
             app.tool_result(&id, content);
             Vec::new()
@@ -882,6 +1346,26 @@ fn handle_msg(
             app.say(text);
             Vec::new()
         }
+        Msg::Fleet(me, agents) => {
+            app.set_fleet(me, agents);
+            Vec::new()
+        }
+        Msg::Gate(answer) => {
+            app.set_gate(answer.and_then(|answer| {
+                serde_json::from_value(answer).map_err(|error| error.to_string())
+            }));
+            Vec::new()
+        }
+        Msg::Written(to, text, sent) => {
+            app.written(to, text, sent);
+            Vec::new()
+        }
+        Msg::Recalled(query, answer) => {
+            app.recalled(&query, answer);
+            Vec::new()
+        }
+        // The loop asks the terminal.
+        Msg::Appearance => Vec::new(),
         Msg::Error(e) => {
             app.toast(e);
             Vec::new()
@@ -901,13 +1385,17 @@ fn start_run(
     let tx = cards.tx.clone();
     let cancel = CancellationToken::new();
     let token = cancel.clone();
-    let watching = Arc::new(Watching(tx.clone()));
+    let leave = Arc::new(Notify::new());
+    let watching = Arc::new(Watching(tx.clone(), leave.clone()));
+    let hooks = cards.hooks();
     let mut options = RunOptions {
         tool_policy: RunToolPolicy {
             // Whoever sits at this terminal runs agentos as themselves.
             owner: true,
             journal: Some(watching.clone()),
             output: Some(watching),
+            ephemeral_context: chat_text::skill_note(&prompt, &chat_text::skills(&resolved)),
+            hooks: hooks.as_ref().map(|hooks| hooks.of_turn()),
             ..RunToolPolicy::default()
         },
         images: attachments
@@ -920,6 +1408,22 @@ fn start_run(
         ..RunOptions::default()
     };
     tokio::spawn(async move {
+        let mut message = Prompt {
+            written: prompt.clone(),
+            ..Prompt::default()
+        };
+        if let Some(hooks) = &hooks {
+            let added = tokio::select! {
+                added = hooks.submitted(Some(&prompt)) => added,
+                () = token.cancelled() => None,
+            };
+            let Some(added) = added else {
+                let error = None;
+                let _ = tx.send(Msg::RunEnded { session, error });
+                return;
+            };
+            message.attached = added;
+        }
         // The first message of a new conversation creates its session, so
         // the next message continues it.
         let session = match (session, &store) {
@@ -964,7 +1468,8 @@ fn start_run(
         if let Some(run) = auto.clone() {
             options.approval = Some(Arc::new(AutoTuiApproval { run, cards }));
         }
-        let mut stream = match agent.stream_with_options(session, &prompt, token, options) {
+        let message = message.message();
+        let mut stream = match agent.stream_with_options(session, &message, token, options) {
             Ok(s) => s,
             Err(e) => {
                 let _ = tx.send(Msg::RunEnded {
@@ -983,7 +1488,10 @@ fn start_run(
         if let Some(auto) = auto {
             auto.settle().await;
         }
+        if let Some(hooks) = hooks {
+            hooks.rests();
+        }
         let _ = tx.send(Msg::RunEnded { session, error });
     });
-    Run { cancel }
+    Run { cancel, leave }
 }

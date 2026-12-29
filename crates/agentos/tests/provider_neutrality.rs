@@ -362,7 +362,12 @@ fn user_global_config_lays_foundation_for_project() {
     write(
         &home.join(".config").join("agentos"),
         "agentos.jsonc",
-        r#"{"model": "global/model", "providers": {"global": {"type": "openai-compatible", "baseURL": "http://global/v1", "apiKeyEnv": "GLOBAL_KEY"}}}"#,
+        r#"{"model": "global/model", "mcpServers": {"memory": {"command": "m"}, "code": {"command": "everywhere"}}, "providers": {"global": {"type": "openai-compatible", "baseURL": "http://global/v1", "apiKeyEnv": "GLOBAL_KEY"}}}"#,
+    );
+    write(
+        &project,
+        "agentos.jsonc",
+        r#"{"mcpServers": {"code": {"command": "here"}, "db": {"command": "d"}}}"#,
     );
 
     let step_guard = ENV_LOCK.try_lock().unwrap();
@@ -380,4 +385,11 @@ fn user_global_config_lays_foundation_for_project() {
     assert_eq!(config.model_name().as_deref(), Some("global/model"));
     let providers = config.providers.unwrap();
     assert!(providers.contains_key("global"));
+    // A project adds its tool servers to those the person has everywhere.
+    let servers = config.mcp.unwrap().servers.unwrap();
+    let commands: Vec<_> = servers
+        .iter()
+        .map(|(name, entry)| (name.as_str(), entry.command.as_deref().unwrap()))
+        .collect();
+    assert_eq!(commands, [("code", "here"), ("db", "d"), ("memory", "m")]);
 }

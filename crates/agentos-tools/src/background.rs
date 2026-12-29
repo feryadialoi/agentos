@@ -18,6 +18,7 @@ use tokio::sync::Notify;
 use agentos_core::tool::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 
 use crate::capture::Capture;
+use crate::shell::GroupGuard;
 
 /// More at once than this is a model starting servers without stopping them.
 const MAX_RUNNING: usize = 8;
@@ -47,11 +48,20 @@ pub(crate) struct Jobs(Mutex<BTreeMap<String, Arc<Job>>>);
 
 struct Job {
     command: String,
-    output: Capture,
+    /// One stream, or standard output and standard error.
+    output: Vec<Capture>,
     state: Mutex<State>,
     changed: Arc<Notify>,
-    /// Closed to end the command.
-    lifeline: Mutex<Option<ChildStdin>>,
+    /// Dropped to end the command.
+    lifeline: Mutex<Option<Lifeline>>,
+}
+
+/// What keeps a command alive.
+enum Lifeline {
+    /// The standard input of [`RUN_WITH_LIFELINE`].
+    Input { _open: ChildStdin },
+    /// A command that began in the foreground.
+    Group(GroupGuard),
 }
 
 #[derive(Default)]
@@ -68,6 +78,39 @@ fn how_it_ended(status: std::io::Result<ExitStatus>) -> String {
         Ok(None) => "was killed".to_owned(),
         Err(error) => format!("was lost: {error}"),
     }
+}
+
+/// Adds the job and notes how it ended once `ending` says so. Returns its id.
+fn watch(
+    jobs: &mut BTreeMap<String, Arc<Job>>,
+    job: Job,
+    ending: impl Future<Output = std::io::Result<ExitStatus>> + Send + 'static,
+) -> String {
+    let job = Arc::new(job);
+    let id = format!("b{}", jobs.len() + 1);
+    jobs.insert(id.clone(), job.clone());
+    // Weak: only `Jobs` keeps the command alive, so dropping them ends it.
+    let watched = Arc::downgrade(&job);
+    tokio::spawn(async move {
+        let status = ending.await;
+        if let Some(job) = watched.upgrade() {
+            let stopped = {
+                let mut lifeline = locked(&job.lifeline);
+                // It was reaped: its number may belong to another by now.
+                if let Some(Lifeline::Group(group)) = &mut *lifeline {
+                    group.armed = false;
+                }
+                lifeline.is_none()
+            };
+            locked(&job.state).ended = Some(if stopped {
+                "was stopped".to_owned()
+            } else {
+                how_it_ended(status)
+            });
+            job.changed.notify_waiters();
+        }
+    });
+    id
 }
 
 impl Jobs {
@@ -97,39 +140,49 @@ impl Jobs {
             return Err(ToolError::Execution("the command did not start".into()));
         };
         let changed = Arc::new(Notify::new());
-        let job = Arc::new(Job {
+        let output = Capture::notifying(max_output, changed.clone());
+        let job = Job {
             command: shown.to_owned(),
-            output: Capture::notifying(max_output, changed.clone()),
+            output: vec![output.clone()],
             state: Mutex::default(),
             changed,
-            lifeline: Mutex::new(child.stdin.take()),
-        });
-        let id = format!("b{}", jobs.len() + 1);
-        jobs.insert(id.clone(), job.clone());
-        // Weak: only `Jobs` keeps the command alive, so dropping them ends it.
-        let watched = Arc::downgrade(&job);
-        let output = job.output.clone();
-        tokio::spawn(async move {
+            lifeline: Mutex::new(child.stdin.take().map(|_open| Lifeline::Input { _open })),
+        };
+        let ending = async move {
             let reading = tokio::spawn(async move { output.read_all(stdout).await });
             let status = child.wait().await;
             // What the command left behind goes too, and the watcher of
             // RUN_WITH_LIFELINE, which would hold the group for ever.
             crate::shell::kill_group(group);
             let _ = reading.await;
-            if let Some(job) = watched.upgrade() {
-                let stopped = locked(&job.lifeline).is_none();
-                locked(&job.state).ended = Some(if stopped {
-                    "was stopped".to_owned()
-                } else {
-                    how_it_ended(status)
-                });
-                job.changed.notify_waiters();
-            }
-        });
+            status
+        };
+        let id = watch(&mut jobs, job, ending);
         Ok(format!(
             "started in the background as {id}. You are told when it ends. Read its output or stop \
              it with `background_command`. It ends with your turn at the latest."
         ))
+    }
+
+    /// Takes over a command that runs in the foreground, whose `ending`
+    /// reads its output to the end, and returns its id. The person asked for
+    /// it, so the limit of running commands does not count.
+    pub(crate) fn adopt(
+        &self,
+        shown: &str,
+        output: Vec<Capture>,
+        changed: Arc<Notify>,
+        group: GroupGuard,
+        ending: impl Future<Output = std::io::Result<ExitStatus>> + Send + 'static,
+    ) -> String {
+        let job = Job {
+            command: shown.to_owned(),
+            output,
+            state: Mutex::default(),
+            changed,
+            lifeline: Mutex::new(Some(Lifeline::Group(group))),
+        };
+        watch(&mut locked(&self.0), job, ending)
     }
 
     fn get(&self, id: &str) -> Result<Arc<Job>, ToolError> {
@@ -174,7 +227,9 @@ impl Job {
     fn report(&self, id: &str) -> String {
         let mut state = locked(&self.state);
         state.told = state.ended.is_some();
-        let output = self.output.take_text();
+        let mut output: Vec<String> = self.output.iter().map(Capture::take_text).collect();
+        output.retain(|text| !text.is_empty());
+        let output = output.join("\n");
         format!(
             "{id} (`{}`) {}\n{}",
             self.command,
@@ -265,7 +320,8 @@ impl Tool for BackgroundTool {
                     .await;
             } else if let Some(secs) = input.wait_secs {
                 let limit = Duration::from_secs(u64::from(secs.min(MAX_WAIT_SECS)));
-                job.wait(limit, |job| !job.output.is_empty() || !job.is_running())
+                let printed = |job: &Job| job.output.iter().any(|output| !output.is_empty());
+                job.wait(limit, |job| printed(job) || !job.is_running())
                     .await;
             }
         };

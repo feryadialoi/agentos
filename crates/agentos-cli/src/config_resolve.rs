@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use agentos::Config;
 use agentos::policies::Decision;
@@ -14,6 +15,11 @@ use agentos::policies::Decision;
 #[derive(Debug, Clone)]
 pub struct ResolvedConfig {
     pub agent_name: String,
+    /// What the agent calls the person at this machine. A server, which
+    /// talks to others, has none.
+    pub user_nickname: Option<String>,
+    /// `theme`: the colors of the terminal chat.
+    pub theme: Option<String>,
     /// `agent.profile`: which base system prompt the agent gets.
     pub agent_profile: agentos::config::AgentProfile,
     /// `agent.finish_check`: must pass before a run that changed files ends.
@@ -44,6 +50,10 @@ pub struct ResolvedConfig {
     /// built-in workspace root and before the global root).
     pub skill_directories: Vec<PathBuf>,
     pub mcp_servers: std::collections::BTreeMap<String, agentos::config::McpServerEntry>,
+    /// None until [`ResolvedConfig::with_extensions`].
+    pub extensions: agentos::extensions::Extensions,
+    /// None until then either.
+    pub hooks: Arc<agentos::hooks::HookSet>,
     pub compaction: Option<String>,
     pub compaction_soft_tokens: Option<u64>,
     /// v0.7: byte-exact unchanged-read elision for `read_file`.
@@ -67,6 +77,16 @@ pub struct AgentsRuntime {
 }
 
 impl ResolvedConfig {
+    /// With the extensions of the person at this computer. Not for a server,
+    /// where several people talk to the agent.
+    #[must_use]
+    pub fn with_extensions(mut self) -> Self {
+        self.hooks = Arc::new(agentos::hooks::HookSet::load(&self.workspace));
+        self.extensions = agentos::extensions::Extensions::load();
+        self.extensions.add_servers(&mut self.mcp_servers);
+        self
+    }
+
     /// Resolves from `workspace` (config source) and CLI overrides.
     pub fn resolve(
         workspace: Option<PathBuf>,
@@ -88,7 +108,7 @@ impl ResolvedConfig {
         let agent_name = config
             .agent
             .as_ref()
-            .and_then(|a| a.name.clone())
+            .and_then(|a| a.nickname.clone().or_else(|| a.name.clone()))
             .unwrap_or_else(|| "AgentOS".into());
 
         let max_turns = max_turns_flag
@@ -145,7 +165,10 @@ impl ResolvedConfig {
             .and_then(|s| s.directories.clone())
             .unwrap_or_default()
             .into_iter()
-            .map(|d| resolve_relative(&workspace, &d))
+            .map(|d| match (d.strip_prefix("~/"), std::env::var_os("HOME")) {
+                (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+                _ => resolve_relative(&workspace, &d),
+            })
             .collect();
 
         let identity_package = config
@@ -155,6 +178,8 @@ impl ResolvedConfig {
             .map(|package| resolve_relative(&workspace, &package));
 
         Ok(Self {
+            user_nickname: config.user.as_ref().and_then(|u| u.nickname.clone()),
+            theme: config.theme.clone(),
             agent_name,
             agent_profile: config
                 .agent
@@ -201,6 +226,8 @@ impl ResolvedConfig {
                 .as_ref()
                 .and_then(|m| m.servers.clone())
                 .unwrap_or_default(),
+            extensions: agentos::extensions::Extensions::default(),
+            hooks: Arc::default(),
             compaction: config.context.as_ref().and_then(|c| c.compaction.clone()),
             compaction_soft_tokens: config.context.as_ref().and_then(|c| c.soft_tokens),
             read_file_elide_unchanged: config

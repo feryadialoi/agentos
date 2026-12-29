@@ -62,6 +62,32 @@ fn config_rejects_unknown_permission_names() {
 }
 
 #[test]
+fn mcp_servers_are_read_in_the_common_form_and_the_older_one() {
+    // The servers of the person who runs the tests are not part of them.
+    unsafe { std::env::set_var("AGENTOS_USER_CONFIG", "") };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = r#"{
+        "mcpServers": {
+            "new": { "type": "stdio", "command": "new", "args": ["mcp"] },
+            "both": { "url": "https://example.com/mcp" },
+        },
+        "mcp": { "execution_mode": "direct", "servers": {
+            "old": { "command": "old" },
+            "both": { "command": "older" },
+        } },
+    }"#;
+    std::fs::write(dir.path().join("agentos.jsonc"), config).expect("write config");
+    let config = Config::load(dir.path()).expect("load");
+    let mcp = config.mcp.expect("mcp section");
+    assert_eq!(mcp.execution_mode.as_deref(), Some("direct"));
+    let servers = mcp.servers.expect("servers");
+    let names: Vec<&str> = servers.keys().map(String::as_str).collect();
+    assert_eq!(names, ["both", "new", "old"]);
+    assert_eq!(servers["new"].args, ["mcp"]);
+    assert!(servers["both"].url.is_some() && servers["both"].command.is_none());
+}
+
+#[test]
 fn mcp_permissions_parse_planes_from_config() {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(

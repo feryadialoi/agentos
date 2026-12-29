@@ -115,6 +115,7 @@ impl ClaudeCodeProvider {
         let process = Process::start(Launch {
             command: &self.config.command,
             model: &request.model,
+            effort: request.effort,
             system: request.system.as_deref(),
             bridge: bridge.as_ref(),
             content: transcript::first_message(&request.messages),

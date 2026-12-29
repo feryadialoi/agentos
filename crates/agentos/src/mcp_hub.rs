@@ -21,7 +21,7 @@ use agentos_codemode::{
     BridgeEntry, CallFailure, McpCapabilitySource, ServerAvailability, ToolSource, ToolSummary,
 };
 use agentos_core::{Tool as _, ToolContext};
-use agentos_mcp::client::Client;
+use agentos_mcp::client::{Client, NoticeSender};
 use agentos_mcp::tool::McpToolAdapter;
 use serde_json::Value;
 use tokio::time::Instant;
@@ -67,6 +67,18 @@ struct Connection {
     source: Arc<ToolSource>,
     /// [`Client::connection_epoch`] the catalog was listed under.
     epoch: u64,
+    /// The tools that the server marks as read-only, by its own names.
+    reading: std::collections::HashSet<String>,
+}
+
+/// The names of the tools in `descriptors` that are marked as read-only.
+fn reading(descriptors: &[Value]) -> std::collections::HashSet<String> {
+    descriptors
+        .iter()
+        .filter(|tool| tool.pointer("/annotations/readOnlyHint") == Some(&Value::Bool(true)))
+        .filter_map(|tool| tool["name"].as_str())
+        .map(str::to_owned)
+        .collect()
 }
 
 struct Retry {
@@ -89,6 +101,15 @@ struct SlotState {
     retry: Option<Retry>,
     /// A background attempt is running; no second one is started.
     connecting: bool,
+    channel: Option<Channel>,
+}
+
+/// How a server that brings messages by itself is started.
+#[derive(Clone)]
+struct Channel {
+    /// On top of its own environment.
+    env: Vec<(String, String)>,
+    notices: NoticeSender,
 }
 
 struct Slot {
@@ -150,6 +171,88 @@ impl McpHub {
             state.retry = None;
         }
         slot.connect(&self.workspace).await
+    }
+
+    /// Whether an extension brought this server.
+    pub fn is_of_extension(&self, name: &str) -> bool {
+        self.slot(name)
+            .is_some_and(|slot| slot.state.read().expect("slot lock").entry.of_extension)
+    }
+
+    /// From its next start on, `server` runs with `env` and what it says
+    /// unasked goes to `notices`.
+    pub fn listen(&self, server: &str, env: Vec<(String, String)>, notices: NoticeSender) {
+        if let Some(slot) = self.slot(server) {
+            slot.state.write().expect("slot lock").channel = Some(Channel { env, notices });
+        }
+    }
+
+    /// Calls `server.tool` for an extension, without a question to anybody:
+    /// only when the server marks the tool as read-only.
+    pub async fn call_reading(
+        self: &Arc<Self>,
+        id: &str,
+        arguments: Value,
+        context: &ToolContext,
+    ) -> Result<String, String> {
+        self.call(id, arguments, context, true).await
+    }
+
+    /// Calls `server.tool` because the person did something on the screen
+    /// that means this call. Never for the model.
+    pub async fn call_for_person(
+        self: &Arc<Self>,
+        id: &str,
+        arguments: Value,
+        context: &ToolContext,
+    ) -> Result<String, String> {
+        self.call(id, arguments, context, false).await
+    }
+
+    async fn call(
+        self: &Arc<Self>,
+        id: &str,
+        arguments: Value,
+        context: &ToolContext,
+        only_reading: bool,
+    ) -> Result<String, String> {
+        let (server, tool) = id.split_once('.').unwrap_or((id, ""));
+        let slot = self
+            .slot(server)
+            .ok_or_else(|| format!("there is no MCP server {server:?}"))?;
+        let source = {
+            let state = slot.state.read().expect("slot lock");
+            let connection = state.connection.as_ref().filter(|_| state.enabled);
+            match connection {
+                Some(connection) if !connection.source.contains(id) => {
+                    return Err(format!("{server} has no tool {tool:?}"));
+                }
+                Some(connection) if only_reading && !connection.reading.contains(tool) => {
+                    return Err(format!(
+                        "{id} may change things, so it is not called by itself"
+                    ));
+                }
+                Some(connection) => Some(connection.source.clone()),
+                None => None,
+            }
+        };
+        let Some(source) = source else {
+            // For the next time.
+            let hub = self.clone();
+            tokio::spawn(async move { hub.refresh().await });
+            return Err(match slot.health() {
+                ServerHealth::Disabled => format!("{server} is switched off"),
+                ServerHealth::NeedsAuth(_) => format!("{server} needs a sign-in"),
+                _ => format!("{server} is not connected"),
+            });
+        };
+        let outcome = source.call(id, arguments, context).await;
+        slot.note_call(&outcome);
+        match outcome {
+            Ok(Value::String(text)) => Ok(text),
+            Ok(other) => Ok(other.to_string()),
+            Err(failure) => Err(failure.message),
+        }
     }
 
     /// Connects every enabled server concurrently and waits for all of
@@ -275,6 +378,7 @@ impl Slot {
                 failure: None,
                 retry: None,
                 connecting: false,
+                channel: None,
             }),
             connect_lock: tokio::sync::Mutex::new(()),
         })
@@ -347,6 +451,7 @@ impl Slot {
                     if Arc::ptr_eq(&connection.client, &client) {
                         connection.source = Arc::new(source);
                         connection.epoch = epoch;
+                        connection.reading = reading(&descriptors);
                     }
                 }
             }
@@ -414,25 +519,28 @@ impl Slot {
             status: STATUS_DISCONNECTED,
             detail,
         };
+        let channel = self.state.read().expect("slot lock").channel.clone();
+        let mut entry = entry.clone();
+        let notices = channel.map(|channel| {
+            entry.env.extend(channel.env);
+            channel.notices
+        });
+        let entry = &entry;
         let transport = transport_for(&self.name, entry).map_err(unusable)?;
         let oauth = oauth_runtime_for(&self.name, entry, workspace).map_err(unusable)?;
         let timeout = entry.timeout_ms.map(Duration::from_millis);
-        let (client, descriptors) =
-            Client::connect_transport_configured(&transport, oauth, timeout)
-                .await
-                .map_err(|error| {
-                    if error.kind() == "needs_auth" {
-                        Failure {
-                            status: STATUS_NEEDS_AUTH,
-                            detail: format!(
-                                "{error}; an operator can run /mcp login {}",
-                                self.name
-                            ),
-                        }
-                    } else {
-                        unusable(error.to_string())
+        let (client, descriptors) = Client::connect_listening(&transport, oauth, timeout, notices)
+            .await
+            .map_err(|error| {
+                if error.kind() == "needs_auth" {
+                    Failure {
+                        status: STATUS_NEEDS_AUTH,
+                        detail: format!("{error}; an operator can run /mcp login {}", self.name),
                     }
-                })?;
+                } else {
+                    unusable(error.to_string())
+                }
+            })?;
         let (source, warnings) = self.source(&client, &descriptors);
         for warning in warnings {
             tracing::warn!(target: "agentos_mcp", "{warning}");
@@ -447,6 +555,7 @@ impl Slot {
                 client,
                 source: Arc::new(source),
                 epoch,
+                reading: reading(&descriptors),
             },
             protocol,
         ))

@@ -30,6 +30,19 @@ impl ToolCallView {
     }
 }
 
+/// How a call that an extension made by itself ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AutomaticOutcome {
+    /// Nothing to tell.
+    Clean,
+    /// `problem`: the extension has an answer for "all is well", and this
+    /// is not it.
+    Said { text: String, problem: bool },
+    /// It gave no answer, for this reason. The model is not told.
+    Failed { why: String },
+}
+
 /// Runtime events describing agent execution.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -49,6 +62,11 @@ pub enum AgentEvent {
         model: String,
     },
     ModelResponseChunk {
+        text: String,
+    },
+    /// What the model thinks before it answers or calls a tool. For the
+    /// person who watches, never part of the answer.
+    ModelThinkingChunk {
         text: String,
     },
     /// A turn is answered by a fallback model because the primary failed.
@@ -80,6 +98,17 @@ pub enum AgentEvent {
         call_id: String,
         error: String,
     },
+    /// An extension calls a tool by itself; the model did not ask for it.
+    /// Sent when it starts, with no outcome, and when it ends.
+    AutomaticCall {
+        call_id: String,
+        tool: String,
+        about: String,
+        input: serde_json::Value,
+        outcome: Option<AutomaticOutcome>,
+    },
+    /// A hook of the person has something to show.
+    Hook(crate::hooks::HookNote),
     TurnCompleted {
         index: u32,
         usage: Usage,

@@ -406,7 +406,7 @@ async fn generate(
          authoritative documents anywhere else.",
         stale.join("\n")
     );
-    crate::run_streaming(&agent, &prompt, crate::OutputFormat::Text).await?;
+    crate::run_streaming(&agent, None, &prompt, crate::OutputFormat::Text, None).await?;
     println!(
         "proposals written under .agentos/knowledge/proposals/. Review, then `agentos knowledge approve <id>`"
     );

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use agentos_core::tool::ToolError;
 use async_trait::async_trait;
+use tokio::sync::Notify;
 
 /// Files as the host has them, which includes text not saved yet.
 #[async_trait]
@@ -43,14 +44,25 @@ pub type Printed = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
 tokio::task_local! {
     static PRINTED: Printed;
+    static LEAVE: Option<Arc<Notify>>;
 }
 
 /// Runs `call`, a tool call, and gives what its command prints to `printed`.
-pub async fn show_output<F: Future>(printed: Printed, call: F) -> F::Output {
-    PRINTED.scope(printed, call).await
+/// `leave` moves the command to the background when it is notified.
+pub async fn show_output<F: Future>(
+    printed: Printed,
+    leave: Option<Arc<Notify>>,
+    call: F,
+) -> F::Output {
+    PRINTED.scope(printed, LEAVE.scope(leave, call)).await
 }
 
 /// Who wants the output of the tool call this task runs.
 pub(crate) fn shown_to() -> Option<Printed> {
     PRINTED.try_with(Clone::clone).ok()
+}
+
+/// Notified when the command of this tool call goes to the background.
+pub(crate) fn leave() -> Option<Arc<Notify>> {
+    LEAVE.try_with(Clone::clone).ok().flatten()
 }

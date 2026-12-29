@@ -8,9 +8,14 @@ mod backup_cmd;
 mod chat_text;
 mod config_resolve;
 mod eval;
+mod gate;
+mod hooked;
+mod install_cmd;
 mod knowledge_cmd;
 mod mcp_cmd;
+mod mcp_sign_in;
 mod protect;
+mod settings;
 mod skills_cmd;
 mod smoke_cmd;
 mod team_cmd;
@@ -59,6 +64,17 @@ enum Command {
     /// Open the full-screen chat (also what bare `agentos` does in a terminal).
     Chat {
         /// Model as `provider/model` or a bare model id.
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Open the full-screen coding TUI in front of an ACP agent.
+    Code {
+        /// Command of another agent that speaks ACP, such as `opencode acp`.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Model, as the agent names it.
         #[arg(long)]
         model: Option<String>,
         #[arg(long)]
@@ -200,6 +216,27 @@ enum Command {
     },
     /// Check that the environment is ready.
     Doctor,
+    /// Install the latest release in the place of this program.
+    Update {
+        /// Only say whether there is a newer one.
+        #[arg(long)]
+        check: bool,
+        /// Install it even over the same version or a build from source.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Delete this program.
+    Uninstall {
+        /// Also delete ~/.config/agentos and ~/.agentos.
+        #[arg(long)]
+        delete_data: bool,
+        /// Only say what would be deleted.
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not ask first.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Evaluation & benchmarking (v0.6, ADR 0018–0025).
     Eval {
         #[command(subcommand)]
@@ -418,7 +455,8 @@ async fn main() -> Result<()> {
         }) => {
             let resolved =
                 ResolvedConfig::resolve(workspace, model, max_turns, auto_approve, remember)
-                    .map_err(|e| anyhow::anyhow!(e))?;
+                    .map_err(|e| anyhow::anyhow!(e))?
+                    .with_extensions();
             let store = open_session_store(&resolved).await;
             let session_id = match session.as_deref() {
                 Some(text) => Some(parse_session_id(text)?),
@@ -431,15 +469,11 @@ async fn main() -> Result<()> {
                 Arc::new(approval) as Arc<dyn ApprovalHandler>
             });
             let agent = build_agent_with(&resolved, store.clone(), approvals).await?;
-            let done = match (session_id, store) {
-                (Some(session_id), Some(_)) => {
-                    run_session_checked(&agent, session_id, &prompt, output_format).await
-                }
-                (Some(_), None) => Err(anyhow::anyhow!(
-                    "sessions are disabled; cannot continue a session"
-                )),
-                (None, _) => run_streaming(&agent, &prompt, output_format).await,
-            };
+            anyhow::ensure!(
+                session_id.is_none() || store.is_some(),
+                "sessions are disabled; cannot continue a session"
+            );
+            let done = run_hooked(&agent, &resolved, session_id, prompt, output_format).await;
             if let Some(auto) = auto {
                 auto.settle().await;
             }
@@ -475,7 +509,11 @@ async fn main() -> Result<()> {
         Some(Command::Config) => {
             let resolved = ResolvedConfig::resolve(None, None, None, false, false)
                 .map_err(|e| anyhow::anyhow!(e))?;
-            println!("agent-name:      {}", resolved.agent_name);
+            println!(
+                "user-nickname:   {}",
+                resolved.user_nickname.as_deref().unwrap_or("(none)")
+            );
+            println!("agent-nickname:  {}", resolved.agent_name);
             println!(
                 "model:           {}",
                 resolved
@@ -524,7 +562,11 @@ async fn main() -> Result<()> {
         Some(Command::Mcp { command }) => {
             let resolved =
                 crate::config_resolve::ResolvedConfig::resolve(None, None, None, false, false)
-                    .map_err(|e| anyhow::anyhow!(e))?;
+                    .map_err(|e| anyhow::anyhow!(e))?
+                    .with_extensions();
+            for warning in &resolved.extensions.warnings {
+                eprintln!("{warning}");
+            }
             crate::mcp_cmd::run(&resolved, command).await
         }
         Some(Command::Skill { command }) => {
@@ -557,8 +599,23 @@ async fn main() -> Result<()> {
             std::process::exit(crate::smoke_cmd::run(config, timeout).await)
         }
         Some(Command::Doctor) => doctor().await,
+        Some(Command::Update { check, force }) => install_cmd::update(check, force).await,
+        Some(Command::Uninstall {
+            delete_data,
+            dry_run,
+            yes,
+        }) => install_cmd::uninstall(delete_data, dry_run, yes),
         Some(Command::Eval { command }) => crate::eval::dispatch(command).await,
         Some(Command::Chat { model, workspace }) => open_chat(workspace, model).await,
+        Some(Command::Code {
+            agent,
+            model,
+            workspace,
+        }) => {
+            let resolved = ResolvedConfig::resolve(workspace, None, None, false, false)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            tui::run(resolved, tui::Behind::Acp { agent, model }).await
+        }
         None => {
             // No subcommand: the chat in a terminal, the usage otherwise.
             use std::io::IsTerminal;
@@ -574,8 +631,9 @@ async fn main() -> Result<()> {
 
 async fn open_chat(workspace: Option<PathBuf>, model: Option<String>) -> Result<()> {
     let resolved = ResolvedConfig::resolve(workspace, model, None, false, false)
-        .map_err(|e| anyhow::anyhow!(e))?;
-    tui::run(resolved).await
+        .map_err(|e| anyhow::anyhow!(e))?
+        .with_extensions();
+    tui::run(resolved, tui::Behind::Here).await
 }
 
 fn parse_session_id(text: &str) -> Result<SessionId> {
@@ -836,10 +894,15 @@ async fn build_agent_builder(
             .entry("delegate".into())
             .or_insert(delegate);
     }
-    let policy = agentos::policies::session_policy(resolved.permission_default, &tool_permissions);
+    let wraps = Arc::new(resolved.extensions.wraps());
+    let policy = Arc::new(agentos::wraps::OpenedPolicy {
+        wraps: wraps.clone(),
+        rules: agentos::policies::session_policy(resolved.permission_default, &tool_permissions),
+    });
     builder = builder.with_policy(match host {
         Some(host) => Arc::new(crate::acp::host::PlanPolicy {
             planning: host.planning.clone(),
+            root: resolved.workspace.clone(),
             otherwise: policy,
         }),
         None => policy,
@@ -883,6 +946,11 @@ async fn build_agent_builder(
     // roots sit between them. The summary goes into the system prompt and
     // full bodies load through `load_skill`.
     let mut system_suffix = model_note(resolved);
+    if let Some(nickname) = &resolved.user_nickname {
+        system_suffix.push_str(&format!(
+            "\nThe person you talk with is called {nickname:?}. Call them that.\n"
+        ));
+    }
     if resolved.skills_enabled {
         let skill_tool = Arc::new(agentos_skills::LoadSkillTool::new(skill_roots_of(resolved)));
         system_suffix.push_str(&skill_tool.summary_for_prompt());
@@ -928,6 +996,7 @@ async fn build_agent_builder(
         resolved.mcp_rules.clone(),
         resolved.permission_default,
     ));
+    gate = Arc::new(agentos::wraps::OpenedGate { wraps, rules: gate });
     if let Some(host) = host {
         gate = Arc::new(crate::acp::host::PlanGate {
             planning: host.planning.clone(),
@@ -940,6 +1009,7 @@ async fn build_agent_builder(
         gate,
         None,
         host.map(|host| &host.servers),
+        &resolved.extensions,
     )
     .await
     .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1199,21 +1269,69 @@ async fn undo(workspace: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-async fn run_session_checked(
+/// `agentos run`: one message, between the hooks of the person.
+async fn run_hooked(
     agent: &Agent,
-    session_id: SessionId,
-    prompt: &str,
+    resolved: &ResolvedConfig,
+    session: Option<SessionId>,
+    prompt: String,
     format: OutputFormat,
 ) -> Result<()> {
-    let stream = agent
-        .stream_resuming(session_id, prompt)
-        .await
-        .context("resuming agent run")?;
-    print_run(stream, format).await
+    let id = session.map_or_else(|| Uuid::new_v4().to_string(), |id| id.to_string());
+    let mode = match resolved.auto_mode {
+        agentos::auto_mode::Mode::Auto => "auto",
+        _ => "default",
+    };
+    let tell = |note: agentos_core::hooks::HookNote| {
+        if note.kind != agentos_core::hooks::HookNoteKind::Terminal {
+            eprintln!("{}: {}", hooked::words(&note).0, note.text);
+        }
+    };
+    for problem in &resolved.hooks.warnings {
+        eprintln!("{problem}");
+    }
+    let hooks = hooked::Hooked::new(resolved, id, [], Box::new(move || mode), Box::new(tell));
+    let Some(hooks) = hooks else {
+        return run_streaming(agent, session, &prompt, format, None).await;
+    };
+    hooks.start(if session.is_some() {
+        "resume"
+    } else {
+        "startup"
+    });
+    let done = match hooks.submitted(Some(&prompt)).await {
+        Some(attached) => {
+            let message = acp::content::Prompt {
+                written: prompt,
+                attached,
+                ..Default::default()
+            };
+            let (message, of_turn) = (message.message(), hooks.of_turn());
+            run_streaming(agent, session, &message, format, Some(of_turn)).await
+        }
+        None => Err(anyhow::anyhow!("a hook stopped the message")),
+    };
+    hooks.end("other").await;
+    done
 }
 
-async fn run_streaming(agent: &Agent, prompt: &str, format: OutputFormat) -> Result<()> {
-    let stream = agent.stream(prompt).await.context("starting agent run")?;
+async fn run_streaming(
+    agent: &Agent,
+    session: Option<SessionId>,
+    prompt: &str,
+    format: OutputFormat,
+    hooks: Option<Arc<dyn agentos_core::hooks::Hooks>>,
+) -> Result<()> {
+    let options = agentos::RunOptions {
+        tool_policy: agentos::RunToolPolicy {
+            hooks,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let stream = agent
+        .stream_with_options(session, prompt, Default::default(), options)
+        .context("starting agent run")?;
     print_run(stream, format).await
 }
 
@@ -1302,6 +1420,19 @@ async fn print_event_stream(mut stream: EventStream) -> Result<()> {
                 writeln!(out, "✗ {error}")?;
                 let _ = out.flush();
             }
+            AgentEvent::AutomaticCall {
+                tool,
+                about,
+                outcome: Some(outcome),
+                ..
+            } => {
+                let about = chat_text::automatic(&about, Some(&outcome));
+                writeln!(out, "\n· {tool} {about}")?;
+                let _ = out.flush();
+            }
+            AgentEvent::Hook(note) if note.kind != agentos_core::hooks::HookNoteKind::Terminal => {
+                writeln!(out, "\n· {}: {}", hooked::words(&note).0, note.text)?;
+            }
             AgentEvent::RunCompleted { usage, turns, .. } => {
                 writeln!(out, "\n[done in {turns} turn(s), {} tokens]", usage.total())?;
             }
@@ -1332,8 +1463,10 @@ async fn serve(
 
     // The server requires durable sessions so run events and session
     // detail are always available.
-    let resolved = ResolvedConfig::resolve(config_root, None, None, false, false)
+    let mut resolved = ResolvedConfig::resolve(config_root, None, None, false, false)
         .map_err(|e| anyhow::anyhow!(e))?;
+    // Its bots talk with many people, not with the owner of this file.
+    resolved.user_nickname = None;
     let store = open_session_store(&resolved)
         .await
         .ok_or_else(|| anyhow::anyhow!("the server requires sessions; enable [sessions]"))?;
@@ -2250,6 +2383,7 @@ async fn provider_test(name: String, model_flag: Option<String>) -> Result<()> {
         tools: vec![],
         max_output_tokens: 16,
         temperature: None,
+        effort: None,
     };
     println!(
         "testing {name}; endpoint {} model {model}",

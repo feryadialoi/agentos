@@ -150,6 +150,11 @@ impl Home {
             // As an editor does: not in the folder of a project.
             .current_dir(self.folder("elsewhere"))
             .env("HOME", self.dir.path())
+            // Not the programs that the developer has installed.
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.folder("bin").display()),
+            )
             .env("AGENTOS_USER_CONFIG", self.dir.path().join("agentos.jsonc"))
             .env("RUST_LOG", "off")
             .env_remove("AGENTOS_DATABASE_URL")
@@ -172,6 +177,7 @@ impl Home {
             updates: Vec::new(),
             asked: Vec::new(),
             taken_back: Vec::new(),
+            news: Vec::new(),
         }
     }
 }
@@ -201,9 +207,21 @@ pub struct Editor {
     updates: Vec<Value>,
     asked: Vec<(Value, String, Value)>,
     taken_back: Vec<Value>,
+    /// Notifications that only AgentOS sends.
+    pub news: Vec<(String, Value)>,
 }
 
 impl Editor {
+    /// The first news of this kind that was not read yet.
+    pub async fn until_news(&mut self, method: &str) -> Value {
+        loop {
+            if let Some(at) = self.news.iter().position(|(kind, _)| kind == method) {
+                return self.news.remove(at).1;
+            }
+            self.turn().await;
+        }
+    }
+
     pub async fn send_line(&mut self, line: &str) {
         let input = self.input.as_mut().unwrap();
         input
@@ -246,6 +264,11 @@ impl Editor {
             match method {
                 "session/update" => self.updates.push(params["update"].clone()),
                 "$/cancel_request" => self.taken_back.push(params["requestId"].clone()),
+                // Every turn ends with one that says that nothing waits.
+                "_agentos/mail" if params["from"] == json!([]) => {}
+                "_agentos/mail" | "_agentos/fleet" | "_agentos/terminal" => {
+                    self.news.push((method.to_owned(), params.clone()));
+                }
                 other => panic!("an unexpected notification {other}"),
             }
             return;
@@ -314,6 +337,16 @@ impl Editor {
     pub async fn load(&mut self, session: &str, folder: &Path) -> Value {
         let params = json!({ "sessionId": session, "cwd": folder, "mcpServers": [] });
         self.request("session/load", params).await
+    }
+
+    /// A turn for what other agents wrote.
+    pub async fn read_mail(&mut self, session: &str, go_on: bool) -> Result<Value, Value> {
+        let params = json!({
+            "sessionId": session, "prompt": [],
+            "_meta": { "agentos.dev/mail": { "goOn": go_on } },
+        });
+        self.schema.check("session/prompt", "Request", &params);
+        self.try_request("session/prompt", params).await
     }
 
     pub async fn start_prompt(&mut self, session: &str, text: &str) -> u64 {
@@ -397,6 +430,10 @@ impl Schema {
     }
 
     fn check(&mut self, method: &str, kind: &str, value: &Value) {
+        // The protocol leaves such names to extensions of an agent.
+        if method.starts_with('_') {
+            return;
+        }
         let types = self.whole["$defs"].as_object().unwrap();
         let found = types
             .iter()

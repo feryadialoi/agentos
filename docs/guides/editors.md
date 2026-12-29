@@ -58,8 +58,8 @@ not set, put the variable into `env`.
 
 | Mode | What it does |
 |---|---|
-| Default | Asks before changes and commands. Commands that only read run at once. |
-| Accept edits | Changes ordinary project files without asking, asks before commands |
+| Manual | Asks before changes and commands. Commands that only read run at once. |
+| Accept edits | Changes project files freely, asks before commands |
 | Plan | Only reads. Nothing is changed, whatever the configuration allows. |
 | Auto | Runs clearly safe calls and asks about the rest. Only there when [auto mode](configuration.md) is on. |
 

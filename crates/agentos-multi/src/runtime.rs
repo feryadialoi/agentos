@@ -77,14 +77,18 @@ pub struct MultiAgentRuntime {
     detached: Arc<std::sync::Mutex<std::collections::HashMap<RunId, mailbox::DetachedChild>>>,
     /// Whether children started through this handle act for the owner.
     owner: bool,
+    /// The hooks of the run that delegates, for the calls of its children.
+    hooks: Option<Arc<dyn agentos_core::hooks::Hooks>>,
 }
 
 impl MultiAgentRuntime {
     /// A handle on the same runtime whose children act for the owner of the
-    /// deployment, or not, like the run that delegates to them.
+    /// deployment, or not, like the run that delegates to them. Called in a
+    /// tool call of that run, whose hooks also see the calls of the children.
     pub fn acting_for(&self, owner: bool) -> Self {
         Self {
             owner,
+            hooks: agentos_core::hooks::current().map(|hooks| hooks.for_subagent()),
             ..self.clone()
         }
     }
@@ -103,6 +107,7 @@ impl MultiAgentRuntime {
             factory,
             detached: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             owner: false,
+            hooks: None,
         }
     }
 
@@ -381,8 +386,10 @@ impl MultiAgentRuntime {
         child_token: &CancellationToken,
         outbox_rx: &mut OutboxReceiver,
     ) -> ChildOutcome {
+        let mut tool_policy = agentos::RunToolPolicy::default().with_owner(self.owner);
+        tool_policy.hooks = self.hooks.clone();
         let options = agentos::RunOptions {
-            tool_policy: agentos::RunToolPolicy::default().with_owner(self.owner),
+            tool_policy,
             ..agentos::RunOptions::default()
         };
         let started =

@@ -866,6 +866,7 @@ async fn probe(
         tools: vec![],
         max_output_tokens: 16,
         temperature: None,
+        effort: None,
     };
     let mut stream = provider.complete_stream_for(request, origin).await?;
     use futures::StreamExt;

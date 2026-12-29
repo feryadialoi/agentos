@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agentos::auto_mode::{self, AutoRun, CardAnswer, CardNote};
+use agentos::wraps::Wraps;
 use agentos::{AgentError, AgentEvent, OutputView, RunOptions, RunToolPolicy};
+use agentos_core::hooks::HookNote;
 use agentos_core::permission::{ApprovalHandler, ApprovalOutcome, PermissionRequest};
 use agentos_core::provider::ProviderError;
 use agentos_core::run_journal::{RunJournal, RunProgress};
@@ -16,19 +18,21 @@ use tokio::sync::Notify;
 
 use super::content::Prompt;
 use super::describe;
+use super::mail::Letter;
+use super::plan;
 use super::records::{now_ms, rfc3339};
 use super::rpc::{AUTH_REQUIRED, RpcError, lock};
-use super::session::{Mode, Session, Turn};
-use crate::approval::{EDITS, Grant, card_answer, grant_of, warnings};
+use super::session::{Mode, Reach, Session, Turn};
+use crate::approval::{EDITS, Grant, card_answer, grant_of, note_of_hook, warnings};
 use crate::chat_text::{self, keep_end, whole_lines};
 
-const PLAN_NOTE: &str = "Plan mode is on: only read and search. Do not change files and do not \
-    run commands that change anything; such calls are refused. Answer with a plan. The person \
-    leaves plan mode when they want it carried out.";
+/// A hook stopped the message, and has said why.
+const BLOCKED: &str = "blocked";
 
 /// Runs the prompt and returns the result of `session/prompt`.
 pub async fn run(session: &Arc<Session>, turn: Turn, prompt: Prompt) -> Result<Value, RpcError> {
     let cancelled = turn.cancel.clone();
+    let resting = session.hooks.clone();
     let done = tokio::select! {
         done = answer(session, &turn, prompt) => done,
         // Before the run starts nothing listens to the token; after that the
@@ -39,7 +43,14 @@ pub async fn run(session: &Arc<Session>, turn: Turn, prompt: Prompt) -> Result<V
         } => Ok("cancelled"),
     };
     session.save();
+    if let Some(hooks) = resting {
+        hooks.rests();
+    }
     match done {
+        // The protocol's word for a message that does not count.
+        Ok(BLOCKED) => Ok(json!({
+            "stopReason": "refusal", "_meta": { "agentos.dev/blocked": true },
+        })),
         Ok(reason) => Ok(json!({ "stopReason": reason })),
         Err(_) if turn.cancel.is_cancelled() => Ok(json!({ "stopReason": "cancelled" })),
         Err(error) => Err(error),
@@ -56,14 +67,22 @@ async fn answer(
         match name {
             "undo" => return undo(session).await,
             "mcp" => return show_servers(session, turn).await,
-            name if session.skills.iter().any(|(skill, _)| skill == name) => {
-                prompt.attached.push(format!(
-                    "The person used the command /{name}. Load the skill {name:?} with \
-                     load_skill and follow it; the text after the command says what for."
-                ));
-            }
             // A path, or a command of something else: words for the model.
             _ => {}
+        }
+    }
+    let skill = chat_text::skill_note(&prompt.written, &session.skills);
+    prompt.attached.extend(skill);
+    if let Some(hooks) = &session.hooks {
+        // Nobody wrote a turn for the messages of other agents.
+        let written = Some(prompt.written.as_str()).filter(|text| !text.is_empty());
+        let added = tokio::select! {
+            added = hooks.submitted(written) => added,
+            () = turn.cancel.cancelled() => return Ok("cancelled"),
+        };
+        match added {
+            Some(added) => prompt.attached.extend(added),
+            None => return Ok(BLOCKED),
         }
     }
 
@@ -71,7 +90,23 @@ async fn answer(
         agent = session.agent() => agent?,
         () = turn.cancel.cancelled() => return Ok("cancelled"),
     };
-    let conversation = session.conversation(&prompt.written).await?;
+    // What other agents wrote goes beside the words of the person.
+    let letters = {
+        let mut mail = lock(&session.mail);
+        let letters = mail.waiting().to_vec();
+        mail.given(letters.len());
+        letters
+    };
+    let mut read: Vec<String> = letters.iter().map(Letter::for_model).collect();
+    prompt.attached.extend(read.iter().cloned());
+    for letter in &letters {
+        session.update(&letter.update());
+    }
+    let title = match (prompt.written.is_empty(), letters.first()) {
+        (true, Some(letter)) => format!("Message from {}", letter.from),
+        _ => prompt.written.clone(),
+    };
+    let conversation = session.conversation(&title).await?;
     let auto = crate::auto_cmd::for_run(
         &session.resolved,
         Some(&session.store),
@@ -82,12 +117,18 @@ async fn answer(
     .await
     .map_err(|error| RpcError::internal(format!("auto mode: {error:#}")))?;
 
-    let view = Arc::new(View::new(session.clone()));
+    let view = Arc::new(View::new(session.clone(), turn.reach.clone()));
     let policy = RunToolPolicy {
         journal: Some(Arc::new(Watching(view.clone()))),
         output: Some(view.clone()),
+        steer: Some(turn.reach.steer.clone()),
         owner: true,
-        ephemeral_context: (session.mode() == Mode::Plan).then(|| PLAN_NOTE.to_owned()),
+        effort: session.effort(),
+        ephemeral_context: match session.mode() {
+            Mode::Plan => Some(plan::NOTE.to_owned()),
+            _ => plan::note(session),
+        },
+        hooks: session.hooks.as_ref().map(|hooks| hooks.of_turn()),
         ..RunToolPolicy::default()
     };
     let options = RunOptions {
@@ -95,6 +136,7 @@ async fn answer(
             session: session.clone(),
             view: view.clone(),
             auto: auto.clone(),
+            wraps: session.resolved.extensions.wraps(),
         })),
         images: std::mem::take(&mut prompt.images),
         tool_policy: policy,
@@ -114,6 +156,15 @@ async fn answer(
         () = view.show_output() => {}
     }
     let result = events.result().await;
+    // Nothing reads messages any more; the client still has the unread ones.
+    turn.reach.steer.close();
+    // Also after an error these are in the conversation.
+    read.extend(turn.reach.steer.read_so_far());
+    lock(&session.mail).read(&read);
+    session.tell_mail();
+    if !lock(&view.stopped).is_empty() {
+        view.end_open("Did not finish.").await;
+    }
     view.close_open("Did not finish.");
     if let Some(auto) = auto {
         auto.settle().await;
@@ -172,6 +223,11 @@ struct View {
     message_id: Mutex<String>,
     /// Tokens of the run until the latest model answer.
     counted: Mutex<u64>,
+    reach: Reach,
+    /// How many messages the run has read that joined it.
+    joined: Mutex<usize>,
+    /// Calls that a hook stopped, until they end with its reason.
+    stopped: Mutex<Vec<HookNote>>,
 }
 
 impl std::fmt::Debug for View {
@@ -183,7 +239,7 @@ impl std::fmt::Debug for View {
 }
 
 impl View {
-    fn new(session: Arc<Session>) -> Self {
+    fn new(session: Arc<Session>, reach: Reach) -> Self {
         Self {
             session,
             calls: tokio::sync::Mutex::default(),
@@ -192,7 +248,31 @@ impl View {
             more: Notify::new(),
             message_id: Mutex::new(uuid::Uuid::new_v4().to_string()),
             counted: Mutex::new(0),
+            reach,
+            joined: Mutex::new(0),
+            stopped: Mutex::default(),
         }
+    }
+
+    /// Shows the messages that joined the run where the model reads them.
+    fn show_joined(&self) {
+        let read = self.reach.steer.read_so_far();
+        let mut joined = lock(&self.joined);
+        for text in read.iter().skip(*joined) {
+            let letters = Letter::all_in(text);
+            if !letters.is_empty() {
+                letters
+                    .iter()
+                    .for_each(|l| self.session.update(&l.update()));
+                continue;
+            }
+            self.session.update(&json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": uuid::Uuid::new_v4().to_string(),
+                "content": super::content::text_block(text),
+            }));
+        }
+        *joined = read.len();
     }
 
     /// Shows a call that has not been shown, before it runs or is asked
@@ -209,6 +289,9 @@ impl View {
                 &entries,
                 session.abilities.plan_updates,
             ));
+            open = false;
+        } else if tool == plan::HAND_IN {
+            // It shows the spec itself, once that is complete.
             open = false;
         } else {
             let mut update = describe::call(id, tool, input, &session.cwd);
@@ -272,9 +355,18 @@ impl View {
             let open = calls.iter().filter(|(_, call)| call.open);
             open.map(|(id, _)| id.clone()).collect()
         };
+        let mut stopped = std::mem::take(&mut *lock(&self.stopped));
         for id in open {
-            self.end(&id, why, true).await;
+            let of_call = |note: &HookNote| note.call_id.as_ref() == Some(&id);
+            let by_hook = stopped.iter().position(of_call).map(|at| {
+                let note = stopped.remove(at);
+                // The reason first: the row shows only the beginning.
+                format!("{}\n{}.", note.text, crate::hooked::words(&note).0)
+            });
+            self.end(&id, by_hook.as_deref().unwrap_or(why), true).await;
         }
+        // Calls inside a script or of a subagent have no row of their own.
+        stopped.iter().for_each(|note| self.session.show_hook(note));
     }
 
     fn close_open(self: &Arc<Self>, why: &'static str) {
@@ -292,6 +384,7 @@ impl View {
         let session = &self.session;
         match event {
             AgentEvent::TurnStarted { .. } => {
+                self.show_joined();
                 *lock(&self.message_id) = uuid::Uuid::new_v4().to_string();
             }
             AgentEvent::ModelResponseChunk { text } => {
@@ -301,6 +394,10 @@ impl View {
                     "content": super::content::text_block(&text),
                 }));
             }
+            AgentEvent::ModelThinkingChunk { text } => session.update(&json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": super::content::text_block(&text),
+            })),
             AgentEvent::ToolCallRequested { call } => {
                 self.announce(&call.id, &call.tool, &call.input).await;
             }
@@ -324,6 +421,23 @@ impl View {
             AgentEvent::ToolExecutionFailed { call_id, error } if is_finish_check(&call_id) => {
                 self.end(&call_id, &error, true).await;
             }
+            // The model may have ticked a task or changed what one stands for.
+            AgentEvent::ToolExecutionCompleted { .. } | AgentEvent::ToolExecutionFailed { .. } => {
+                plan::settle(session);
+            }
+            AgentEvent::AutomaticCall {
+                call_id,
+                tool,
+                about,
+                input,
+                outcome,
+            } => session.update(&describe::automatic(
+                &call_id,
+                &tool,
+                &about,
+                &input,
+                outcome.as_ref(),
+            )),
             AgentEvent::TurnCompleted { usage, .. } => {
                 self.end_open("Not run: the rules or its input did not allow it.")
                     .await;
@@ -355,6 +469,8 @@ impl View {
                 let why = format!("{from} failed ({error_class}).");
                 session.tell("warning", &title, &why, false);
             }
+            AgentEvent::Hook(note) if note.call_id.is_some() => lock(&self.stopped).push(note),
+            AgentEvent::Hook(note) => session.show_hook(&note),
             _ => {}
         }
     }
@@ -394,6 +510,10 @@ impl OutputView for View {
         *changed = true;
         self.more.notify_one();
     }
+
+    fn leave(&self) -> Option<Arc<Notify>> {
+        Some(self.reach.leave.clone())
+    }
 }
 
 /// Gets the results of the calls, which the events do not carry.
@@ -426,6 +546,7 @@ struct EditorApproval {
     session: Arc<Session>,
     view: Arc<View>,
     auto: Option<Arc<AutoRun>>,
+    wraps: Wraps,
 }
 
 impl EditorApproval {
@@ -435,6 +556,9 @@ impl EditorApproval {
         grant: Option<&Grant>,
         note: Option<CardNote>,
     ) -> CardAnswer {
+        if let Some(hooks) = &self.session.hooks {
+            hooks.asks(&request.tool);
+        }
         // A call from inside a script has no id of its own.
         let own_id = request.call_id.is_none();
         let id = request
@@ -516,7 +640,8 @@ impl ApprovalHandler for EditorApproval {
         {
             return ApprovalOutcome::Denied;
         }
-        let grant = grant_of(request, &self.session.root);
+        let request = &self.wraps.open_request(request);
+        let grant = grant_of(request, &self.session.root, &self.wraps);
         let covered = grant.as_ref().is_some_and(|grant| {
             let given = lock(&self.session.grants);
             grant
@@ -537,6 +662,13 @@ impl ApprovalHandler for EditorApproval {
             None if covered => ApprovalOutcome::Approved,
             None => self.card(request, grant.as_ref(), None).await.outcome,
         }
+    }
+
+    async fn request_from_person(&self, request: &PermissionRequest, why: &str) -> ApprovalOutcome {
+        let request = &self.wraps.open_request(request);
+        self.card(request, None, Some(note_of_hook(why)))
+            .await
+            .outcome
     }
 }
 
@@ -567,6 +699,7 @@ mod tests {
             grant_of(
                 &request("shell", SideEffect::ExternalProcess, input),
                 &folder,
+                &Wraps::default(),
             )
         };
         let grant = shell("cargo test | tail -3").unwrap();
@@ -577,14 +710,30 @@ mod tests {
             grant_of(
                 &request("write_file", SideEffect::MutatesWorkspace, input),
                 &folder,
+                &Wraps::default(),
             )
         };
         assert_eq!(write("src/a.rs").unwrap().keys, [EDITS]);
         assert!(write("AGENTS.md").is_none());
         let mut again = request("notes.add", SideEffect::Network, json!({}));
-        assert_eq!(grant_of(&again, &folder).unwrap().keys, ["tool:notes.add"]);
+        let mut wraps = Wraps::default();
+        let grant = grant_of(&again, &folder, &wraps).unwrap();
+        assert_eq!(grant.keys, ["tool:notes.add"]);
+        wraps.each_time.insert("notes.add".into());
+        assert!(grant_of(&again, &folder, &wraps).is_none());
         again.after_interruption = true;
-        assert!(grant_of(&again, &folder).is_none());
+        assert!(grant_of(&again, &folder, &Wraps::default()).is_none());
+    }
+
+    #[test]
+    fn a_tool_behind_a_gateway_is_named_by_its_service() {
+        let shown = crate::approval::shown_tool;
+        let through = shown("gateos.notion__create_page");
+        assert_eq!(through, "notion: create_page (gateos)");
+        assert_eq!(shown("gateos.gateos__run_code"), "gateos: run_code");
+        assert_eq!(shown("codeos.replace_symbol"), "codeos.replace_symbol");
+        assert_eq!(shown("a.__init"), "a.__init");
+        assert_eq!(shown("shell"), "shell");
     }
 
     #[test]

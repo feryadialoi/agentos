@@ -20,11 +20,12 @@
 //!   cancellation unparks the worker: a host call that does not settle within
 //!   [`CANCEL_GRACE`] of the cancel is dropped.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agentos_core::permission::PermissionRequest;
+use agentos_core::hooks::{self, HookOutcome, HookedCall, RunHooks};
+use agentos_core::permission::{ApprovalOutcome, PermissionRequest};
 use agentos_core::{Decision, ToolContext, ToolError, ToolOutput};
 use rquickjs::{Context as JsContext, Function, Runtime as JsRuntime};
 use serde_json::{Value, json};
@@ -39,6 +40,8 @@ const DEFAULT_SEARCH_LIMIT: usize = 20;
 const CLOSE_MATCH_LIMIT: usize = 5;
 /// Minimum bigram similarity for a tool to count as a close match.
 const CLOSE_MATCH_THRESHOLD: f64 = 0.3;
+/// Numbers the calls of scripts, which hooks tell apart by it.
+static HOOKED_CALLS: AtomicU64 = AtomicU64::new(1);
 
 /// Runtime budget for one code execution.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -194,6 +197,7 @@ pub async fn execute(
             flags: flags.clone(),
             counters: counters.clone(),
             tool_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            hooks: hooks::current(),
         },
     ));
 
@@ -305,6 +309,7 @@ struct RouterState {
     flags: Arc<ShutdownFlags>,
     counters: Arc<Mutex<ExecutionSummary>>,
     tool_cache: Arc<tokio::sync::RwLock<Option<Vec<ToolSummary>>>>,
+    hooks: Option<Arc<RunHooks>>,
 }
 
 /// Router: the single actor that touches MCP. Generated code cannot.
@@ -373,14 +378,31 @@ async fn handle_call(
             return;
         }
     };
+    let mut call = HookedCall {
+        id: format!("mcp-{}", HOOKED_CALLS.fetch_add(1, Ordering::Relaxed)),
+        tool: format!("mcp__{}__{}", summary.server, summary.name),
+        input: arguments,
+    };
+    let hooked = match &state.hooks {
+        Some(hooks) => hooks.before(&call).await,
+        None => HookOutcome::default(),
+    };
+    if let Some(input) = &hooked.input {
+        call.input = input.clone();
+    }
+    let arguments = call.input.clone();
     let decision = state
         .gate
         .authorize(&summary.id, summary.side_effect, &arguments)
         .await;
-    let refusal = match decision {
-        Decision::Allow => None,
-        Decision::Deny => Some("denied by permission policy"),
-        Decision::Ask => ask_in_flight(&summary, &arguments, state).await,
+    let refusal = match (&hooked.block, hooked.decide(decision)) {
+        (Some(why), _) => Some(format!("denied by a hook: {why}")),
+        (None, Decision::Allow) => None,
+        (None, Decision::Deny) => Some("denied by permission policy".to_owned()),
+        (None, Decision::Ask) => {
+            let refusal = ask_in_flight(&summary, &arguments, hooked.ask.as_deref(), state).await;
+            refusal.map(str::to_owned)
+        }
     };
     if let Some(reason) = refusal {
         contract_bump(&state.counters, |c| c.permission_denials += 1);
@@ -393,7 +415,23 @@ async fn handle_call(
         return;
     }
     contract_bump(&state.counters, |c| c.mcp_calls += 1);
-    match state.source.call(&summary.id, arguments, &state.ctx).await {
+    let started = Instant::now();
+    let mut outcome = state.source.call(&summary.id, arguments, &state.ctx).await;
+    if let Some(hooks) = &state.hooks {
+        let result = match &outcome {
+            Ok(Value::String(text)) => Ok(text.clone()),
+            Ok(value) => Ok(value.to_string()),
+            Err(failure) => Err(failure.message.clone()),
+        };
+        let took = started.elapsed().as_millis() as u64;
+        let (instead, added) = hooks.after(call, result, took).await;
+        // The script reads the result; the model reads what was added.
+        hooks.put_beside(added);
+        if let (Some(instead), Ok(value)) = (instead, &mut outcome) {
+            *value = serde_json::from_str(&instead).unwrap_or(Value::String(instead));
+        }
+    }
+    match outcome {
         Ok(value) => {
             let body = serde_json::to_string(&json!({ "ok": true, "data": value }))
                 .unwrap_or_else(|_| fail_json("internal", "result not representable"));
@@ -509,6 +547,7 @@ fn bigram_similarity(query_grams: &[(char, char)], candidate: &str) -> f64 {
 async fn ask_in_flight(
     summary: &ToolSummary,
     arguments: &Value,
+    hook_asks: Option<&str>,
     state: &RouterState,
 ) -> Option<&'static str> {
     let Some(approval) = &state.ctx.approval else {
@@ -522,10 +561,19 @@ async fn ask_in_flight(
         after_interruption: false,
         call_id: None,
     };
+    let answer = async {
+        match hook_asks {
+            Some(why) => {
+                let outcome = approval.request_from_person(&request, why).await;
+                outcome == ApprovalOutcome::Approved
+            }
+            None => approval.request_approval(&request).await,
+        }
+    };
     tokio::select! {
         biased;
         _ = state.ctx.cancellation.cancelled() => Some("cancelled while awaiting approval"),
-        approved = approval.request_approval(&request) => {
+        approved = answer => {
             (!approved).then_some("approval was not granted (denied, expired, or nobody can approve)")
         }
     }

@@ -187,6 +187,7 @@ impl Reviewer {
             tools: Vec::new(),
             max_output_tokens: 2048,
             temperature: None,
+            effort: None,
         };
         // Without the id of the run: a provider that keeps state per run must
         // not mix the two conversations.

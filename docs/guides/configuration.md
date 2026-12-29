@@ -21,6 +21,7 @@ Deterministic rules:
   loading *fails* with a conflict — no file is silently ignored (migrate
   the file, see `migration-jsonc.md`).
 - Layered merge (global + project): ordinary keys are project-wins;
+  `mcpServers` of both are used, by name;
   **security-sensitive settings** (`permissions`, `server.api_key`) that
   differ between layers are a conflict error instead of a silent
   override.
@@ -38,6 +39,41 @@ Deterministic rules:
   by default (local servers such as Ollama).
 - `claude-code` entries use the login of the `claude` program and take no
   key. See "Claude subscription" in [providers.md](providers.md).
+
+## Nicknames
+
+`/config` in the chat changes these and the default model. It writes them to
+`~/.config/agentos/agentos.jsonc` and keeps your comments there.
+
+```jsonc
+{
+  "user": { "nickname": "Aloi" },   // what the agent calls you
+  "agent": { "nickname": "Naga" }   // what you call the agent; goes before `agent.name`
+}
+```
+
+A server (`agentos serve`) does not use `user.nickname`: its bots talk with many people.
+
+## Theme
+
+```jsonc
+{
+  "theme": "catppuccin-mocha"   // default: "auto"
+}
+```
+
+`auto` keeps the colors of your terminal and follows it when it goes from light to dark or back. `/theme` in the terminal chat lists the others and shows each one while you move through the list; enter saves it here. They need a terminal with true color. A name that does not exist gives a message and leaves `auto`.
+
+## Skills
+
+Skills are read from `.agents/skills` in the project, then the folders in
+`skills.directories`, then `~/.agents/skills`. In a folder of plugins
+(`<plugin>/.claude-plugin/plugin.json`, `<plugin>/skills/<skill>/SKILL.md`) a skill is
+called `plugin:skill`, such as `pr:describe`.
+
+```jsonc
+"skills": { "directories": ["~/Project/skillos/plugins"] }
+```
 
 ## Reference example
 
@@ -877,24 +913,26 @@ orchestration in one execution.
 
 ```jsonc
 {
+  // The same form as in Claude Code and other agents. Servers under the
+  // older `mcp.servers` are still read; the same name here wins.
+  "mcpServers": {
+    "github": {
+      "type": "stdio",            // or "http"; may be left out: a `url` alone is "http"
+      "command": "github-mcp-server",
+      "args": ["stdio"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}" }
+    },
+    "remote": {
+      "type": "http",
+      "url": "https://mcp.example.com/mcp",
+      "headers": { "Authorization": "Bearer ${MCP_TOKEN}" },
+      "timeoutMs": 120000         // per-request deadline for this server
+    }
+  },
   "mcp": {
     // "code" (default) or "direct" (one registered tool per MCP tool,
     // the legacy path; kept for compatibility).
-    "executionMode": "code",
-    "servers": {
-      "github": {
-        "transport": "stdio",       // "stdio" (default) or "http"
-        "command": "github-mcp-server",
-        "args": ["stdio"],
-        "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}" }
-      },
-      "remote": {
-        "transport": "http",
-        "url": "https://mcp.example.com/mcp",
-        "headers": { "Authorization": "Bearer ${MCP_TOKEN}" },
-        "timeoutMs": 120000         // per-request deadline for this server
-      }
-    }
+    "executionMode": "code"
   },
   "codeMode": {
     "timeoutSeconds": 30,      // JS execution only; time awaiting tools or approvals does not count
@@ -904,6 +942,13 @@ orchestration in one execution.
   }
 }
 ```
+
+Servers in the user-global file are there in every project. A project adds its
+own; for the same name the entry of the project wins.
+
+A remote server that wants a sign-in is shown as such under `/mcp` in
+`agentos code`: open it and choose "Sign in", and the browser does the rest.
+The tokens stay in `.agentos/mcp-auth.json` of the project.
 
 `${VAR}` interpolation happens at spawn/request time: raw credentials never
 appear in resolved configuration snapshots or execution traces. Missing
@@ -930,6 +975,146 @@ servers and toggles need a restart.
 Per-tool permission overrides apply to Code Mode ids as `server.name`
 (`"github.search": "deny"`), as exact rules of the MCP tool policy below; an
 exact rule under `permissions.mcp.tools` wins for the same id.
+
+### Extensions
+
+An extension makes a tool a part of the agent: it brings its MCP servers and
+says which of their tools is called without the model asking. It is one file,
+`*.jsonc` or `*.json`, in the folder `extensions` beside your configuration
+file (`~/.config/agentos/extensions/`). A project cannot bring one, and
+`agentos serve` does not load them.
+
+```jsonc
+// ~/.config/agentos/extensions/codeos.jsonc
+{
+  "name": "codeos",
+  "mcpServers": { "codeos": { "command": "codeos", "args": ["mcp"], "trustReadOnly": true } },
+  "on": {
+    // After the model or a command changed files.
+    "filesChanged": {
+      "tool": "codeos.diagnostics",
+      "input": { "files": "${files}" },   // the full paths
+      "match": ["*.rs", "*.py", "*.ts"],  // left out: every file
+      "clean": "nothing found"            // this answer is not told to the model
+    }
+  }
+}
+```
+
+`on.message` calls a tool when you send a message, before the model starts.
+`${message}` is what you wrote:
+
+```jsonc
+"message": { "tool": "memoryos.recall", "input": { "query": "${message}" }, "timeoutSeconds": 5 }
+```
+
+`channel` lets other agents write to a conversation in `agentos code` or an
+editor. The server gets the variables in `env` and sends the messages as they
+come. `${address}` is the name the conversation had before, so that it keeps
+it; the variable is left out the first time.
+
+```jsonc
+// ~/.config/agentos/extensions/fleetos.jsonc
+{
+  "name": "fleetos",
+  "mcpServers": { "fleetos": { "command": "fleetos", "args": ["mcp", "--kind", "claude"] } },
+  "channel": {
+    "server": "fleetos",
+    "env": { "FLEETOS_CHANNEL": "1", "FLEETOS_ENDPOINT": "${address}" }
+  }
+}
+```
+
+- When the agent is idle, a message starts a turn. When it works, it reads the
+  message at its next step.
+- A message of another agent allows nothing: your rules and cards stay as they
+  are, and auto mode does not take it for your words.
+- After 10 messages in a row without one from you the agent stops reading.
+  Enter with nothing typed lets the agents go on.
+- `/fleet` shows the other agents and lets you write to one yourself.
+
+A gateway may have one tool that runs the tool named in its input. `wraps`
+says where the real one stands, so that a card, an "always allow" and the
+rules in `permissions.mcp` are about that one:
+
+```jsonc
+// ~/.config/agentos/extensions/gateos.jsonc
+{
+  "name": "gateos",
+  "mcpServers": { "gateos": { "type": "http", "url": "https://gateos.example/mcp" } },
+  "wraps": { "gateos.gateos__call_tool": { "tool": "name", "input": "arguments" } },
+  // No "always allow" for these: a script can do anything.
+  "asksEachTime": ["gateos.gateos__run_code"],
+  // For the panel of /gate.
+  "gateway": { "server": "gateos", "command": "gateos" }
+}
+```
+
+`/gate` shows which connections of the gateway work and the latest calls.
+Enter tests the chosen one, or opens its page when it needs a sign-in, and
+space turns it off or on, for every client of the gateway. The panel asks the
+`gateos` program, so sign in once with `gateos login`.
+
+- The real tool is `gateos.notion__create_page` in a rule. A rule for
+  `gateos.gateos__call_tool` counts too, and the stricter of the two wins.
+- What a script does inside the gateway cannot be seen from here. To hold
+  it back, deny `gateos.gateos__run_code`.
+
+- Only a tool that its server marks as read-only (`readOnlyHint`) is called by itself.
+- A call that fails or takes longer than `timeoutSeconds` (20 when left out)
+  is shown to you and not told to the model. The run goes on.
+- For a server with the same name, your configuration wins.
+- A file with a mistake is named in a warning, and the others still work.
+
+### Hooks (`hooks`)
+
+A hook is a command of yours that runs at a fixed moment of a session. The
+format is that of Claude Code, so a hook written for it works here too. Hooks
+are read only from your own configuration file, never from one of a project.
+
+```jsonc
+// ~/.config/agentos/agentos.jsonc
+{
+  "hooks": {
+    "PreToolUse": [{
+      "matcher": "Bash",
+      "hooks": [{
+        "type": "command",
+        "if": "Bash(rm *)",
+        "command": "echo 'Use the trash instead of rm' >&2; exit 2"
+      }]
+    }],
+    "PostToolUse": [{
+      "matcher": "Edit|Write",
+      "hooks": [{ "type": "command", "command": "jq -r .tool_input.file_path | xargs prettier --write" }]
+    }]
+  }
+}
+```
+
+| Event | When | What a hook can do |
+|---|---|---|
+| `SessionStart` | a session opens | add to the first message, set variables through `CLAUDE_ENV_FILE` |
+| `UserPromptSubmit` | you send a message | stop it, add to it |
+| `PreToolUse` | before a call | stop it, ask you, allow it, change its input |
+| `PostToolUse`, `PostToolUseFailure` | after a call | add to the result, or replace it |
+| `Stop` | the model is done | make it go on |
+| `Notification` | a card waits, or nothing was typed for 60 s | tell you, for example with a desktop notification |
+| `SessionEnd` | the session closes | clean up |
+
+- A hook reads one JSON object from standard input. Exit code 2 stops what it
+  checks, with standard error as the reason. Any other failure is shown to you
+  and stops nothing, unless the hook has `"onFailure": "block"`.
+- `matcher` and `if` know a tool by its name here and by the one in Claude
+  Code: `Bash` is `shell`, `Edit` is `edit_file`. A tool of an MCP server is
+  `mcp__<server>__<tool>`.
+- `args` runs `command` as a program without a shell, `timeout` is in seconds,
+  and `"async": true` does not wait for the hook.
+- A hook that allows a call saves you the question, but no rule that denies,
+  no plan mode and no card for a dangerous command.
+- `/hooks` in the chat lists them. `"disableAllHooks": true` switches all off.
+- They run in the chat, in an editor and in `agentos run`, not in
+  `agentos serve`. What is not there is listed in `specs/hooks.md`.
 
 ### Auto mode (`permissions.mode`)
 
@@ -997,7 +1182,7 @@ restart the next call asks again.
       // Catch-all for unmatched tools. Absent → session default.
       "default": "ask",
       // Trust decision per server namespace (must name a configured
-      // `mcp.servers` entry; unknown names warn at startup).
+      // `mcpServers` entry; unknown names warn at startup).
       "servers": {
         "gateos": "allow",    // this whole server is operator-trusted
         "playwright": "ask"

@@ -486,10 +486,14 @@ pub(crate) fn handle_sse_event(
                         }
                     }
                 }
-                Some("thinking_delta") | Some("signature_delta") => {
-                    // Reasoning content is observed but not surfaced as text.
-                    Ok(None)
+                Some("thinking_delta") => {
+                    let text = data.pointer("/delta/thinking").and_then(Value::as_str);
+                    let text = text.filter(|text| !text.is_empty());
+                    Ok(text.map(|text| ProviderEvent::ThinkingDelta {
+                        text: text.to_owned(),
+                    }))
                 }
+                Some("signature_delta") => Ok(None),
                 other => Err(ProviderError::Protocol(format!(
                     "unsupported delta type {other:?}"
                 ))),
@@ -655,6 +659,14 @@ fn build_request_body(request: &ModelRequest) -> Value {
     );
     if let Some(system) = request.system.as_deref().filter(|s| !s.is_empty()) {
         obj.insert("system".into(), Value::String(system.to_owned()));
+    }
+    // Only when the person chose it: older models know neither.
+    if let Some(effort) = request.effort {
+        obj.insert("output_config".into(), json!({ "effort": effort.as_str() }));
+        obj.insert(
+            "thinking".into(),
+            json!({ "type": "adaptive", "display": "summarized" }),
+        );
     }
     if let Some(temp) = request.temperature {
         obj.insert("temperature".into(), json!(temp));
@@ -926,6 +938,9 @@ mod tests {
             errors.is_empty(),
             "stream must survive thinking blocks: {errors:?}"
         );
+        assert!(
+            matches!(&events[0], Ok(ProviderEvent::ThinkingDelta { text }) if text == "reasoning...")
+        );
 
         let completed = events
             .into_iter()
@@ -1114,12 +1129,15 @@ mod tests {
             }],
             max_output_tokens: 99,
             temperature: Some(0.5),
+            effort: Some(agentos_core::model::Effort::Low),
         };
         let body = build_request_body(&request);
         assert_eq!(body["model"], "claude-sonnet-4-5");
         assert_eq!(body["max_tokens"], 99);
         assert_eq!(body["system"], "sys");
         assert_eq!(body["temperature"], 0.5);
+        assert_eq!(body["output_config"]["effort"], "low");
+        assert_eq!(body["thinking"]["type"], "adaptive");
         assert_eq!(body["stream"], true);
         assert_eq!(body["tools"][0]["name"], "t");
         assert_eq!(body["messages"][0]["role"], "user");

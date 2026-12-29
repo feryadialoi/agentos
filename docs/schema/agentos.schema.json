@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Config",
-  "description": "Validated configuration sections (all fields optional; `None` falls\nthrough the precedence chain).\n\n```toml\n[agent]\nname = \"default\"\nmax_turns = 50\n\n[model]\nname = \"anthropic/claude-sonnet-4-5\"\n\n[workspace]\nroot = \".\"\n\n[permissions]\ndefault = \"ask\"              # allow | ask | deny\nremember_approvals = true\n\n[permissions.tools]\nshell = \"allow\"              # per-tool override\n\n[sessions]\nenabled = true\ndb = \".agentos/sessions.sqlite3\"\ndatabase_url_env = \"AGENTOS_DATABASE_URL\"\n\n[server]\nhost = \"127.0.0.1\"\nport = 8089\napi_key = \"secret\"           # prefer the AGENTOS_API_KEY env over files\n\n[context]\ncompaction = \"sliding\"       # none | sliding | summarize\nsoft_tokens = 100000         # compaction trigger threshold\nread_file_elide_unchanged = false  # byte-exact re-read elision (opt-in)\n\n[skills]\nenabled = true\nglobal = true                # also read ~/.agents/skills\n\n[mcp.servers.stdio-echo]\ncommand = \"/path/to/server\"\nargs = [\"--flag\"]\nenv = { \"KEY\" = \"value\" }\n```",
+  "description": "Validated configuration sections (all fields optional; `None` falls\nthrough the precedence chain).\n\n```toml\n[agent]\nname = \"default\"\nmax_turns = 50\n\n[model]\nname = \"anthropic/claude-sonnet-4-5\"\n\n[workspace]\nroot = \".\"\n\n[permissions]\ndefault = \"ask\"              # allow | ask | deny\nremember_approvals = true\n\n[permissions.tools]\nshell = \"allow\"              # per-tool override\n\n[sessions]\nenabled = true\ndb = \".agentos/sessions.sqlite3\"\ndatabase_url_env = \"AGENTOS_DATABASE_URL\"\n\n[server]\nhost = \"127.0.0.1\"\nport = 8089\napi_key = \"secret\"           # prefer the AGENTOS_API_KEY env over files\n\n[context]\ncompaction = \"sliding\"       # none | sliding | summarize\nsoft_tokens = 100000         # compaction trigger threshold\nread_file_elide_unchanged = false  # byte-exact re-read elision (opt-in)\n\n[skills]\nenabled = true\nglobal = true                # also read ~/.agents/skills\n\n[mcpServers.stdio-echo]\ncommand = \"/path/to/server\"\nargs = [\"--flag\"]\nenv = { \"KEY\" = \"value\" }\n```",
   "type": "object",
   "properties": {
     "$schema": {
@@ -75,6 +75,14 @@
         }
       ]
     },
+    "disableAllHooks": {
+      "description": "Switches all hooks off.",
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "default": null
+    },
     "fallback_cooldown_seconds": {
       "description": "Seconds a model that failed is skipped before it is probed again\n(default 300). `0` tries it first on every request.",
       "type": [
@@ -94,6 +102,19 @@
       "default": null,
       "items": {
         "type": "string"
+      }
+    },
+    "hooks": {
+      "description": "Commands that run at fixed moments of a session on this computer, by\nevent, in the form of Claude Code. Only the user's own file counts.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/HookGroup"
+        }
       }
     },
     "identity": {
@@ -127,6 +148,16 @@
           "type": "null"
         }
       ]
+    },
+    "mcpServers": {
+      "description": "MCP servers by name, in the form other agents use too. Read into\n`mcp.servers`, the older place for them.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "$ref": "#/$defs/McpServerEntry"
+      }
     },
     "memory": {
       "description": "Conversational memory backend (v0.15, ADR 0040).",
@@ -205,6 +236,24 @@
       "anyOf": [
         {
           "$ref": "#/$defs/SkillsSection"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "theme": {
+      "description": "Colors of the terminal chat: `\"auto\"` follows the terminal, light or\ndark (the default); `/theme` in `agentos code` lists the others.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "user": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/UserSection"
         },
         {
           "type": "null"
@@ -300,6 +349,14 @@
           "minimum": 0
         },
         "name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "nickname": {
+          "description": "What you call the agent. Goes before `name`.",
           "type": [
             "string",
             "null"
@@ -827,6 +884,88 @@
         }
       },
       "additionalProperties": false
+    },
+    "HookEntry": {
+      "type": "object",
+      "properties": {
+        "args": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        },
+        "async": {
+          "description": "Runs while the agent goes on. It cannot stop anything then.",
+          "type": "boolean",
+          "default": false
+        },
+        "asyncRewake": {
+          "type": "boolean",
+          "default": false
+        },
+        "command": {
+          "description": "A line for `sh`, or with `args` the program.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "if": {
+          "description": "Only for calls that match, such as `Bash(git *)` or `Edit(*.ts)`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "onFailure": {
+          "description": "`block`: what it checks is also stopped when the hook itself fails.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "timeout": {
+          "description": "Seconds it may take.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "default": null
+        },
+        "type": {
+          "description": "Only `command` runs.",
+          "type": "string",
+          "default": ""
+        }
+      }
+    },
+    "HookGroup": {
+      "description": "Hooks of one event for the same tools. What AgentOS does not know in it is\nnamed in a warning or ignored: such files are also written for Claude Code.",
+      "type": "object",
+      "properties": {
+        "hooks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HookEntry"
+          }
+        },
+        "matcher": {
+          "description": "The names of tools, separated by `|`, or a regular expression.\nWithout it: all.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      }
     },
     "IdentitySection": {
       "description": "Operator-selectable companion identity (v0.12). Presentation-only\nconfiguration: the package cannot alter authorization or policy\n(enforced structurally by `agentos-identity`, not trusted here).",
@@ -1745,7 +1884,7 @@
       "type": "object",
       "properties": {
         "directories": {
-          "description": "Additional search roots for skill packages (alternating with the\nbuilt-ins `.agents/skills` and `~/.agents/skills`). Relative paths\nresolve against the config source root.",
+          "description": "Additional search roots for skill packages (alternating with the\nbuilt-ins `.agents/skills` and `~/.agents/skills`). Relative paths\nresolve against the config source root, `~/` is your home. In a\nfolder of plugins each skill is called `plugin:skill`.",
           "type": [
             "array",
             "null"
@@ -1765,6 +1904,21 @@
         "global": {
           "type": [
             "boolean",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "UserSection": {
+      "description": "`user`: the person at this machine. Bots for other people do not use it.",
+      "type": "object",
+      "properties": {
+        "nickname": {
+          "description": "What the agent calls you.",
+          "type": [
+            "string",
             "null"
           ],
           "default": null

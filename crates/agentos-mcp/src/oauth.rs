@@ -109,6 +109,10 @@ pub struct TokenSet {
     pub expires_at_ms: Option<u64>,
     /// The registered client id used during the exchange.
     pub client_id: String,
+    /// The server it was issued for: an entry that takes the name of another
+    /// must not get its token. Absent in older stores.
+    #[serde(default)]
+    pub url: Option<String>,
 }
 
 /// A pending login awaiting the browser round trip.
@@ -218,6 +222,15 @@ pub struct OAuthRuntime {
     generation: AtomicU64,
 }
 
+/// The saved tokens of this server, when they were issued for its URL.
+fn stored_tokens(params: &OAuthParams) -> Option<TokenSet> {
+    let set = Store::load(&params.store_path)
+        .tokens
+        .remove(&params.server)?;
+    let is_its = set.url.as_ref().is_none_or(|url| *url == params.url);
+    is_its.then_some(set)
+}
+
 impl std::fmt::Debug for OAuthRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OAuthRuntime")
@@ -231,9 +244,7 @@ impl OAuthRuntime {
     /// Loads the cached token set (if any); an expired token is kept
     /// and repaired by the next request's refresh.
     pub fn session(params: OAuthParams) -> Arc<Self> {
-        let tokens = Store::load(&params.store_path)
-            .tokens
-            .remove(&params.server);
+        let tokens = stored_tokens(&params);
         Arc::new(Self {
             params,
             tokens: RwLock::new(tokens),
@@ -264,9 +275,7 @@ impl OAuthRuntime {
     /// rotated the refresh token. Without this a running agent would keep
     /// presenting spent tokens until restart.
     fn sync_from_store(&self) -> Option<TokenSet> {
-        let stored = Store::load(&self.params.store_path)
-            .tokens
-            .remove(&self.params.server);
+        let stored = stored_tokens(&self.params);
         let mut tokens = self.tokens.write().expect("oauth token lock");
         let changed = tokens.as_ref().map(|set| &set.access_token)
             != stored.as_ref().map(|set| &set.access_token);
@@ -451,6 +460,7 @@ impl OAuthRuntime {
             refresh_token: issued.refresh_token.or(previous_refresh),
             expires_at_ms,
             client_id,
+            url: Some(self.params.url.clone()),
         };
         let server = self.params.server.clone();
         let stored = set.clone();

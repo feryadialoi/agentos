@@ -32,12 +32,15 @@
 pub mod auto_mode;
 pub mod builder;
 pub mod config;
+pub mod extensions;
+pub mod hooks;
 pub mod knowledge_registration;
 pub mod mcp_hub;
 pub mod mcp_policy;
 pub mod mcp_registration;
 pub mod policies;
 pub mod providers;
+pub mod wraps;
 
 use std::sync::Arc;
 

@@ -27,6 +27,8 @@ pub struct Record {
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
     pub system: Option<SystemPrompt>,
     pub updated_at_ms: u64,
 }
@@ -54,20 +56,25 @@ impl Records {
         let Some(file) = self.file(&record.id) else {
             return Err(std::io::Error::other("there is no home folder"));
         };
-        let folder = file.parent().unwrap_or(Path::new("."));
-        std::fs::create_dir_all(folder)?;
-        let new = file.with_extension(format!("{}.new", uuid::Uuid::new_v4().simple()));
-        std::fs::write(&new, serde_json::to_vec(record)?)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o600))?;
-        }
-        std::fs::rename(&new, &file)
+        write_private(&file, &serde_json::to_vec(record)?)
+    }
+
+    /// Where the messages of other agents to the session wait.
+    pub fn mail(&self, id: &str) -> Option<PathBuf> {
+        Some(self.file(id)?.with_extension("mail"))
+    }
+
+    /// Where the approved plan of a folder is kept.
+    pub fn plan(&self, folder: &Path) -> Option<PathBuf> {
+        use sha2::Digest as _;
+        let name = sha2::Sha256::digest(folder.as_os_str().as_encoded_bytes());
+        let name: String = name[..16].iter().map(|b| format!("{b:02x}")).collect();
+        let plans = self.0.as_ref()?.with_file_name("plans");
+        Some(plans.join(format!("{name}.json")))
     }
 
     pub fn remove(&self, id: &str) {
-        if let Some(file) = self.file(id) {
+        for file in [self.file(id), self.mail(id)].into_iter().flatten() {
             let _ = std::fs::remove_file(file);
         }
     }
@@ -106,6 +113,20 @@ impl Records {
         }
         Ok(out)
     }
+}
+
+/// Writes the whole file or nothing, for its owner only.
+pub fn write_private(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let folder = file.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(folder)?;
+    let new = file.with_extension(format!("{}.new", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&new, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&new, file)
 }
 
 fn read_file(path: &Path) -> Option<Record> {
@@ -163,6 +184,23 @@ pub fn rfc3339(ms: u64) -> String {
     )
 }
 
+/// The other way round, to the second; only for times in UTC.
+pub fn ms_of(time: &str) -> Option<u64> {
+    let time = time.strip_suffix('Z')?;
+    let part = |from: usize, to: usize| time.get(from..to)?.parse::<u64>().ok();
+    let (year, month, day) = (part(0, 4)?, part(5, 7)?, part(8, 10)?);
+    let seconds = part(11, 13)? * 3600 + part(14, 16)? * 60 + part(17, 19)?;
+    if year < 1970 || !(1..=12).contains(&month) || day == 0 {
+        return None;
+    }
+    // Howard Hinnant's `days_from_civil`: a year starts in March.
+    let year = year - u64::from(month <= 2);
+    let month = (month + 9) % 12;
+    let day_of_year = (153 * month + 2) / 5 + day - 1;
+    let days = 365 * year + year / 4 - year / 100 + year / 400 + day_of_year;
+    Some((days.checked_sub(719_468)? * 86_400 + seconds) * 1000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,6 +210,13 @@ mod tests {
         assert_eq!(rfc3339(0), "1970-01-01T00:00:00.000Z");
         assert_eq!(rfc3339(1_709_210_096_789), "2024-02-29T12:34:56.789Z");
         assert_eq!(rfc3339(1_798_761_599_000), "2026-12-31T23:59:59.000Z");
+        for ms in [0, 1_709_210_096_000, 1_798_761_599_000, 951_782_400_000] {
+            assert_eq!(ms_of(&rfc3339(ms)), Some(ms));
+        }
+        assert_eq!(ms_of("1970-01-01T00:00:01Z"), Some(1000));
+        for bad in ["", "Z", "yesterday", "2026-13-01T00:00:00Z", "2026-12-29"] {
+            assert_eq!(ms_of(bad), None, "{bad}");
+        }
     }
 
     // spec: acp-server.R-006
@@ -189,6 +234,7 @@ mod tests {
                     title_is_theirs: false,
                     mode: "default".into(),
                     model: None,
+                    effort: None,
                     system: None,
                     // Pairs of the same time.
                     updated_at_ms: number / 2,

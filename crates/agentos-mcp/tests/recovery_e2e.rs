@@ -31,8 +31,15 @@ fn tool_context(workspace: &Path) -> ToolContext {
     }
 }
 
+/// The servers of the person who runs the tests are not part of them.
+fn without_user_config() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe { std::env::set_var("AGENTOS_USER_CONFIG", "") });
+}
+
 /// A workspace configuring one stdio server `fake` with the given env.
 fn stdio_workspace(env: &[(&str, &str)]) -> tempfile::TempDir {
+    without_user_config();
     let dir = tempfile::tempdir().expect("tmp");
     std::fs::create_dir_all(dir.path().join(".agentos")).unwrap();
     let env: serde_json::Map<String, Value> = env

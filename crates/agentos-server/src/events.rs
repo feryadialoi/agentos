@@ -240,6 +240,9 @@ pub fn translate(event: &agentos::AgentEvent) -> Option<ExecutionEvent> {
         E::TurnCompleted { .. } => return None, // usage rides the terminal event
         E::RunStarted { .. } => return None,    // supervisor stamps execution.started
         E::RunStateEntered { .. } => return None, // implicit in this surface
+        E::ModelThinkingChunk { .. } => return None, // only for a local terminal or editor
+        // A server has no extensions and no hooks.
+        E::AutomaticCall { .. } | E::Hook(_) => return None,
         E::RunCompleted { .. } | E::RunFailed { .. } | E::RunCancelled { .. } => return None,
         E::TurnStarted { index } => ExecutionEvent::TurnStarted { index: *index },
         E::ModelRequestStarted { model } => ExecutionEvent::ModelRequestStarted {

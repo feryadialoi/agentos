@@ -49,8 +49,30 @@ sequenceDiagram
 - **Live output.** The last 16 KB of a running command, whole lines only, at most 5 times a second.
 - **Permission.** Plan mode first, then the rules of the configuration, then the mode, the "Always allow" of the
   session and auto mode, then the person. No answer means not run.
+- **Plan mode** (`specs/plan-mode.md`, `plan.rs`) lets the model write `specs/<name>.md` and nothing else. The tool
+  `hand_in_plan` checks the spec (also with `specos lint`), shows it as a call of the kind `switch_mode` and asks how
+  to go on; only that answer or the person leaves the mode. The tool `finish_task` ticks a task after `specos check`,
+  else after the finish check, else after the person says so. The approved plan and the proofs of its ticks are in
+  `~/.agentos/acp/plans/`, outside the project, and a tick of the model without a proof is taken back.
 - **Attached files** come behind a marker at the end of the message. Auto mode and the replay ignore what is
   behind it.
+- **Messages of other agents** arrive through the `channel` of an extension (FleetOS). Each is written to
+  `~/.agentos/acp/sessions/<id>.mail` (0600) first, because the channel sends it once, and leaves the file when the
+  conversation has it. A running turn reads it at its next step. Else a client that says
+  `clientCapabilities._meta.agentos.mail` gets `_agentos/mail` and starts a turn with an empty prompt and
+  `_meta["agentos.dev/mail"]`; other clients get a notice, and the message goes with the next prompt. They stand
+  behind the marker of attached files, so they never count as the person's words. After 10 without a prompt of the
+  person the server refuses more until the client sends `goOn`.
+- **`_agentos/fleet`** lists the other agents, follows the workers with `follow: true` (from `fleetos events`, no
+  polling), and with `to` and `text` sends a message of the person.
+- **`_agentos/gate`** lists the connections behind the gateway of an extension and the latest calls, after `action`
+  (`test`, `enable`, `disable`, `open`) on `slug` if given. It runs the gateway's own program (`gate.rs`), which has
+  the person's sign-in.
+- **Hooks** of the person (`specs/hooks.md`) run at the fixed moments of a session. SessionStart begins with the
+  answer to `session/new`, and the first prompt waits for it. A prompt that a hook stops ends with `refusal` and
+  `_meta["agentos.dev/blocked"]`, and nothing of it is stored. A call that a hook stops ends with its reason; other
+  words of a hook are notices. A client with `_meta.agentos.terminal` gets `_agentos/terminal` with sequences for
+  its terminal. `_agentos/hooks` lists the hooks.
 - **End.** When the input ends or on SIGTERM: turns are cancelled, up to 4 s to store, exit 0.
 
 ## Configuration
@@ -83,6 +105,9 @@ sequenceDiagram
 - `crates/agentos-cli/src/acp/host.rs`: `HostSession`, `EditorFiles`, `PlanPolicy`, `PlanGate`, `AskUser`
 - `crates/agentos-cli/src/acp/content.rs`: `Prompt`, `written`, `replay`
 - `crates/agentos-cli/src/acp/describe.rs`: titles, diffs, results; `records.rs`; `setup.rs`
+- `crates/agentos-cli/src/acp/mail.rs` (`Letter`, `Mailbox`) and `fleet.rs`; `crates/agentos/src/mcp_hub.rs`: `listen`
+- `crates/agentos-cli/src/hooked.rs` (`Hooked`: the hooks of a session), `crates/agentos/src/hooks/` (reads and runs
+  them), `crates/agentos-core/src/hooks.rs` (the contract); `crates/agentos-cli/tests/hooks.rs`
 - `crates/agentos-cli/src/main.rs`: `build_agent_builder`
 - `crates/agentos-tools/src/host.rs`: `HostFiles`, `show_output`
 - `crates/agentos-cli/tests/acp.rs`, `tests/acp/editor.rs`: an editor that checks every message against

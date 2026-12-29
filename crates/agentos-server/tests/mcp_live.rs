@@ -92,6 +92,9 @@ impl Harness {
 }
 
 async fn start(up: Arc<AtomicBool>) -> Harness {
+    // The servers of the person who runs the tests are not part of them.
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe { std::env::set_var("AGENTOS_USER_CONFIG", "") });
     let mcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");

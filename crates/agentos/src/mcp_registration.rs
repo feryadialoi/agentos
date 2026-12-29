@@ -16,6 +16,7 @@ use agentos_codemode::tools::{McpDiscoverTool, McpExecuteTool};
 
 use crate::builder::AgentBuilder;
 use crate::config::{Config, McpServerEntry};
+use crate::extensions::Extensions;
 
 /// What the registration function left behind: clients to keep alive and
 /// any non-fatal warnings (one broken server never blocks the agent).
@@ -79,7 +80,10 @@ pub fn transport_for(
     entry: &McpServerEntry,
 ) -> Result<agentos_mcp::client::Transport, String> {
     use agentos_mcp::client::{HttpConfig, Transport};
-    let declared = entry.transport.as_deref().unwrap_or("stdio");
+    // Other clients take an entry with only a `url` for a remote server.
+    let remote = entry.url.is_some() && entry.command.is_none();
+    let usual = if remote { "http" } else { "stdio" };
+    let declared = entry.transport.as_deref().unwrap_or(usual);
     let expand = |value: &str| match entry.literal {
         true => Some(value.to_owned()),
         false => agentos_mcp::client::expand_env_vars(value),
@@ -108,13 +112,12 @@ pub fn transport_for(
         "stdio" => {}
         other => return Err(format!("server {name}: unknown transport {other:?}")),
     }
-    // A bare `url` reads as a remote server from other clients'
-    // conventions; silently ignoring it would spawn a half-configured
-    // stdio server. Refuse exactly like the http-without-url case.
+    // Silently ignoring the `url` would spawn a half-configured stdio
+    // server. Refuse exactly like the http-without-url case.
     if entry.url.is_some() {
         return Err(format!(
-            "server {name}: has `url` but transport defaults to \"stdio\"; \
-             add \"type\": \"http\" (or set \"transport\": \"http\")"
+            "server {name}: has a `url` but would run as \"stdio\"; remove `command` and \
+             \"type\": \"stdio\" for a remote server, or remove `url`"
         ));
     }
     let command = entry.command.clone().ok_or_else(|| {
@@ -179,7 +182,12 @@ pub fn oauth_runtime_for(
     entry: &McpServerEntry,
     workspace: &Path,
 ) -> Result<Option<std::sync::Arc<agentos_mcp::oauth::OAuthRuntime>>, String> {
-    if entry.auth.as_deref() != Some("oauth") {
+    // An entry in the common format does not say that its server wants a
+    // sign-in: that it has one is enough.
+    let asks = entry.auth.as_deref() == Some("oauth");
+    let own_header = |name: &String| name.eq_ignore_ascii_case("authorization");
+    let may = entry.auth.is_none() && entry.url.is_some() && !entry.headers.keys().any(own_header);
+    if !asks && !may {
         return Ok(None);
     }
     let url = entry.url.clone().ok_or_else(|| {
@@ -188,7 +196,8 @@ pub fn oauth_runtime_for(
     let public_base =
         std::env::var("AGENTOS_PUBLIC_URL").unwrap_or_else(|_| "http://127.0.0.1:4096".to_owned());
     let params = agentos_mcp::oauth::params_for(name, &url, workspace, &public_base);
-    Ok(Some(agentos_mcp::oauth::OAuthRuntime::session(params)))
+    let runtime = agentos_mcp::oauth::OAuthRuntime::session(params);
+    Ok((asks || runtime.has_token()).then_some(runtime))
 }
 
 /// Connects configured MCP servers and installs the agent-facing tool
@@ -199,7 +208,8 @@ pub async fn register_configured(
     policy_gate: agentos_codemode::GateRef,
     control: Option<std::sync::Arc<dyn McpRuntimeControl>>,
 ) -> Result<(AgentBuilder, LoadedMcp), String> {
-    register_with(builder, workspace, policy_gate, control, None).await
+    let none = Extensions::default();
+    register_with(builder, workspace, policy_gate, control, None, &none).await
 }
 
 /// Servers that the program hosting the agent brings along.
@@ -210,6 +220,16 @@ pub struct HostServers {
     pub servers: std::collections::BTreeMap<String, McpServerEntry>,
     /// Where the configured stdio servers start.
     pub folder: std::path::PathBuf,
+    /// Set by a program that takes the messages of the channel.
+    pub listener: Option<Listener>,
+}
+
+/// Who takes the messages of the channel of an extension.
+#[derive(Debug, Clone)]
+pub struct Listener {
+    pub notices: agentos_mcp::client::NoticeSender,
+    /// Under which name the channel knew this conversation before.
+    pub address: Option<String>,
 }
 
 /// Like [`register_configured`], with the servers of the hosting program.
@@ -220,6 +240,7 @@ pub async fn register_with(
     policy_gate: agentos_codemode::GateRef,
     control: Option<std::sync::Arc<dyn McpRuntimeControl>>,
     host: Option<&HostServers>,
+    extensions: &Extensions,
 ) -> Result<(AgentBuilder, LoadedMcp), String> {
     let config = Config::load(workspace).map_err(|e| format!("config: {e}"))?;
     let mut servers = config
@@ -227,6 +248,7 @@ pub async fn register_with(
         .as_ref()
         .and_then(|m| m.servers.clone())
         .unwrap_or_default();
+    extensions.add_servers(&mut servers);
     if let Some(host) = host {
         for entry in servers.values_mut() {
             entry.folder = Some(host.folder.clone());
@@ -241,7 +263,12 @@ pub async fn register_with(
     let code_mode = config.code_mode.clone();
 
     let hub = crate::mcp_hub::McpHub::new(workspace, servers.clone());
-    let mut warnings = Vec::new();
+    let listener = host.and_then(|host| host.listener.as_ref());
+    if let Some((channel, listener)) = extensions.channel().zip(listener) {
+        let env = channel.env_for(listener.address.as_deref());
+        hub.listen(&channel.server, env, listener.notices.clone());
+    }
+    let mut warnings = extensions.warnings.clone();
     let mut connected = Vec::new();
     let mut unavailable = Vec::new();
 
@@ -311,7 +338,9 @@ pub async fn register_with(
     }
 
     Ok((
-        builder.with_mcp_hub(hub.clone()),
+        builder
+            .with_mcp_hub(hub.clone())
+            .with_extensions(extensions.running(hub.clone())),
         LoadedMcp {
             instructions: server_instructions(&hub.clients()),
             clients: hub.clients(),

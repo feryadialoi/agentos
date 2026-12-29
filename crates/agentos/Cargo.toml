@@ -18,10 +18,13 @@ agentos-codemode.workspace = true
 agentos-knowledge.workspace = true
 async-trait.workspace = true
 futures.workspace = true
+glob.workspace = true
 json5.workspace = true
+regex.workspace = true
 serde.workspace = true
 schemars.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -30,5 +33,4 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

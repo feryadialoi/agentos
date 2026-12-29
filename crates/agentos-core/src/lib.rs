@@ -9,6 +9,7 @@
 //! `agentos-provider`, `agentos-tools` and `agentos-runtime`.
 
 pub mod events;
+pub mod hooks;
 pub mod ids;
 pub mod message;
 pub mod metrics;

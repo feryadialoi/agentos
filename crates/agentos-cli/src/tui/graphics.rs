@@ -23,6 +23,26 @@ pub struct Caps {
     pub cell_h: u16,
 }
 
+impl Caps {
+    /// Takes the cell size the terminal has now. Returns whether it is a new
+    /// one.
+    pub fn update_cell(&mut self) -> bool {
+        if cell_size_override().is_some() {
+            return false;
+        }
+        let Ok(ws) = crossterm::terminal::window_size() else {
+            return false;
+        };
+        let w = ws.width.checked_div(ws.columns).unwrap_or(0);
+        let h = ws.height.checked_div(ws.rows).unwrap_or(0);
+        if w == 0 || h == 0 || (w, h) == (self.cell_w, self.cell_h) {
+            return false;
+        }
+        (self.cell_w, self.cell_h) = (w, h);
+        true
+    }
+}
+
 /// Asks the terminal whether it speaks the kitty graphics protocol and how big a cell is.
 /// Must run in raw mode, before anything else reads stdin.
 pub fn probe() -> Caps {
@@ -31,19 +51,12 @@ pub fn probe() -> Caps {
         cell_w: 0,
         cell_h: 0,
     };
+    caps.update_cell();
 
-    if let Ok(ws) = crossterm::terminal::window_size()
-        && ws.width > 0
-        && ws.columns > 0
-        && ws.rows > 0
-    {
-        caps.cell_w = ws.width / ws.columns;
-        caps.cell_h = ws.height / ws.rows;
-    }
-
-    // A 1x1 query image, the cell size report, then primary device attributes. Every
-    // terminal answers DA1, so its reply marks the end of whatever else came back.
-    let query = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[c";
+    // A 1x1 query image, the cell size report, the background color, then primary device
+    // attributes. Every terminal answers DA1, so its reply marks the end of whatever else
+    // came back.
+    let query = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b]11;?\x1b\\\x1b[c";
     let mut out = io::stdout();
     if out
         .write_all(query.as_bytes())
@@ -52,6 +65,9 @@ pub fn probe() -> Caps {
     {
         let reply = read_until_da1(Duration::from_millis(600));
         caps.kitty = reply.contains("_Gi=31;OK");
+        if let Some(ground) = parse_ground(&reply) {
+            super::theme::set_ground(ground);
+        }
         if let Some((h, w)) = parse_cell_size(&reply) {
             caps.cell_w = w;
             caps.cell_h = h;
@@ -67,6 +83,29 @@ pub fn probe() -> Caps {
         caps.cell_h = 16;
     }
     caps
+}
+
+/// Asks the terminal for its background again, after it may have changed
+/// between light and dark. Nothing else may read stdin meanwhile.
+pub fn probe_ground() -> bool {
+    let mut out = io::stdout();
+    let asked = out.write_all(b"\x1b]11;?\x1b\\\x1b[c");
+    if asked.and_then(|()| out.flush()).is_err() {
+        return false;
+    }
+    let reply = read_until_da1(Duration::from_millis(200));
+    parse_ground(&reply).is_some_and(super::theme::set_ground)
+}
+
+/// Makes the background of the terminal that of the theme, so that no edge
+/// of another color stays around the text. `None`: its own again.
+pub fn paint_ground(ground: Option<(u8, u8, u8)>) {
+    let mut out = io::stdout();
+    let _ = match ground {
+        Some((r, g, b)) => write!(out, "\x1b]11;rgb:{r:02x}/{g:02x}/{b:02x}\x1b\\"),
+        None => write!(out, "\x1b]111\x1b\\"),
+    };
+    let _ = out.flush();
 }
 
 /// `AGENTOS_CELL_SIZE=WxH`, for terminals that report no cell size or a wrong one.
@@ -127,6 +166,19 @@ fn parse_cell_size(s: &str) -> Option<(u16, u16)> {
     let h = parts.next()?.parse().ok()?;
     let w = parts.next()?.parse().ok()?;
     (h > 0 && w > 0).then_some((h, w))
+}
+
+/// Parses the background color, `OSC 11 ; rgb:RRRR/GGGG/BBBB`.
+fn parse_ground(s: &str) -> Option<(u8, u8, u8)> {
+    let (_, rest) = s.split_once("\x1b]11;rgb:")?;
+    let end = rest.find(['\x1b', '\x07'])?;
+    let mut parts = rest[..end].split('/').map(|part| {
+        // One to four hex digits; the first two say enough.
+        let value = u32::from_str_radix(part, 16).ok()?;
+        let most = (1_u32 << (4 * part.len().min(4))) - 1;
+        Some((value * 255 / most.max(1)) as u8)
+    });
+    Some((parts.next()??, parts.next()??, parts.next()??))
 }
 
 /// Escapes that upload an RGBA image under `id` and create its virtual placement of
@@ -202,6 +254,17 @@ pub fn id_color(id: u32) -> ratatui::style::Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_reply() {
+        let reply = "\x1b]11;rgb:1e1e/ffff/0000\x1b\\\x1b[?62;22c";
+        assert_eq!(parse_ground(reply), Some((0x1e, 255, 0)));
+        assert_eq!(
+            parse_ground("\x1b]11;rgb:ff/00/80\x07"),
+            Some((255, 0, 128))
+        );
+        assert_eq!(parse_ground("\x1b[?62;22c"), None);
+    }
 
     #[test]
     fn cell_size_reply() {

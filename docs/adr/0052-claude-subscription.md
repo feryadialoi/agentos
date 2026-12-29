@@ -49,7 +49,7 @@ format did not change, and the MCP bridge knows nothing about Claude.
 
 - **Calling the API with the subscription's token.** Not allowed by the terms.
 - **The official Rust SDK.** It needs an API key, which is what the owner does not
-  want, and adds a vendor dependency. Parked in `specs/anthropic-sdk.md`.
+  want, and adds a vendor dependency. Its spec was dropped on 2026-12-29.
 - **The plan's monthly API credits.** The owner decided against them.
 - **Letting Claude Code run its own tools.** Permission cards, history and budgets
   would then be Claude's, and AgentOS would be a wrapper around it.

@@ -871,19 +871,38 @@ fn question_lines(question: &Question, w: usize) -> (Vec<Line<'static>>, Buttons
 }
 
 /// The script in the input of a gateway's tool, below the tools it names.
-/// `None` when the input has anything else, which must be seen too.
+/// Every field besides `code` and `tools` is named in its own comment line,
+/// after the tools line, so that nothing is hidden. `None` when there is no
+/// code to show.
 fn script_of(input: &Value) -> Option<String> {
     let fields = input.as_object()?;
     let code = fields.get("code")?.as_str()?;
-    let known = |key: &String| key == "code" || key == "tools";
-    if !fields.keys().all(known) {
-        return None;
+    // As JSON, so that no name can look like another line.
+    let name = |key: &str| match is_plain_name(key) {
+        true => key.to_owned(),
+        false => serde_json::to_string(key).unwrap_or_default(),
+    };
+    let others = fields
+        .iter()
+        .filter(|(key, _)| key.as_str() != "code" && key.as_str() != "tools")
+        .map(|(key, value)| format!("// {}: {value}", name(key)));
+    let tools = fields
+        .get("tools")
+        .map(|tools| format!("// tools: {tools}"));
+    let mut lines = tools.into_iter().collect::<Vec<_>>();
+    lines.extend(others);
+    lines.push(code.to_owned());
+    Some(lines.join("\n"))
+}
+
+/// `true` when the name of a field can stand as it is, without quotes.
+fn is_plain_name(key: &str) -> bool {
+    let mut rest = key.chars();
+    match rest.next() {
+        Some(c) if c.is_alphabetic() || c == '_' || c == '$' => {}
+        _ => return false,
     }
-    Some(match fields.get("tools") {
-        // As JSON, so that no name can look like a line of its own.
-        Some(tools) => format!("// tools: {tools}\n{code}"),
-        None => code.to_owned(),
-    })
+    rest.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
 }
 
 /// What a tool wants to do and the answers to it. `height` is that of the
@@ -1958,9 +1977,20 @@ mod tests {
         let mut input = json!({ "code": code, "tools": ["notion__find"] });
         let shown = format!("// tools: [\"notion__find\"]\n{code}");
         assert_eq!(script_of(&input), Some(shown));
-        // Nothing the person should know is left out.
+        // Nothing the person should know is left out: every other field is
+        // named in a comment line of its own, after the tools line.
         input["folder"] = json!("/");
-        assert_eq!(script_of(&input), None);
+        input["read_only"] = json!(true);
+        let shown =
+            format!("// tools: [\"notion__find\"]\n// folder: \"/\"\n// read_only: true\n{code}");
+        assert_eq!(script_of(&input), Some(shown));
+        // A name that is not a plain one stands as JSON, so that no name
+        // can look like another line.
+        let input = json!({ "code": "1", "line: true": false });
+        assert_eq!(
+            script_of(&input),
+            Some("// \"line: true\": false\n1".to_owned())
+        );
         assert_eq!(script_of(&json!({ "code": 1 })), None);
     }
 

@@ -1,6 +1,6 @@
 ---
 title: Permissions and approval cards
-last_synthesized: 2026-12-29
+last_synthesized: 2026-12-30
 sources: [ADR 0003, ADR 0042, ADR 0049, ADR 0050]
 ---
 
@@ -40,7 +40,9 @@ crashes and repeated clicks, so they are checked with a TLA+ model (ADR 0050).
   card lists, with any arguments, and a later command runs when every name in it
   is granted (`du -xhd1 / | sort | head` grants `du`, `head`, `sort`;
   `systemctl restart` and `systemctl stop` are different names), like a terminal
-  agent's `du:*` rule (`command_risk::command_names`); a command with `$` or a
+  agent's `du:*` rule (`command_risk::command_names`). What only starts a command
+  is skipped with its options and their values: `env -u KEY cargo test` and
+  `timeout 30s cargo test` are `cargo test`. A command with `$` or a
   backtick, and every other built-in, keys on the exact input. A root or
   dangerous command never uses a grant and always asks. Grants
   are stored in `permission_grants`, survive restarts, and are removed on session

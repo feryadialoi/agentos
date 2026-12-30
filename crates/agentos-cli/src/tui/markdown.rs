@@ -22,6 +22,7 @@ pub fn render(md: &str, cols: usize, indent: usize, pictures: &Pictures) -> Vec<
         indent: " ".repeat(indent),
         out: Vec::new(),
         spans: Vec::new(),
+        written: 0,
         styles: vec![Style::default()],
         lists: Vec::new(),
         marker: None,
@@ -114,6 +115,10 @@ fn is_amount(cell: &str) -> bool {
         && unit.chars().all(|c| c.is_alphabetic() || "%/".contains(c))
 }
 
+/// A line of this width ends where its writer had no more room, so the text
+/// goes on. A shorter one ends on purpose, as in a list without marks.
+const WRAPPED_BY_HAND: usize = 60;
+
 struct Renderer<'a> {
     cols: usize,
     pictures: &'a Pictures,
@@ -122,6 +127,8 @@ struct Renderer<'a> {
     indent: String,
     out: Vec<Line<'static>>,
     spans: Vec<Span<'static>>,
+    /// How long the open line of the paragraph is in the text itself.
+    written: usize,
     styles: Vec<Style>,
     /// One entry per open list: the next number, or `None` for bullets.
     lists: Vec<Option<u64>>,
@@ -235,6 +242,7 @@ impl Renderer<'_> {
             rest.push(Span::raw(" ".repeat(w)));
         }
         let spans = std::mem::take(&mut self.spans);
+        self.written = 0;
         self.out.extend(wrap(&spans, self.cols, &first, &rest));
     }
 
@@ -255,7 +263,10 @@ impl Renderer<'_> {
                     cell.push(span);
                 }
             }
-            None => self.spans.push(span),
+            None => {
+                self.written += width(&span.content);
+                self.spans.push(span);
+            }
         }
     }
 
@@ -268,8 +279,15 @@ impl Renderer<'_> {
                 let style = Style::default().fg(theme::CODE);
                 self.put(Span::styled(t.into_string(), style));
             }
-            Event::SoftBreak => self.text(" "),
-            Event::HardBreak => self.text("\n"),
+            Event::SoftBreak => {
+                let wrapped = self.written >= WRAPPED_BY_HAND;
+                self.text(if wrapped { " " } else { "\n" });
+                self.written = 0;
+            }
+            Event::HardBreak => {
+                self.text("\n");
+                self.written = 0;
+            }
             Event::Rule => {
                 self.flush();
                 self.blank();
@@ -596,6 +614,16 @@ mod tests {
     #[test]
     fn paragraphs_are_separated_by_one_blank_row() {
         assert_eq!(plain("one\n\ntwo", 40), vec!["one", "", "two"]);
+    }
+
+    #[test]
+    fn short_lines_stay_lines_and_prose_wrapped_by_hand_flows() {
+        let long = "word ".repeat(14).trim_end().to_owned();
+        assert_eq!(plain("1\n**2**\n3", 40), ["1", "2", "3"]);
+        assert_eq!(plain("- a\n  b", 40), ["• a", "  b"]);
+        let text = format!("{long}\ngoes on\n1\n2");
+        let first = format!("{long} goes on");
+        assert_eq!(plain(&text, 100), [first.as_str(), "1", "2"]);
     }
 
     #[test]

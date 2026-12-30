@@ -180,7 +180,7 @@ async fn play(scenario: &str) {
         }
         // Answers each message with how many it has had.
         "chat" => {
-            for count in 1.. {
+            for count in 1..=u32::MAX {
                 text_answer(&[&format!("answer {count}")]);
                 say(json!({ "type": "result", "is_error": false, "result": "" }));
                 let heard = hear();

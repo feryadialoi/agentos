@@ -776,9 +776,10 @@ fn tool_rows(tool: &Tool, cols: usize, pictures: &Pictures) -> Vec<Line<'static>
         // The script itself stands below.
         EXECUTE => {
             let calls = called(tool.input["code"].as_str().unwrap_or_default());
-            let says = match calls.is_empty() {
-                true => "runs a script".to_owned(),
-                false => format!("calls {}", calls.join(", ")),
+            let says = match (tool.input["saved"].as_str(), calls.is_empty()) {
+                (Some(name), _) => format!("runs the saved script {name}"),
+                (None, true) => "runs a script".to_owned(),
+                (None, false) => format!("calls {}", calls.join(", ")),
             };
             vec![Span::styled(truncate(&says, room), theme::dim())]
         }

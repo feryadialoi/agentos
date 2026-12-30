@@ -32,6 +32,14 @@ other provider, so permission cards, events, storage and budgets are unchanged.
 conversation it saw is unchanged. After compaction, and at the start of each run, a
 new child gets the conversation as text.
 
+*Changed on 2026-12-30:* the child is kept after its answer and gets the next message
+of the same conversation through its input. A new child per run had to start and to
+write the whole conversation to the prompt cache again (138,000 tokens in a long one).
+AgentOS's own history stays the only one that counts: a child is used only when what
+it saw equals that history, and may be ended at any time. A message sent while the
+child works goes the same way, because the model did not follow the person's words
+inside a tool result.
+
 **Only the owner.** Anthropic forbids routing other people's requests through a
 personal plan. Model requests carry their origin (`RequestOrigin`: which run, and
 whether it is the owner's). A provider says whom it serves (`Provider::serves`),
@@ -58,7 +66,8 @@ format did not change, and the MCP bridge knows nothing about Claude.
 
 ## Consequences
 
-- A child uses about 230 MB, so 4 run slots can need about 0.9 GB.
+- A child uses about 230 MB, so 4 run slots and 2 kept children can need about
+  1.4 GB.
 - The plan's limits are shared with the owner's own use of Claude Code. A fallback
   model takes over when one is reached (`ProviderError::PlanLimit`).
 - `max_output_tokens` and `temperature` are not passed on: the program has no

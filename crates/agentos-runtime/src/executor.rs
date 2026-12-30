@@ -15,7 +15,7 @@ use agentos_core::hooks::{
     self, HookEvent, HookNote, HookNoteKind, HookOutcome, HookedCall, Hooks, RunHooks,
 };
 use agentos_core::ids::{MessageId, RunId, SessionId, ToolCallId};
-use agentos_core::message::{ContentBlock, Message, Role};
+use agentos_core::message::{ContentBlock, Message, Role, STEERED_SUFFIX};
 use agentos_core::model::{
     ModelRequest, ModelResponse, ProviderEvent, RequestOrigin, StopReason, Usage,
 };
@@ -117,8 +117,7 @@ pub struct SteerQueue {
     arrived: tokio::sync::Notify,
 }
 
-/// How a message that joined a running turn starts in the conversation.
-pub const STEERED_PREFIX: &str = "<message-while-working>\n";
+pub use agentos_core::message::STEERED_PREFIX;
 
 impl SteerQueue {
     /// The queue of a run that goes on after a restart: `read` are the
@@ -321,7 +320,7 @@ impl Default for ExecutionConfig {
     fn default() -> Self {
         Self {
             max_turns: 32,
-            tool_concurrency: 4,
+            tool_concurrency: 8,
             max_output_tokens: 8192,
             temperature: None,
             max_context_tokens: None,
@@ -879,6 +878,35 @@ fn strip_stored_memory_blocks(history: &mut [Message]) {
     }
 }
 
+/// About how many tokens each part of a request takes, without images.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContextParts {
+    /// The system prompt, with rules, skills and the list of MCP tools.
+    pub instructions: u64,
+    /// The definitions of the agent's own tools.
+    pub tools: u64,
+    /// What the person wrote, with attached files, or the summary.
+    pub messages: u64,
+    pub answers: u64,
+    /// What the model gave to tools.
+    pub calls: u64,
+    pub results: u64,
+}
+
+impl ContextParts {
+    pub fn total(&self) -> u64 {
+        self.instructions + self.tools + self.conversation()
+    }
+
+    /// What a summary can take the place of.
+    pub fn conversation(&self) -> u64 {
+        self.messages + self.answers + self.calls + self.results
+    }
+}
+
+/// A summary itself takes about 500 to 1000 tokens.
+const WORTH_A_SUMMARY: u64 = 2_000;
+
 /// Executes the model-tool-model loop.
 #[derive(Clone)]
 pub struct Executor {
@@ -897,6 +925,92 @@ pub struct Executor {
 }
 
 impl Executor {
+    /// The stored conversation as the next run reads it.
+    async fn read_session(&self, session: SessionId) -> Result<Vec<Message>, AgentError> {
+        let loading = |e| AgentError::Internal(format!("loading session: {e}"));
+        let store = self.store.as_ref();
+        let store =
+            store.ok_or_else(|| AgentError::Internal("no session store is configured".into()))?;
+        let mut history = store.load_messages(session).await.map_err(loading)?;
+        crate::compaction::resume_safe_tail(&mut history);
+        crate::compaction::drop_compacted(&mut history);
+        strip_stored_memory_blocks(&mut history);
+        Ok(history)
+    }
+
+    /// Stores a summary that stands for the conversation so far from the next
+    /// run on, and returns what the conversation took before and takes now.
+    /// `None` when a summary would save next to nothing.
+    pub async fn compact_session(
+        &self,
+        session: SessionId,
+        owner: bool,
+    ) -> Result<Option<(ContextParts, ContextParts)>, AgentError> {
+        let history = self.read_session(session).await?;
+        let before = self.parts_of(&history);
+        if before.conversation() < WORTH_A_SUMMARY {
+            return Ok(None);
+        }
+        let model = crate::SummarizingCompactor::new(self.provider.clone(), self.model.clone());
+        let origin = RequestOrigin { run: None, owner };
+        let summary = model.summarize_all(&history, origin).await;
+        let summary = summary.map_err(|e| AgentError::Internal(e.to_string()))?;
+        let message = crate::compaction::compacted_message(&summary);
+        let after = self.parts_of(std::slice::from_ref(&message));
+        if after.conversation() >= before.conversation() {
+            return Ok(None);
+        }
+        let store = self.store.as_ref().expect("read from it just now");
+        let stored = store.append_message(session, &message).await;
+        stored.map_err(|e| AgentError::Internal(format!("storing the summary: {e}")))?;
+        Ok(Some((before, after)))
+    }
+
+    /// What fills the context of the next request in this session.
+    pub async fn context_parts(
+        &self,
+        session: Option<SessionId>,
+    ) -> Result<ContextParts, AgentError> {
+        let history = match session {
+            Some(session) => self.read_session(session).await?,
+            None => Vec::new(),
+        };
+        Ok(self.parts_of(&history))
+    }
+
+    fn parts_of(&self, history: &[Message]) -> ContextParts {
+        let mut parts = ContextParts {
+            instructions: estimate_tokens_text(self.system.as_deref().unwrap_or_default()),
+            ..ContextParts::default()
+        };
+        for tool in self.registry.definitions() {
+            parts.tools += estimate_tokens_text(&tool.name)
+                + estimate_tokens_text(&tool.description)
+                + estimate_tokens_text(&tool.input_schema.to_string());
+        }
+        for message in history {
+            for block in &message.content {
+                match block {
+                    ContentBlock::Text { text } => {
+                        let of = match message.role {
+                            agentos_core::message::Role::Assistant => &mut parts.answers,
+                            _ => &mut parts.messages,
+                        };
+                        *of += estimate_tokens_text(text);
+                    }
+                    ContentBlock::ToolUse { input, .. } => {
+                        parts.calls += estimate_tokens_text(&input.to_string());
+                    }
+                    ContentBlock::ToolResult { content, .. } => {
+                        parts.results += estimate_tokens_text(content);
+                    }
+                    ContentBlock::Image { .. } => {}
+                }
+            }
+        }
+        parts
+    }
+
     /// Lets extensions call their tools at fixed moments of every run.
     #[must_use]
     pub fn with_extensions(mut self, extensions: Option<Arc<dyn extension::Extensions>>) -> Self {
@@ -1141,6 +1255,7 @@ impl Executor {
                 "dropped tail messages from an interrupted run to restore tool-use pairing"
             );
         }
+        crate::compaction::drop_compacted(&mut history);
         strip_stored_memory_blocks(&mut history);
         self.drive(
             Some(SessionHandle {
@@ -1203,6 +1318,7 @@ impl Executor {
         };
         let own = history.split_off(began);
         crate::compaction::resume_safe_tail(&mut history);
+        crate::compaction::drop_compacted(&mut history);
         strip_stored_memory_blocks(&mut history);
         self.drive(
             Some(SessionHandle {
@@ -1949,7 +2065,8 @@ impl Executor {
                     });
                     changed = found.await.unwrap_or_default();
                 }
-                let texts = so_far.extensions.round(changed, around).await;
+                let mut texts = so_far.extensions.round(changed, around).await;
+                texts.extend(so_far.extensions.late().await);
                 let blocks = texts.into_iter().map(|text| ContentBlock::Text { text });
                 results_message.content.extend(blocks);
             }
@@ -1958,7 +2075,7 @@ impl Executor {
             if let Some(steer) = &tool_policy.steer {
                 for text in steer.drain() {
                     results_message.content.push(ContentBlock::Text {
-                        text: format!("{STEERED_PREFIX}{text}\n</message-while-working>"),
+                        text: format!("{STEERED_PREFIX}{text}{STEERED_SUFFIX}"),
                     });
                 }
             }

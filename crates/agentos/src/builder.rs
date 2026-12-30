@@ -276,7 +276,7 @@ impl Default for AgentBuilder {
             max_turns: 32,
             max_output_tokens: 8192,
             temperature: None,
-            tool_concurrency: 4,
+            tool_concurrency: 8,
             api_key: None,
             retry_policy: None,
             session_store: None,

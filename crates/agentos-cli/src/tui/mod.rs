@@ -24,6 +24,7 @@ mod composer;
 mod diacritics;
 mod diff;
 mod dragon;
+mod files;
 mod fleet;
 mod gate;
 mod graphics;
@@ -40,6 +41,8 @@ mod transcript;
 mod view;
 mod wrap;
 
+pub use app::tokens;
+
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -49,7 +52,7 @@ use agentos::auto_mode::{AutoRun, CardAnswer, CardNote};
 use agentos::session::memory::MemoryStore;
 use agentos::session::{SessionStore, SessionSummary};
 use agentos::wraps::Wraps;
-use agentos::{Agent, OutputView, RunOptions, RunToolPolicy, SessionId};
+use agentos::{Agent, OutputView, RunOptions, RunToolPolicy, SessionId, SteerQueue};
 use agentos_core::events::AgentEvent;
 use agentos_core::message::Message;
 use agentos_core::permission::{ApprovalHandler, ApprovalOutcome, PermissionRequest};
@@ -104,6 +107,10 @@ enum Msg {
     ToolResult(String, String),
     /// Something agentos itself has to say, as Markdown.
     Say(String),
+    /// What a command has to say, and how many tokens of context it saved.
+    Commanded(String, Option<u64>),
+    /// The files that `@` can name.
+    Files(Vec<String>),
     Error(String),
     /// Stays on the screen, unlike an error.
     Warn(String),
@@ -582,6 +589,21 @@ struct Run {
     cancel: CancellationToken,
     /// Moves its running commands to the background.
     leave: Arc<Notify>,
+    /// Messages for its next step.
+    steer: Arc<SteerQueue>,
+    /// How many of those it has read are in the conversation.
+    joined: usize,
+}
+
+impl Run {
+    /// Shows the messages it has read since the last time.
+    fn show_joined(&mut self, app: &mut App) {
+        let read = self.steer.read_so_far();
+        for text in &read[self.joined..] {
+            app.joined(text);
+        }
+        self.joined = read.len();
+    }
 }
 
 /// What the event loop holds between events.
@@ -793,6 +815,8 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
             Some(client::start(agent, model, session, folder, caps.kitty, tx))
         }
         Behind::Here => {
+            app.can_steer = true;
+            app.has_shell = true;
             skills = chat_text::skills(&resolved);
             app.set_skills(skills.clone());
             for problem in &resolved.hooks.warnings {
@@ -1012,7 +1036,7 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
                             st.run = Some(start_run(
                                 a,
                                 prompt,
-                                attachments,
+                                (attachments, app.take_shell_notes()),
                                 app.session.as_ref().map(|s| s.id),
                                 store.clone(),
                                 resolved.clone(),
@@ -1053,10 +1077,16 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
                             r.leave.notify_waiters();
                         }
                     }
-                    // This chat has no way into the turn: it stops, and what
-                    // waits is sent at once.
-                    Effect::Cancel | Effect::SendNow(_) => {
+                    // One that the run does not read stays in the queue.
+                    Effect::SendNow(texts) => {
                         if let Some(r) = &st.run {
+                            give(r.steer.clone(), approval.hooks(), texts);
+                        }
+                    }
+                    Effect::Cancel => {
+                        if let Some(r) = &st.run {
+                            // What it has not read is in the input again.
+                            r.steer.close();
                             r.cancel.cancel();
                         }
                         st.replies.clear();
@@ -1128,6 +1158,24 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
                             tx.clone(),
                         );
                     }
+                    Effect::LoadFiles => {
+                        let (folder, tx) = (resolved.workspace.clone(), tx.clone());
+                        tokio::task::spawn_blocking(move || {
+                            let _ = tx.send(Msg::Files(files::list(&folder)));
+                        });
+                    }
+                    effect @ (Effect::Compact | Effect::Context) => match st.agent.clone() {
+                        Some(agent) => {
+                            app.start_command();
+                            let session = app.session.as_ref().map(|s| s.id);
+                            let counted = match effect {
+                                Effect::Context => Some(app.context_tokens),
+                                _ => None,
+                            };
+                            st.run = Some(conversation_command(agent, session, counted, &tx));
+                        }
+                        None => app.toast("the agent is not ready yet"),
+                    },
                     Effect::Undo => {
                         let (folder, tx) = (approval.folder.clone(), tx.clone());
                         tokio::spawn(async move {
@@ -1373,11 +1421,19 @@ fn handle_msg(
         }
         Msg::AgentReady(Err(why)) => app.agent_ready(Err(why)),
         Msg::Event(e) => {
+            if let (AgentEvent::TurnStarted { .. }, Some(run)) = (&e, &mut st.run) {
+                run.show_joined(app);
+            }
             app.on_event(e);
             Vec::new()
         }
         Msg::RunEnded { session, error } => {
-            st.run = None;
+            if let Some(mut run) = st.run.take() {
+                // Nothing reads messages any more; the unread ones start
+                // the next turn.
+                run.steer.close();
+                run.show_joined(app);
+            }
             st.replies.clear();
             if let (Some(id), Some(store)) = (session, store.clone()) {
                 let tx = tx.clone();
@@ -1460,6 +1516,15 @@ fn handle_msg(
             app.say(text);
             Vec::new()
         }
+        Msg::Commanded(text, saved) => {
+            app.say(text);
+            app.context_tokens = app.context_tokens.saturating_sub(saved.unwrap_or(0));
+            Vec::new()
+        }
+        Msg::Files(files) => {
+            app.files = files;
+            Vec::new()
+        }
         Msg::Fleet(me, agents) => {
             app.set_fleet(me, agents);
             Vec::new()
@@ -1495,7 +1560,8 @@ fn handle_msg(
 fn start_run(
     agent: Arc<Agent>,
     prompt: String,
-    attachments: Vec<images::Attachment>,
+    // The images, and the commands of the person with what they printed.
+    (attachments, notes): (Vec<images::Attachment>, Vec<(String, String)>),
     session: Option<SessionId>,
     store: Option<Arc<dyn SessionStore>>,
     resolved: ResolvedConfig,
@@ -1507,8 +1573,11 @@ fn start_run(
     let leave = Arc::new(Notify::new());
     let watching = Arc::new(Watching(tx.clone(), leave.clone()));
     let hooks = cards.hooks();
+    let steer = Arc::new(SteerQueue::default());
+    let heard = steer.clone();
     let mut options = RunOptions {
         tool_policy: RunToolPolicy {
+            steer: Some(steer.clone()),
             // Whoever sits at this terminal runs agentos as themselves.
             owner: true,
             journal: Some(watching.clone()),
@@ -1543,6 +1612,13 @@ fn start_run(
             };
             message.attached = added;
         }
+        message.attached.extend(
+            notes.iter().map(|(command, printed)| {
+                format!("I ran `{command}` myself. It printed:\n{printed}")
+            }),
+        );
+        let named = chat_text::named_files(&agent, &prompt, &message.attached).await;
+        message.attached.extend(named);
         // The first message of a new conversation creates its session, so
         // the next message continues it.
         let session = match (session, &store) {
@@ -1573,7 +1649,9 @@ fn start_run(
             }
             (None, None) => None,
         };
-        let auto = crate::auto_cmd::for_run(&resolved, store.as_ref(), session, &prompt).await;
+        let auto =
+            crate::auto_cmd::for_run(&resolved, store.as_ref(), session, &prompt, Some(heard));
+        let auto = auto.await;
         let auto = match auto {
             Ok(auto) => auto,
             Err(e) => {
@@ -1612,7 +1690,72 @@ fn start_run(
         }
         let _ = tx.send(Msg::RunEnded { session, error });
     });
-    Run { cancel, leave }
+    Run {
+        cancel,
+        leave,
+        steer,
+        joined: 0,
+    }
+}
+
+/// Carries out `/context` with the tokens `counted` last, else `/compact`. It
+/// is like a run, so that esc stops it and messages wait for its end.
+fn conversation_command(
+    agent: Arc<Agent>,
+    session: Option<SessionId>,
+    counted: Option<u64>,
+    tx: &mpsc::UnboundedSender<Msg>,
+) -> Run {
+    let (cancel, tx) = (CancellationToken::new(), tx.clone());
+    let token = cancel.clone();
+    tokio::spawn(async move {
+        let work = async {
+            match counted {
+                Some(counted) => {
+                    let text = chat_text::context(&agent, session, counted).await?;
+                    Ok((text, None))
+                }
+                None => chat_text::compact(&agent, session).await,
+            }
+        };
+        let done = tokio::select! {
+            done = work => done.map(Some),
+            () = token.cancelled() => Ok(None),
+        };
+        let error = match done {
+            Ok(Some((text, now))) => {
+                let _ = tx.send(Msg::Commanded(text, now));
+                None
+            }
+            Ok(None) => None,
+            Err(why) => Some(why),
+        };
+        let _ = tx.send(Msg::RunEnded { session, error });
+    });
+    Run {
+        cancel,
+        leave: Arc::default(),
+        steer: Arc::default(),
+        joined: 0,
+    }
+}
+
+/// Gives what the person wrote to the running turn, once their hooks have
+/// seen it.
+fn give(steer: Arc<SteerQueue>, hooks: Option<Arc<crate::hooked::Hooked>>, texts: Vec<String>) {
+    let Some(hooks) = hooks else {
+        for text in texts {
+            steer.push(text);
+        }
+        return;
+    };
+    tokio::spawn(async move {
+        for text in texts {
+            if hooks.steered(&text).await {
+                steer.push(text);
+            }
+        }
+    });
 }
 
 #[cfg(test)]

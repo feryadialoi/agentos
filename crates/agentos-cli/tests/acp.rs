@@ -1156,6 +1156,49 @@ async fn commands_undo_changes_and_use_skills() {
     );
 }
 
+// spec: agentos-code.R-024, agentos-code.R-025
+#[tokio::test]
+async fn a_named_file_goes_along_and_a_summary_takes_the_place_of_the_conversation() {
+    let home = Home::new([
+        say("a fine file"),
+        say("- The person asked about a file"),
+        say("yes"),
+    ])
+    .await;
+    let notes = "PLUM CAKE\n".repeat(1_000);
+    std::fs::write(home.project().join("my notes.txt"), notes).unwrap();
+    let long = "TOO LONG\n".repeat(10_000);
+    std::fs::write(home.project().join("long.txt"), long).unwrap();
+    std::fs::write(home.project().join("other.txt"), "NOT NAMED").unwrap();
+    let mut editor = home.editor();
+    editor.hello(abilities()).await;
+    let session = editor.new_session(&home.project()).await;
+    editor.prompt(&session, "/compact").await;
+    let said = text_of(&editor.take(), "agent_message_chunk");
+    assert!(said.contains("is short"), "{said}");
+    let text = "is @\"my notes.txt\" good? mail me@other.txt, @missing.txt, @long.txt";
+    editor.prompt(&session, text).await;
+    let asked = home.model.last_request();
+    assert!(asked.contains("PLUM CAKE"));
+    assert!(!asked.contains("NOT NAMED") && !asked.contains("TOO LONG"));
+
+    editor.take();
+    editor.prompt(&session, "/context").await;
+    let said = text_of(&editor.take(), "agent_message_chunk");
+    assert!(said.contains("| Your messages |"), "{said}");
+    editor.prompt(&session, "/compact").await;
+    let updates = editor.take();
+    let said = text_of(&updates, "agent_message_chunk");
+    assert!(said.contains("is summarized"), "{said}");
+    let now = &of(&updates, "usage_update")[0];
+    assert_eq!(now["_meta"]["agentos.dev/compacted"], true);
+
+    editor.prompt(&session, "still there?").await;
+    let asked = home.model.last_request();
+    assert!(asked.contains("The person asked about a file"), "{asked}");
+    assert!(!asked.contains("PLUM CAKE"), "{asked}");
+}
+
 // spec: acp-server.R-025
 #[tokio::test]
 async fn without_a_provider_the_editor_is_told_to_sign_in() {

@@ -359,6 +359,8 @@ pub struct Session {
     pub host: HostSession,
     pub settings: Mutex<Settings>,
     pub conversation: Mutex<Conversation>,
+    /// Tokens of the latest model call.
+    pub context_tokens: std::sync::atomic::AtomicU64,
     /// What "Always allow" covers in this session.
     pub grants: Mutex<HashSet<String>>,
     /// Name and description of each skill.
@@ -439,6 +441,7 @@ impl Session {
             host: parts.host,
             settings: Mutex::new(parts.settings),
             conversation: Mutex::new(parts.conversation),
+            context_tokens: std::sync::atomic::AtomicU64::new(0),
             grants: Mutex::default(),
             agent: tokio::sync::Mutex::default(),
             turn: Mutex::default(),
@@ -933,7 +936,10 @@ impl Session {
     }
 
     pub fn cancel(&self) {
-        if let Some((cancel, _)) = &*lock(&self.turn) {
+        if let Some((cancel, reach)) = &*lock(&self.turn) {
+            // What it has not read goes back to the person, so it must not
+            // read it while it stops.
+            reach.steer.close();
             cancel.cancel();
         }
     }
@@ -990,6 +996,11 @@ impl Session {
                 "description": "Take back the file changes of the last run that changed files",
             }),
             json!({ "name": "mcp", "description": "Show the connected tool servers" }),
+            json!({ "name": "context", "description": "Show what fills the context" }),
+            json!({
+                "name": "compact",
+                "description": "Go on with a summary of the conversation",
+            }),
         ];
         commands.extend(self.skills.iter().map(|(name, description)| {
             json!({
@@ -1048,7 +1059,7 @@ fn title_of(prompt: &str) -> String {
 fn skills(resolved: &ResolvedConfig) -> Vec<(String, String)> {
     let mut skills = crate::chat_text::skills(resolved);
     // The commands of this program come first.
-    skills.retain(|(name, _)| !matches!(name.as_str(), "undo" | "mcp"));
+    skills.retain(|(name, _)| !matches!(name.as_str(), "undo" | "mcp" | "context" | "compact"));
     skills
 }
 

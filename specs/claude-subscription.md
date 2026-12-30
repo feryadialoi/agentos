@@ -60,8 +60,11 @@ sequenceDiagram
 - R-011: A tool result of up to 200,000 characters reaches the model whole.
   Why: Claude Code by default moves text over 50,000 characters into a file, and the model has no
   tool to read it.
-- R-012: Text that AgentOS adds next to tool results (a message sent while the bot works, the
+- R-012: A message sent while the bot works reaches the model as a message of the person, at its
+  next step after the tool results. Other text that AgentOS adds next to tool results (the
   stuck-loop note) reaches the model with those results.
+  Why: inside a tool result the model takes the person's words for the words of a tool, and does
+  not follow them (seen on 2026-12-30).
 
 ### Conversation
 
@@ -72,6 +75,10 @@ sequenceDiagram
 - R-016: When the messages the child has already seen are changed, as compaction does, the next
   request starts a new child from the changed conversation.
 - R-017: Text reaches the caller while it is generated, not only at the end.
+- R-031: The next message of a conversation goes to the child that gave the last answer, as long as
+  the model, effort, system prompt, tools and earlier messages are the same. Otherwise a new child
+  starts.
+  Why: a new child has to start and read the whole conversation again before each answer.
 
 ### Limits and failures
 
@@ -83,8 +90,10 @@ sequenceDiagram
 - R-020: When the program is missing or signed out, the request moves to the next fallback model.
   With no fallback, the error names the command that fixes it.
 - R-021: When the child dies before a response is complete, the request fails with a retryable error.
-- R-022: When a run ends for any reason (finished, failed, cancelled, client gone), its child and
-  everything the child started are gone within 5 seconds.
+- R-022: When a run fails, is cancelled or loses its client, its child and everything the child
+  started are gone within 5 seconds. After a finished answer the child may wait for the next
+  message (R-031): at most 2 wait, each for at most 30 minutes. All are gone within 5 seconds after
+  AgentOS ends.
 
 ### Only the owner
 

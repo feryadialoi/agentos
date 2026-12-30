@@ -13,6 +13,9 @@
 //!   memory and stack limits via engine allocation hooks; output caps via
 //!   host-side serialization; cancellation via a shared flag observed by the
 //!   interrupt handler, the router, and every host call.
+//! - Concurrency: `mcp.call` returns a promise, and calls started together
+//!   run together, up to [`MAX_CONCURRENT_CALLS`]. Only one of them asks a
+//!   person at a time. The execution ends when all started calls have.
 //! - Time contract: only JavaScript execution spends the budget. Time parked
 //!   in a host call (gate authorization, which may wait on a human, and MCP
 //!   calls, which carry their own deadlines) does not count, so a slow host
@@ -20,7 +23,7 @@
 //!   cancellation unparks the worker: a host call that does not settle within
 //!   [`CANCEL_GRACE`] of the cancel is dropped.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,7 +32,8 @@ use agentos_core::permission::{ApprovalOutcome, PermissionRequest};
 use agentos_core::{Decision, ToolContext, ToolError, ToolOutput};
 use rquickjs::{Context as JsContext, Function, Runtime as JsRuntime};
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::task::JoinSet;
 
 use crate::gate::{CallFailure, CodeModeError, GateRef, McpCapabilitySource, ToolSummary};
 
@@ -40,6 +44,9 @@ const DEFAULT_SEARCH_LIMIT: usize = 20;
 const CLOSE_MATCH_LIMIT: usize = 5;
 /// Minimum bigram similarity for a tool to count as a close match.
 const CLOSE_MATCH_THRESHOLD: f64 = 0.3;
+/// How many MCP calls of one script run at the same time. The others wait
+/// for a free place, so a script over a long list does not flood a server.
+const MAX_CONCURRENT_CALLS: usize = 8;
 /// Numbers the calls of scripts, which hooks tell apart by it.
 static HOOKED_CALLS: AtomicU64 = AtomicU64::new(1);
 
@@ -99,8 +106,38 @@ enum BridgeRequest {
     Call {
         tool: String,
         arguments: Value,
-        resp: oneshot::Sender<Wire>,
+        resp: Reply,
     },
+}
+
+/// The answer to one `mcp.call`: its number and the `{ok, ...}` JSON body.
+type Answer = (u32, String);
+
+/// Where the answer to one `mcp.call` goes. Every call that was started gets
+/// exactly one, also when the router is stopped before the call ran, so the
+/// worker can count on it.
+struct Reply {
+    call: u32,
+    to: Option<std::sync::mpsc::Sender<Answer>>,
+}
+
+impl Reply {
+    fn send(mut self, body: String) {
+        self.answer(body);
+    }
+
+    fn answer(&mut self, body: String) {
+        if let Some(to) = self.to.take() {
+            // The worker may have ended at its budget.
+            let _ = to.send((self.call, body));
+        }
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        self.answer(fail_json("internal", "bridge dropped"));
+    }
 }
 
 /// Flag bag shared by tool caller, engine interrupt handler, router, worker.
@@ -198,6 +235,8 @@ pub async fn execute(
             counters: counters.clone(),
             tool_cache: Arc::new(tokio::sync::RwLock::new(None)),
             hooks: hooks::current(),
+            places: Arc::new(Semaphore::new(MAX_CONCURRENT_CALLS)),
+            asking: Arc::default(),
         },
     ));
 
@@ -310,11 +349,18 @@ struct RouterState {
     counters: Arc<Mutex<ExecutionSummary>>,
     tool_cache: Arc<tokio::sync::RwLock<Option<Vec<ToolSummary>>>>,
     hooks: Option<Arc<RunHooks>>,
+    /// One for each call that may run now.
+    places: Arc<Semaphore>,
+    /// Held while a call waits for a person.
+    asking: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// Router: the single actor that touches MCP. Generated code cannot.
+/// Router: the single actor that touches MCP. Generated code cannot. Its
+/// calls end with it.
 async fn router_loop(mut rx: mpsc::UnboundedReceiver<BridgeRequest>, state: RouterState) {
+    let mut calls = JoinSet::new();
     while let Some(request) = rx.recv().await {
+        while calls.try_join_next().is_some() {}
         if state.flags.cancelled() {
             let body = fail_json("cancelled", "execution was cancelled");
             deliver(request, body);
@@ -356,25 +402,21 @@ async fn router_loop(mut rx: mpsc::UnboundedReceiver<BridgeRequest>, state: Rout
                 arguments,
                 resp,
             } => {
-                handle_call(tool, arguments, resp, &state).await;
+                let state = state.clone();
+                calls.spawn(async move { handle_call(tool, arguments, resp, &state).await });
             }
         }
     }
 }
 
 #[allow(clippy::too_many_lines)]
-async fn handle_call(
-    tool: String,
-    arguments: Value,
-    resp: oneshot::Sender<Wire>,
-    state: &RouterState,
-) {
+async fn handle_call(tool: String, arguments: Value, resp: Reply, state: &RouterState) {
     let catalog = get_catalog(&state.source, &state.tool_cache).await;
     let summary = match catalog.iter().find(|summary| summary.id == tool) {
         Some(s) => s.clone(),
         None => {
             let body = missing_tool_body(&tool, &catalog, &state.source).await;
-            let _ = resp.send(Ok(body));
+            resp.send(body);
             return;
         }
     };
@@ -391,11 +433,22 @@ async fn handle_call(
         call.input = input.clone();
     }
     let arguments = call.input.clone();
-    let decision = state
-        .gate
-        .authorize(&summary.id, summary.side_effect, &arguments)
-        .await;
-    let refusal = match (&hooked.block, hooked.decide(decision)) {
+    let decide = || async {
+        let decision = state
+            .gate
+            .authorize(&summary.id, summary.side_effect, &arguments)
+            .await;
+        hooked.decide(decision)
+    };
+    let mut decision = decide().await;
+    let mut asking = None;
+    if hooked.block.is_none() && decision == Decision::Ask {
+        // One card at a time, and "always" on the card before may cover
+        // this call too.
+        asking = Some(state.asking.lock().await);
+        decision = decide().await;
+    }
+    let refusal = match (&hooked.block, decision) {
         (Some(why), _) => Some(format!("denied by a hook: {why}")),
         (None, Decision::Allow) => None,
         (None, Decision::Deny) => Some("denied by permission policy".to_owned()),
@@ -404,14 +457,17 @@ async fn handle_call(
             refusal.map(str::to_owned)
         }
     };
+    drop(asking);
     if let Some(reason) = refusal {
         contract_bump(&state.counters, |c| c.permission_denials += 1);
         let body = fail_json("permission_denied", &format!("{}: {reason}", summary.id));
-        let _ = resp.send(Ok(body));
+        resp.send(body);
         return;
     }
+    // Taken only now: a call that waits for a person holds no place.
+    let _place = state.places.acquire().await;
     if state.flags.cancelled() {
-        let _ = resp.send(Ok(fail_json("cancelled", "execution was cancelled")));
+        resp.send(fail_json("cancelled", "execution was cancelled"));
         return;
     }
     contract_bump(&state.counters, |c| c.mcp_calls += 1);
@@ -435,11 +491,9 @@ async fn handle_call(
         Ok(value) => {
             let body = serde_json::to_string(&json!({ "ok": true, "data": value }))
                 .unwrap_or_else(|_| fail_json("internal", "result not representable"));
-            let _ = resp.send(Ok(body));
+            resp.send(body);
         }
-        Err(failure) => {
-            let _ = resp.send(Ok(call_failure_json(&summary, &failure)));
-        }
+        Err(failure) => resp.send(call_failure_json(&summary, &failure)),
     }
 }
 
@@ -641,13 +695,14 @@ fn fail_json(code: &str, message: &str) -> String {
 }
 
 fn deliver(request: BridgeRequest, body: String) {
-    let resp = match request {
+    match request {
         BridgeRequest::List { resp }
         | BridgeRequest::Search { resp, .. }
-        | BridgeRequest::Inspect { resp, .. }
-        | BridgeRequest::Call { resp, .. } => resp,
-    };
-    let _ = resp.send(Ok(body));
+        | BridgeRequest::Inspect { resp, .. } => {
+            let _ = resp.send(Ok(body));
+        }
+        BridgeRequest::Call { resp, .. } => resp.send(body),
+    }
 }
 
 fn contract_bump(summary: &Arc<Mutex<ExecutionSummary>>, f: impl FnOnce(&mut ExecutionSummary)) {
@@ -664,8 +719,13 @@ async fn get_catalog(
     if let Some(cached) = tool_cache.read().await.clone() {
         return cached;
     }
+    // Calls that start together wait for one listing.
+    let mut cache = tool_cache.write().await;
+    if let Some(cached) = &*cache {
+        return cached.clone();
+    }
     let list = source.list().await;
-    *tool_cache.write().await = Some(list.clone());
+    *cache = Some(list.clone());
     list
 }
 
@@ -705,9 +765,39 @@ fn worker(
         interrupt_flags.cancelled() || interrupt_clock.elapsed() > budget
     })));
 
+    // Failed calls that nothing in the script looks at. The engine reports
+    // one again, as handled, when something does later.
+    let unseen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_by_script = unseen.clone();
+    rt.set_host_promise_rejection_tracker(Some(Box::new(move |_, _, reason, handled| {
+        let Some(error) = reason.as_exception() else {
+            return;
+        };
+        if !matches!(error.get::<_, String>("name").as_deref(), Ok("McpError")) {
+            return;
+        }
+        let why = error.message().unwrap_or_default();
+        let mut unseen = seen_by_script.lock().unwrap_or_else(|e| e.into_inner());
+        match (handled, unseen.iter().position(|other| *other == why)) {
+            (false, _) => unseen.push(why),
+            (true, Some(at)) => drop(unseen.remove(at)),
+            (true, None) => {}
+        }
+    })));
+
     let ctx = JsContext::full(&rt).map_err(|e| CodeModeError::Internal(e.to_string()))?;
 
-    // Bind the single bridge function with validated op dispatch.
+    let open = Arc::new(AtomicUsize::new(0));
+    let (answers_tx, answers_rx) = std::sync::mpsc::channel::<Answer>();
+    let calls = Calls {
+        requests: tx.clone(),
+        answers: answers_tx,
+        open: open.clone(),
+        flags: flags.clone(),
+    };
+
+    // Bind the bridge: one function that answers at once from the catalog,
+    // one that starts a call.
     let bind_flags = flags.clone();
     let bind_tx = tx.clone();
     let bind_clock = clock.clone();
@@ -719,6 +809,13 @@ fn worker(
             js.globals()
                 .set("__code_mode_bridge", bridge_fn)
                 .map_err(|e| CodeModeError::Internal(e.to_string()))?;
+            let start_fn = Function::new(js.clone(), move |call: u32, payload: String| {
+                calls.start(call, &payload)
+            })
+            .map_err(|e| CodeModeError::Internal(e.to_string()))?;
+            js.globals()
+                .set("__code_mode_start", start_fn)
+                .map_err(|e| CodeModeError::Internal(e.to_string()))?;
             js.eval::<(), _>(BOOTSTRAP).map_err(|e| CodeModeError::Internal(e.to_string()))?;
 
         // `code` is interpolated inside an async runner: top-level `await
@@ -727,8 +824,8 @@ fn worker(
         // pulls JS values across the GC boundary directly.
         let script = format!(
             "async function __runner(){{\n{code}\n}}\n\
-            __runner().then(\
-                v => {{ globalThis.__code_mode_result = JSON.stringify({{ok:true, data: v}}); }}, \
+            __runner().then(v => JSON.stringify({{ok:true, data: v}})).then(\
+                s => {{ globalThis.__code_mode_result = s; }}, \
                 e => {{ let p; if (e && e.name === 'McpError') p = {{ok:false, code:e.code, message:String(e.message ?? e), server:e.server, tool:e.tool}}; else p = {{ok:false, code:'script_error', message:String((e && e.message) ?? e)}}; globalThis.__code_mode_result = JSON.stringify(p); }});"
         );
         js.eval::<(), _>(script)
@@ -736,13 +833,37 @@ fn worker(
     })
     .map_err(|e: CodeModeError| e)?;
 
-    // Drain microtasks so the promise chain settles.
+    // Drain microtasks so the promise chain settles. When none is left the
+    // script waits for its calls, and each answer brings new ones.
     let mut jobs = 0usize;
-    while let Ok(more) = rt.execute_pending_job() {
-        if !more || jobs > 50_000 || flags.cancelled() || clock.elapsed() > budget {
+    'script: loop {
+        while let Ok(more) = rt.execute_pending_job() {
+            if jobs > 50_000 || flags.cancelled() || clock.elapsed() > budget {
+                break 'script;
+            }
+            if !more {
+                break;
+            }
+            jobs += 1;
+        }
+        if open.load(Ordering::Relaxed) == 0 || clock.elapsed() > budget {
             break;
         }
-        jobs += 1;
+        clock.park();
+        let answer = answers_rx.recv();
+        clock.unpark();
+        let Ok(answer) = answer else { break };
+        open.fetch_sub(1, Ordering::Relaxed);
+        ctx.with(|js| {
+            let settle: Function = js.globals().get("__code_mode_settle")?;
+            settle.call::<_, ()>(answer)
+        })
+        .or_else(|e| ctx.with(|js| Err(classify_engine_error(e, &js, &flags, &limits, &clock))))?;
+    }
+    // The calls that run get their moment to settle; the router drops them
+    // after it.
+    while flags.cancelled() && open.load(Ordering::Relaxed) > 0 && answers_rx.recv().is_ok() {
+        open.fetch_sub(1, Ordering::Relaxed);
     }
 
     let result_json: Option<String> =
@@ -751,7 +872,16 @@ fn worker(
         js.eval::<String, _>("JSON.stringify(globalThis.__code_mode_logs ?? [])")
             .unwrap_or_else(|_| "[]".into())
     });
+    let unseen = unseen.lock().unwrap_or_else(|e| e.into_inner());
     let result_json = match result_json {
+        // The script says it went well and does not know better.
+        Some(body) if body.starts_with(r#"{"ok":true"#) && !unseen.is_empty() => fail_json(
+            "script_error",
+            &format!(
+                "the script did not await a call that failed: {}",
+                unseen.join("; ")
+            ),
+        ),
         Some(body) => body,
         None => {
             return Err(if flags.cancelled() {
@@ -811,26 +941,6 @@ fn bridge_call(
             },
             None => return fail_json("invalid_input", "inspect requires { tool: string }"),
         },
-        "call" => {
-            let Some(tool) = string_field(&parsed, "tool") else {
-                return fail_json(
-                    "invalid_input",
-                    "call requires { tool: string, arguments: object }",
-                );
-            };
-            let arguments = parsed
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            if !arguments.is_object() {
-                return fail_json("invalid_input", "ears: arguments must be a JSON object");
-            }
-            BridgeRequest::Call {
-                tool,
-                arguments,
-                resp: resp_tx,
-            }
-        }
         other => {
             return fail_json("invalid_input", &format!("unknown bridge op `{other}`"));
         }
@@ -844,6 +954,53 @@ fn bridge_call(
     match response {
         Ok(body) => body.unwrap_or_else(|_| fail_json("internal", "bridge response lost")),
         Err(_) => fail_json("internal", "bridge dropped"),
+    }
+}
+
+/// The calls of a script that have not been answered, on the worker's side.
+struct Calls {
+    requests: mpsc::UnboundedSender<BridgeRequest>,
+    answers: std::sync::mpsc::Sender<Answer>,
+    open: Arc<AtomicUsize>,
+    flags: Arc<ShutdownFlags>,
+}
+
+impl Calls {
+    /// Hands one `mcp.call` to the router and returns at once. Returns the
+    /// `{ok: false, ...}` body when it cannot start.
+    fn start(&self, call: u32, payload: &str) -> Option<String> {
+        if self.flags.cancelled() {
+            return Some(fail_json("cancelled", "execution was cancelled"));
+        }
+        let parsed: Value = match serde_json::from_str(payload) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                let why = format!("payload is not valid JSON: {e}");
+                return Some(fail_json("invalid_input", &why));
+            }
+        };
+        let Some(tool) = string_field(&parsed, "tool") else {
+            let why = "call requires mcp.call(id: string, arguments: object)";
+            return Some(fail_json("invalid_input", why));
+        };
+        let arguments = parsed["arguments"].clone();
+        if !arguments.is_object() {
+            return Some(fail_json(
+                "invalid_input",
+                "arguments must be a JSON object",
+            ));
+        }
+        self.open.fetch_add(1, Ordering::Relaxed);
+        // Without a router the request is dropped, and its reply says so.
+        let _ = self.requests.send(BridgeRequest::Call {
+            tool,
+            arguments,
+            resp: Reply {
+                call,
+                to: Some(self.answers.clone()),
+            },
+        });
+        None
     }
 }
 
@@ -1033,9 +1190,42 @@ globalThis.mcp = {
     search: (q) => bridgeFetch("search", typeof q === "string" ? {query: q} : q),
     /** Input schema for one tool id: mcp.inspect("github.search") */
     inspect: (id) => bridgeFetch("inspect", {tool: id}),
-    /** Execute one tool: mcp.call("server.name", {arguments...}) */
-    call: (id, args) => bridgeFetch("call", {tool: id, arguments: args ?? {}}),
+    /** Execute one tool: await mcp.call("server.name", {arguments...}) */
+    call: (id, args) => new Promise((resolve, reject) => {
+        const call = nextCall++;
+        const payload = JSON.stringify({tool: id, arguments: args ?? {}});
+        openCalls.set(call, {resolve, reject});
+        const refused = __code_mode_start(call, payload);
+        if (refused) __code_mode_settle(call, refused);
+    }),
+    /** Several calls at once, a failed one as {failed, message} in its place:
+        await mcp.all({db: mcp.call("db.status"), up: mcp.call("web.health")}), or a list */
+    all: async (calls) => {
+        const ends = await Promise.allSettled(Object.values(calls));
+        const results = ends.map(({status, value, reason}) => status === "fulfilled"
+            ? value
+            : {failed: (reason && reason.code) ?? "script_error", message: String((reason && reason.message) ?? reason)});
+        if (Array.isArray(calls)) return results;
+        return Object.fromEntries(Object.keys(calls).map((name, at) => [name, results[at]]));
+    },
 };
+let nextCall = 1;
+const openCalls = new Map();
+globalThis.__code_mode_settle = (call, raw) => {
+    const {resolve, reject} = openCalls.get(call);
+    openCalls.delete(call);
+    const parsed = JSON.parse(raw);
+    if (parsed.ok) resolve(parsed.data);
+    else reject(new McpError(parsed));
+};
+// A result that was not awaited would silently turn into {} or
+// "[object Promise]".
+const notAwaited = () => {
+    throw new Error("a call was used without its result: write `await mcp.call(...)`, or `await Promise.all([...])` for several");
+};
+for (const name of ["toJSON", "toString"]) {
+    Object.defineProperty(Promise.prototype, name, {value: notAwaited});
+}
 "#;
 
 #[cfg(test)]
@@ -1803,6 +1993,176 @@ return [one.echo, two.echo, three.echo];
 "#;
         let (result, _) = run_ok(code, source, RuntimeLimits::default()).await;
         assert_eq!(result["data"].as_array().map(|a| a.len()), Some(3));
+    }
+
+    /// Counts how many calls run at the same time.
+    #[derive(Default)]
+    struct Crowd {
+        now: AtomicUsize,
+        most: AtomicUsize,
+        done: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl McpCapabilitySource for Arc<Crowd> {
+        async fn list(&self) -> Vec<ToolSummary> {
+            vec![fake_summary("a.wait", "waits", json!({}))]
+        }
+        async fn call(&self, _: &str, args: Value, _: &ToolContext) -> Result<Value, CallFailure> {
+            let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            self.now.fetch_sub(1, Ordering::SeqCst);
+            self.done.fetch_add(1, Ordering::SeqCst);
+            match args["fails"].as_bool() {
+                Some(true) => Err(CallFailure {
+                    code: "tool_error".into(),
+                    message: "it broke".into(),
+                }),
+                _ => Ok(args["n"].clone()),
+            }
+        }
+    }
+
+    async fn run_crowd(code: &str) -> (Value, Arc<Crowd>, Duration) {
+        let crowd = Arc::new(Crowd::default());
+        let started = Instant::now();
+        let out = execute(
+            code,
+            Arc::new(crowd.clone()),
+            Arc::new(AllowAllGate),
+            RuntimeLimits::default(),
+            tool_ctx(),
+        )
+        .await
+        .expect("executes");
+        let result = serde_json::from_str(&out.content).expect("content parses");
+        (result, crowd, started.elapsed())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn calls_started_together_run_together() {
+        let (result, crowd, took) = run_crowd(
+            "return await Promise.all([1, 2, 3, 4, 5].map(n => mcp.call('a.wait', {n})));",
+        )
+        .await;
+        assert_eq!(result["data"], json!([1, 2, 3, 4, 5]), "in their order");
+        assert_eq!(crowd.most.load(Ordering::SeqCst), 5);
+        assert!(took < Duration::from_millis(800), "one by one: {took:?}");
+
+        // A long list does not flood the server, and awaited ones wait.
+        let many = "const all = [...Array(20).keys()];
+            return (await Promise.all(all.map(n => mcp.call('a.wait', {n})))).length;";
+        let (result, crowd, _) = run_crowd(many).await;
+        assert_eq!(result["data"], 20);
+        assert_eq!(crowd.most.load(Ordering::SeqCst), MAX_CONCURRENT_CALLS);
+        let in_turn = "for (const n of [1, 2]) await mcp.call('a.wait', {n}); return 'ok';";
+        let (_, crowd, _) = run_crowd(in_turn).await;
+        assert_eq!(crowd.most.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn all_gives_each_result_its_name_and_a_failure_its_place() {
+        let (result, crowd, _) = run_crowd(
+            "return await mcp.all({good: mcp.call('a.wait', {n: 1}),
+                bad: mcp.call('a.wait', {fails: true})});",
+        )
+        .await;
+        assert_eq!(result["data"]["good"], 1);
+        assert_eq!(result["data"]["bad"]["failed"], "tool_error");
+        assert!(result["data"]["bad"].to_string().contains("it broke"));
+        assert_eq!(crowd.most.load(Ordering::SeqCst), 2, "together");
+        let list = "return await mcp.all([1, 2].map(n => mcp.call('a.wait', {n})));";
+        assert_eq!(run_crowd(list).await.0["data"], json!([1, 2]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_failure_leaves_the_other_calls_alone() {
+        let (result, crowd, _) = run_crowd(
+            "const all = await Promise.allSettled([
+                mcp.call('a.wait', {n: 1}), mcp.call('a.wait', {fails: true})]);
+             return all.map(one => one.value ?? one.reason.code);",
+        )
+        .await;
+        assert_eq!(result["data"], json!([1, "tool_error"]));
+        // The script gives up at the first failure; what runs still ends.
+        let (result, crowd_of_all, _) = run_crowd(
+            "return await Promise.all([
+                mcp.call('a.wait', {fails: true}), mcp.call('a.wait', {n: 2})]);",
+        )
+        .await;
+        assert_eq!(result["code"], "tool_error", "{result}");
+        assert_eq!(crowd.done.load(Ordering::SeqCst), 2);
+        assert_eq!(crowd_of_all.done.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_that_was_not_awaited_is_no_silent_loss() {
+        for code in [
+            "return {found: mcp.call('a.wait', {n: 1})};",
+            "return JSON.parse(mcp.call('a.wait', {n: 1}));",
+        ] {
+            let (result, crowd, _) = run_crowd(code).await;
+            let message = result["message"].as_str().unwrap_or_default();
+            assert!(message.contains("await mcp.call"), "{result}");
+            assert_eq!(crowd.done.load(Ordering::SeqCst), 1);
+        }
+        // It runs to its end, and its failure is told.
+        let (result, crowd, _) = run_crowd("mcp.call('a.wait', {n: 1}); return 'ok';").await;
+        assert_eq!(result["data"], "ok");
+        assert_eq!(crowd.done.load(Ordering::SeqCst), 1);
+        let (result, ..) = run_crowd("mcp.call('a.wait', {fails: true}); return 'ok';").await;
+        assert!(result.to_string().contains("it broke"), "{result}");
+        // One that is looked at later is not lost.
+        let later = "const bad = mcp.call('a.wait', {fails: true});
+            await mcp.call('a.wait', {n: 1}); await mcp.call('a.wait', {n: 2});
+            try { await bad } catch (e) { return e.code }";
+        assert_eq!(run_crowd(later).await.0["data"], "tool_error");
+    }
+
+    /// Asks until the person said "always".
+    struct AskOnce(Arc<AtomicBool>);
+
+    #[async_trait::async_trait]
+    impl crate::gate::McpCallGate for AskOnce {
+        async fn authorize(&self, _: &str, _: SideEffect, _: &Value) -> Decision {
+            match self.0.load(Ordering::SeqCst) {
+                true => Decision::Allow,
+                false => Decision::Ask,
+            }
+        }
+    }
+
+    struct Always(Arc<AtomicBool>, AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl agentos_core::permission::ApprovalHandler for Always {
+        async fn request_approval(&self, _: &PermissionRequest) -> bool {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            self.0.store(true, Ordering::SeqCst);
+            true
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn always_on_the_first_card_covers_the_calls_beside_it() {
+        let always = Arc::new(AtomicBool::new(false));
+        let person = Arc::new(Always(always.clone(), AtomicUsize::new(0)));
+        let mut ctx = tool_ctx();
+        ctx.approval = Some(person.clone());
+        let out = execute(
+            "return await Promise.all([1, 2, 3].map(n => mcp.call('a.wait', {n})));",
+            Arc::new(Arc::new(Crowd::default())),
+            Arc::new(AskOnce(always)),
+            RuntimeLimits::default(),
+            ctx,
+        )
+        .await
+        .expect("executes");
+        let result: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(result["data"], json!([1, 2, 3]));
+        assert_eq!(person.1.load(Ordering::SeqCst), 1, "one card");
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -68,7 +68,10 @@ pub fn title_and_kind(tool: &str, input: &Value) -> (String, &'static str) {
             name => (format!("Load skill {name}"), "read"),
         },
         "mcp_discover" => ("Look for MCP tools".into(), "search"),
-        "mcp_execute" => ("Run a script with MCP tools".into(), "execute"),
+        "mcp_execute" => match text("saved") {
+            name if name.is_empty() => ("Run a script with MCP tools".into(), "execute"),
+            name => (format!("Run the saved script {name}"), "execute"),
+        },
         "delegate" => (
             format!("Delegate to {}", text("agent")).trim_end().into(),
             "other",

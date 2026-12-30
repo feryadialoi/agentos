@@ -29,7 +29,8 @@ fn program(dir: &Path, answer: &str) -> PathBuf {
     .map(|event| format!("echo '{{\"type\":\"stream_event\",\"event\":{event}}}'\n"))
     .concat();
     let told = dir.join("told");
-    let script = format!("#!/bin/sh\ncat > '{}'\n{events}", told.display());
+    // One message is one line. More could come, so it does not read to the end.
+    let script = format!("#!/bin/sh\nhead -n 1 > '{}'\n{events}", told.display());
     std::fs::write(&path, script).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path

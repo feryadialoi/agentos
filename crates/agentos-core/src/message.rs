@@ -2,6 +2,12 @@
 
 use crate::ids::{MessageId, ToolCallId};
 
+/// How a message that joined a running turn starts in the conversation. It
+/// is a text block beside the tool results the model gets next.
+pub const STEERED_PREFIX: &str = "<message-while-working>\n";
+/// How it ends.
+pub const STEERED_SUFFIX: &str = "\n</message-while-working>";
+
 /// Author of a message.
 ///
 /// Tool results are carried in [`Role::User`] messages, matching the

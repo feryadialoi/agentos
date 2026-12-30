@@ -22,6 +22,7 @@ use std::sync::Arc;
 use super::composer::Composer;
 use super::diff::Change;
 use super::dragon::Dragon;
+use super::files;
 use super::fleet;
 use super::gate;
 use super::images::{Attachment, Thumb};
@@ -63,6 +64,12 @@ pub enum Effect {
     OpenLink(String),
     /// Take back the file changes of the last run.
     Undo,
+    /// Put a summary in the place of the conversation so far.
+    Compact,
+    /// Say what fills the context.
+    Context,
+    /// Look which files can be named with `@`.
+    LoadFiles,
     /// Ask how the MCP servers are.
     Servers,
     /// Connect an MCP server again, or switch it off.
@@ -112,7 +119,8 @@ pub enum Answer {
     Say(String),
 }
 
-/// A message typed while an answer runs, sent when it ends.
+/// A message typed while an answer runs, read at its next step or sent when
+/// it ends.
 #[derive(Debug, PartialEq)]
 pub struct Queued {
     pub text: String,
@@ -392,6 +400,14 @@ pub const COMMANDS: &[Command] = &[
         help: "show the tokens of this session as a chart",
     },
     Command {
+        name: "/context",
+        help: "show what fills the context",
+    },
+    Command {
+        name: "/compact",
+        help: "go on with a summary of the conversation",
+    },
+    Command {
         name: "/undo",
         help: "take back the last file changes",
     },
@@ -557,6 +573,8 @@ pub struct App {
     pub effort: Option<String>,
     /// `!` works: the agent can be told what a command printed.
     pub has_shell: bool,
+    /// The agent reads messages while it works, at its next step.
+    pub can_steer: bool,
     /// The row of the command that the person runs.
     shell: Option<String>,
     /// Commands and what they printed, for the next message.
@@ -575,6 +593,8 @@ pub struct App {
     /// The run is a command: it needs no summary.
     is_command: bool,
     pub slash_selected: usize,
+    /// What `@` can name, since it was typed last.
+    pub files: Vec<String>,
     pub quit_armed: Option<Instant>,
     pub regions: Regions,
     pub dragon: Dragon,
@@ -639,6 +659,7 @@ impl App {
             mode: None,
             effort: None,
             has_shell: false,
+            can_steer: false,
             shell: None,
             shell_notes: Vec::new(),
             context_tokens: 0,
@@ -650,6 +671,7 @@ impl App {
             run_from: 0,
             is_command: false,
             slash_selected: 0,
+            files: Vec::new(),
             quit_armed: None,
             regions: Regions::default(),
             composer_cols: 60,
@@ -805,6 +827,27 @@ impl App {
         found.map(|&(name, help)| Command { name, help }).collect()
     }
 
+    /// The files that fit the `@` at the cursor.
+    pub fn file_matches(&self) -> Vec<&str> {
+        match self.composer.mention() {
+            Some((_, typed)) if !self.typed_shell() => files::matches(&self.files, typed),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Writes the chosen file out. Whether there was one.
+    fn complete_file(&mut self) -> bool {
+        let found = self.file_matches();
+        let chosen = found.get(self.slash_selected.min(found.len().saturating_sub(1)));
+        let Some(name) = chosen.map(|path| files::mention(path)) else {
+            return false;
+        };
+        let at = self.composer.mention().map_or(0, |(at, _)| at);
+        self.composer.complete(at, &name);
+        self.slash_selected = 0;
+        true
+    }
+
     /// The skills, or the commands of another agent. Each is used as
     /// `/name what for`.
     pub fn set_skills(&mut self, skills: impl IntoIterator<Item = (String, String)>) {
@@ -894,7 +937,10 @@ impl App {
             Phase::Running { .. } => {
                 let message = message(self);
                 self.queue.push(message);
-                Vec::new()
+                match self.can_steer {
+                    true => self.give_waiting(),
+                    false => Vec::new(),
+                }
             }
             Phase::Ready => {
                 let message = message(self);
@@ -913,22 +959,56 @@ impl App {
         if !self.running() || !effects.is_empty() {
             return effects;
         }
+        let effects = self.give_waiting();
+        if effects.is_empty() && self.queue.iter().any(|q| !q.now) {
+            self.toast(match self.runs_shell() {
+                true => "messages wait until your command ends",
+                false => "commands, skills and messages with an image wait until the answer ends",
+            });
+        }
+        effects
+    }
+
+    /// Gives the running turn every waiting message that it can read.
+    fn give_waiting(&mut self) -> Vec<Effect> {
+        // No turn of the agent runs then.
+        if self.runs_shell() {
+            return Vec::new();
+        }
         let mut texts = Vec::new();
-        let has_shell = self.has_shell;
-        for q in self.queue.iter_mut().filter(|q| !q.now) {
-            if q.attachments.is_empty() && !(has_shell && q.text.starts_with('!')) {
-                q.now = true;
-                texts.push(q.text.clone());
+        for at in 0..self.queue.len() {
+            if !self.queue[at].now && self.is_plain(&self.queue[at]) {
+                self.queue[at].now = true;
+                texts.push(self.queue[at].text.clone());
             }
         }
-        match (texts.is_empty(), self.queue.iter().any(|q| !q.now)) {
-            (true, true) => {
-                self.toast("commands and messages with an image wait until the answer ends");
-                Vec::new()
-            }
-            (true, false) => Vec::new(),
-            (false, _) => vec![Effect::SendNow(texts)],
+        match texts.is_empty() {
+            true => Vec::new(),
+            false => vec![Effect::SendNow(texts)],
         }
+    }
+
+    /// Whether it is only words. An image, a command of the person and a
+    /// skill need a turn of their own.
+    fn is_plain(&self, q: &Queued) -> bool {
+        let first = q.text.split_whitespace().next().unwrap_or_default();
+        q.attachments.is_empty()
+            && !(self.has_shell && first.starts_with('!'))
+            && !self.is_skill(first)
+    }
+
+    /// Takes the next waiting message for a new turn, with the plain ones
+    /// right after it: one answer to all of them comes sooner than one each.
+    fn next_waiting(&mut self) -> Option<Queued> {
+        if self.queue.is_empty() {
+            return None;
+        }
+        let mut next = self.queue.remove(0);
+        while self.is_plain(&next) && self.queue.first().is_some_and(|q| self.is_plain(q)) {
+            next.text.push_str("\n\n");
+            next.text.push_str(&self.queue.remove(0).text);
+        }
+        Some(next)
     }
 
     /// The running turn has read this message.
@@ -1120,10 +1200,19 @@ impl App {
                 self.overlay = Some(Overlay::Usage);
                 Vec::new()
             }
-            "/undo" if self.running() => {
+            "/undo" | "/compact" | "/context" if self.running() => {
                 self.toast("stop the running answer first (esc)");
                 Vec::new()
             }
+            "/compact" if self.transcript.is_empty() => {
+                self.toast("there is no conversation to summarize yet");
+                Vec::new()
+            }
+            "/compact" => {
+                self.toast("summarizing the conversation…");
+                vec![Effect::Compact]
+            }
+            "/context" => vec![Effect::Context],
             "/undo" => vec![Effect::Undo],
             "/reload" => self.reload(),
             "/mcp" => self.open_picker(PickerKind::Servers),
@@ -2057,8 +2146,7 @@ impl App {
             Ok(model) => {
                 self.model = model;
                 self.phase = Phase::Ready;
-                if !self.queue.is_empty() {
-                    let next = self.queue.remove(0);
+                if let Some(next) = self.next_waiting() {
                     return self.start_run(next);
                 }
             }
@@ -2366,12 +2454,9 @@ impl App {
         }
         // It may have called tools of the gateway.
         let mut effects = self.look_at_gate();
-        effects.extend(match self.queue.is_empty() {
-            true => self.read_mail(false),
-            false => {
-                let next = self.queue.remove(0);
-                self.start_run(next)
-            }
+        effects.extend(match self.next_waiting() {
+            None => self.read_mail(false),
+            Some(next) => self.start_run(next),
         });
         effects
     }
@@ -2798,6 +2883,8 @@ impl App {
 
         let slash = self.slash_matches();
         let slash: Vec<String> = slash.into_iter().map(|c| c.name.to_owned()).collect();
+        // Rows of the list over the input, of commands or of files.
+        let listed = slash.len() + self.file_matches().len();
         let cols = self.composer_cols;
         match key.code {
             KeyCode::Enter if shift || alt => self.composer.insert("\n"),
@@ -2816,7 +2903,13 @@ impl App {
                     self.composer.insert("\n");
                     return Vec::new();
                 }
+                if self.complete_file() {
+                    return Vec::new();
+                }
                 return self.submit();
+            }
+            KeyCode::Tab if listed > 0 && slash.is_empty() => {
+                self.complete_file();
             }
             KeyCode::Tab if !slash.is_empty() => {
                 self.composer
@@ -2834,14 +2927,17 @@ impl App {
                     panel.focused = true;
                 }
             }
-            KeyCode::Up if !slash.is_empty() => {
+            KeyCode::Up if listed > 0 => {
                 self.slash_selected = self.slash_selected.saturating_sub(1);
             }
-            KeyCode::Down if !slash.is_empty() => {
-                self.slash_selected = (self.slash_selected + 1).min(slash.len() - 1);
+            KeyCode::Down if listed > 0 => {
+                self.slash_selected = (self.slash_selected + 1).min(listed - 1);
             }
             KeyCode::Esc => {
-                if !slash.is_empty() {
+                if slash.is_empty() && listed > 0 {
+                    // The list stays away until the next `@`.
+                    self.files.clear();
+                } else if !slash.is_empty() {
                     self.composer.clear();
                 } else if self.running() {
                     return self.cancel();
@@ -2911,6 +3007,9 @@ impl App {
                 let mut buf = [0u8; 4];
                 self.composer.insert(c.encode_utf8(&mut buf));
                 self.slash_selected = 0;
+                if c == '@' {
+                    return vec![Effect::LoadFiles];
+                }
             }
             _ => {}
         }
@@ -3014,7 +3113,8 @@ impl App {
                     self.move_in_fleet(if up { -1 } else { 1 });
                     self.move_in_gate(if up { -1 } else { 1 });
                 } else if self.regions.commands.is_some_and(|(r, _)| hit(r)) {
-                    let last = self.slash_matches().len().saturating_sub(1);
+                    let listed = self.slash_matches().len() + self.file_matches().len();
+                    let last = listed.saturating_sub(1);
                     self.slash_selected = match up {
                         true => self.slash_selected.saturating_sub(1),
                         false => (self.slash_selected + 1).min(last),
@@ -3071,6 +3171,9 @@ impl App {
                     let at =
                         first + (m.row - self.regions.commands.map_or(0, |(r, _)| r.y)) as usize;
                     self.slash_selected = at;
+                    if self.complete_file() {
+                        return (Vec::new(), false);
+                    }
                     return (self.submit(), false);
                 }
                 if self.regions.dragon.is_some_and(hit) {
@@ -3659,6 +3762,44 @@ mod tests {
         );
     }
 
+    // spec: agentos-code.R-008
+    #[test]
+    fn enter_gives_a_message_to_the_running_turn() {
+        let enter = |app: &mut App, text: &str| {
+            typed(app, text);
+            app.on_key(key(KeyCode::Enter))
+        };
+        let mut app = ready();
+        app.can_steer = true;
+        app.skills = vec![("/review".into(), "Reviews".into())];
+        enter(&mut app, "one");
+        let given = |text: &str| vec![Effect::SendNow(vec![text.into()])];
+        assert_eq!(enter(&mut app, "two"), given("two"));
+        assert_eq!(enter(&mut app, "three"), given("three"));
+        // A skill needs a turn of its own.
+        assert!(enter(&mut app, "/review the branch").is_empty());
+        assert_eq!(
+            enter(&mut app, "/tmp/a is the file"),
+            given("/tmp/a is the file")
+        );
+        assert_eq!(enter(&mut app, "five"), given("five"));
+        app.joined("two");
+        assert_eq!(app.queue.len(), 4);
+
+        // The rest comes after the turn, plain ones together.
+        let next = app.run_ended(None);
+        assert_eq!(next, vec![Effect::Send("three".into(), vec![])]);
+        let next = app.run_ended(None);
+        assert_eq!(
+            next,
+            vec![Effect::Send("/review the branch".into(), vec![])]
+        );
+        let next = app.run_ended(None);
+        let both = "/tmp/a is the file\n\nfive";
+        assert_eq!(next, vec![Effect::Send(both.into(), vec![])]);
+        assert!(app.queue.is_empty());
+    }
+
     #[test]
     fn ctrl_enter_sends_into_the_running_turn() {
         let now = KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL);
@@ -3773,6 +3914,33 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    // spec: agentos-code.R-024
+    #[test]
+    fn a_file_is_chosen_with_at_and_written_out() {
+        let mut app = ready();
+        typed(&mut app, "why does ");
+        assert_eq!(app.on_key(key(KeyCode::Char('@'))), vec![Effect::LoadFiles]);
+        app.files = ["a.rs", "src/my b.rs", "src/b.rs"]
+            .map(str::to_owned)
+            .to_vec();
+        typed(&mut app, "b");
+        assert_eq!(app.file_matches(), ["src/b.rs", "src/my b.rs"]);
+        app.on_key(key(KeyCode::Down));
+        assert!(app.on_key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(app.composer.text(), "why does @\"src/my b.rs\" ");
+        assert!(app.file_matches().is_empty());
+        // An address is no file, and a whole name is sent as it is.
+        typed(&mut app, "me@b and @a.rs");
+        let sent = app.on_key(key(KeyCode::Enter));
+        assert!(matches!(&sent[..], [Effect::Send(text, _)] if text.ends_with("me@b and @a.rs")));
+
+        let mut app = ready();
+        app.files = vec!["a.rs".into()];
+        typed(&mut app, "@a");
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!((app.file_matches().len(), app.composer.text()), (0, "@a"));
     }
 
     #[test]

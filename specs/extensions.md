@@ -130,6 +130,9 @@ For MemoryOS it is `"message": { "tool": "memoryos.recall", "input": { "query": 
   Why: old warnings in a file would otherwise come back with every edit.
 - R-009: On a new message of the person the `message` tool is called before the model starts, and its answer goes
   to the model as background, marked as data and not as instructions.
+- R-027: The model waits at most 1 s for that answer. A later one goes to it with the results of its next step. When
+  the turn ends first, the lookup is stopped and the person reads why. Asked by 兴来大人 on 2026-12-30.
+  Why: a memory lookup took 0.7 to 1.4 s, and once 2.4 s, before each message.
 - R-010: Only a tool that its server marks as read-only is called by itself. Another one is refused with a warning.
 - R-011: When the server is not connected, the tool fails, or the run has waited longer than `timeoutSeconds`
   (default 20) for it, the run goes on without it. The model is not told.

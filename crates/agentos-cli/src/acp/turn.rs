@@ -1,6 +1,7 @@
 //! One prompt: what the agent does, as updates, and the permission requests.
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -67,6 +68,7 @@ async fn answer(
         match name {
             "undo" => return undo(session).await,
             "mcp" => return show_servers(session, turn).await,
+            "compact" | "context" => return conversation_command(session, turn, name).await,
             // A path, or a command of something else: words for the model.
             _ => {}
         }
@@ -90,6 +92,8 @@ async fn answer(
         agent = session.agent() => agent?,
         () = turn.cancel.cancelled() => return Ok("cancelled"),
     };
+    let named = chat_text::named_files(&agent, &prompt.written, &prompt.attached).await;
+    prompt.attached.extend(named);
     // What other agents wrote goes beside the words of the person.
     let letters = {
         let mut mail = lock(&session.mail);
@@ -113,6 +117,7 @@ async fn answer(
         Some(conversation),
         // Not the attached files: their text is not the person's.
         &prompt.written,
+        Some(turn.reach.steer.clone()),
     )
     .await
     .map_err(|error| RpcError::internal(format!("auto mode: {error:#}")))?;
@@ -158,6 +163,9 @@ async fn answer(
     let result = events.result().await;
     // Nothing reads messages any more; the client still has the unread ones.
     turn.reach.steer.close();
+    // Read, but the run ended before the model answered: without this the
+    // client would send it again.
+    view.show_joined();
     // Also after an error these are in the conversation.
     read.extend(turn.reach.steer.read_so_far());
     lock(&session.mail).read(&read);
@@ -203,6 +211,43 @@ async fn show_servers(session: &Session, turn: &Turn) -> Result<&'static str, Rp
     };
     session.say(&chat_text::servers_text(session.servers(&agent)));
     Ok("end_turn")
+}
+
+/// `/compact` and `/context`.
+async fn conversation_command(
+    session: &Session,
+    turn: &Turn,
+    name: &str,
+) -> Result<&'static str, RpcError> {
+    let work = async {
+        let agent = session.agent().await?;
+        let conversation = lock(&session.conversation).id;
+        if name == "context" {
+            let counted = session.context_tokens.load(Ordering::Relaxed);
+            let text = chat_text::context(&agent, conversation, counted).await;
+            session.say(&text.map_err(RpcError::internal)?);
+            return Ok("end_turn");
+        }
+        let (text, saved) = chat_text::compact(&agent, conversation)
+            .await
+            .map_err(RpcError::internal)?;
+        session.say(&text);
+        if let Some(saved) = saved {
+            let before = session.context_tokens.load(Ordering::Relaxed);
+            let now = before.saturating_sub(saved);
+            session.context_tokens.store(now, Ordering::Relaxed);
+            session.update(&json!({
+                "sessionUpdate": "usage_update",
+                "used": now, "size": crate::CONTEXT_TOKENS,
+                "_meta": { "agentos.dev/compacted": true },
+            }));
+        }
+        Ok("end_turn")
+    };
+    tokio::select! {
+        done = work => done,
+        () = turn.cancel.cancelled() => Ok("cancelled"),
+    }
 }
 
 struct Call {
@@ -447,6 +492,7 @@ impl View {
                     *counted = usage.total();
                     used
                 };
+                session.context_tokens.store(used, Ordering::Relaxed);
                 session.update(&json!({
                     "sessionUpdate": "usage_update",
                     "used": used, "size": crate::CONTEXT_TOKENS,

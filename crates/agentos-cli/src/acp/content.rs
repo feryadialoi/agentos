@@ -295,10 +295,12 @@ pub fn letters(text: &str) -> Vec<Letter> {
     beside.map(Letter::all_in).unwrap_or_default()
 }
 
-/// Whether a finish check or a hook made this message, which the model gets
-/// in the role of the person.
+/// Whether a finish check, a hook or `/compact` made this message, which the
+/// model gets in the role of the person.
 pub fn is_of_runtime(text: &str) -> bool {
-    text.starts_with("<finish-check>") || text.starts_with(agentos_core::hooks::FOR_MODEL)
+    text.starts_with("<finish-check>")
+        || text.starts_with(agentos_core::hooks::FOR_MODEL)
+        || text.starts_with(agentos::COMPACTED)
 }
 
 /// What the person said in this text; `None` when the runtime wrote it.

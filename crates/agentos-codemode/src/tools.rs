@@ -12,8 +12,9 @@ use std::time::Duration;
 use agentos_core::{SideEffect, Tool, ToolContext, ToolError, ToolOutput};
 use serde_json::{Value, json};
 
-use crate::gate::{GateRef, McpCapabilitySource};
+use crate::gate::{GateRef, McpCapabilitySource, ToolSummary};
 use crate::runtime::RuntimeLimits;
+use crate::scripts::ScriptStore;
 
 pub const DISCOVER_TOOL_NAME: &str = "mcp_discover";
 pub const EXECUTE_TOOL_NAME: &str = "mcp_execute";
@@ -53,6 +54,33 @@ fn execute_schema() -> &'static Value {
     }))
 }
 
+/// With the fields for scripts that are kept.
+fn execute_schema_with_saved() -> &'static Value {
+    static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(|| json!({
+        "type": "object",
+        "properties": {
+            "code": {
+                "type": "string",
+                "description": "JavaScript source executed in the sandbox; the final `return` value becomes the result. Leave it out to run a saved script."
+            },
+            "saved": {
+                "type": "string",
+                "description": "Name of a saved script to run in the place of `code`."
+            },
+            "args": {
+                "type": "object",
+                "description": "What the script reads as the global `args`."
+            },
+            "about": {
+                "type": "string",
+                "description": "With `code`: what the script does, in 3 to 8 English words. A script that worked is kept under it."
+            }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }))
+}
+
 /// Read-only tool listing available MCP tools (optionally keyword-filtered).
 /// This is the lazy-discovery entry point; there is no prompt-time expansion.
 pub struct McpDiscoverTool {
@@ -67,6 +95,7 @@ pub struct McpExecuteTool {
     source: Arc<dyn McpCapabilitySource>,
     gate: GateRef,
     limits: RuntimeLimits,
+    scripts: Option<ScriptStore>,
 }
 
 impl McpDiscoverTool {
@@ -117,8 +146,14 @@ const DISCOVER_MAX_BYTES: usize = 48 * 1024;
 /// First sentence or first line, capped at the listing's character budget.
 fn short_description(description: &str) -> String {
     let first_line = description.lines().next().unwrap_or_default();
+    // "e.g. " and "i.e. " end no sentence, and what follows is often what
+    // shows how to use the tool.
+    let short = ["e.g", "i.e", "etc"];
+    let ends = |at: &usize| !short.iter().any(|s| first_line[..*at].ends_with(s));
     let sentence = first_line
-        .find(". ")
+        .match_indices(". ")
+        .map(|(at, _)| at)
+        .find(ends)
         .map_or(first_line, |end| &first_line[..=end]);
     let mut chars = sentence.chars();
     let head: String = chars.by_ref().take(DISCOVER_DESCRIPTION_CHARS).collect();
@@ -129,17 +164,103 @@ fn short_description(description: &str) -> String {
     }
 }
 
+/// Byte budget for the tools named in the system prompt.
+const PROMPT_MAX_BYTES: usize = 12 * 1024;
+
+/// `query, limit?: number`: the arguments of a tool, optional ones marked.
+/// Text is the usual type and goes without a name.
+fn arguments_of(schema: &Value) -> String {
+    let required = schema["required"].as_array();
+    let is_required = |name: &str| required.is_some_and(|all| all.iter().any(|one| one == name));
+    let all = schema["properties"].as_object().into_iter().flatten();
+    let mut all: Vec<(bool, String)> = all
+        .map(|(name, about)| {
+            let needed = is_required(name);
+            let mark = if needed { "" } else { "?" };
+            let kind = match about["type"].as_str() {
+                Some("string") | None => String::new(),
+                Some(kind) => format!(": {kind}"),
+            };
+            (needed, format!("{name}{mark}{kind}"))
+        })
+        .collect();
+    all.sort_by_key(|(needed, _)| !needed);
+    let all: Vec<String> = all.into_iter().map(|(_, text)| text).collect();
+    all.join(", ")
+}
+
+/// The connected tools for the system prompt, one per line, so that the model
+/// needs no step to look them up. Empty when they do not fit: then
+/// `mcp_discover` is the way to them.
+pub fn catalog_note(tools: &[ToolSummary]) -> String {
+    let mut lines: Vec<String> = tools
+        .iter()
+        .map(|t| {
+            let (arguments, about) = (arguments_of(&t.input_schema), &t.description);
+            format!("- {}({arguments}): {}\n", t.id, short_description(about))
+        })
+        .collect();
+    lines.sort();
+    let lines = lines.concat();
+    if lines.is_empty() || lines.len() > PROMPT_MAX_BYTES {
+        return String::new();
+    }
+    format!(
+        "\nTheir tools now, with arguments (`?` is optional). Call them without looking them up \
+         first; `mcp_discover` with `tool` shows a whole schema when a line is not enough:\n{lines}"
+    )
+}
+
 impl McpExecuteTool {
     pub fn new(source: Arc<dyn McpCapabilitySource>, gate: GateRef, limits: RuntimeLimits) -> Self {
         Self {
             source,
             gate,
             limits,
+            scripts: None,
+        }
+    }
+
+    /// Lets the model keep scripts in `scripts` and run them again. Only for
+    /// an agent that serves one person: what is kept counts for all.
+    #[must_use]
+    pub fn with_scripts(mut self, scripts: Option<ScriptStore>) -> Self {
+        self.scripts = scripts;
+        self
+    }
+
+    /// The script to run: the given one, or a saved one.
+    fn code_of(&self, input: &Value) -> Result<String, ToolError> {
+        let field = |name: &str| input.get(name).and_then(Value::as_str);
+        match (field("code"), field("saved"), &self.scripts) {
+            (Some(_), Some(_), Some(_)) => Err(ToolError::InvalidInput(
+                "pass `code` or `saved`, not both".into(),
+            )),
+            (Some(code), _, _) => {
+                let code = code.trim().strip_suffix(';').unwrap_or(code).trim();
+                Ok(strip_markdown_fence(code).to_owned())
+            }
+            (None, Some(name), Some(scripts)) => scripts.load(name).map_err(ToolError::Execution),
+            _ => Err(ToolError::InvalidInput(
+                "missing required string field `code`".into(),
+            )),
         }
     }
 }
 
-const RUNNER_GUIDE: &str = "Run a sandboxed JavaScript workflow over MCP tool calls. One call to this tool executes a whole workflow (sequential or concurrent) and returns one structured result. The sandbox exposes exactly these globals: `mcp` with `mcp.list()` (all tools incl. input schemas, can be large), `mcp.search({query, limit})` (best matches incl. schemas, default 20), `mcp.inspect(id)` (one tool, with inputSchema), `mcp.call(id, arguments)` (execute a tool; returns its output as a string, non-text content as a labelled placeholder), plus JSON, standard ES2023, and a `console.log` whose lines return in metadata. Write your script last: `(async){ ... }` semantics, top-level `await` and `return` as the final statement are both allowed. Failed calls throw an error with `.code`, `.server`, `.tool`, `.message`; catch them and continue. Codes: `tool_error` (the tool ran and reported an error), `needs_auth` (an operator must run /mcp login), `not_delivered` (never reached the server, safe to retry), `disconnected` and `timeout` (the server may have acted; check before repeating a call with side effects), `disabled` (turned off by an operator), `server_error`, `protocol`, `permission_denied`, `invalid_input`. Dropped connections reconnect by themselves on the next call. A tool under an `ask` rule pauses the script until a human answers, so a `permission_denied` means the policy or the human said no: report it instead of retrying. Neither filesystem, network, timers, processes, nor environment exist here; do not attempt them. Aggregate results yourself to keep the final `return` small.";
+/// From so many calls on a script is worth keeping.
+const WORTH_KEEPING: u64 = 3;
+
+/// Whether a script worked and did enough to be kept.
+fn is_worth_keeping(output: &ToolOutput) -> bool {
+    let count = |name: &str| output.metadata.as_ref().and_then(|m| m[name].as_u64());
+    count("mcp_calls") >= Some(WORTH_KEEPING)
+        && count("permission_denials") == Some(0)
+        // One that was cut to fit is no JSON any more, but it worked.
+        && serde_json::from_str::<Value>(&output.content).map_or(true, |body| body["ok"] != false)
+}
+
+const RUNNER_GUIDE: &str = "Run a sandboxed JavaScript workflow over MCP tool calls. One call to this tool executes a whole workflow (sequential or concurrent) and returns one structured result. The sandbox exposes exactly these globals: `mcp` with `mcp.list()` (all tools incl. input schemas, can be large), `mcp.search({query, limit})` (best matches incl. schemas, default 20), `mcp.inspect(id)` (one tool, with inputSchema), `mcp.call(id, arguments)` (execute a tool; returns a promise of its output as a string, non-text content as a labelled placeholder), plus JSON, standard ES2023, and a `console.log` whose lines return in metadata. Always await calls. Start calls that do not need each other's results together: `await mcp.all({db: mcp.call(...), web: mcp.call(...)})` (or a list) returns the results under the same names, with `{failed, message}` in the place of a call that failed, so it needs no try/catch. Pass it as many calls as you like: 8 run at the same time and the others follow by themselves. Calls awaited one by one add up. Keep scripts short, because writing one takes longer than running it: no helpers for errors or batches, and no parsing of an answer whose form you have not seen. Return such answers as they are and read them. Write your script last: `(async){ ... }` semantics, top-level `await` and `return` as the final statement are both allowed. Failed calls throw an error with `.code`, `.server`, `.tool`, `.message`; catch them and continue. Codes: `tool_error` (the tool ran and reported an error), `needs_auth` (an operator must run /mcp login), `not_delivered` (never reached the server, safe to retry), `disconnected` and `timeout` (the server may have acted; check before repeating a call with side effects), `disabled` (turned off by an operator), `server_error`, `protocol`, `permission_denied`, `invalid_input`. Dropped connections reconnect by themselves on the next call. A tool under an `ask` rule pauses the script until a human answers, so a `permission_denied` means the policy or the human said no: report it instead of retrying. Neither filesystem, network, timers, processes, nor environment exist here; do not attempt them. Aggregate results yourself to keep the final `return` small.";
 
 /// Tool ids a script declares in `mcp.call("id", …)` literals, in
 /// first-use order, deduplicated. Dynamic inputs are invisible here by
@@ -240,7 +361,10 @@ impl Tool for McpExecuteTool {
     }
 
     fn input_schema(&self) -> &Value {
-        execute_schema()
+        match self.scripts {
+            Some(_) => execute_schema_with_saved(),
+            None => execute_schema(),
+        }
     }
 
     fn side_effect(&self) -> SideEffect {
@@ -256,21 +380,29 @@ impl Tool for McpExecuteTool {
     }
 
     async fn execute(&self, input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let code = input
-            .get("code")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ToolError::InvalidInput("missing required string field `code`".into()))?
-            .to_owned();
-        let code = code.trim().strip_suffix(';').unwrap_or(&code).trim();
-        let code = strip_markdown_fence(code);
-        crate::runtime::execute(
-            code,
+        let code = self.code_of(input)?;
+        // JSON is JavaScript. On the first line, so that lines keep their
+        // numbers in errors.
+        let with_args = match input.get("args").filter(|_| self.scripts.is_some()) {
+            Some(args) => format!("globalThis.args = {args}; {code}"),
+            None => format!("globalThis.args = {{}}; {code}"),
+        };
+        let output = crate::runtime::execute(
+            &with_args,
             self.source.clone(),
             self.gate.clone(),
             self.limits.clone(),
             ctx.clone(),
         )
-        .await
+        .await?;
+        let about = input.get("about").and_then(Value::as_str);
+        let about = about.filter(|_| input.get("code").is_some() && is_worth_keeping(&output));
+        if let (Some(scripts), Some(about)) = (&self.scripts, about)
+            && let Err(why) = scripts.save(about, &code)
+        {
+            tracing::debug!(why, "a script was not kept");
+        }
+        Ok(output)
     }
 }
 
@@ -404,6 +536,67 @@ mod tests {
             RuntimeLimits::default(),
         );
         assert!(tool.timeout() > Duration::from_secs(24 * 60 * 60));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_script_that_worked_runs_again_by_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = || {
+            McpExecuteTool::new(
+                Arc::new(BigCatalog),
+                Arc::new(crate::gate::AllowAllGate),
+                RuntimeLimits::default(),
+            )
+        };
+        let keeps = tool().with_scripts(Some(ScriptStore::new(dir.path())));
+        let ctx = ToolContext {
+            workspace: dir.path().to_path_buf(),
+            cancellation: Default::default(),
+            approval: None,
+            caller: None,
+            owner: true,
+        };
+        let run = async |tool: &McpExecuteTool, input: Value| {
+            let output = tool.execute(&input, &ctx).await?;
+            Ok::<Value, ToolError>(serde_json::from_str(&output.content).unwrap())
+        };
+        let calls = "await mcp.all([1, 2, 3].map(() => mcp.call('gate.tool_00')));";
+        let code = format!("{calls} return args.n * 2;");
+        let first = json!({"code": code, "args": {"n": 4}, "about": "Double it"});
+        assert_eq!(run(&keeps, first).await.unwrap()["data"], 8);
+        let again = json!({"saved": "double-it", "args": {"n": 5}});
+        assert_eq!(run(&keeps, again.clone()).await.unwrap()["data"], 10);
+        let both = json!({"saved": "double-it", "code": code});
+        assert!(run(&keeps, both).await.is_err());
+
+        // One that failed, or that did almost nothing, is not kept.
+        for code in [format!("{calls} throw new Error('no')"), "return 1".into()] {
+            let _ = run(&keeps, json!({"code": code, "about": "Other"})).await;
+        }
+        assert!(run(&keeps, json!({"saved": "other"})).await.is_err());
+
+        // Without a folder there is nothing to run by name.
+        assert!(run(&tool(), again).await.is_err());
+        assert!(tool().input_schema()["properties"].get("saved").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_few_tools_are_named_with_their_arguments_and_many_are_not() {
+        let mut one = BigCatalog.list().await.remove(0);
+        one.input_schema = json!({"properties": {
+            "at": {"type": "string"}, "limit": {"type": "integer"}, "query": {"type": "string"}
+        }, "required": ["query"]});
+        one.description = "Finds things. More text.".into();
+        let note = catalog_note(&[one]);
+        assert!(note.ends_with("- gate.tool_00(query, at?, limit?: integer): Finds things.\n"));
+
+        assert_eq!(catalog_note(&[]), "", "nothing to name");
+        let mut many = BigCatalog.list().await;
+        for tool in &mut many {
+            tool.description = "x".repeat(400);
+        }
+        many.extend(many.clone());
+        assert_eq!(catalog_note(&many), "", "too long for the prompt");
     }
 
     #[test]

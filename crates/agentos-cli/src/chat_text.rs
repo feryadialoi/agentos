@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use agentos::Agent;
 use agentos::config::McpServerEntry;
 use agentos::mcp_hub::{HubSource, ServerHealth};
+use agentos::{Agent, SessionId};
 use agentos_codemode::McpCapabilitySource;
 use agentos_core::events::AutomaticOutcome;
 use agentos_core::secrets::{redact, redact_owned};
@@ -121,6 +121,139 @@ pub fn skill_note(text: &str, skills: &[(String, String)]) -> Option<String> {
              load_skill and follow it; the text after the command says what for."
         )
     })
+}
+
+/// So many files of one message go with it, and none that is longer.
+const MAX_NAMED: usize = 10;
+const MAX_NAMED_BYTES: usize = 40 * 1024;
+
+/// The paths that `text` names with `@path` or `@"path with spaces"`.
+fn named_paths(text: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    for (at, _) in text.match_indices('@') {
+        let before = text[..at].chars().next_back();
+        if before.is_some_and(|c| !c.is_whitespace() && !matches!(c, '(' | '"' | '\'')) {
+            continue;
+        }
+        let rest = &text[at + 1..];
+        let path = match rest.strip_prefix('"') {
+            Some(quoted) => quoted.split_once('"').map(|(path, _)| path),
+            None => rest.split_whitespace().next().filter(|_| {
+                // Nothing between the `@` and the name.
+                !rest.starts_with(char::is_whitespace)
+            }),
+        };
+        found.extend(path.filter(|path| !path.is_empty() && !found.contains(path)));
+    }
+    found
+}
+
+/// The text of each file that the message names with `@`, so that the model
+/// needs no step to read it. One that is too long, no text or outside of the
+/// workspace is left for the model.
+pub async fn named_files(agent: &Agent, text: &str, attached: &[String]) -> Vec<String> {
+    let Some(read) = agent.registry_tool("read_file") else {
+        return Vec::new();
+    };
+    let context = ToolContext {
+        workspace: agent.workspace().to_path_buf(),
+        cancellation: Default::default(),
+        approval: None,
+        caller: None,
+        owner: true,
+    };
+    let mut files: Vec<String> = Vec::new();
+    for named in named_paths(text) {
+        // `look at @a.rs, please`
+        let bare = named.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '"', '\'']);
+        for path in [named, bare] {
+            let head = format!("<file name={path:?}>\n");
+            let has = |files: &[String]| files.iter().any(|file| file.starts_with(&head));
+            if has(attached) || has(&files) {
+                break;
+            }
+            let size = std::fs::metadata(context.workspace.join(path));
+            if !size.is_ok_and(|file| file.is_file() && file.len() <= MAX_NAMED_BYTES as u64) {
+                continue;
+            }
+            let input = serde_json::json!({ "path": path });
+            if let Ok(output) = read.execute(&input, &context).await {
+                files.push(format!("{head}{}\n</file>", redact_owned(output.content)));
+                break;
+            }
+        }
+        if files.len() == MAX_NAMED {
+            break;
+        }
+    }
+    files
+}
+
+/// What fills the context, as Markdown. `counted` is what the provider said
+/// about the latest request, 0 before the first one.
+pub async fn context(
+    agent: &Agent,
+    session: Option<SessionId>,
+    counted: u64,
+) -> Result<String, String> {
+    let parts = agent.context_parts(session).await;
+    let parts = parts.map_err(|error| error.to_string())?;
+    let size = crate::CONTEXT_TOKENS;
+    let part = |tokens: u64| {
+        let percent = tokens as f64 * 100.0 / size as f64;
+        format!("{} | {percent:.1}%", short(tokens))
+    };
+    let total = parts.total().max(counted);
+    let rows = [
+        ("Instructions, skills and MCP tools", parts.instructions),
+        ("The agent's own tools", parts.tools),
+        ("Your messages", parts.messages),
+        ("Answers", parts.answers),
+        ("Tool calls", parts.calls),
+        ("Tool results", parts.results),
+        ("Added by the provider, images", total - parts.total()),
+        ("**Together**", total),
+        ("Free", size.saturating_sub(total)),
+    ];
+    let rows = rows.map(|(name, tokens)| format!("| {name} | {} |", part(tokens)));
+    Ok(format!(
+        "| Context | Tokens | Of {} |\n|---|--:|--:|\n{}\n\n\
+         The parts are estimated. `/compact` puts a summary in the place of the conversation.",
+        short(size),
+        rows.join("\n"),
+    ))
+}
+
+/// Puts a summary in the place of the conversation: what to say about it, and
+/// how many tokens that saves.
+pub async fn compact(
+    agent: &Agent,
+    session: Option<SessionId>,
+) -> Result<(String, Option<u64>), String> {
+    let nothing = || {
+        let why = "The conversation is short: a summary would save nothing, so it stays as it is.";
+        (why.to_owned(), None)
+    };
+    let Some(session) = session else {
+        return Ok(nothing());
+    };
+    let done = agent.compact_for_owner(session).await;
+    let Some((before, after)) = done.map_err(|error| error.to_string())? else {
+        return Ok(nothing());
+    };
+    let (before, after) = (before.conversation(), after.conversation());
+    let said = format!(
+        "The conversation is summarized: it takes about {} tokens instead of {}. The agent goes \
+         on with the summary, and you can still read everything here.",
+        short(after),
+        short(before),
+    );
+    Ok((said, Some(before - after)))
+}
+
+/// `12.3k`
+fn short(tokens: u64) -> String {
+    crate::tui::tokens(tokens)
 }
 
 /// Takes back the file changes of the last run in `folder` that made any, and

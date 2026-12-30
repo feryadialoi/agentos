@@ -47,7 +47,8 @@ use std::sync::Arc;
 pub use agentos_core::permission::ApprovalHandler;
 pub use agentos_core::prelude::*;
 pub use agentos_runtime::{
-    AgentError, ExecutionConfig, OutputView, RunResult, RunToolPolicy, STEERED_PREFIX, SteerQueue,
+    AgentError, COMPACTED, ContextParts, ExecutionConfig, OutputView, RunResult, RunToolPolicy,
+    STEERED_PREFIX, SteerQueue,
 };
 pub use agentos_session::{RunSummary, SessionError, SessionStore, SessionSummary};
 pub use agentos_tools::ToolRegistry;
@@ -171,6 +172,24 @@ impl Agent {
                 self.default_policy(),
             )
             .await
+    }
+
+    /// Puts a summary in the place of the conversation so far, for the owner
+    /// who asked for it: what it took before, and what it takes now. `None`
+    /// when a summary would save next to nothing.
+    pub async fn compact_for_owner(
+        &self,
+        session: SessionId,
+    ) -> Result<Option<(ContextParts, ContextParts)>, AgentError> {
+        self.executor.compact_session(session, true).await
+    }
+
+    /// What fills the context of the next request in this session.
+    pub async fn context_parts(
+        &self,
+        session: Option<SessionId>,
+    ) -> Result<ContextParts, AgentError> {
+        self.executor.context_parts(session).await
     }
 
     /// Streams a run that continues an existing durable session.

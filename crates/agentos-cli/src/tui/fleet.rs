@@ -6,6 +6,40 @@ use serde_json::Value;
 
 use super::transcript::{Entry, ToolStatus, Transcript};
 
+/// Who came and who is gone.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Moves {
+    pub joined: Vec<String>,
+    pub left: Vec<String>,
+}
+
+impl Moves {
+    /// Only the last thing an agent did counts.
+    pub fn add(&mut self, joined: Vec<String>, left: Vec<String>) {
+        let both = |name: &String| joined.contains(name) || left.contains(name);
+        self.joined.retain(|name| !both(name));
+        self.left.retain(|name| !both(name));
+        self.joined.extend(joined);
+        self.left.extend(left);
+    }
+
+    /// Such as `codex.a.1 and pi.b.1 joined · claude.c.2 left`.
+    pub fn words(&self) -> String {
+        const MOST: usize = 3;
+        let said = |names: &[String], what: &str| {
+            let (last, others) = names.split_last()?;
+            let names = match (names.len(), others) {
+                (1, _) => last.clone(),
+                (2..=MOST, _) => format!("{} and {last}", others.join(", ")),
+                (n, _) => format!("{} and {} more", names[..MOST].join(", "), n - MOST),
+            };
+            Some(format!("{names} {what}"))
+        };
+        let parts = [said(&self.joined, "joined"), said(&self.left, "left")];
+        parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Agent {

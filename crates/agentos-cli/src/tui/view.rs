@@ -870,6 +870,22 @@ fn question_lines(question: &Question, w: usize) -> (Vec<Line<'static>>, Buttons
     (out, buttons)
 }
 
+/// The script in the input of a gateway's tool, below the tools it names.
+/// `None` when the input has anything else, which must be seen too.
+fn script_of(input: &Value) -> Option<String> {
+    let fields = input.as_object()?;
+    let code = fields.get("code")?.as_str()?;
+    let known = |key: &String| key == "code" || key == "tools";
+    if !fields.keys().all(known) {
+        return None;
+    }
+    Some(match fields.get("tools") {
+        // As JSON, so that no name can look like a line of its own.
+        Some(tools) => format!("// tools: {tools}\n{code}"),
+        None => code.to_owned(),
+    })
+}
+
 /// What a tool wants to do and the answers to it. `height` is that of the
 /// whole window.
 fn approval_lines(
@@ -895,6 +911,10 @@ fn approval_lines(
             Some(Language::JavaScript),
         ),
         ("git_commit", _) => (format!("commit: {}", get("message").unwrap_or("")), None),
+        _ if script_of(&a.input).is_some() => (
+            script_of(&a.input).unwrap_or_default(),
+            Some(Language::JavaScript),
+        ),
         _ => (
             serde_json::to_string_pretty(&a.input).unwrap_or_default(),
             Some(Language::Json),
@@ -1929,6 +1949,19 @@ mod tests {
         }
         assert!(s.last().expect("status").contains(" ready "));
         assert!(s.iter().all(|l| width(l) <= 60));
+    }
+
+    // spec: extensions.R-024
+    #[test]
+    fn a_script_is_shown_as_code_below_the_tools_it_names() {
+        let code = "const all = await tools.notion.find({});\nreturn all.length;";
+        let mut input = json!({ "code": code, "tools": ["notion__find"] });
+        let shown = format!("// tools: [\"notion__find\"]\n{code}");
+        assert_eq!(script_of(&input), Some(shown));
+        // Nothing the person should know is left out.
+        input["folder"] = json!("/");
+        assert_eq!(script_of(&input), None);
+        assert_eq!(script_of(&json!({ "code": 1 })), None);
     }
 
     #[test]

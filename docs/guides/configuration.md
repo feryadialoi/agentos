@@ -948,7 +948,10 @@ own; for the same name the entry of the project wins.
 
 A remote server that wants a sign-in is shown as such under `/mcp` in
 `agentos code`: open it and choose "Sign in", and the browser does the rest.
-The tokens stay in `.agentos/mcp-auth.json` of the project.
+You sign in once: the tokens are in `~/.config/agentos/mcp-auth.json` (only you
+can read it) and count in every project, for the server at that address.
+`agentos serve` keeps its own in `.agentos/mcp-auth.json` of its workspace and
+never uses yours.
 
 `${VAR}` interpolation happens at spawn/request time: raw credentials never
 appear in resolved configuration snapshots or execution traces. Missing
@@ -1042,9 +1045,11 @@ rules in `permissions.mcp` are about that one:
 {
   "name": "gateos",
   "mcpServers": { "gateos": { "type": "http", "url": "https://gateos.example/mcp" } },
-  "wraps": { "gateos.gateos__call_tool": { "tool": "name", "input": "arguments" } },
-  // No "always allow" for these: a script can do anything.
-  "asksEachTime": ["gateos.gateos__run_code"],
+  "wraps": {
+    "gateos.gateos__call_tool": { "tool": "name", "input": "arguments" },
+    // Runs a script that may call only the tools it lists in `tools`.
+    "gateos.gateos__run_code": { "tools": "tools" }
+  },
   // For the panel of /gate.
   "gateway": { "server": "gateos", "command": "gateos" }
 }
@@ -1057,8 +1062,11 @@ space turns it off or on, for every client of the gateway. The panel asks the
 
 - The real tool is `gateos.notion__create_page` in a rule. A rule for
   `gateos.gateos__call_tool` counts too, and the stricter of the two wins.
-- What a script does inside the gateway cannot be seen from here. To hold
-  it back, deny `gateos.gateos__run_code`.
+- "Always allow" on a script covers the tools it names, and a script that
+  names only allowed tools runs without a card. The strictest rule of them
+  counts. This needs a gateway that refuses every other call, as GateOS does.
+- For a gateway that does not, leave the script out of `wraps` and write
+  `"asksEachTime": ["gate.run_script"]`: it is asked about each time.
 
 - Only a tool that its server marks as read-only (`readOnlyHint`) is called by itself.
 - A call that fails or takes longer than `timeoutSeconds` (20 when left out)

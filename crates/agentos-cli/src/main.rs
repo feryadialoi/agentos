@@ -441,6 +441,13 @@ async fn main() -> Result<()> {
         _ => None,
     };
     init_tracing(serve_format);
+    // Several people use a server, so only the other commands take the
+    // sign-ins of the person at this computer.
+    if !matches!(cli.command, Some(Command::Serve { .. }))
+        && let Some(folder) = agentos::config::Config::user_folder()
+    {
+        agentos_mcp::oauth::share_sign_ins(folder.join("mcp-auth.json"));
+    }
 
     match cli.command {
         Some(Command::Run {

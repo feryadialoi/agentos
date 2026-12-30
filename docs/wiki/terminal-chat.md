@@ -1,6 +1,6 @@
 ---
 title: Chat in the terminal
-last_synthesized: 2026-12-29
+last_synthesized: 2026-12-30
 sources: [ADR 0056, docs/wiki/acp-server.md]
 ---
 
@@ -43,8 +43,13 @@ flowchart LR
 - **`/memory` and `/fleet`** (`agentos code`) open a panel beside the conversation, 30 columns wide, or over its end
   in a narrow window. Tab moves the keys between panel and input. `/memory` shows what the agent recalled and saved
   and searches; `/fleet` shows the other agents that FleetOS knows, opens the messages with one and writes to it.
-  A session that the person opened shows only as "open": FleetOS does not know whether it works, and says nothing
-  when one comes or goes. The list is read again when the panel opens, on mail and on news of a worker.
+  A session that the person opened shows only as "open": FleetOS does not know whether it works. The list is read
+  again when the panel opens, on mail, on news of a worker and when an agent comes or goes.
+- **Agents that come and go** are named on one quiet line, which is changed in place while it is the last one. During
+  a turn it waits for the end, and on the start screen it shows for a moment only.
+- **MCP sign-ins** are in `~/.config/agentos/mcp-auth.json`, by the address of the server, so they count in every
+  project. Programs that run at the same time lock it while one of them renews a token. `agentos serve` has its own
+  file in its workspace.
 - **`/gate`** is a panel of the same kind for the connections behind a gateway: what works, what needs a sign-in, and
   the latest calls. Enter tests the chosen one or opens its page to sign in; space turns it off or on for every client.
   It is read again when the panel opens, after each action, when a turn ends and when the terminal gets the focus.

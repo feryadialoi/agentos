@@ -440,7 +440,12 @@ async fn a_running_turn_takes_messages_and_leaves_its_command_behind() {
 /// Stands in for FleetOS: what is sent comes back as the message of another
 /// agent, and its command reports one event.
 const FLEET: &str = r#"#!/bin/sh
-if [ "$1" = events ]; then echo '{}'; exec sleep 60; fi
+if [ "$1" = events ]; then
+  echo '{}'
+  # For who comes and goes: a line for each line in this file.
+  if [ "$4" = --sessions ]; then : >> "$0.events"; exec tail -f "$0.events"; fi
+  exec sleep 60
+fi
 me=${FLEETOS_ENDPOINT:-fresh.$$}
 while read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
@@ -451,7 +456,9 @@ while read -r line; do
     *'"tools/call"'*)
       case "$line" in
         *whoami*) text="{\\\"name\\\":\\\"$me\\\"}" ;;
-        *peers*) text="[{\\\"name\\\":\\\"$me\\\",\\\"live\\\":true},{\\\"name\\\":\\\"codex.a.1\\\",\\\"live\\\":true}]" ;;
+        *peers*)
+          other=$(cat "$0.other" 2>/dev/null || echo codex.a.1)
+          text="[{\\\"name\\\":\\\"$me\\\",\\\"live\\\":true},{\\\"name\\\":\\\"$other\\\",\\\"live\\\":true}]" ;;
         *fleetos_send*)
           said=$(printf '%s' "$line" | sed -n 's/.*"text":"\([^"]*\)".*/\1/p')
           printf '{"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":"FleetOS mail.\\n\\nQuestion from codex.a.1. Answer expected.\\n%s","meta":{"from":"codex.a.1","kind":"ask","message_id":"m1"}}}\n' "$said" ;;
@@ -570,6 +577,34 @@ async fn messages_of_other_agents_are_read_at_once_but_not_for_ever() {
     assert!(home.model.last_request().contains("the last one"));
     let here = json!({ "sessionId": session });
     assert_eq!(editor.request("_agentos/fleet", here).await["me"], me);
+}
+
+// spec: extensions.R-025
+#[tokio::test]
+async fn a_client_hears_which_agents_come_and_go() {
+    let home = Home::new([]).await;
+    add_fleet(&home);
+    let mut editor = home.editor();
+    let mut abilities = abilities();
+    abilities["_meta"] = json!({ "agentos": { "peers": true } });
+    editor.hello(abilities).await;
+    let session = editor.new_session(&home.project()).await;
+    let beside = |end: &str| home.folder("bin").join(format!("fleet.{end}"));
+    for _ in 0..400 {
+        if beside("events").exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    // An event alone is no news: codex.a.1 only connected again.
+    std::fs::write(beside("events"), "{}\n").unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    std::fs::write(beside("other"), "pi.b.1").unwrap();
+    std::fs::write(beside("events"), "{}\n{}\n{}\n").unwrap();
+    let news = editor.until_news("_agentos/peers").await;
+    let moved = json!({ "sessionId": session, "joined": ["pi.b.1"], "left": ["codex.a.1"] });
+    assert_eq!(news, moved);
 }
 
 #[tokio::test]
@@ -829,7 +864,7 @@ while read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
     *'"initialize"'*) result='{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"x","version":"1"}}' ;;
-    *'"tools/list"'*) result='{"tools":[{"name":"call","inputSchema":{"type":"object"}},{"name":"script","inputSchema":{"type":"object"}}]}' ;;
+    *'"tools/list"'*) result='{"tools":[{"name":"call","inputSchema":{"type":"object"}},{"name":"script","inputSchema":{"type":"object"}},{"name":"program","inputSchema":{"type":"object"}}]}' ;;
     *'"tools/call"'*) result='{"content":[{"type":"text","text":"ran"}]}' ;;
     *) continue ;;
   esac
@@ -892,6 +927,63 @@ async fn an_always_allow_through_a_gateway_covers_one_tool() {
     // What the person sees is the input of the real tool.
     assert_eq!(asked[0]["toolCall"]["rawInput"], json!({ "title": "milk" }));
     assert!(!asked[2]["options"].to_string().contains("allow_always"));
+    assert!(home.model.all_requests().contains("denied"));
+}
+
+// spec: extensions.R-024
+#[tokio::test]
+async fn an_always_allow_on_a_script_covers_the_tools_it_names() {
+    let run = |tool: &str, input: Value| {
+        let code = format!("return await mcp.call('gate.{tool}', {input});");
+        call("mcp_execute", json!({ "code": code }))
+    };
+    let script = |tools: Value| run("program", json!({ "tools": tools, "code": "1" }));
+    let home = Home::new([
+        script(json!(["notion__add", "notion__find"])),
+        // Covered: the same ones, some of them, and one of them alone.
+        script(json!(["notion__find", "notion__add"])),
+        script(json!(["notion__find"])),
+        run("call", json!({ "name": "notion__add", "arguments": {} })),
+        // A new one, a denied one, and none named.
+        script(json!(["notion__find", "notion__delete"])),
+        script(json!(["notion__find", "notion__drop"])),
+        run("program", json!({ "code": "1" })),
+        say("done"),
+    ])
+    .await;
+    home.configure(
+        json!({ "permissions": { "mcp": { "tools": { "gate.notion__drop": "deny" } } } }),
+    );
+    let extension = json!({
+        "name": "gate",
+        "mcpServers": { "gate": { "command": "/bin/sh", "args": ["-c", GATEWAY] } },
+        "wraps": {
+            "gate.call": { "tool": "name", "input": "arguments" },
+            "gate.program": { "tools": "tools" },
+        },
+    });
+    let file = home.folder("extensions").join("gate.json");
+    std::fs::write(file, extension.to_string()).unwrap();
+    let mut editor = home.editor();
+    editor.hello(abilities()).await;
+    editor.answers = Box::new(|_, params| {
+        let always = params["options"].to_string().contains("allow_always");
+        Some(Ok(chosen(if always { "always" } else { "allow" })))
+    });
+    let session = editor.new_session(&home.project()).await;
+    editor.prompt(&session, "work").await;
+
+    let asked = editor.asked("session/request_permission");
+    let always: Vec<_> = asked
+        .iter()
+        .map(|a| a["options"][1]["name"].as_str().unwrap())
+        .collect();
+    let both = "Always allow notion: add (gate), notion: find (gate) in this session";
+    let new = "Always allow notion: delete (gate), notion: find (gate) in this session";
+    assert_eq!(always, [both, new, "Reject"]);
+    // The card has the names and the script.
+    let input = json!({ "tools": ["notion__add", "notion__find"], "code": "1" });
+    assert_eq!(asked[0]["toolCall"]["rawInput"], input);
     assert!(home.model.all_requests().contains("denied"));
 }
 

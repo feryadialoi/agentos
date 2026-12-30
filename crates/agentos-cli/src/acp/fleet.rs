@@ -1,7 +1,8 @@
 //! The other agents that FleetOS knows, for the panel of `/fleet`. Nothing
 //! here is for the model: it has the tools of FleetOS itself.
 
-use std::time::Duration;
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 use agentos::Agent;
 use agentos::config::McpServerEntry;
@@ -14,6 +15,10 @@ use tokio::sync::Notify;
 
 /// Several events come at once; one look at the end is enough.
 pub const SETTLED: Duration = Duration::from_millis(300);
+
+/// An agent that only connects again is back within this time, also after a
+/// restart of FleetOS, and is no news.
+pub const CAME_BACK: Duration = Duration::from_secs(3);
 
 async fn call(agent: &Agent, server: &str, tool: &str, input: Value) -> Result<Value, String> {
     let hub = agent.mcp_hub().ok_or("FleetOS is not set up here")?;
@@ -93,14 +98,17 @@ pub async fn send(agent: &Agent, server: &str, to: &str, text: &str) -> Result<(
     call(agent, server, "send", input).await.map(|_| ())
 }
 
-/// Wakes `news` whenever a worker does something, until it is dropped.
-/// FleetOS says it by itself; its command prints a line for each event.
-pub async fn follow(entry: &McpServerEntry, news: &Notify) {
+/// Wakes `news` whenever a worker does something, or with `--sessions` in
+/// `more` whenever an agent comes or goes, until it is dropped. FleetOS says
+/// it by itself; its command prints a line for each event. Returns whether
+/// the feed could come back, as after a restart of FleetOS.
+pub async fn follow(entry: &McpServerEntry, more: &[&str], news: &Notify) -> bool {
     let Some(command) = &entry.command else {
-        return;
+        return false;
     };
     let child = Command::new(command)
         .args(["events", "--follow", "--json"])
+        .args(more)
         .envs(&entry.env)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -111,16 +119,55 @@ pub async fn follow(entry: &McpServerEntry, news: &Notify) {
         Ok(child) => child,
         Err(error) => {
             tracing::warn!(%error, "the agents are not followed");
-            return;
+            return false;
         }
     };
     let Some(output) = child.stdout.take() else {
-        return;
+        return false;
     };
     let mut lines = BufReader::new(output).lines();
     while let Ok(Some(_)) = lines.next_line().await {
         news.notify_one();
     }
+    // An older FleetOS does not know the flag and never will.
+    let status = child.wait().await;
+    status.is_ok_and(|status| status.code() != Some(UNKNOWN_FLAG))
+}
+
+/// How a command says that it does not know its arguments.
+const UNKNOWN_FLAG: i32 = 2;
+
+/// Wakes `news` whenever an agent comes or goes.
+pub async fn follow_sessions(entry: &McpServerEntry, news: &Notify) {
+    let mut pause = Duration::from_secs(1);
+    loop {
+        let since = Instant::now();
+        if !follow(entry, &["--sessions"], news).await {
+            return;
+        }
+        // FleetOS restarts or is stopped. Nothing tells when it is back.
+        if since.elapsed() > LONGEST_PAUSE {
+            pause = Duration::from_secs(1);
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(LONGEST_PAUSE);
+    }
+}
+
+const LONGEST_PAUSE: Duration = Duration::from_secs(60);
+
+/// The agents with an open session now, without this one.
+pub async fn names(
+    agent: &Agent,
+    server: &str,
+    me: Option<&str>,
+) -> Result<BTreeSet<String>, String> {
+    let peers = call(agent, server, "peers", json!({})).await?;
+    let peers = peers.as_array().ok_or("FleetOS sent no list of agents")?;
+    let live = peers.iter().filter(|peer| peer["live"] == true);
+    let names = live.filter_map(|peer| peer["name"].as_str());
+    let others = names.filter(|name| Some(*name) != me);
+    Ok(others.map(str::to_owned).collect())
 }
 
 #[cfg(test)]

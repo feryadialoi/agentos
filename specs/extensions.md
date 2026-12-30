@@ -141,6 +141,9 @@ sequenceDiagram
 - R-018: After 10 such messages without one of the person, the model gets no more until the person says so.
   Why: two agents that answer each other never stop.
 - R-019: A conversation that is opened again keeps its name among the agents, unless another one has it.
+- R-025: `agentos code` says which other agents come and go, on one quiet line that is kept up to date and never cuts
+  an answer. One that is back within 3 s is no news, and the model gets nothing of it. It follows
+  `fleetos events --sessions`; with a FleetOS that does not know the flag it says nothing. Approved on 2026-12-30.
 
 ### Tools that run another tool
 
@@ -152,9 +155,11 @@ would allow every tool of every service behind the gateway. Approved on 2026-12-
   "name": "gateos",
   "mcpServers": { "gateos": { "type": "http", "url": "https://gateos.example/mcp" } },
   // This tool has the real tool in `name` and its input in `arguments`.
-  "wraps": { "gateos.gateos__call_tool": { "tool": "name", "input": "arguments" } },
-  // A script can do anything, so it is asked about each time.
-  "asksEachTime": ["gateos.gateos__run_code"]
+  "wraps": {
+    "gateos.gateos__call_tool": { "tool": "name", "input": "arguments" },
+    // This one runs a script and has the list of the tools it may call in `tools`.
+    "gateos.gateos__run_code": { "tools": "tools" }
+  }
 }
 ```
 
@@ -173,7 +178,24 @@ flowchart LR
 - R-021: The rules in `permissions.mcp` are asked about the tool that is called and about the real one, and the
   stricter answer counts.
 - R-022: For a tool in `asksEachTime` "always allow" is not offered. A rule of the configuration can still allow it.
-  Why: what a script calls inside the gateway cannot be seen from here, so no rule can hold it back either.
+  Why: what a script calls inside a gateway cannot be seen from here, so no rule can hold it back either.
+- R-024: A tool in `wraps` with `tools` runs a script and names the tools it may call. "Always allow" covers exactly
+  these, with the same effect as on a single call of each; when all of them are allowed already, there is no card.
+  The strictest rule of all of them counts. The card shows the names and the script. A call that names none, more
+  than 50, or something that is not a plain name is asked about each time. Approved on 2026-12-30.
+  Why: this holds only because the gateway refuses every other call, as GateOS does since 2026-12-30. For a gateway
+  that does not, use `asksEachTime`.
+
+```mermaid
+flowchart LR
+    call["gateos__run_code<br/>tools: notion__search, notion__add_page"] --> allowed{"All of them<br/>always allowed?"}
+    allowed -->|yes| run["GateOS runs the script"]
+    allowed -->|no| card["Card: the names and the script"]
+    card -->|"allow or always allow"| run
+    run --> named{"Calls a tool<br/>on the list?"}
+    named -->|yes| done["The tool runs"]
+    named -->|no| refused["GateOS refuses it"]
+```
 
 ### The connections of a gateway
 

@@ -28,6 +28,7 @@ flowchart LR
 
 - **State and drawing.** `App` holds everything on screen and does no I/O; what must be done comes back as an
   `Effect`. The loop draws only after input, a message or, while something runs, a tick of 120 ms for the spinner.
+- **Size.** The chat fills the window from edge to edge at every width, and the status is its last row.
 - **Conversation.** Rows are cached per entry and width. Only a running tool is drawn anew each time.
 - **Messages while the agent works** are queued and sent when the turn ends. Esc stops the turn; what a stopped
   command had printed stays in its details.

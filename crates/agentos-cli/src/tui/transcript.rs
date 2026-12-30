@@ -440,9 +440,7 @@ impl Transcript {
         match entry {
             // Who answered stands in the summary under the run.
             Entry::Assistant { text, .. } if text.is_empty() => Vec::new(),
-            Entry::Assistant { text, .. } => {
-                markdown::render(text, cols.min(PROSE), INDENT, &self.pictures)
-            }
+            Entry::Assistant { text, .. } => markdown::render(text, cols, INDENT, &self.pictures),
             Entry::Tool(tool) => render_tool(tool, cols, &self.pictures),
             Entry::Thinking {
                 text, took, open, ..
@@ -469,7 +467,7 @@ impl Transcript {
         };
         let mut out = vec![Line::from(Span::styled(head, theme::dim()))];
         if took.is_none() || open {
-            let room = cols.min(PROSE).saturating_sub(2);
+            let room = cols.saturating_sub(2);
             let mut rows = markdown::render(text.trim(), room, INDENT, &self.pictures);
             if !open {
                 rows.drain(..rows.len().saturating_sub(THINKING_ROWS));
@@ -491,9 +489,6 @@ const THINKING_ROWS: usize = 4;
 
 /// Message bodies start in the same column as their label.
 const INDENT: usize = 0;
-
-/// Answers get no wider: longer lines are hard to read.
-const PROSE: usize = 110;
 
 /// An entry that needs nothing but itself.
 fn render_plain(entry: &Entry, cols: usize) -> Vec<Line<'static>> {
@@ -520,7 +515,7 @@ fn render_plain(entry: &Entry, cols: usize) -> Vec<Line<'static>> {
             let lines = mail.text.lines();
             let rows = lines.flat_map(|line| {
                 let text = [Span::raw(line.to_owned())];
-                wrap(&text, cols.min(PROSE), &edge, &edge)
+                wrap(&text, cols, &edge, &edge)
             });
             std::iter::once(head).chain(rows).collect()
         }
@@ -814,7 +809,7 @@ fn tool_rows(tool: &Tool, cols: usize, pictures: &Pictures) -> Vec<Line<'static>
         let live = String::from_utf8_lossy(&tool.live);
         let text = tool.output.as_deref().unwrap_or(&live);
         out.push(Line::default());
-        out.extend(markdown::render(text, cols.min(PROSE), INDENT, pictures));
+        out.extend(markdown::render(text, cols, INDENT, pictures));
         return out;
     }
 

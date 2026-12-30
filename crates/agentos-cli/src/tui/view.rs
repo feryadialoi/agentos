@@ -57,8 +57,6 @@ pub fn screen_lines(screen: &Buffer, area: Rect) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// Wide enough for changes side by side.
-const MAX_WIDTH: u16 = 164;
 /// From this width on the panel of `/memory`, `/fleet` or `/gate` stands
 /// beside the conversation, this wide; else over its end, this high.
 const MEMORY_BESIDE: u16 = 116;
@@ -73,9 +71,8 @@ fn spin(since: Instant) -> &'static str {
     SPINNER[(since.elapsed().as_millis() / 120) as usize % SPINNER.len()]
 }
 
-/// Free columns at both sides, in a window of at least `ROOMY` columns.
-const MARGIN: u16 = 3;
-const ROOMY: u16 = 72;
+/// Free columns between the conversation and a panel beside it.
+const GAP: u16 = 3;
 
 pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
     let screen = f.area();
@@ -97,26 +94,18 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
         _ => draw_memory,
     };
     let beside = match has_side && screen.width >= MEMORY_BESIDE {
-        true => MEMORY_COLS + MARGIN,
+        true => MEMORY_COLS + GAP,
         false => 0,
     };
-    let screen = Rect {
+    // Everything goes from edge to edge, however wide the window is.
+    let area = Rect {
         width: screen.width - beside,
         ..screen
     };
-    // A very wide window has everything in a column in its middle.
-    // Panels stand free of the border of the window, where there is room.
-    let margin = if screen.width >= ROOMY { MARGIN } else { 0 };
-    let w = (screen.width - 2 * margin).min(MAX_WIDTH);
-    let area = Rect {
-        x: screen.x + (screen.width - w) / 2,
-        width: w,
-        ..screen
-    };
-    // A free row above and below the status.
+    // A free row above the status, which is the last row of the window.
     let free = Constraint::Length(u16::from(screen.height >= 24));
-    let rows = [Constraint::Min(0), free, Constraint::Length(1), free];
-    let [main, _, status, _] = Layout::vertical(rows).areas(area);
+    let rows = [Constraint::Min(0), free, Constraint::Length(1)];
+    let [main, _, status] = Layout::vertical(rows).areas(area);
     // Text of the conversation and of the panels starts in the same column.
     let text_w = main.width.saturating_sub(4).max(1) as usize;
     let comp_cols = text_w.max(10);
@@ -166,7 +155,7 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
     app.regions.texts.push(status);
     if beside > 0 {
         let r = Rect {
-            x: area.right() + margin,
+            x: area.right() + GAP,
             width: MEMORY_COLS,
             ..main
         };
@@ -1645,6 +1634,11 @@ fn draw_usage(f: &mut Frame, app: &App, area: Rect) -> Option<Rect> {
         Constraint::Length(1),
     ])
     .areas(inner);
+    // The chart is a picture.
+    let plot = Rect {
+        width: plot.width.min(super::graphics::MAX_COLS),
+        ..plot
+    };
     let mut now = vec![Span::styled(tokens(app.context_tokens), theme::bold())];
     match app.context_size {
         Some(size) => {
@@ -1916,25 +1910,55 @@ mod tests {
         if std::env::var("SHOW").is_ok() {
             println!("{}", s.join("\n"));
         }
-        // Three free columns, the bar of a terminal without tints, the text.
-        assert!(s.iter().any(|l| l.starts_with("   ▎ glm-5.3 opencode")));
-        assert!(
-            s.iter()
-                .any(|l| l == "   ▎ fix the failing test in parser.rs")
-        );
+        // From the first column: the bar of a terminal without tints, the text.
+        assert!(s.iter().any(|l| l.starts_with("▎ glm-5.3 opencode")));
+        assert!(s.iter().any(|l| l == "▎ fix the failing test in parser.rs"));
         assert!(
             s.iter()
                 .any(|l| l.contains("✓ read_file  src/parser.rs") && l.ends_with("12ms ▸"))
         );
-        // The last row stays free.
-        let last = &s[22];
+        // The status is the last row.
+        let last = &s[23];
         assert!(
-            last.starts_with("     ● ready  Fix the parser newline bug"),
+            last.starts_with("  ● ready  Fix the parser newline bug"),
             "{last}"
         );
         assert!(last.ends_with("~/Project/app · main"), "{last}");
         // No boxes.
         assert!(!s.join("").contains(['╭', '╮', '╰', '╯']));
+    }
+
+    #[test]
+    fn the_chat_fills_the_window_from_edge_to_edge() {
+        for w in [72, 130, 230, 400] {
+            let mut app = sample();
+            let s = screen(&mut app, w, 40);
+            assert!(s[39].starts_with("  ● ready"), "{w}: {}", s[39]);
+            assert_eq!(width(&s[39]), w as usize - 2, "{w}: {}", s[39]);
+            let input = app.regions.composer;
+            assert_eq!((input.x, input.width), (0, w), "{w}");
+
+            // An answer wraps at the edge, not before it.
+            let text = "word ".repeat(200);
+            app.transcript.push(Entry::Assistant { text });
+            let s = screen(&mut app, w, 40);
+            let longest = s.iter().filter(|l| l.contains("word word"));
+            let longest = longest.map(|l| width(l)).max().unwrap();
+            assert!(longest + 7 > w as usize, "{w}: {longest}");
+
+            app.calls = vec![5, 9, 3];
+            app.overlay = Some(Overlay::Usage);
+            screen(&mut app, w, 40);
+            let chart = app.regions.chart.unwrap().width;
+            assert_eq!(chart, (w - 4).min(super::super::graphics::MAX_COLS), "{w}");
+        }
+        // A panel beside the conversation ends at the right edge.
+        let mut app = sample();
+        app.memory = Some(super::super::memory::Panel::default());
+        screen(&mut app, 230, 40);
+        let (input, side) = (app.regions.composer, app.regions.memory.unwrap());
+        assert_eq!((input.x, side.right()), (0, 230));
+        assert_eq!(side.x - input.right(), GAP);
     }
 
     #[test]
@@ -2149,8 +2173,8 @@ mod tests {
         let mut app = sample();
         app.composer.insert("/");
         let s = screen(&mut app, 90, 30);
-        let row = s.iter().position(|l| l.starts_with("   ▎ /usage")).unwrap();
-        let model = s.iter().find(|l| l.starts_with("   ▎ /model")).unwrap();
+        let row = s.iter().position(|l| l.starts_with("▎ /usage")).unwrap();
+        let model = s.iter().find(|l| l.starts_with("▎ /model")).unwrap();
         assert!(model.ends_with("glm-5.3"), "{model}");
         let click = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),

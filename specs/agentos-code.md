@@ -86,6 +86,32 @@ The screen. The panel is only there when it was opened:
   (`acp-server.md` R-018). shift+tab goes through them, and the input names the one that is on.
 - R-012: A card says what the call does and what "always" covers. A dangerous call has no "always".
 - R-013: While a card is open, typing does not go into the input.
+- R-021: A card has one answer per row. The arrows and enter choose, a number or a click answers at once, and esc
+  denies. In the last row the person can write what to do instead: the call is denied and the running turn reads the
+  words. `permissionCards: "letters"` has the short card with y, a and n instead. Asked on 2026-12-30.
+- R-022: When the agent asks the person something, the question is a card with its answers, one per row, and a row for
+  an answer in the person's own words. Auto-approve never answers it. Asked on 2026-12-30.
+
+How a call that needs an answer is answered:
+
+```mermaid
+flowchart LR
+    call["A call needs<br/>an answer"] --> card["Card, one answer<br/>per row"]
+    card -->|allow| runs["It runs"]
+    card -->|always allow| always["It runs, and the like<br/>of it from now on"]
+    card -->|"own words"| instead["Denied, and the turn<br/>reads the words"]
+    card -->|esc| denied["Denied"]
+```
+
+### Configuration and sessions
+
+- R-018: `/reload` reads the configuration, the MCP servers, the skills and the hooks again and goes on in the same
+  session, with its mode, model and what is always allowed. It says what is new and what is gone. With a mistake in
+  the file it says so and everything stays as it was. Asked on 2026-12-30.
+- R-019: `/exit` (also `/quit`) leaves the chat. On leaving, the terminal keeps the name of the session and the command that opens it again
+  (`agentos code --session <id>`). Nothing is printed when nothing was saved. Asked on 2026-12-30.
+- R-020: `/config` changes how much of each call shows (`toolCalls`: collapsed, preview, expanded) and how cards are
+  answered (`permissionCards`). Both count at once and in later sessions. Asked on 2026-12-30.
 
 ### Sign-in to tool servers
 

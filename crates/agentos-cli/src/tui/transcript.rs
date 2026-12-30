@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
+use agentos::config::ToolCallView;
 use agentos_tools::task_list::{self, TASK_LIST};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -41,6 +42,26 @@ pub enum Fold {
     Full,
     /// Only its row.
     Closed,
+}
+
+impl Fold {
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Full => "everything shows",
+            Self::Closed => "one row each",
+            Self::Preview => "the first lines show",
+        }
+    }
+}
+
+impl From<ToolCallView> for Fold {
+    fn from(view: ToolCallView) -> Self {
+        match view {
+            ToolCallView::Collapsed => Self::Closed,
+            ToolCallView::Preview => Self::Preview,
+            ToolCallView::Expanded => Self::Full,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -271,12 +292,17 @@ impl Transcript {
     /// Shows more of every tool call, now and later: all of it, then only
     /// the rows, then the first lines again.
     pub fn fold_next(&mut self) -> Fold {
-        self.fold = match self.fold {
+        self.fold_all(match self.fold {
             Fold::Preview => Fold::Full,
             Fold::Full => Fold::Closed,
             Fold::Closed => Fold::Preview,
-        };
-        let fold = self.fold;
+        });
+        self.fold
+    }
+
+    /// Shows this much of every tool call, now and later.
+    pub fn fold_all(&mut self, fold: Fold) {
+        self.fold = fold;
         for i in 0..self.items.len() {
             if matches!(self.items[i].entry, Entry::Tool(_) | Entry::Thinking { .. }) {
                 self.update(i, |e| match e {
@@ -286,7 +312,6 @@ impl Transcript {
                 });
             }
         }
-        fold
     }
 
     /// A click on row `row` of the tool call `index`, which has `rows` rows
@@ -575,6 +600,7 @@ pub fn tool_summary(name: &str, input: &Value) -> String {
             "url",
             "name",
             "message",
+            "question",
         ]
         .iter()
         .find_map(|k| get(k).map(str::to_owned))

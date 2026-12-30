@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentos::Config;
+use agentos::config::{PermissionCards, ToolCallView};
 use agentos::policies::Decision;
 
 /// Resolved configuration snapshot after precedence application.
@@ -20,6 +21,10 @@ pub struct ResolvedConfig {
     pub user_nickname: Option<String>,
     /// `theme`: the colors of the terminal chat.
     pub theme: Option<String>,
+    /// `toolCalls`: how much of each one shows there.
+    pub tool_calls: ToolCallView,
+    /// `permissionCards`: how it asks there before a tool runs.
+    pub permission_cards: PermissionCards,
     /// `agent.profile`: which base system prompt the agent gets.
     pub agent_profile: agentos::config::AgentProfile,
     /// `agent.finish_check`: must pass before a run that changed files ends.
@@ -180,6 +185,8 @@ impl ResolvedConfig {
         Ok(Self {
             user_nickname: config.user.as_ref().and_then(|u| u.nickname.clone()),
             theme: config.theme.clone(),
+            tool_calls: config.tool_calls.unwrap_or_default(),
+            permission_cards: config.permission_cards.unwrap_or_default(),
             agent_name,
             agent_profile: config
                 .agent

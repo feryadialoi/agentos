@@ -70,6 +70,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::acp::content::Prompt;
+use crate::acp::stop_servers;
 use crate::approval::{Grant, card_answer, grant_of, note_of_hook, warnings};
 use crate::chat_text;
 use crate::config_resolve::ResolvedConfig;
@@ -103,6 +104,10 @@ enum Msg {
     /// Something agentos itself has to say, as Markdown.
     Say(String),
     Error(String),
+    /// Stays on the screen, unlike an error.
+    Warn(String),
+    /// The configuration was read again, with this result.
+    Reloaded(String),
     /// The system went from light to dark or back.
     Appearance,
     /// What the memory has for a search.
@@ -144,7 +149,8 @@ struct TuiApproval {
     /// Auto-approve is on. A call that only a person can allow still asks.
     auto: std::sync::atomic::AtomicBool,
     folder: std::path::PathBuf,
-    wraps: Wraps,
+    /// Other ones after a reload.
+    wraps: Mutex<Wraps>,
     /// Those of the open session.
     hooks: Mutex<Option<Arc<Hooked>>>,
 }
@@ -159,6 +165,10 @@ fn risk(side_effect: SideEffect) -> &'static str {
 }
 
 impl TuiApproval {
+    fn wraps(&self) -> Wraps {
+        self.wraps.lock().expect("wraps").clone()
+    }
+
     fn hooks(&self) -> Option<Arc<Hooked>> {
         self.hooks.lock().expect("hooks").clone()
     }
@@ -227,13 +237,14 @@ impl TuiApproval {
             always: grant.map(|grant| grant.covers.clone()),
             change: diff::Change::of_call(&request.tool, &request.input),
             question: None,
+            draft: Default::default(),
         };
         // A dropped reply (TUI closed, run stopped) is no answer.
         let answer = match self.tx.send(Msg::Approval(pending, reply)) {
             Ok(()) => answer.await.ok(),
             Err(_) => None,
         };
-        if let (Some(Answer::Always), Some(grant)) = (answer, grant) {
+        if let (Some(Answer::Always), Some(grant)) = (&answer, grant) {
             let mut always = self.always.lock().expect("always set");
             always.extend(grant.keys.iter().cloned());
         }
@@ -248,8 +259,9 @@ impl ApprovalHandler for TuiApproval {
     }
 
     async fn request_approval_outcome(&self, request: &PermissionRequest) -> ApprovalOutcome {
-        let request = &self.wraps.open_request(request);
-        let grant = grant_of(request, &self.folder, &self.wraps);
+        let wraps = self.wraps();
+        let request = &wraps.open_request(request);
+        let grant = grant_of(request, &self.folder, &wraps);
         if self.covered(grant.as_ref()) {
             return ApprovalOutcome::Approved;
         }
@@ -257,7 +269,7 @@ impl ApprovalHandler for TuiApproval {
     }
 
     async fn request_from_person(&self, request: &PermissionRequest, why: &str) -> ApprovalOutcome {
-        let request = &self.wraps.open_request(request);
+        let request = &self.wraps().open_request(request);
         self.card(request, None, Some(note_of_hook(why)))
             .await
             .outcome
@@ -312,9 +324,9 @@ impl ApprovalHandler for AutoTuiApproval {
     }
 
     async fn request_approval_outcome(&self, request: &PermissionRequest) -> ApprovalOutcome {
-        let wraps = &self.cards.wraps;
+        let wraps = self.cards.wraps();
         let request = &wraps.open_request(request);
-        let grant = grant_of(request, &self.cards.folder, wraps);
+        let grant = grant_of(request, &self.cards.folder, &wraps);
         let covered = self.cards.covered(grant.as_ref());
         self.run
             .resolve(request, covered, |note| {
@@ -657,14 +669,63 @@ async fn open_store(resolved: &ResolvedConfig) -> Result<Arc<dyn SessionStore>, 
     })
 }
 
-pub async fn run(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
+/// Begins what the person reads when `/reload` found a mistake.
+const NOT_RELOADED: &str = "nothing was reloaded and all goes on as it was";
+
+/// Reads a stored session for the screen.
+fn open_session(store: Arc<dyn SessionStore>, id: SessionId, tx: mpsc::UnboundedSender<Msg>) {
+    tokio::spawn(async move {
+        let loaded = async {
+            let summary = store.get_session(id).await?;
+            let messages = store.load_messages(id).await?;
+            Ok::<_, agentos::session::SessionError>((summary, messages))
+        };
+        let _ = tx.send(match loaded.await {
+            Ok((s, m)) => Msg::SessionLoaded(s, m),
+            Err(e) => Msg::Warn(format!("could not open the session: {e}")),
+        });
+    });
+}
+
+/// What is left in the terminal when the chat ends: the name of the session
+/// and the command that opens it again.
+fn farewell(title: &str, command: &[&str]) -> String {
+    let quoted = command.iter().map(|word| {
+        let is_plain = |c: char| c.is_ascii_alphanumeric() || "-_./".contains(c);
+        match !word.is_empty() && word.chars().all(is_plain) {
+            true => (*word).to_owned(),
+            false => format!("'{}'", word.replace('\'', "'\\''")),
+        }
+    });
+    let command = quoted.collect::<Vec<_>>().join(" ");
+    // Nothing in a name may steer the terminal.
+    let title: String = title.chars().filter(|c| !c.is_control()).collect();
+    format!("Session: {title}\nGo on:   {command}\n")
+}
+
+/// Opens the chat, with this stored session when one is given.
+pub async fn run(resolved: ResolvedConfig, behind: Behind, session: Option<String>) -> Result<()> {
     let runtime = tokio::runtime::Handle::current();
     tokio::task::block_in_place(|| {
-        appearance::beside(|| runtime.block_on(run_here(resolved, behind)))
+        appearance::beside(|| runtime.block_on(run_here(resolved, behind, session)))
     })
 }
 
-async fn run_here(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
+async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<String>) -> Result<()> {
+    // Before the screen changes: a wrong id is an error of the command.
+    let stored = match (&behind, &session) {
+        (Behind::Here, Some(id)) => Some(crate::parse_session_id(id)?),
+        _ => None,
+    };
+    let mut command = match &behind {
+        Behind::Here => vec!["agentos".to_owned(), "chat".into()],
+        Behind::Acp { agent: None, .. } => vec!["agentos".into(), "code".into()],
+        Behind::Acp {
+            agent: Some(agent), ..
+        } => ["agentos", "code", "--agent", agent]
+            .map(str::to_owned)
+            .into(),
+    };
     // From here on logs go to the log file, so the store's own error lands
     // there too.
     let guard = TerminalGuard::enter()?;
@@ -698,10 +759,14 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
             .workspace
             .canonicalize()
             .unwrap_or_else(|_| resolved.workspace.clone()),
-        wraps: resolved.extensions.wraps(),
+        wraps: Mutex::new(resolved.extensions.wraps()),
         hooks: Mutex::default(),
     });
     let new_id = || uuid::Uuid::new_v4().to_string();
+    let here = std::env::current_dir().and_then(|here| here.canonicalize());
+    if here.is_ok_and(|here| here != approval.folder) {
+        command.extend(["--workspace".into(), approval.folder.display().to_string()]);
+    }
 
     let mut app = App::new(
         home_relative(&resolved.workspace),
@@ -713,21 +778,32 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
         sessions_off,
     );
     app.transcript.pictures.on = caps.kitty;
+    app.transcript.fold = resolved.tool_calls.into();
+    app.cards = resolved.permission_cards;
     let mut resolved = resolved;
+    // Those of the agent here, to say what a reload changed.
+    let mut skills = Vec::new();
     let client = match behind {
         Behind::Acp { agent, model } => {
             app.model = model.clone().unwrap_or_else(|| "connecting…".into());
             app.has_shell = true;
             let folder = approval.folder.clone();
             let (agent, tx) = (agent.as_deref(), tx.clone());
-            Some(client::start(agent, model, folder, caps.kitty, tx))
+            Some(client::start(agent, model, session, folder, caps.kitty, tx))
         }
         Behind::Here => {
-            app.set_skills(chat_text::skills(&resolved));
+            skills = chat_text::skills(&resolved);
+            app.set_skills(skills.clone());
             for problem in &resolved.hooks.warnings {
                 app.notice(transcript::Level::Warn, problem);
             }
-            approval.open_hooks(&resolved, new_id(), "startup", "other");
+            match (stored, store.clone()) {
+                (Some(id), Some(store)) => {
+                    approval.open_hooks(&resolved, id.to_string(), "resume", "other");
+                    open_session(store, id, tx.clone());
+                }
+                _ => approval.open_hooks(&resolved, new_id(), "startup", "other"),
+            }
             spawn_build(
                 resolved.clone(),
                 store.clone(),
@@ -999,21 +1075,44 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
                     Effect::OpenSession(id) => {
                         if let Some(store) = store.clone() {
                             approval.open_hooks(&resolved, id.to_string(), "resume", "resume");
-                            let tx = tx.clone();
-                            tokio::spawn(async move {
-                                let loaded = async {
-                                    let summary = store.get_session(id).await?;
-                                    let messages = store.load_messages(id).await?;
-                                    Ok::<_, agentos::session::SessionError>((summary, messages))
+                            open_session(store, id, tx.clone());
+                        }
+                    }
+                    Effect::Reload => {
+                        // The model of this session stays, unless no agent
+                        // could be made with it.
+                        let model = resolved.model.clone().filter(|_| st.agent.is_some());
+                        let folder = Some(resolved.workspace.clone());
+                        match ResolvedConfig::resolve(folder, model, None, false, false) {
+                            Err(why) => app
+                                .notice(transcript::Level::Warn, format!("{NOT_RELOADED}: {why}")),
+                            Ok(now) => {
+                                let now = now.with_extensions();
+                                let now_skills = chat_text::skills(&now);
+                                let changes = chat_text::Loaded::new(&resolved, &skills)
+                                    .changes(&chat_text::Loaded::new(&now, &now_skills));
+                                (resolved, skills) = (now, now_skills);
+                                app.set_skills(skills.clone());
+                                *approval.wraps.lock().expect("wraps") =
+                                    resolved.extensions.wraps();
+                                let id = app.session.as_ref().map(|s| s.id.to_string());
+                                let id = id.unwrap_or_else(new_id);
+                                approval.open_hooks(&resolved, id, "resume", "resume");
+                                if let Some(old) = st.agent.take() {
+                                    tokio::spawn(async move { stop_servers(&old).await });
                                 }
-                                .await;
-                                let _ = tx.send(match loaded {
-                                    Ok((s, m)) => Msg::SessionLoaded(s, m),
-                                    Err(e) => {
-                                        Msg::Error(format!("could not open the session: {e}"))
-                                    }
-                                });
-                            });
+                                app.phase = app::Phase::Starting;
+                                spawn_build(
+                                    resolved.clone(),
+                                    store.clone(),
+                                    approval.clone(),
+                                    tx.clone(),
+                                );
+                                next.extend(app.reloaded(changes));
+                                for problem in &resolved.hooks.warnings {
+                                    app.notice(transcript::Level::Warn, problem);
+                                }
+                            }
                         }
                     }
                     Effect::LoadSessions => load_sessions(&store, &tx),
@@ -1126,6 +1225,7 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
                                         "saved, but this project or the environment sets another one"
                                     }
                                     (true, Setting::Theme) => "saved",
+                                    (true, setting) if setting.is_listed() => "saved",
                                     (true, Setting::Model) => "saved, for new sessions",
                                     (true, _) => "saved, from your next message on",
                                 });
@@ -1207,8 +1307,17 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind) -> Result<()> {
     let _ = out.flush();
     drop(terminal);
     drop(guard);
-    if let Some(client) = client {
-        client.end().await;
+    let last = match client {
+        Some(client) => client.end().await,
+        None if app.sessions_off.is_some() => None,
+        None => app.session.map(|s| (s.id.to_string(), s.title)),
+    };
+    if let Some((id, title)) = last {
+        command.extend(["--session".into(), id]);
+        let command: Vec<_> = command.iter().map(String::as_str).collect();
+        // The terminal may be gone.
+        let _ = out.write_all(farewell(&title, &command).as_bytes());
+        let _ = out.flush();
     }
     if let Some(hooks) = approval.hooks() {
         hooks.end("prompt_input_exit").await;
@@ -1370,6 +1479,11 @@ fn handle_msg(
             app.toast(e);
             Vec::new()
         }
+        Msg::Warn(text) => {
+            app.notice(transcript::Level::Warn, text);
+            Vec::new()
+        }
+        Msg::Reloaded(changes) => app.reloaded(changes),
     }
 }
 
@@ -1494,4 +1608,20 @@ fn start_run(
         let _ = tx.send(Msg::RunEnded { session, error });
     });
     Run { cancel, leave }
+}
+
+#[cfg(test)]
+mod tests {
+    // spec: agentos-code.R-019
+    #[test]
+    fn the_last_words_name_the_session_and_open_it_again() {
+        let agent = "opencode acp --title 'x'";
+        let command = ["agentos", "code", "--agent", agent, "--session", "a-1"];
+        let said = super::farewell("Fix \u{1b}]0;the login\u{7}", &command);
+        assert_eq!(
+            said,
+            "Session: Fix ]0;the login\n\
+             Go on:   agentos code --agent 'opencode acp --title '\\''x'\\''' --session a-1\n"
+        );
+    }
 }

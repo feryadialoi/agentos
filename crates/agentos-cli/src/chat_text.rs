@@ -1,5 +1,6 @@
 //! Texts that the chat in the terminal and the editor server both show.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use agentos::Agent;
@@ -50,6 +51,64 @@ pub fn skills(resolved: &ResolvedConfig) -> Vec<(String, String)> {
         .filter(|skill| skill.shadowed_by.is_none())
         .map(|skill| (skill.name, skill.description))
         .collect()
+}
+
+/// What a session has loaded, to say what a reload changed.
+pub struct Loaded {
+    servers: BTreeMap<String, String>,
+    skills: BTreeMap<String, String>,
+    hooks: String,
+}
+
+impl Loaded {
+    pub fn new(resolved: &ResolvedConfig, skills: &[(String, String)]) -> Self {
+        let servers = resolved.mcp_servers.iter();
+        Self {
+            servers: servers
+                .map(|(name, entry)| (name.clone(), format!("{entry:?}")))
+                .collect(),
+            skills: skills.iter().cloned().collect(),
+            hooks: format!("{:?}", resolved.hooks.list()),
+        }
+    }
+
+    /// What is different in `now`, for the person.
+    pub fn changes(&self, now: &Self) -> String {
+        let mut said = Vec::new();
+        for (kind, old, new) in [
+            ("MCP server", &self.servers, &now.servers),
+            ("skill", &self.skills, &now.skills),
+        ] {
+            let missing_in = |from: &BTreeMap<String, String>, other: &BTreeMap<String, String>| {
+                let names = from.keys().filter(|name| !other.contains_key(*name));
+                names.cloned().collect::<Vec<_>>()
+            };
+            let differs =
+                |(name, what): &(&String, &String)| new.get(*name).is_some_and(|now| now != *what);
+            let changed = old.iter().filter(differs).map(|(name, _)| name.clone());
+            for (how, names) in [
+                ("new", missing_in(new, old)),
+                ("changed", changed.collect()),
+                ("removed", missing_in(old, new)),
+            ] {
+                let more = names.len().saturating_sub(3);
+                let kind = format!("{kind}{}", if names.len() == 1 { "" } else { "s" });
+                let shown = names.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+                match (names.len(), more) {
+                    (0, _) => {}
+                    (_, 0) => said.push(format!("{how} {kind} {shown}")),
+                    _ => said.push(format!("{how} {kind} {shown} and {more} more")),
+                }
+            }
+        }
+        if self.hooks != now.hooks {
+            said.push("hooks changed".into());
+        }
+        match said.is_empty() {
+            true => "reloaded: no new or removed MCP servers, skills or hooks".into(),
+            false => format!("reloaded: {}", said.join("; ")),
+        }
+    }
 }
 
 /// What the model is told when a message begins with the command of a skill.

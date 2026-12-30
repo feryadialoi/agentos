@@ -34,9 +34,20 @@ flowchart LR
 - **Tool calls** are one row each; a click or Ctrl+O shows input and result. A running command shows its last 4
   lines, whole lines only, known secrets masked, without color codes. A task list is shown as a list, the newest
   one open.
-- **Cards.** Asked when the rules of the configuration say so. Keys `y`, `a` and `n`, or a click. Cut-off text is
-  announced ("… 2 more lines"), and a risky call says why it is risky. "Always" lasts until the program ends and
+- **How much of a call shows** is the setting `toolCalls`: `collapsed`, `preview` or `expanded`. `/config` changes it
+  for good, Ctrl+O and `/tools` until the chat ends.
+- **Cards.** Asked when the rules of the configuration say so. One answer per row: arrows and enter, a number, or a
+  click; esc denies. In the last row the person writes what to do instead: the call is denied and the words go into
+  the running turn (`App::tell`). With `permissionCards: "letters"` the answers are in one row, for the keys `y`, `a`
+  and `n`. Cut-off text is announced ("… 2 more lines"), and a risky call says why it is risky. "Always" lasts until the program ends and
   covers what the card names. A call that only a person can allow has no "always".
+- **Questions** (`agentos code`). The tool `ask_user` arrives as an ACP form and shows as a card with its choices and
+  a row for own words. A form that asks for more than one thing is declined, and the chat says so (`Form::read`).
+- **`/reload`** reads the configuration, MCP servers, skills and hooks again and goes on in the same session. In
+  `agentos code` it is `session/resume` on the open session. With a mistake in the file everything stays as it was.
+  The theme, `toolCalls` and `permissionCards` are only read at the start.
+- **On leaving** the terminal keeps the name of the session and the command that opens it again (`--session <id>`),
+  when there is something to open.
 - **Auto-approve** (Shift+Tab or `/auto`) allows what "always" could allow. Risky calls still ask.
 - **Auto mode** (`permissions.mode: "auto"`) works as in `agentos run` and in the editor, with these cards.
 - **`/undo`** takes back the file changes of the last run that made any. **`/mcp`** shows the MCP servers.
@@ -66,7 +77,8 @@ flowchart LR
 
 ## Configuration
 
-- Nothing of its own: model, tools, permissions and MCP servers come from `agentos.jsonc`.
+- Model, tools, permissions and MCP servers come from `agentos.jsonc`. Only for the chat are `theme`, `toolCalls` and
+  `permissionCards`.
 - `AGENTOS_TUI_IMAGES=off` switches thumbnails off.
 
 ## Failure modes

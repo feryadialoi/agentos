@@ -64,6 +64,19 @@ A server (`agentos serve`) does not use `user.nickname`: its bots talk with many
 
 `auto` keeps the colors of your terminal and follows it when it goes from light to dark or back. `/theme` in the terminal chat lists the others and shows each one while you move through the list; enter saves it here. They need a terminal with true color. A name that does not exist gives a message and leaves `auto`.
 
+## Tool calls and cards in the terminal chat
+
+```jsonc
+{
+  "toolCalls": "preview",      // default; "collapsed" (one row) or "expanded" (everything)
+  "permissionCards": "list"    // default; "letters" for the short card with y, a and n
+}
+```
+
+In a `list` you choose with the arrows and enter, or by number. Esc denies, and in the last row you write what to do instead. `/config` changes both, at once and for later sessions.
+
+After you add an MCP server, a skill or a hook, type `/reload` in the chat: it goes on in the same session with them.
+
 ## Skills
 
 Skills are read from `.agents/skills` in the project, then the folders in

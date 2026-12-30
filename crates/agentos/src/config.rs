@@ -83,6 +83,16 @@ pub struct Config {
     /// Colors of the terminal chat: `"auto"` follows the terminal, light or
     /// dark (the default); `/theme` in `agentos code` lists the others.
     pub theme: Option<String>,
+    /// How much of each tool call the terminal chat shows: `"collapsed"`,
+    /// `"preview"` (the default) or `"expanded"`. A click opens one, and
+    /// `/tools` changes all of them until the chat ends.
+    #[serde(rename = "toolCalls")]
+    pub tool_calls: Option<ToolCallView>,
+    /// How the terminal chat asks before a tool runs: `"list"` (the default)
+    /// has one answer per row, chosen with the arrows and enter or by number;
+    /// `"letters"` has them in one row, answered with y, a or n.
+    #[serde(rename = "permissionCards")]
+    pub permission_cards: Option<PermissionCards>,
     /// A bare model spec (`..."openai/gpt-5"`) or a `[model]` section
     /// (`name = "..."`).
     #[serde(deserialize_with = "deserialize_model_spec")]
@@ -274,6 +284,54 @@ pub struct AgentSection {
     /// workspace without an approval.
     #[serde(alias = "finishCheck")]
     pub finish_check: Option<String>,
+}
+
+/// How much of a tool call the terminal chat shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolCallView {
+    /// One row.
+    Collapsed,
+    /// The row and the first lines of what it did.
+    #[default]
+    Preview,
+    Expanded,
+}
+
+impl ToolCallView {
+    pub const ALL: [Self; 3] = [Self::Collapsed, Self::Preview, Self::Expanded];
+
+    /// As the configuration has it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Collapsed => "collapsed",
+            Self::Preview => "preview",
+            Self::Expanded => "expanded",
+        }
+    }
+}
+
+/// How the terminal chat asks before a tool runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionCards {
+    /// One answer per row, chosen with the arrows and enter or by number.
+    #[default]
+    List,
+    /// The answers in one row, each with its letter.
+    Letters,
+}
+
+impl PermissionCards {
+    pub const ALL: [Self; 2] = [Self::List, Self::Letters];
+
+    /// As the configuration has it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Letters => "letters",
+        }
+    }
 }
 
 /// The agent's base role, which picks its system prompt.
@@ -1063,6 +1121,8 @@ fn merge_layered(
             (project, global) => project.or(global),
         },
         theme: project.theme.clone().or_else(|| global.theme.clone()),
+        tool_calls: project.tool_calls.or(global.tool_calls),
+        permission_cards: project.permission_cards.or(global.permission_cards),
         model: project.model.clone().or_else(|| global.model.clone()),
         fallback_models: project
             .fallback_models

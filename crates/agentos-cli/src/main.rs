@@ -68,6 +68,9 @@ enum Command {
         model: Option<String>,
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// Go on with this session.
+        #[arg(long)]
+        session: Option<String>,
     },
     /// Open the full-screen coding TUI in front of an ACP agent.
     Code {
@@ -79,6 +82,9 @@ enum Command {
         model: Option<String>,
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// Go on with this session.
+        #[arg(long)]
+        session: Option<String>,
     },
     /// Run a single prompt through the agent.
     Run {
@@ -613,21 +619,26 @@ async fn main() -> Result<()> {
             yes,
         }) => install_cmd::uninstall(delete_data, dry_run, yes),
         Some(Command::Eval { command }) => crate::eval::dispatch(command).await,
-        Some(Command::Chat { model, workspace }) => open_chat(workspace, model).await,
+        Some(Command::Chat {
+            model,
+            workspace,
+            session,
+        }) => open_chat(workspace, model, session).await,
         Some(Command::Code {
             agent,
             model,
             workspace,
+            session,
         }) => {
             let resolved = ResolvedConfig::resolve(workspace, None, None, false, false)
                 .map_err(|e| anyhow::anyhow!(e))?;
-            tui::run(resolved, tui::Behind::Acp { agent, model }).await
+            tui::run(resolved, tui::Behind::Acp { agent, model }, session).await
         }
         None => {
             // No subcommand: the chat in a terminal, the usage otherwise.
             use std::io::IsTerminal;
             if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-                open_chat(None, None).await
+                open_chat(None, None, None).await
             } else {
                 Cli::command().print_help().ok();
                 Ok(())
@@ -636,11 +647,15 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn open_chat(workspace: Option<PathBuf>, model: Option<String>) -> Result<()> {
+async fn open_chat(
+    workspace: Option<PathBuf>,
+    model: Option<String>,
+    session: Option<String>,
+) -> Result<()> {
     let resolved = ResolvedConfig::resolve(workspace, model, None, false, false)
         .map_err(|e| anyhow::anyhow!(e))?
         .with_extensions();
-    tui::run(resolved, tui::Behind::Here).await
+    tui::run(resolved, tui::Behind::Here, session).await
 }
 
 fn parse_session_id(text: &str) -> Result<SessionId> {

@@ -78,6 +78,7 @@ The Anthropic example needs `ANTHROPIC_API_KEY`.
 ```bash
 agentos                          # full-screen chat in this repository (also `agentos chat`)
 agentos code                     # the chat for coding, with modes, panels and hooks
+agentos code --session <id>      # go on with a session; printed when you leave one
 agentos run --model anthropic/claude-sonnet-4-5 "Explain this repository"
 agentos run --auto-approve "Fix the failing test"
 agentos run --session <id> "Now also update the docs"   # continue a session

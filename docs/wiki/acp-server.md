@@ -40,6 +40,10 @@ sequenceDiagram
   in a task of its own. A second prompt during a turn is refused with -32600.
 - **Sessions.** Each has its own folder (`cwd`), configuration, tool servers, mode, model and agent. The agent
   is built right after `session/new` and again when the model changes.
+- **Reading everything again.** `session/resume` on a session that is open reads the configuration, tool servers,
+  skills and hooks again and builds the agent anew. Mode, model, effort, "Always allow" and waiting mail stay. The
+  answer says in `_meta["agentos.dev/reloaded"]` what is new and what is gone. With a mistake in the file it is an
+  error and the open session goes on as it was. `/reload` of `agentos code` is this.
 - **Who it says it is.** The system prompt names it `AgentOS` (or `agent.name`) and tells it the current model with
   the fallback models, so it can answer when asked. `agentos run`, the terminal chat and the bots get the same.
 - **Records.** `~/.agentos/acp/sessions/<id>.json` (mode 0600) holds folder, conversation id, title, mode and

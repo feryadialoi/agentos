@@ -23,7 +23,6 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 
-use super::Msg;
 use super::app::{
     Answer, App, BLOCKED, Choice, EFFORT, Effect, MODE, PendingApproval, Phase, Question,
 };
@@ -31,7 +30,9 @@ use super::diff::Change;
 use super::fleet::Mail;
 use super::images::Attachment;
 use super::transcript::{Entry, Level, Tool, ToolStatus};
+use super::{Msg, NOT_RELOADED};
 use crate::acp::plan::{PLAN, SWITCH_MODE};
+use crate::acp::records::Records;
 use crate::acp::rpc::lock;
 
 /// What the agent process has to say.
@@ -77,6 +78,8 @@ struct State {
     ids: HashMap<SessionId, String>,
     /// The `configOptions` of the session.
     options: Vec<Value>,
+    /// What the agent calls the session, once it has said so.
+    title: Option<String>,
     /// The calls whose change was sent with the whole file.
     whole: HashSet<String>,
 }
@@ -154,11 +157,12 @@ pub struct Client {
     child: Option<Child>,
 }
 
-/// Starts the agent (`None`: this program as `agentos acp`) and opens a new
-/// session in `cwd`, with `model` when one is given.
+/// Starts the agent (`None`: this program as `agentos acp`) and opens
+/// `session` or else a new one in `cwd`, with `model` when one is given.
 pub fn start(
     agent: Option<&str>,
     model: Option<String>,
+    session: Option<String>,
     cwd: PathBuf,
     draws: bool,
     tx: mpsc::UnboundedSender<Msg>,
@@ -173,7 +177,7 @@ pub fn start(
         cwd,
         draws,
     });
-    let child = spawn(agent, model, &inner, lines);
+    let child = spawn(agent, model, session, &inner, lines);
     if let Err(why) = &child {
         let _ = inner.tx.send(Msg::Acp(News::Gone(why.clone())));
     }
@@ -186,6 +190,7 @@ pub fn start(
 fn spawn(
     agent: Option<&str>,
     model: Option<String>,
+    session: Option<String>,
     inner: &Arc<Inner>,
     mut lines: mpsc::UnboundedReceiver<String>,
 ) -> Result<Child, String> {
@@ -246,7 +251,14 @@ fn spawn(
     });
     let opener = inner.clone();
     tokio::spawn(async move {
-        if let Err(why) = opener.greet().await {
+        let opened = async {
+            opener.greet().await?;
+            match session {
+                Some(id) => opener.open_first(id).await,
+                None => opener.new_session().await,
+            }
+        };
+        if let Err(why) = opened.await {
             opener.news(News::Gone(why));
             return;
         }
@@ -302,6 +314,7 @@ impl Inner {
                 "fs": { "readTextFile": false, "writeTextFile": false },
                 "terminal": false,
                 "session": { "notices": {} },
+                "elicitation": { "form": {} },
                 "_meta": { "agentos": { "mail": true, "peers": true, "terminal": true } },
             },
         });
@@ -326,7 +339,26 @@ impl Inner {
             state.can_see = able["promptCapabilities"]["image"] == true;
             state.can_attach = able["promptCapabilities"]["embeddedContext"] == true;
         }
-        self.new_session().await
+        Ok(())
+    }
+
+    /// Opens the session that was asked for at the start, or a new one when
+    /// it cannot be opened, which the person then reads.
+    async fn open_first(&self, id: String) -> Result<(), String> {
+        let can_load = lock(&self.state).can_load;
+        let opened = match can_load {
+            true => self.load_session(id, None).await,
+            false => Err("this agent cannot open earlier sessions".into()),
+        };
+        let Err(why) = opened else {
+            // For its name on the screen.
+            let _ = self.list_sessions().await;
+            return Ok(());
+        };
+        self.new_session().await?;
+        let why = format!("{why}. This is a new session; /sessions lists the others");
+        let _ = self.tx.send(Msg::Warn(why));
+        Ok(())
     }
 
     /// `params` with what every opened session gets.
@@ -349,13 +381,35 @@ impl Inner {
         let id = id.ok_or("the agent opened no session")?.to_owned();
         let mut state = lock(&self.state);
         state.session = Some(id);
+        state.title = None;
         state.options = options(&answer).unwrap_or_default();
         Ok(())
     }
 
-    async fn load_session(&self, id: String) -> Result<(), String> {
+    /// Lets the agent read its configuration again and go on in this
+    /// session, or open one when it could not before.
+    async fn reload(&self) -> Result<(), String> {
+        let session = lock(&self.state).session.clone();
+        let Some(id) = session else {
+            return self.new_session().await;
+        };
+        let params = self.session_params(json!({ "sessionId": id }));
+        let answer = self.request("session/resume", params).await?;
+        if let Some(options) = options(&answer) {
+            lock(&self.state).options = options;
+        }
+        let changes = answer["_meta"]["agentos.dev/reloaded"].as_str();
+        let changes = changes.unwrap_or("reloaded").to_owned();
+        let _ = self.tx.send(Msg::Reloaded(changes));
+        Ok(())
+    }
+
+    async fn load_session(&self, id: String, title: Option<String>) -> Result<(), String> {
         // Before the request: the conversation comes before its answer.
-        lock(&self.state).session = Some(id.clone());
+        {
+            let mut state = lock(&self.state);
+            (state.session, state.title) = (Some(id.clone()), title);
+        }
         let params = self.session_params(json!({ "sessionId": id }));
         let answer = self.request("session/load", params).await?;
         lock(&self.state).options = options(&answer).unwrap_or_default();
@@ -420,6 +474,11 @@ impl Inner {
                     if let Some(options) = options(update) {
                         state.options = options;
                     }
+                    if update["sessionUpdate"] == "session_info_update" {
+                        if let Some(title) = update["title"].as_str() {
+                            state.title = Some(title.to_owned());
+                        }
+                    }
                 }
                 self.news(News::Update(update.clone()));
             }
@@ -459,6 +518,7 @@ impl Inner {
                 let _ = self.tx.send(fleet_of(params.clone()));
             }
             ("session/request_permission", Some(id)) => self.asked(id.clone(), params),
+            ("elicitation/create", Some(id)) => self.questioned(id.clone(), params),
             (_, Some(id)) => self.send(&json!({
                 "jsonrpc": "2.0", "id": id,
                 "error": { "code": -32601, "message": format!("no method {method:?} here") },
@@ -492,6 +552,7 @@ impl Inner {
             title: words(&call["title"]),
             about: words(&call["rawInput"]["about"]),
             choices: ways.iter().map(|way| words(&way["name"])).collect(),
+            takes_words: false,
         });
         let is_question = question.is_some();
         let pending = PendingApproval {
@@ -510,6 +571,7 @@ impl Inner {
             change,
             tool: tool.name,
             input: tool.input,
+            draft: Default::default(),
         };
         let call_id = tool.id;
         let (reply, answer) = oneshot::channel();
@@ -519,12 +581,13 @@ impl Inner {
         tokio::spawn(async move {
             // A dropped reply is a turn that was stopped.
             let answer = answer.await.ok();
-            let chosen = match answer {
+            let chosen = match &answer {
                 Some(Answer::Allow) => once,
                 Some(Answer::Always) => always,
                 Some(Answer::Deny) => reject.filter(|_| !is_question),
-                Some(Answer::Choice(at)) => ways.get(at).cloned(),
-                None => None,
+                Some(Answer::Choice(at)) => ways.get(*at).cloned(),
+                // Only a form takes words.
+                Some(Answer::Say(_)) | None => None,
             };
             if let Some(answer) = answer {
                 // A plan that was left is not a call that was refused.
@@ -538,6 +601,45 @@ impl Inner {
             inner.send(&json!({
                 "jsonrpc": "2.0", "id": request, "result": { "outcome": outcome },
             }));
+        });
+    }
+
+    /// Shows the question of a form and sends the answer. A form that asks
+    /// for more than one thing is declined, and the person reads that.
+    fn questioned(self: &Arc<Self>, request: Value, params: &Value) {
+        let Some(form) = Form::read(params) else {
+            let why = "the agent asked for a form that does not fit here, so it was declined";
+            let _ = self.tx.send(Msg::Warn(why.into()));
+            return self.send(&json!({
+                "jsonrpc": "2.0", "id": request, "result": { "action": "decline" },
+            }));
+        };
+        let pending = PendingApproval {
+            question: Some(Question {
+                title: params["message"].as_str().unwrap_or_default().to_owned(),
+                about: String::new(),
+                choices: form.choices.clone(),
+                takes_words: form.words.is_some(),
+            }),
+            id: self.next.fetch_add(1, Ordering::Relaxed),
+            risk: String::new(),
+            warnings: Vec::new(),
+            always: None,
+            change: None,
+            tool: "ask_user".into(),
+            input: Value::Null,
+            draft: Default::default(),
+        };
+        let (reply, answer) = oneshot::channel();
+        let _ = self.tx.send(Msg::Approval(pending, reply));
+        let inner = self.clone();
+        tokio::spawn(async move {
+            // A dropped reply is a turn that was stopped.
+            let result = match answer.await {
+                Ok(answer) => form.result(&answer),
+                Err(_) => json!({ "action": "cancel" }),
+            };
+            inner.send(&json!({ "jsonrpc": "2.0", "id": request, "result": result }));
         });
     }
 
@@ -622,9 +724,11 @@ impl Client {
             let inner = inner.clone();
             app.phase = Phase::Starting;
             tokio::spawn(async move {
+                let is_reload = matches!(work, Reopen::Same);
                 let done = match work {
                     Reopen::New => inner.new_session().await,
-                    Reopen::Load(id) => inner.load_session(id).await,
+                    Reopen::Same => inner.reload().await,
+                    Reopen::Load(id, title) => inner.load_session(id, title).await,
                     Reopen::Option(category, value) => inner.set_option(category, value).await,
                 };
                 match done {
@@ -632,7 +736,12 @@ impl Client {
                         return inner.news(News::Gone(why));
                     }
                     Err(why) => {
-                        let _ = inner.tx.send(Msg::Error(why));
+                        // A mistake in a file takes longer to read.
+                        let said = match is_reload {
+                            true => Msg::Warn(format!("{NOT_RELOADED}: {why}")),
+                            false => Msg::Error(why),
+                        };
+                        let _ = inner.tx.send(said);
                     }
                     Ok(()) => {}
                 }
@@ -685,7 +794,12 @@ impl Client {
                     }
                 });
             }
-            Effect::Undo | Effect::Servers | Effect::Hooks if !lock(&inner.state).is_agentos => {
+            Effect::Reload if inner.has_ended() => {
+                app.toast("the agent has stopped, start agentos code again");
+            }
+            Effect::Undo | Effect::Servers | Effect::Hooks | Effect::Reload
+                if !lock(&inner.state).is_agentos =>
+            {
                 app.overlay = None;
                 app.toast("this agent does not have this command");
             }
@@ -805,6 +919,7 @@ impl Client {
                 });
             }
             Effect::NewSession => reopen(app, Reopen::New),
+            Effect::Reload => reopen(app, Reopen::Same),
             Effect::OpenSession(id) => {
                 let (known, can_load) = {
                     let state = lock(&inner.state);
@@ -813,8 +928,9 @@ impl Client {
                 match known.filter(|_| can_load) {
                     Some(known) => {
                         let summary = app.sessions.iter().find(|s| s.id == id).cloned();
+                        let title = summary.as_ref().map(|summary| summary.title.clone());
                         app.clear_session(summary);
-                        reopen(app, Reopen::Load(known));
+                        reopen(app, Reopen::Load(known, title));
                     }
                     None => app.toast("this agent cannot open earlier sessions"),
                 }
@@ -942,18 +1058,82 @@ impl Client {
         app.effort = name(EFFORT);
     }
 
-    /// Ends the agent: it gets a moment to store what it has.
-    pub async fn end(mut self) {
+    /// Ends the agent: it gets a moment to store what it has. Returns the
+    /// id and the name of the open session when it can be opened again.
+    pub async fn end(mut self) -> Option<(String, String)> {
         lock(&self.inner.out).take();
         if let Some(child) = &mut self.child {
             let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+        }
+        let mut state = lock(&self.inner.state);
+        let id = state.session.take()?;
+        if state.is_agentos {
+            // Not there when nothing was said, or nothing could be saved.
+            let record = Records::open().read(&id)?;
+            return Some((id, record.title));
+        }
+        let title = state.title.take().filter(|_| state.can_load)?;
+        Some((id, title))
+    }
+}
+
+/// A form that one answer fills: some choices, words, or either.
+#[derive(Debug, PartialEq)]
+struct Form {
+    /// The field of the choices, empty without any.
+    field: String,
+    choices: Vec<String>,
+    /// The field that takes words.
+    words: Option<String>,
+}
+
+impl Form {
+    fn read(params: &Value) -> Option<Self> {
+        let schema = &params["requestedSchema"];
+        let mut form = Self {
+            field: String::new(),
+            choices: Vec::new(),
+            words: None,
+        };
+        for (name, field) in schema["properties"].as_object()? {
+            if field["type"] != "string" {
+                return None;
+            }
+            match field["enum"].as_array() {
+                Some(choices) if form.choices.is_empty() => {
+                    let choices = choices.iter().filter_map(Value::as_str);
+                    form.choices = choices.map(str::to_owned).collect();
+                    form.field = name.clone();
+                }
+                None if form.words.is_none() => form.words = Some(name.clone()),
+                _ => return None,
+            }
+        }
+        // One answer must be enough.
+        let required = schema["required"].as_array().map_or(0, Vec::len);
+        let fields = usize::from(!form.choices.is_empty()) + usize::from(form.words.is_some());
+        (fields == 1 || (fields == 2 && required == 0)).then_some(form)
+    }
+
+    fn result(&self, answer: &Answer) -> Value {
+        let (field, said) = match answer {
+            Answer::Choice(at) => (Some(&self.field), self.choices.get(*at)),
+            Answer::Say(words) => (self.words.as_ref(), Some(words)),
+            _ => (None, None),
+        };
+        match field.zip(said) {
+            Some((field, said)) => json!({ "action": "accept", "content": { field: said } }),
+            None => json!({ "action": "decline" }),
         }
     }
 }
 
 enum Reopen {
     New,
-    Load(String),
+    /// The open one, with what the agent reads again.
+    Same,
+    /// This one, with its name.
+    Load(String, Option<String>),
     Option(&'static str, String),
 }
 
@@ -1229,6 +1409,35 @@ mod tests {
             Some(Entry::Tool(tool)) => Tool::clone(tool),
             other => panic!("{other:?}"),
         }
+    }
+
+    // spec: agentos-code.R-022
+    #[test]
+    fn a_form_with_one_answer_becomes_a_question() {
+        let read = |properties: Value, required: Value| {
+            Form::read(&json!({
+                "requestedSchema": { "properties": properties, "required": required },
+            }))
+        };
+        let text = json!({ "type": "string" });
+        let colors = json!({ "type": "string", "enum": ["red", "blue"] });
+        let either = read(json!({ "answer": colors, "other": text }), json!([]));
+        let either = either.expect("a question");
+        assert_eq!(
+            either.result(&Answer::Choice(1)),
+            json!({ "action": "accept", "content": { "answer": "blue" } })
+        );
+        assert_eq!(
+            either.result(&Answer::Say("teal".into())),
+            json!({ "action": "accept", "content": { "other": "teal" } })
+        );
+        assert_eq!(either.result(&Answer::Deny), json!({ "action": "decline" }));
+        assert!(read(json!({ "answer": text }), json!(["answer"])).is_some());
+        // More than one thing, or something else than text.
+        assert_eq!(read(json!({ "a": text, "b": text }), json!([])), None);
+        assert_eq!(read(json!({ "a": colors, "b": text }), json!(["a"])), None);
+        assert_eq!(read(json!({ "a": { "type": "number" } }), json!([])), None);
+        assert_eq!(read(json!({}), json!([])), None);
     }
 
     // spec: extensions.R-013

@@ -21,7 +21,7 @@ pub(super) fn first_message(messages: &[Message]) -> Vec<Value> {
         content.push(text_block(record(earlier)));
     }
     match newest {
-        Some(message) => content.extend(message.content.iter().filter_map(newest_block)),
+        Some(message) => content.extend(blocks_of(message)),
         // The conversation stops after tool results: a run that goes on in a
         // new child, for example after compaction.
         None => content.push(text_block(
@@ -32,8 +32,13 @@ pub(super) fn first_message(messages: &[Message]) -> Vec<Value> {
     content
 }
 
+/// Content blocks of a message for a child that knows the earlier ones.
+pub(super) fn blocks_of(message: &Message) -> Vec<Value> {
+    message.content.iter().filter_map(newest_block).collect()
+}
+
 /// Whether a message is what a person wrote, not the results of tool calls.
-fn is_from_person(message: &Message) -> bool {
+pub(super) fn is_from_person(message: &Message) -> bool {
     message.role == Role::User
         && !message
             .content

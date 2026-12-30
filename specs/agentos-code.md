@@ -31,7 +31,7 @@ stateDiagram-v2
     Ready --> Working: a message is sent
     Working --> NeedsYou: a call needs an answer
     NeedsYou --> Working: allow, always or deny
-    Working --> Working: ctrl+enter adds a message
+    Working --> Working: enter adds a message
     Working --> Ready: the answer is complete
     Working --> Ready: esc stops the turn
     Ready --> [*]: ctrl+c twice
@@ -75,9 +75,17 @@ The screen. The panel is only there when it was opened:
 
 ### Input
 
-- R-008: A message written while the agent works waits for the end of the turn. ctrl+enter gives it to the running
-  turn, and ctrl+b moves a running command to the background.
+- R-008: A message written while the agent works is given to the running turn with enter, and the model reads it at its
+  next step. What the turn did not read starts the next one, plain messages together. A message with an image, a skill
+  and a command of the person wait for the end of the turn. An agent that cannot read while it works gets all of them
+  after the turn; there ctrl+enter stops the turn first. ctrl+b moves a running command to the background. Asked on
+  2026-12-30, after three messages had waited 7 minutes.
 - R-009: `! command` runs a command of the person. The agent reads its result with the next message.
+- R-024: `@` lists the files of the folder that git does not ignore. Enter, tab or a click writes the chosen one out.
+  The text of a named file goes with the message, up to 40 KiB each and 10 files, so the agent needs no step to read
+  it. A longer one the agent reads itself. Asked on 2026-12-30 with "build the parity and beat claude code".
+- R-025: `/context` shows what fills the context. `/compact` puts a summary in the place of the conversation: the
+  agent goes on with the summary, also after a restart, and the person can still read everything.
 - R-010: `/` lists the commands and the skills, a skill as `plugin:skill`. `/` in the middle of a text is text.
 
 ### Permission

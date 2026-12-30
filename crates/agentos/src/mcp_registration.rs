@@ -34,6 +34,9 @@ pub struct LoadedMcp {
     /// What each connected server says about using its tools, ready for the
     /// system prompt; empty when none says anything.
     pub instructions: String,
+    /// The tools behind `mcp_execute`, ready for the system prompt; empty
+    /// when they are too many for it.
+    pub catalog: String,
     /// The live connections behind the Code Mode catalog; operator
     /// surfaces reach it through [`crate::Agent::mcp_hub`].
     pub hub: Option<Arc<crate::mcp_hub::McpHub>>,
@@ -300,6 +303,7 @@ pub async fn register_with(
         }
     }
 
+    let mut catalog = String::new();
     match execution_mode.as_str() {
         "direct" => {
             for tool in hub.snapshot_tools() {
@@ -308,6 +312,8 @@ pub async fn register_with(
         }
         _ => {
             let source = Arc::new(crate::mcp_hub::HubSource(hub.clone()));
+            let tools = agentos_codemode::McpCapabilitySource::list(source.as_ref()).await;
+            catalog = agentos_codemode::tools::catalog_note(&tools);
             let limits = agentos_codemode::RuntimeLimits {
                 timeout_ms: code_mode
                     .as_ref()
@@ -328,11 +334,9 @@ pub async fn register_with(
                     .unwrap_or(65_536),
                 ..agentos_codemode::RuntimeLimits::default()
             };
-            builder = builder.with_tool(Arc::new(McpExecuteTool::new(
-                source.clone(),
-                policy_gate,
-                limits,
-            )));
+            let execute = McpExecuteTool::new(source.clone(), policy_gate, limits)
+                .with_scripts(extensions.scripts.clone());
+            builder = builder.with_tool(Arc::new(execute));
             builder = builder.with_tool(Arc::new(McpDiscoverTool::new(source)));
         }
     }
@@ -343,6 +347,7 @@ pub async fn register_with(
             .with_extensions(extensions.running(hub.clone())),
         LoadedMcp {
             instructions: server_instructions(&hub.clients()),
+            catalog,
             clients: hub.clients(),
             warnings,
             execution_mode,

@@ -175,7 +175,7 @@ flowchart TD
   folder. Their environment and headers are used as they are and are never logged or shown.
 - R-023: The agent can ask the person a question with a form, when the editor supports forms.
 - R-024: Slash commands: `/undo` takes back the file changes of the last run, `/mcp` shows the tool servers,
-  and every skill has a command.
+  `/context` and `/compact` are those of `agentos-code.md` R-025, and every skill has a command.
 - R-025: The editor can ask for the sign-in state. `agentos acp --setup` sets up a model in a terminal; an
   editor offers it when nothing is set up.
 

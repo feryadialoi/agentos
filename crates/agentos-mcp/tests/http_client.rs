@@ -481,6 +481,33 @@ async fn concurrent_tool_calls_multistream_over_one_client() {
     client.shutdown().await;
 }
 
+/// One refused connection used to mark the server as down, and every call
+/// beside it failed without being sent.
+#[tokio::test]
+async fn calls_get_through_when_connections_are_refused_for_a_moment() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("listener addr");
+    let serve = |listener: TcpListener| {
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle_conn(stream, json!({ "tools": {} })));
+            }
+        })
+    };
+    let before = serve(listener);
+    let client = connect_full(addr, "refusing").await;
+    before.abort();
+    let _ = before.await;
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _serving = serve(TcpListener::bind(addr).await.expect("bind again"));
+    });
+    let calls = (0..6).map(|n| client.call_tool("echo", json!({ "n": n })));
+    for outcome in futures::future::join_all(calls).await {
+        outcome.expect("sent in the end");
+    }
+}
+
 #[tokio::test]
 async fn resources_and_prompts_roundtrip() {
     let addr = spawn_puppet(&["tools", "resources", "prompts"]).await;

@@ -804,6 +804,9 @@ impl Client {
                 app.toast("this agent does not have this command");
             }
             Effect::Undo => self.command(app, "/undo"),
+            // Other agents know these too.
+            Effect::Compact => self.command(app, "/compact"),
+            Effect::Context => self.command(app, "/context"),
             Effect::Servers | Effect::Server(..) => {
                 let mut params = json!({ "sessionId": lock(&inner.state).session });
                 if let Effect::Server(name, on) = effect {
@@ -1043,6 +1046,7 @@ impl Client {
     fn settings(&self, app: &mut App) {
         let state = lock(&self.inner.state);
         app.transcript.agent = (!state.is_agentos).then(|| state.agent.clone());
+        app.can_steer = state.can_steer;
         let model = state.current("model").unwrap_or(&state.agent);
         if app.model != model {
             app.model = model.to_owned();
@@ -1217,6 +1221,10 @@ fn show_update(app: &mut App, update: &Value, cwd: &std::path::Path) {
                 let about = command["description"].as_str().unwrap_or_default();
                 Some((command["name"].as_str()?.to_owned(), about.to_owned()))
             }));
+        }
+        // No model call: the conversation got shorter.
+        "usage_update" if update["_meta"]["agentos.dev/compacted"] == true => {
+            app.context_tokens = update["used"].as_u64().unwrap_or_default();
         }
         "usage_update" => {
             if let Some(used) = update["used"].as_u64() {

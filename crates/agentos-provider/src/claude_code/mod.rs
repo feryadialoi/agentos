@@ -7,9 +7,12 @@
 //! [`McpBridge`], and every call it makes waits there while AgentOS decides,
 //! runs the tool and sends the result with the next model request.
 //!
-//! One program serves all model requests of a run. When the conversation it
-//! has seen changes (compaction), it is replaced by a new one that gets the
-//! conversation as text. See `docs/adr/0052-claude-subscription.md`.
+//! One program serves a conversation: all model requests of a run, and after
+//! its answer it is kept for the next message, which it then answers without
+//! starting and reading everything again. When the conversation it has seen
+//! changes (compaction), it is replaced by a new one that gets the
+//! conversation as text. AgentOS's own history stays the only one that
+//! counts; a kept program can go at any time. See `docs/adr/0052-claude-subscription.md`.
 
 mod process;
 mod transcript;
@@ -23,7 +26,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use agentos_core::ids::{RunId, ToolCallId};
-use agentos_core::message::{ContentBlock, Message, Role};
+use agentos_core::message::{ContentBlock, Message, Role, STEERED_PREFIX, STEERED_SUFFIX};
 use agentos_core::model::{ModelRequest, ModelResponse, ProviderEvent, RequestOrigin, StopReason};
 use agentos_core::provider::{Capabilities, ModelStream, Provider, ProviderError};
 
@@ -73,13 +76,31 @@ pub fn default_capabilities() -> Capabilities {
     }
 }
 
-type Runs = Arc<Mutex<HashMap<RunId, Live>>>;
+/// How many children are kept for a next message. Each uses about 230 MB.
+const MAX_KEPT: usize = 2;
+/// How long one is kept.
+const KEPT_FOR: Duration = Duration::from_secs(30 * 60);
+/// Head start of a message over the tool result after which it is read: they
+/// reach the child on two ways.
+const HEAD_START: Duration = Duration::from_millis(50);
+
+/// The children that no stream reads from. One that is answering belongs to
+/// its stream, so dropping the stream ends it.
+#[derive(Default)]
+struct Children {
+    /// They wait for tool results, by run.
+    waiting: HashMap<RunId, Live>,
+    /// They have answered, the latest last, and wait for a next message.
+    kept: Vec<(u64, Live)>,
+    /// Numbers the kept ones.
+    next: u64,
+}
+
+type Runs = Arc<Mutex<Children>>;
 
 /// See the module documentation.
 pub struct ClaudeCodeProvider {
     config: ClaudeCodeConfig,
-    /// Children that wait for tool results, by run. One that is answering
-    /// belongs to its stream, so dropping the stream ends it.
     waiting: Runs,
 }
 
@@ -125,38 +146,130 @@ impl ClaudeCodeProvider {
             bridge,
             seen,
             asked: HashSet::new(),
+            said: String::new(),
+            unread: 1,
+            is_behind: false,
         })
+    }
+
+    /// The kept child that knows the conversation of `request`, with the
+    /// newest message given to it.
+    async fn next_message(&self, request: &ModelRequest, now: &Conversation) -> Option<Live> {
+        let mut live = {
+            let mut children = lock(&self.waiting);
+            let kept = &children.kept;
+            let at = kept.iter().position(|(_, l)| l.follows(request, now))?;
+            children.kept.remove(at).1
+        };
+        if live.process.has_ended() {
+            return None;
+        }
+        let content = transcript::blocks_of(request.messages.last()?);
+        live.process.say(&content).await.ok()?;
+        live.unread = 1;
+        live.is_behind = true;
+        Some(live)
     }
 }
 
-fn lock(runs: &Runs) -> std::sync::MutexGuard<'_, HashMap<RunId, Live>> {
+fn lock(runs: &Runs) -> std::sync::MutexGuard<'_, Children> {
     runs.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Keeps a child that has answered for the next message of its conversation.
+fn keep(runs: &Runs, live: Live) {
+    let (number, oldest) = {
+        let mut children = lock(runs);
+        let number = children.next;
+        children.next += 1;
+        children.kept.push((number, live));
+        let is_full = children.kept.len() > MAX_KEPT;
+        (number, is_full.then(|| children.kept.remove(0)))
+    };
+    drop(oldest);
+    let runs = Arc::downgrade(runs);
+    tokio::spawn(async move {
+        tokio::time::sleep(KEPT_FOR).await;
+        let Some(runs) = runs.upgrade() else { return };
+        let mut children = lock(&runs);
+        let at = children.kept.iter().position(|(n, _)| *n == number);
+        let ended = at.map(|at| children.kept.remove(at));
+        // The child ends while the list is unlocked.
+        drop(children);
+        drop(ended);
+    });
 }
 
 /// Fingerprint of what a child was told, to notice when it changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Conversation {
-    /// Model, system prompt and tools.
+    /// Model, thinking, system prompt and tools.
     setup: u64,
     messages: Vec<u64>,
+    /// The latest message that is not of tool results: where it is, and its
+    /// first text.
+    asked: Option<(usize, String)>,
+}
+
+fn hash(value: &Value) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.to_string().hash(&mut hasher);
+    hasher.finish()
+}
+
+fn hash_message(message: &Message) -> u64 {
+    hash(&json!([message.role, message.content]))
+}
+
+fn first_text(message: &Message) -> Option<&str> {
+    message.content.iter().find_map(ContentBlock::as_text)
 }
 
 impl Conversation {
     fn of(request: &ModelRequest) -> Self {
-        let hash = |value: Value| {
-            let mut hasher = DefaultHasher::new();
-            value.to_string().hash(&mut hasher);
-            hasher.finish()
-        };
+        let mut messages = request.messages.iter();
+        let asked = messages.rposition(transcript::is_from_person);
+        let asked = asked.and_then(|at| {
+            let text = first_text(&request.messages[at])?;
+            Some((at, text.to_owned()))
+        });
+        let effort = request.effort.map(|effort| effort.as_str());
         Self {
-            setup: hash(json!([request.model, request.system, request.tools])),
-            messages: request
-                .messages
-                .iter()
-                .map(|message| hash(json!([message.role, message.content])))
-                .collect(),
+            setup: hash(&json!([
+                request.model,
+                effort,
+                request.system,
+                request.tools
+            ])),
+            messages: request.messages.iter().map(hash_message).collect(),
+            asked,
         }
+    }
+
+    /// Whether `messages`, whose hashes are `now`, are the same ones. In a
+    /// later run the message that asked comes without what was looked up for
+    /// it, which stood in front of its text and is not stored.
+    fn is_start_of(&self, messages: &[Message], now: &[u64]) -> bool {
+        let same = |at: usize| {
+            if self.messages[at] == now[at] {
+                return true;
+            }
+            let Some((asked, text)) = self.asked.as_ref().filter(|(asked, _)| *asked == at) else {
+                return false;
+            };
+            let mut message = messages[*asked].clone();
+            let first = message.content.iter_mut().find_map(|block| match block {
+                ContentBlock::Text { text } => Some(text),
+                _ => None,
+            });
+            let Some(first) = first.filter(|first| text.ends_with(&format!("\n\n{first}"))) else {
+                return false;
+            };
+            first.clone_from(text);
+            hash_message(&message) == self.messages[at]
+        };
+        self.messages.len() <= now.len() && (0..self.messages.len()).all(same)
     }
 }
 
@@ -168,9 +281,30 @@ struct Live {
     seen: Conversation,
     /// Tool calls it waits for.
     asked: HashSet<ToolCallId>,
+    /// The text of its last answer, when that ended a run.
+    said: String,
+    /// Messages it was given and has not read.
+    unread: usize,
+    /// The end of its last answer is not read yet, so what it prints until
+    /// it reads the new message says nothing about that one.
+    is_behind: bool,
 }
 
 impl Live {
+    /// Whether `request` is what this child saw, plus its own answer and a
+    /// new message.
+    fn follows(&self, request: &ModelRequest, now: &Conversation) -> bool {
+        let seen = self.seen.messages.len();
+        let [answer, newest] = request.messages.get(seen..).unwrap_or_default() else {
+            return false;
+        };
+        now.setup == self.seen.setup
+            && answer.role == Role::Assistant
+            && answer.text() == self.said
+            && transcript::is_from_person(newest)
+            && self.seen.is_start_of(&request.messages, &now.messages)
+    }
+
     /// Whether `request` is what this child saw, plus its own answer and the
     /// results of the calls in it.
     fn continues(&self, request: &ModelRequest, now: &Conversation) -> bool {
@@ -204,15 +338,14 @@ impl Live {
                 .all(|id| called.contains(id.as_str()) && answered.contains(id.as_str()))
     }
 
-    /// Hands the results over. Text that AgentOS put next to them (a message
-    /// sent meanwhile, a note) travels with the last one, because the child
-    /// can only be told something through a result.
-    fn deliver(&mut self, results: &Message) {
-        let Some(bridge) = &self.bridge else {
-            return;
-        };
+    /// Hands the results over. A message sent meanwhile goes to the child as
+    /// a message: inside a result the model would take it for the words of a
+    /// tool, and rightly not follow it. Other text that AgentOS put next to
+    /// the results (a note) travels with the last one.
+    async fn deliver(&mut self, results: &Message) {
         let mut answers = Vec::new();
         let mut notes = Vec::new();
+        let mut is_said = false;
         for block in &results.content {
             match block {
                 ContentBlock::ToolResult {
@@ -220,10 +353,28 @@ impl Live {
                     content,
                     is_error,
                 } => answers.push((tool_use_id, content.clone(), *is_error)),
-                ContentBlock::Text { text } => notes.push(text.as_str()),
+                ContentBlock::Text { text } => {
+                    let written = text.strip_prefix(STEERED_PREFIX);
+                    let written = written.and_then(|text| text.strip_suffix(STEERED_SUFFIX));
+                    if let Some(written) = written {
+                        let content = [json!({ "type": "text", "text": written })];
+                        if self.process.say(&content).await.is_ok() {
+                            self.unread += 1;
+                            is_said = true;
+                            continue;
+                        }
+                    }
+                    notes.push(text.as_str());
+                }
                 ContentBlock::Image { .. } | ContentBlock::ToolUse { .. } => {}
             }
         }
+        if is_said {
+            tokio::time::sleep(HEAD_START).await;
+        }
+        let Some(bridge) = &self.bridge else {
+            return;
+        };
         if let (Some((_, content, _)), false) = (answers.last_mut(), notes.is_empty()) {
             content.push_str("\n\n");
             content.push_str(&notes.join("\n\n"));
@@ -280,7 +431,7 @@ impl Provider for ClaudeCodeProvider {
 
     fn run_finished(&self, run: RunId) {
         // Taken out first: the child ends while the map is unlocked.
-        let live = lock(&self.waiting).remove(&run);
+        let live = lock(&self.waiting).waiting.remove(&run);
         drop(live);
     }
 
@@ -305,15 +456,21 @@ impl Provider for ClaudeCodeProvider {
         let now = Conversation::of(&request);
         let waiting = origin
             .run
-            .and_then(|run| lock(&self.waiting).remove(&run))
+            .and_then(|run| lock(&self.waiting).waiting.remove(&run))
             .filter(|live| live.continues(&request, &now));
-        let live = match (waiting, request.messages.last()) {
+        let known = match (waiting, request.messages.last()) {
             (Some(mut live), Some(results)) => {
-                live.deliver(results);
+                live.deliver(results).await;
+                Some(live)
+            }
+            _ => self.next_message(&request, &now).await,
+        };
+        let live = match known {
+            Some(mut live) => {
                 live.seen = now;
                 live
             }
-            _ => self.start(&request, now).await?,
+            None => self.start(&request, now).await?,
         };
         let turn = Turn {
             live: Some(live),
@@ -387,6 +544,15 @@ impl Turn {
                     )));
                 }
             };
+            let live = self.live.as_mut()?;
+            if event["type"] == "user" && event["isReplay"] == true {
+                live.unread = live.unread.saturating_sub(1);
+                live.is_behind = false;
+                continue;
+            }
+            if live.is_behind {
+                continue;
+            }
             match event["type"].as_str() {
                 Some("stream_event") => match self.model_event(event["event"].clone()) {
                     Ok(Some(ProviderEvent::Completed(response))) => {
@@ -463,7 +629,8 @@ impl Turn {
     }
 
     /// Keeps the child for the next request of the run when it now waits for
-    /// tool results, and lets it end otherwise.
+    /// tool results, and for the next message when it has answered. Lets it
+    /// end otherwise.
     fn complete(&mut self, response: &ModelResponse) {
         let Some(mut live) = self.live.take() else {
             return;
@@ -475,7 +642,15 @@ impl Turn {
             {
                 live.asked = calls.iter().map(|(id, _, _)| id.clone()).collect();
                 bridge.expect(calls);
-                lock(&self.waiting).insert(run, live);
+                lock(&self.waiting).waiting.insert(run, live);
+            }
+            // Without tools it was asked for one thing, such as a summary.
+            // With an unread message it goes on by itself.
+            (Some(_), Some(_))
+                if response.stop_reason == StopReason::EndTurn && live.unread == 0 =>
+            {
+                live.said = response.text();
+                keep(&self.waiting, live);
             }
             _ => drop(live),
         }

@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use agentos::auto_mode::{AutoMode, AutoRun, Mode, Reviewer};
 use agentos::session::SessionStore;
-use agentos::{Agent, SessionId};
+use agentos::{Agent, SessionId, SteerQueue};
 use agentos_core::message::{ContentBlock, Message, Role};
 use agentos_server::auto_log::{AutoLog, Report, log_text};
 use anyhow::{Context as _, Result};
 
+use crate::acp::mail::Letter;
 use crate::config_resolve::ResolvedConfig;
 
 #[derive(Debug, Clone, Copy, clap::Subcommand)]
@@ -57,12 +58,14 @@ pub fn reviewer(resolved: &ResolvedConfig) -> Result<Option<Reviewer>> {
     Ok(Some(Reviewer::new(provider, model)))
 }
 
-/// Auto mode for one `agentos run`; `None` in mode `ask`.
+/// Auto mode for one `agentos run`; `None` in mode `ask`. What the owner
+/// writes while it runs comes through `steer`.
 pub async fn for_run(
     resolved: &ResolvedConfig,
     store: Option<&Arc<dyn SessionStore>>,
     session: Option<SessionId>,
     prompt: &str,
+    steer: Option<Arc<SteerQueue>>,
 ) -> Result<Option<Arc<AutoRun>>> {
     if resolved.auto_mode == Mode::Ask {
         return Ok(None);
@@ -90,7 +93,10 @@ pub async fn for_run(
         String::new(),
         resolved.workspace.canonicalize()?,
         Arc::new(move || {
-            let said = said.clone();
+            let mut said = said.clone();
+            // What the owner wrote meanwhile. Other agents write there too.
+            let read = steer.iter().flat_map(|steer| steer.read_so_far());
+            said.extend(read.filter(|text| Letter::all_in(text).is_empty()));
             Box::pin(async move { said })
         }),
     ))))

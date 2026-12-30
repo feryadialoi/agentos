@@ -47,6 +47,26 @@ Agent Runtime (executor)
 6. **Untrusted data.** MCP responses only ever re-enter host code as JSON
    strings through the envelope; no content is interpreted as instructions by
    the runtime.
+7. **Calls run together (2026-12-30).** `mcp.call` returns a promise, so
+   `Promise.all` runs independent calls at the same time, at most 8 at once.
+   Each is authorized on its own, and one approval card is shown at a time.
+   A script ends only when every call it started has ended. A call used
+   without `await` is an error that says so.
+8. **Scripts that worked are kept (2026-12-30).** A script
+   that worked and made at least 3 calls is kept by itself in `scripts/`
+   beside the user's configuration file, named after the `about` the model
+   gave it. `saved` runs it again. The names stand in the system prompt, so a
+   job done before needs one short call and no new script. The 40 used last
+   are kept, and none that holds a secret or was denied a call. A kept script has no rights of its own: each call in it is
+   authorized like any other. Only for the person at the computer (chat,
+   `run`, editor), not for `agentos serve`, where several people talk to the
+   agent. Code: `crates/agentos-codemode/src/scripts.rs`.
+9. **Few steps of the model (2026-12-30).** The connected tools stand in the
+   system prompt with their arguments when they fit in 12 KiB, so nothing has
+   to be looked up first; otherwise `mcp_discover` is the way to them.
+   `mcp.all` runs calls together and puts a failure in the place of its
+   result, so a script needs no code for that. This changes rule 2: one line
+   per tool, never a schema.
 
 ## Budgets (default; `[code_mode]` in agentos.jsonc)
 

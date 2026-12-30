@@ -54,7 +54,7 @@ jobs:
     timeout-minutes: 60
     env:
       ASSET: agentos-linux-x86_64
-    steps: &build-steps
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.SHA }}
@@ -78,15 +78,42 @@ jobs:
           path: ${{ env.ASSET }}.tar.gz*
           if-no-files-found: error
 
-  # Apart from the Linux build: GitHub is sometimes out of macOS runners and cancels the job after
-  # 15 minutes. The server needs only the Linux binary, so nothing but `release-macos` waits for this.
+  # Built on Linux: GitHub is often out of macOS runners and cancelled this job after 15 minutes.
+  # Apart from the Linux build, because the server needs only that one: nothing but `release-macos`
+  # waits for this.
   build-macos:
     needs: version
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       ASSET: agentos-macos-aarch64
-    steps: *build-steps
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SHA }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-11-06
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: zig
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --quiet ziglang==0.17.1 cargo-zigbuild==0.25.1
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+      - name: Build
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: AGENTOS_VERSION="${TAG#v}" bash deploy/build-macos.sh
+      - name: Package
+        run: |
+          tar -czf "$ASSET.tar.gz" -C target/aarch64-apple-darwin/release agentos
+          shasum -a 256 "$ASSET.tar.gz" > "$ASSET.tar.gz.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}.tar.gz*
+          if-no-files-found: error
 
   release:
     needs: [version, build]
@@ -119,8 +146,7 @@ jobs:
           done
           exit 1
 
-  # Adds the macOS archive to the published release. When its build found no runner, re-running the
-  # failed jobs of that run adds it later.
+  # Adds the macOS archive to the published release.
   release-macos:
     needs: [version, release, build-macos]
     runs-on: ubuntu-24.04

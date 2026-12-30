@@ -596,6 +596,7 @@ struct RunSoFar {
     /// Told to the model with its next request.
     note: Option<&'static str>,
     hooks: Option<Arc<RunHooks>>,
+    extensions: extension::OfRun,
 }
 
 /// So often a hook can make the model go on without a tool call in between.
@@ -634,6 +635,7 @@ impl RunSoFar {
             uncertain: Vec::new(),
             note: None,
             hooks: None,
+            extensions: extension::OfRun::default(),
         }
     }
 
@@ -891,6 +893,7 @@ pub struct Executor {
     store: Option<Arc<dyn SessionStore>>,
     compactor: Option<Arc<dyn ContextCompactor>>,
     extensions: Option<Arc<dyn extension::Extensions>>,
+    answered: extension::Answered,
 }
 
 impl Executor {
@@ -901,30 +904,26 @@ impl Executor {
         self
     }
 
-    /// The calls of the extensions at `moment`; what the model has to read.
-    #[allow(clippy::too_many_arguments)]
-    async fn at_moment(
+    /// What the calls of the extensions need; `None` without extensions.
+    fn around_calls(
         &self,
-        of_run: &mut extension::OfRun,
-        moment: extension::Moment<'_>,
         workspace: &std::path::Path,
         cancel: &CancellationToken,
         events: &EventSink,
         owner: bool,
-    ) -> Vec<String> {
-        let Some(extensions) = &self.extensions else {
-            return Vec::new();
-        };
-        let context = ToolContext {
-            workspace: workspace.to_path_buf(),
-            cancellation: cancel.child_token(),
-            approval: None,
-            caller: None,
-            owner,
-        };
-        of_run
-            .at(extensions, moment, &context, |event| emit(events, event))
-            .await
+    ) -> Option<extension::Around> {
+        Some(extension::Around {
+            extensions: self.extensions.clone()?,
+            answered: self.answered.clone(),
+            context: ToolContext {
+                workspace: workspace.to_path_buf(),
+                cancellation: cancel.child_token(),
+                approval: None,
+                caller: None,
+                owner,
+            },
+            events: events.clone(),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -952,6 +951,7 @@ impl Executor {
             store,
             compactor,
             extensions: None,
+            answered: extension::Answered::default(),
         }
     }
 
@@ -1324,6 +1324,7 @@ impl Executor {
                 &tool_policy,
             )
             .await;
+        so_far.extensions.stop().await;
         // Not an end of the run, so nothing below records one.
         if let Err(AgentError::Paused | AgentError::Cancelled) = &outcome
             && tool_policy.is_pausing()
@@ -1457,18 +1458,14 @@ impl Executor {
         let mut folder_rules = project_rules::FolderRules::default();
         let mut check_failures = 0;
         let mut stops_blocked = 0;
-        let mut of_run = extension::OfRun::default();
+        let around = || self.around_calls(workspace, &cancel, events, tool_policy.owner);
         // What extensions look up for the message goes with it to the model
         // and is not stored. A run that goes on after a restart has it not.
         let asked = messages.last().filter(|m| Some(m.id) == so_far.anchor);
         let asked = asked.map(Message::text).filter(|text| !text.is_empty());
         let mut context = tool_policy.ephemeral_context.clone();
-        if let Some(asked) = asked {
-            let moment = extension::Moment::Message(&asked);
-            let owner = tool_policy.owner;
-            let found = self
-                .at_moment(&mut of_run, moment, workspace, &cancel, events, owner)
-                .await;
+        if let (Some(asked), Some(around)) = (asked, around()) {
+            let found = so_far.extensions.message(&asked, around).await;
             if !found.is_empty() {
                 let texts = context.into_iter().chain(found);
                 context = Some(texts.collect::<Vec<_>>().join("\n\n"));
@@ -1757,6 +1754,20 @@ impl Executor {
                     return Err(AgentError::MaxOutputTokens);
                 }
                 *final_text = messages.last().map(Message::text).unwrap_or_default();
+                if let Some(around) = around() {
+                    let texts = so_far.extensions.last(around).await;
+                    if cancel.is_cancelled() {
+                        return Err(AgentError::Cancelled);
+                    }
+                    if !texts.is_empty() {
+                        let message = Message::user_text(texts.join("\n\n"));
+                        if let Some(handle) = session {
+                            handle.persist(&message).await;
+                        }
+                        messages.push(message);
+                        continue;
+                    }
+                }
                 if let Some(command) = &self.config.finish_check {
                     if tool_policy.is_pausing() {
                         return Err(AgentError::Paused);
@@ -1929,21 +1940,18 @@ impl Executor {
                 let tool = self.registry.get(name);
                 tool.is_some_and(|tool| tool.side_effect() != SideEffect::ReadOnly)
             };
-            if self.extensions.is_some() && tool_uses.iter().any(|(_, name, _)| may_change(name)) {
-                let folder = workspace.to_path_buf();
-                let changed = tokio::task::spawn_blocking(move || {
-                    finish_check::changed_files(&folder, round_started)
-                });
-                let changed = changed.await.unwrap_or_default();
-                if !changed.is_empty() {
-                    let moment = extension::Moment::FilesChanged(&changed);
-                    let owner = tool_policy.owner;
-                    let texts = self
-                        .at_moment(&mut of_run, moment, workspace, &cancel, events, owner)
-                        .await;
-                    let blocks = texts.into_iter().map(|text| ContentBlock::Text { text });
-                    results_message.content.extend(blocks);
+            if let Some(around) = around() {
+                let mut changed = Vec::new();
+                if tool_uses.iter().any(|(_, name, _)| may_change(name)) {
+                    let folder = workspace.to_path_buf();
+                    let found = tokio::task::spawn_blocking(move || {
+                        finish_check::changed_files(&folder, round_started)
+                    });
+                    changed = found.await.unwrap_or_default();
                 }
+                let texts = so_far.extensions.round(changed, around).await;
+                let blocks = texts.into_iter().map(|text| ContentBlock::Text { text });
+                results_message.content.extend(blocks);
             }
             // Steer: messages the person sent meanwhile ride along with the
             // tool results, so the next request already sees them.

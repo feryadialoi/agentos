@@ -213,7 +213,70 @@ fn uses_root(words: &[String]) -> bool {
                 || name.starts_with('-')
                 || name.chars().all(|c| c.is_ascii_digit()));
     }
-    false
+    command_and_args(words).0.as_deref() == Some("su")
+}
+
+/// Whether the word after `option` of `wrapper` is the value of it, as in
+/// `env -u KEY`. Missing one takes the value for the command, and the real
+/// command is then not looked at.
+fn value_follows(wrapper: &str, option: &str) -> bool {
+    let (short, long): (&str, &[&str]) = match wrapper {
+        "env" => ("uCP", &["unset", "chdir"]),
+        "sudo" => (
+            "ughpCDrtURT",
+            &[
+                "user",
+                "group",
+                "host",
+                "prompt",
+                "close-from",
+                "chdir",
+                "role",
+                "type",
+                "other-user",
+                "chroot",
+                "command-timeout",
+            ],
+        ),
+        "doas" => ("uC", &[]),
+        "nice" => ("n", &["adjustment"]),
+        "ionice" => ("cnpPu", &["class", "classdata", "pid", "pgid", "uid"]),
+        "timeout" => ("sk", &["signal", "kill-after"]),
+        "stdbuf" => ("ioe", &["input", "output", "error"]),
+        "time" => ("fo", &["format", "output"]),
+        "watch" => ("n", &["interval"]),
+        "exec" => ("a", &[]),
+        "xargs" => (
+            "adEILnPsJRS",
+            &[
+                "arg-file",
+                "delimiter",
+                "max-lines",
+                "max-args",
+                "max-procs",
+                "max-chars",
+                "process-slot-var",
+            ],
+        ),
+        _ => return false,
+    };
+    if let Some(name) = option.strip_prefix("--") {
+        return long.contains(&name);
+    }
+    // `-0I {}`: the letters before the one with a value are flags. In `-n1`
+    // the value is in the same word.
+    option.strip_prefix('-').is_some_and(|letters| {
+        letters
+            .find(|c| short.contains(c))
+            .is_some_and(|at| at + 1 == letters.len())
+    })
+}
+
+/// `10`, `30s` or `1.5m`, as `timeout` takes it.
+fn is_duration(word: &str) -> bool {
+    let number = word.strip_suffix(['s', 'm', 'h', 'd']).unwrap_or(word);
+    number.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+        && number.chars().all(|c| c.is_ascii_digit() || c == '.')
 }
 
 /// The command word and its arguments once assignments, wrappers and
@@ -230,18 +293,9 @@ pub(crate) fn command_and_args(words: &[String]) -> (Option<String>, Vec<String>
             // Their options, and the value of the ones that take one.
             while index < words.len() {
                 let option = &words[index];
-                if matches!(
-                    option.as_str(),
-                    "-u" | "-g" | "-n" | "-h" | "-p" | "-C" | "-D" | "-r" | "-t" | "-s" | "-k"
-                ) && matches!(
-                    name,
-                    "sudo" | "doas" | "nice" | "ionice" | "timeout" | "xargs"
-                ) {
+                if value_follows(name, option) {
                     index += 2;
-                } else if option.starts_with('-')
-                    || option.chars().all(|c| c.is_ascii_digit())
-                    || is_assignment(option)
-                {
+                } else if option.starts_with('-') || is_duration(option) || is_assignment(option) {
                     index += 1;
                 } else {
                     break;
@@ -894,5 +948,45 @@ mod tests {
         );
         assert!(command_names("cat $(ls)").is_empty());
         assert!(command_names("FOO=1").is_empty());
+    }
+
+    /// What stands before a command, with each option that takes a value.
+    const BEFORE: [&str; 21] = [
+        "env -u KEY",
+        "env -i -C /tmp A=1",
+        "env -iu KEY",
+        "env --unset KEY",
+        "env --unset=KEY",
+        "env -- A=1",
+        "timeout 30s",
+        "timeout -s KILL -k 5s 1.5m",
+        "timeout --signal KILL 10",
+        "xargs -I {}",
+        "xargs -0I {}",
+        "xargs -0n1 -P 4",
+        "xargs --max-args 1",
+        "nice -n 5",
+        "nice --adjustment 5",
+        "ionice -c 2 -n 7",
+        "stdbuf -o L",
+        "time -o out.txt",
+        "exec -a name",
+        "watch -n 2",
+        "nohup env -u KEY timeout 5s",
+    ];
+
+    #[test]
+    fn what_stands_before_a_command_does_not_hide_it() {
+        for before in BEFORE {
+            assert_eq!(
+                command_names(&format!("{before} cargo test")),
+                ["cargo test"],
+                "{before}"
+            );
+            let risk = matches(&format!("{before} rm -rf /"));
+            assert_eq!(risk, [RECURSIVE_DELETE], "{before}");
+            assert!(assess(&format!("{before} su -c ls")).root, "{before}");
+        }
+        assert_eq!(command_names("sudo -n -u bob ls"), ["ls"]);
     }
 }

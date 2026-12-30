@@ -2,8 +2,9 @@
 
 A terminal client for coding agents. Asked by 兴来大人 on 2026-12-29: "aku sepertinya tetap butuh client acp custom",
 "jangan di codeos, aku butuh yg superpower", and that it beats OpenCode and Claude Code in the terminal. It was built
-in the same days with 兴来大人 watching each step. This text was written afterwards from what was built, and is
-waiting for review.
+in the same days with 兴来大人 watching each step. This text was written afterwards from what was built. At the
+request of 兴来大人 it was checked against the running program on 2026-12-30, which corrected R-004 and R-011. Not
+checked then: R-001 with another agent, R-007, R-015, R-016, ctrl+enter, and drawings.
 
 Parts with a text of their own: `acp-server.md` (the agent's side), `plan-mode.md`, `hooks.md`, `extensions.md`,
 `web-fetch.md`.
@@ -65,7 +66,9 @@ The screen. The panel is only there when it was opened:
 
 - R-003: A call is one row with its name, what it is about, how long it took and how it ended. A click or ctrl+o
   opens it. A running command shows the end of what it prints.
-- R-004: Markdown shows as such: code with colors, tables with a thin frame, diagrams and charts as drawings.
+- R-004: Markdown shows as such: code with colors, tables with a thin frame, diagrams and charts as drawings where
+  the terminal can show pictures, else as their text. A short line keeps its line break; long lines that were wrapped
+  by hand flow together.
 - R-005: Thinking folds away when the answer begins.
 - R-006: A new width keeps the place in the conversation. Each size of the window shows a usable screen.
 - R-007: Dragging selects and copies on every part of the screen.
@@ -79,8 +82,8 @@ The screen. The panel is only there when it was opened:
 
 ### Permission
 
-- R-011: The modes are manual, accept edits, plan and auto. shift+tab goes through them, and the input names the one
-  that is on.
+- R-011: The modes are manual, accept edits and plan, and auto when the configuration has auto mode on
+  (`acp-server.md` R-018). shift+tab goes through them, and the input names the one that is on.
 - R-012: A card says what the call does and what "always" covers. A dangerous call has no "always".
 - R-013: While a card is open, typing does not go into the input.
 

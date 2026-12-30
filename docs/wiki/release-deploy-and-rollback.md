@@ -1,6 +1,6 @@
 ---
 title: Release, deploy and rollback
-last_synthesized: 2026-12-29
+last_synthesized: 2026-12-30
 sources: [ADR 0048, ADR 0041, ADR 0045, ADR 0043, ADR 0050]
 ---
 
@@ -15,10 +15,15 @@ rolled back by a bad check. A merge whose CI fails is neither released nor deplo
 ## How it works
 
 A release is published and deployed as soon as the Linux build is ready. The macOS archive
-is built beside it and added afterwards (`build-macos`, `release-macos`), because GitHub is
-sometimes out of macOS runners and cancels the job after 15 minutes. The run then shows as
-failed although the VPS is up to date; `gh run rerun <run> --failed` adds the archive.
-Until 2026-12-27 this blocked the deploy. The next release waits until the run has ended.
+is built beside it and added afterwards (`build-macos`, `release-macos`), so a failed macOS
+build does not hold up the deploy. The next release waits until the run has ended.
+
+The macOS archive is built on Linux too, by `deploy/build-macos.sh` with zig, because GitHub
+was often out of macOS runners. zig has no Apple frameworks; `deploy/macos-stubs/` lists the
+names the program uses from them. A new dependency that uses another one stops the build with
+`undefined symbol: _Name`: add the name to the file of its framework. Linux cannot start the
+program, so the script checks its header instead (processor, oldest macOS, signature), and
+nothing in the pipeline runs it on a Mac.
 
 People get a release with `install.sh` in the root of the repository, and later ones with
 `agentos update`. Both take the archives by the names in `release.yml` and check the

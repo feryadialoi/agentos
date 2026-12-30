@@ -44,6 +44,8 @@ pub enum News {
     Update(Value),
     /// Messages of these agents wait, for the person when it is `true`.
     Mail(Vec<String>, bool),
+    /// These agents came, and these are gone.
+    Agents(Vec<String>, Vec<String>),
     /// It asks about this call.
     Asked(Value),
     /// The person answered about this call.
@@ -300,7 +302,7 @@ impl Inner {
                 "fs": { "readTextFile": false, "writeTextFile": false },
                 "terminal": false,
                 "session": { "notices": {} },
-                "_meta": { "agentos": { "mail": true, "terminal": true } },
+                "_meta": { "agentos": { "mail": true, "peers": true, "terminal": true } },
             },
         });
         let answer = self.request("initialize", hello).await?;
@@ -437,6 +439,17 @@ impl Inner {
                     let from = params["from"].as_array().into_iter().flatten();
                     let from = from.filter_map(|name| name.as_str().map(str::to_owned));
                     self.news(News::Mail(from.collect(), params["held"] == true));
+                }
+            }
+            ("_agentos/peers", None) => {
+                let open = lock(&self.state).session.clone();
+                if open.is_none_or(|open| params["sessionId"] == open.as_str()) {
+                    let names = |key: &str| {
+                        let names = params[key].as_array().into_iter().flatten();
+                        let names = names.filter_map(|name| name.as_str().map(str::to_owned));
+                        names.collect()
+                    };
+                    self.news(News::Agents(names("joined"), names("left")));
                 }
             }
             ("_agentos/terminal", None) => {
@@ -883,6 +896,7 @@ impl Client {
                 show_update(app, &update, &self.inner.cwd);
             }
             News::Mail(from, held) => return app.mail_waits(from, held),
+            News::Agents(joined, left) => return app.agents_moved(joined, left),
             News::Asked(call) => {
                 let id = show_call(app, &call, &self.inner.cwd, false);
                 app.transcript

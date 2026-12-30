@@ -1,6 +1,6 @@
 ---
 title: AgentOS in a code editor (ACP server)
-last_synthesized: 2026-12-29
+last_synthesized: 2026-12-30
 sources: [ADR 0056, specs/acp-server.md]
 ---
 
@@ -65,6 +65,11 @@ sequenceDiagram
   person the server refuses more until the client sends `goOn`.
 - **`_agentos/fleet`** lists the other agents, follows the workers with `follow: true` (from `fleetos events`, no
   polling), and with `to` and `text` sends a message of the person.
+- **`_agentos/peers`** with `joined` and `left` goes to a client that says `clientCapabilities._meta.agentos.peers`,
+  from `fleetos events --sessions`. An event only makes it compare the agents with those it knew, 3 s later, so one
+  that connects again is no news. The feed is started again after 1 s to 60 s when FleetOS restarts.
+- **A script behind a gateway** (`wraps` with `tools`) has one grant for each tool it names, the same as a single
+  call of that tool has.
 - **`_agentos/gate`** lists the connections behind the gateway of an extension and the latest calls, after `action`
   (`test`, `enable`, `disable`, `open`) on `slug` if given. It runs the gateway's own program (`gate.rs`), which has
   the person's sign-in.

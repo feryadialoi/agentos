@@ -8,12 +8,13 @@
 //!
 //! Strictness carried from the reference host: credentials go only to
 //! the configured token endpoint; login state is single-use; tokens
-//! live in the local secrets domain (`.agentos/`), never in logs,
-//! errors, or traces.
+//! live in the local secrets domain (`.agentos/`, or the folder of the
+//! user's configuration, see [`share_sign_ins`]), never in logs, errors,
+//! or traces.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -24,8 +25,10 @@ const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Static OAuth parameters derived from one server's config entry.
 #[derive(Debug, Clone)]
 pub struct OAuthParams {
-    /// Config key of the server (store-file namespace).
+    /// Config key of the server.
     pub server: String,
+    /// Under which name the store has it.
+    pub key: String,
     /// The Streamable HTTP resource endpoint being accessed.
     pub url: String,
     /// Absolute URL the authorization server redirects back to (the
@@ -168,15 +171,41 @@ impl Store {
         std::fs::rename(&temp, path).map_err(|e| McpError::Protocol(e.to_string()))
     }
 
-    /// Load-modify-save under one process-wide lock, so a login completing
-    /// beside a token refresh cannot lose either write.
+    /// Load-modify-save under one lock, so a login completing beside a
+    /// token refresh cannot lose either write, in another program neither.
     fn update(path: &Path, change: impl FnOnce(&mut Store)) -> Result<(), McpError> {
         static STORE_LOCK: Mutex<()> = Mutex::new(());
         let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _others = lock_beside(path, "lock");
         let mut store = Store::load(path);
         change(&mut store);
         store.save(path)
     }
+}
+
+/// Keeps other programs out of the same lock until it is dropped. `None`
+/// when files cannot be locked here; then it goes on without.
+fn lock_beside(path: &Path, extension: &str) -> Option<std::fs::File> {
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension(extension))
+        .ok()?;
+    #[cfg(unix)]
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).ok()?;
+    Some(file)
+}
+
+/// Where the sign-ins of the person at this computer are.
+static SHARED: OnceLock<PathBuf> = OnceLock::new();
+
+/// Keeps the sign-ins of this program in `file` instead of one file in each
+/// workspace, so that a person signs in to a server once. A server for
+/// several people never calls this: its sign-ins stay its own.
+pub fn share_sign_ins(file: PathBuf) {
+    let _ = SHARED.set(file);
 }
 
 /// Well-known URL candidates for the protected-resource metadata:
@@ -224,9 +253,7 @@ pub struct OAuthRuntime {
 
 /// The saved tokens of this server, when they were issued for its URL.
 fn stored_tokens(params: &OAuthParams) -> Option<TokenSet> {
-    let set = Store::load(&params.store_path)
-        .tokens
-        .remove(&params.server)?;
+    let set = Store::load(&params.store_path).tokens.remove(&params.key)?;
     let is_its = set.url.as_ref().is_none_or(|url| *url == params.url);
     is_its.then_some(set)
 }
@@ -394,6 +421,10 @@ impl OAuthRuntime {
     /// one renewal.
     pub async fn refresh_after(&self, seen: u64) -> Result<(), McpError> {
         let _flight = self.refresh_lock.lock().await;
+        // Another program with the same sign-in would spend the same token.
+        let store = self.params.store_path.clone();
+        let others = tokio::task::spawn_blocking(move || lock_beside(&store, "refresh.lock"));
+        let _others = others.await;
         if self.generation() != seen {
             return Ok(());
         }
@@ -407,7 +438,7 @@ impl OAuthRuntime {
         let metadata = self.endpoints().await?;
         let client_id = Store::load(&self.params.store_path)
             .tokens
-            .get(&self.params.server)
+            .get(&self.params.key)
             .map(|set| set.client_id.clone())
             .ok_or(McpError::NeedsAuth)?;
         let form = [
@@ -462,11 +493,11 @@ impl OAuthRuntime {
             client_id,
             url: Some(self.params.url.clone()),
         };
-        let server = self.params.server.clone();
+        let key = self.params.key.clone();
         let stored = set.clone();
         if let Err(error) = Store::update(&self.params.store_path, |store| {
-            store.tokens.insert(server.clone(), stored);
-            store.pending.remove(&server);
+            store.tokens.insert(key.clone(), stored);
+            store.pending.remove(&key);
         }) {
             tracing::warn!(
                 target: "agentos_mcp",
@@ -512,7 +543,7 @@ pub async fn start_login(params: &OAuthParams) -> Result<String, McpError> {
         client_id: registration,
     };
     Store::update(&params.store_path, |store| {
-        store.pending.insert(params.server.clone(), pending);
+        store.pending.insert(params.key.clone(), pending);
     })?;
     let authorize_url = authorize.to_string();
     Ok(authorize_url)
@@ -523,7 +554,7 @@ pub async fn start_login(params: &OAuthParams) -> Result<String, McpError> {
 /// forged callbacks never overwrite an existing token set.
 pub async fn complete_login(params: &OAuthParams, code: &str, state: &str) -> Result<(), McpError> {
     let store = Store::load(&params.store_path);
-    let Some(pending) = store.pending.get(&params.server).cloned() else {
+    let Some(pending) = store.pending.get(&params.key).cloned() else {
         return Err(McpError::Protocol(
             "no login in progress for this server".to_owned(),
         ));
@@ -566,22 +597,29 @@ pub async fn complete_login(params: &OAuthParams, code: &str, state: &str) -> Re
 /// authentication" semantic).
 pub fn clear_credentials(params: &OAuthParams) {
     let _ = Store::update(&params.store_path, |store| {
-        store.tokens.remove(&params.server);
+        store.tokens.remove(&params.key);
     });
 }
 
 /// OAuth params for one configured HTTP server: the store lives under
-/// the workspace (same trust domain as other local secrets) and the
-/// callback lands on the host's public MCP surface.
+/// the workspace (same trust domain as other local secrets) unless
+/// [`share_sign_ins`] named another file, and the callback lands on the
+/// host's public MCP surface.
 pub fn params_for(server: &str, url: &str, workspace: &Path, public_base: &str) -> OAuthParams {
+    let (store_path, key) = match SHARED.get() {
+        // Two projects can give different servers the same name.
+        Some(file) => (file.clone(), url),
+        None => (workspace.join(".agentos").join("mcp-auth.json"), server),
+    };
     OAuthParams {
         server: server.to_owned(),
+        key: key.to_owned(),
         url: url.to_owned(),
         redirect_uri: format!(
             "{}/api/v1/mcp/servers/{}/callback",
             public_base.trim_end_matches('/'),
             server
         ),
-        store_path: workspace.join(".agentos").join("mcp-auth.json"),
+        store_path,
     }
 }

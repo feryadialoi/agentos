@@ -583,6 +583,7 @@ impl Server {
         }
         // Those that came before the last process ended.
         session.tell_mail();
+        session.watch_agents().await;
     }
 
     fn host(

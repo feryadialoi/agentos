@@ -46,10 +46,18 @@ pub fn grant_of(
     wraps: &Wraps,
 ) -> Option<Grant> {
     if request.after_interruption
-        || wraps.asks_each_time(&request.tool)
+        || wraps.asks_each_time(&request.tool, &request.input)
         || command_risk::needs_fresh_approval(&request.tool, &request.input)
     {
         return None;
+    }
+    // The same keys as a call of one of them has: allowed is allowed.
+    if let Some(Some(tools)) = wraps.several(&request.tool, &request.input) {
+        let shown: Vec<String> = tools.iter().map(|tool| shown_tool(tool)).collect();
+        return Some(Grant {
+            keys: tools.iter().map(|tool| format!("tool:{tool}")).collect(),
+            covers: shown.join(", "),
+        });
     }
     if request.tool == "shell" {
         let names = shell_grant_names(&request.tool, &request.input);

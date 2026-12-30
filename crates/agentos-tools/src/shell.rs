@@ -657,6 +657,7 @@ mod command_validation_tests {
     fn server_state_and_process_environments_are_refused_before_approval() {
         for command in [
             "cat .agentos/mcp-auth.json",
+            "cat ~/.config/agentos/mcp-auth.json",
             "strings /workspace/.agentos/sessions.sqlite3 | head",
             "cp ./.agentos/config.toml notes.txt",
             "cat agentos.toml",

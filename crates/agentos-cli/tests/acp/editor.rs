@@ -266,7 +266,7 @@ impl Editor {
                 "$/cancel_request" => self.taken_back.push(params["requestId"].clone()),
                 // Every turn ends with one that says that nothing waits.
                 "_agentos/mail" if params["from"] == json!([]) => {}
-                "_agentos/mail" | "_agentos/fleet" | "_agentos/terminal" => {
+                "_agentos/mail" | "_agentos/fleet" | "_agentos/peers" | "_agentos/terminal" => {
                     self.news.push((method.to_owned(), params.clone()));
                 }
                 other => panic!("an unexpected notification {other}"),

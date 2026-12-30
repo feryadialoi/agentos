@@ -834,6 +834,28 @@ async fn concurrent_rejections_share_one_refresh() {
     assert_eq!(puppet.refreshes.lock().unwrap().len(), 1);
 }
 
+/// Two programs with one sign-in: each has its own runtime over the same
+/// file, and only one may spend the refresh token.
+#[tokio::test]
+async fn programs_that_share_a_sign_in_share_its_refresh() {
+    let (puppet, addr, _server) = spawn_puppet().await;
+    *puppet.valid_token.lock().unwrap() = Some("access-0".into());
+    let (_dir, one) = oauth_session(addr, "access-0");
+    let other = OAuthRuntime::session(one.params().clone());
+    let clients = [
+        oauth_client(addr, one).await,
+        oauth_client(addr, other).await,
+    ];
+
+    *puppet.valid_token.lock().unwrap() = Some("revoked".into());
+    let calls = clients
+        .map(|client| tokio::spawn(async move { client.call_tool("echo", json!({})).await }));
+    for call in calls {
+        call.await.unwrap().expect("each call succeeds");
+    }
+    assert_eq!(puppet.refreshes.lock().unwrap().len(), 1);
+}
+
 /// A dead refresh token asks for sign-in; the sign-in completing elsewhere
 /// (the callback writes the shared store) repairs the live connection with
 /// no restart. Sign-out takes effect on it the same way.

@@ -84,6 +84,13 @@ The screen. The panel is only there when it was opened:
 - R-012: A card says what the call does and what "always" covers. A dangerous call has no "always".
 - R-013: While a card is open, typing does not go into the input.
 
+### Sign-in to tool servers
+
+- R-017: A person signs in to an MCP server once on a computer. It counts in every project, for the server at that
+  address, and in `agentos mcp`. `agentos serve`, which several people use, has its own sign-ins and never gets
+  these. Approved on 2026-12-30.
+  Why: with one file per project the sign-in had to be done again in every folder.
+
 ### Look
 
 - R-014: The colors follow the light or dark background of the terminal, and `/theme` changes them.

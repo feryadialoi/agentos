@@ -404,6 +404,10 @@ pub struct App {
     /// the person.
     mail: Vec<String>,
     mail_held: bool,
+    /// Agents that came and went, as the last line about it says.
+    moved: fleet::Moves,
+    /// The same, not said yet: a line would cut the answer in two.
+    moved_since: fleet::Moves,
     pub model: String,
     pub workspace: String,
     pub branch: Option<String>,
@@ -505,6 +509,8 @@ impl App {
             gate: None,
             mail: Vec::new(),
             mail_held: false,
+            moved: fleet::Moves::default(),
+            moved_since: fleet::Moves::default(),
             model,
             workspace,
             branch,
@@ -1447,6 +1453,47 @@ impl App {
         }
     }
 
+    /// Says who came and who is gone, on one line that is kept up to date.
+    pub fn agents_moved(&mut self, joined: Vec<String>, left: Vec<String>) -> Vec<Effect> {
+        self.moved_since.add(joined, left);
+        if !self.running() {
+            self.say_moved();
+        }
+        if self.fleet.is_some() {
+            return vec![Effect::Fleet(None)];
+        }
+        Vec::new()
+    }
+
+    fn say_moved(&mut self) {
+        let since = std::mem::take(&mut self.moved_since);
+        if since == fleet::Moves::default() {
+            return;
+        }
+        if self.transcript.is_empty() {
+            // Not in the place of the welcome.
+            return self.toast(since.words());
+        }
+        let before = self.moved.words();
+        let goes_on =
+            matches!(self.transcript.last(), Some(Entry::Notice { text, .. }) if *text == before);
+        if !goes_on {
+            self.moved = fleet::Moves::default();
+        }
+        let fleet::Moves { joined, left } = since;
+        self.moved.add(joined, left);
+        let words = self.moved.words();
+        if goes_on {
+            self.transcript.update_last(|entry| {
+                if let Entry::Notice { text, .. } = entry {
+                    *text = words;
+                }
+            });
+        } else {
+            self.notice(Level::Info, words);
+        }
+    }
+
     /// Messages of these agents wait for a turn that reads them. When they
     /// are `held`, only the person lets it start.
     pub fn mail_waits(&mut self, from: Vec<String>, held: bool) -> Vec<Effect> {
@@ -2160,6 +2207,7 @@ impl App {
                 .update_tool(&id, |t| t.output = whole_lines(&t.live));
         }
         self.approvals.clear();
+        self.say_moved();
         // What it did not read in time starts the next turn.
         for q in &mut self.queue {
             q.now = false;
@@ -3139,6 +3187,40 @@ mod tests {
         assert!(!app.running());
         let go_on = app.on_key(key(KeyCode::Enter));
         assert_eq!(go_on, [Effect::ReadMail(true)]);
+    }
+
+    // spec: extensions.R-025
+    #[test]
+    fn who_comes_and_goes_is_one_line_that_never_cuts_an_answer() {
+        let mut app = ready();
+        let names = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let lines = |app: &App| {
+            let all = app.transcript.entries().filter_map(|entry| match entry {
+                Entry::Notice { text, .. } => Some(text.clone()),
+                _ => None,
+            });
+            all.collect::<Vec<_>>()
+        };
+        // The welcome stays.
+        app.agents_moved(names(&["pi.a.1"]), names(&[]));
+        assert!(app.transcript.is_empty() && app.toast.is_some());
+
+        app.mail_waits(names(&["codex.a.1"]), false);
+        app.transcript.push(Entry::Assistant {
+            text: "half".into(),
+        });
+        app.agents_moved(names(&["codex.a.1", "pi.b.1"]), names(&[]));
+        assert!(app.running() && lines(&app).is_empty());
+        app.run_ended(None);
+        assert_eq!(lines(&app), ["codex.a.1 and pi.b.1 joined"]);
+        // It goes on in the same line, also for one that is gone again.
+        app.agents_moved(names(&[]), names(&["pi.b.1", "claude.c.1"]));
+        let now = "codex.a.1 joined · pi.b.1 and claude.c.1 left";
+        assert_eq!(lines(&app), [now]);
+        let many = names(&["a", "b", "c", "d", "e"]);
+        app.say("something else".into());
+        app.agents_moved(many, names(&[]));
+        assert_eq!(lines(&app), [now, "a, b, c and 2 more joined"]);
     }
 
     #[test]

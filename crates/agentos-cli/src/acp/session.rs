@@ -1,6 +1,6 @@
 //! One session of the editor: its folder, settings, conversation and agent.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
@@ -40,6 +40,8 @@ pub struct Abilities {
     pub terminal_auth: bool,
     /// It starts a turn when other agents wrote.
     pub mail: bool,
+    /// It shows which other agents come and go.
+    pub peers: bool,
     /// It writes what a hook has for the terminal to its own.
     pub terminal: bool,
 }
@@ -57,6 +59,7 @@ impl Abilities {
             compaction: named("/session/compaction"),
             terminal_auth: on("/auth/terminal"),
             mail: on("/_meta/agentos/mail"),
+            peers: on("/_meta/agentos/peers"),
             terminal: on("/_meta/agentos/terminal"),
         }
     }
@@ -352,6 +355,8 @@ pub struct Session {
     notices: NoticeSender,
     /// Follows the other agents for the client, while it shows them.
     following: Mutex<Option<tokio_util::sync::DropGuard>>,
+    /// Looks who comes and goes among them.
+    watching: Mutex<Option<tokio_util::sync::DropGuard>>,
     /// `None` when the person has no hooks.
     pub hooks: Option<Arc<Hooked>>,
 }
@@ -405,6 +410,7 @@ impl Session {
             mail: Mutex::new(Mailbox::open(file)),
             notices,
             following: Mutex::default(),
+            watching: Mutex::default(),
             skills: skills(&parts.resolved),
             id: parts.id,
             cwd: parts.cwd,
@@ -528,10 +534,63 @@ impl Session {
                 }
             };
             tokio::select! {
-                () = fleet::follow(&entry, &news) => {}
+                _ = fleet::follow(&entry, &[], &news) => {}
                 () = tell => {}
             }
         }));
+    }
+
+    /// Tells the client which other agents come and go, as long as this
+    /// session is open. Nothing of it is for the model.
+    pub async fn watch_agents(self: &Arc<Self>) {
+        let entry = self
+            .channel()
+            .and_then(|channel| self.resolved.mcp_servers.get(&channel.server));
+        let Some(entry) = entry.filter(|_| self.abilities.peers).cloned() else {
+            return;
+        };
+        let Some(mut known) = self.other_agents().await else {
+            return;
+        };
+        let stop = CancellationToken::new();
+        *lock(&self.watching) = Some(stop.clone().drop_guard());
+        let weak = Arc::downgrade(self);
+        tokio::spawn(stop.run_until_cancelled_owned(async move {
+            let news = Notify::new();
+            let tell = async {
+                loop {
+                    news.notified().await;
+                    tokio::time::sleep(fleet::CAME_BACK).await;
+                    let Some(session) = weak.upgrade() else {
+                        return;
+                    };
+                    let Some(now) = session.other_agents().await else {
+                        continue;
+                    };
+                    if now != known {
+                        let joined: Vec<_> = now.difference(&known).collect();
+                        let left: Vec<_> = known.difference(&now).collect();
+                        let moved = json!({
+                            "sessionId": session.id, "joined": joined, "left": left,
+                        });
+                        session.client.notify("_agentos/peers", &moved);
+                        known = now;
+                    }
+                }
+            };
+            tokio::select! {
+                () = fleet::follow_sessions(&entry, &news) => {}
+                () = tell => {}
+            }
+        }));
+    }
+
+    /// `None` when FleetOS does not answer.
+    async fn other_agents(&self) -> Option<BTreeSet<String>> {
+        let server = &self.channel()?.server;
+        let agent = self.agent().await.ok()?;
+        let me = lock(&self.mail).address.clone();
+        fleet::names(&agent, server, me.as_deref()).await.ok()
     }
 
     /// Sends a message of the person to another agent.

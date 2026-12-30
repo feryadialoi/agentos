@@ -579,7 +579,13 @@ pub fn tool_summary(name: &str, input: &Value) -> String {
         .iter()
         .find_map(|k| get(k).map(str::to_owned))
     });
-    let s = s.unwrap_or_else(|| match input {
+    // A script behind a gateway says more by the tools it names.
+    let named = || {
+        let names = input.get("code").and(input.get("tools"))?.as_array()?;
+        let names: Option<Vec<_>> = names.iter().map(Value::as_str).collect();
+        names.map(|names| names.join(", "))
+    };
+    let s = s.or_else(named).unwrap_or_else(|| match input {
         Value::Object(m) if m.is_empty() => String::new(),
         other => serde_json::to_string(other).unwrap_or_default(),
     });
@@ -1107,6 +1113,8 @@ mod tests {
         assert!(text.contains("read_file  src/main.rs"), "{text}");
         assert!(text.ends_with("12ms ▸"), "{text}");
         assert_eq!(width(&text), 50);
+        let script = json!({ "code": "1", "tools": ["notion__find", "notion__add"] });
+        assert_eq!(tool_summary("x", &script), "notion__find, notion__add");
     }
 
     #[test]

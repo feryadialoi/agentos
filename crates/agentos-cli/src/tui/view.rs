@@ -600,7 +600,7 @@ fn draw_queue(f: &mut Frame, app: &App, r: Rect, text_w: usize) {
             };
             let (state, color) = match q.now {
                 true => ("  at the next step ", theme::ACCENT),
-                false => ("  queued ", theme::WARN),
+                false => ("  after this answer ", theme::WARN),
             };
             let room = text_w.saturating_sub(state.len() - 2 + images.len());
             Line::from(vec![
@@ -987,10 +987,11 @@ fn approval_lines(
         ),
         ("read_file", _) => (get("path").unwrap_or("").to_owned(), None),
         (WEB_FETCH, _) => (get("url").unwrap_or("").to_owned(), None),
-        (EXECUTE_TOOL_NAME, _) => (
-            get("code").unwrap_or("").to_owned(),
-            Some(Language::JavaScript),
-        ),
+        (EXECUTE_TOOL_NAME, _) => {
+            let saved = get("saved").map(|name| format!("// the saved script {name}"));
+            let code = get("code").map(str::to_owned).or(saved);
+            (code.unwrap_or_default(), Some(Language::JavaScript))
+        }
         ("git_commit", _) => (format!("commit: {}", get("message").unwrap_or("")), None),
         _ if script_of(&a.input).is_some() => (
             script_of(&a.input).unwrap_or_default(),
@@ -1283,8 +1284,35 @@ fn apart(
     left
 }
 
+/// The files that match what is typed after `@`.
+fn draw_files(f: &mut Frame, files: &[&str], chosen: usize, input: Rect) -> Option<(Rect, usize)> {
+    let chosen = chosen.min(files.len().saturating_sub(1));
+    let parts = |path: &str| {
+        let at = path.rfind('/').map_or(0, |at| at + 1);
+        (path[..at].to_owned(), path[at..].to_owned())
+    };
+    let names = files.iter().map(|path| width(&parts(path).1)).max();
+    let names = names.unwrap_or_default().min(40);
+    draw_list(f, input, 12, (files.len(), chosen), |i, cols| {
+        // The name comes first: it is what tells two rows apart.
+        let (folder, name) = parts(files[i]);
+        let name = truncate(&name, names.min(cols));
+        let gap = names.saturating_sub(width(&name)) + 2;
+        let folder = truncate(&folder, cols.saturating_sub(width(&name) + gap));
+        vec![
+            Span::styled(name, theme::accent()),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(folder, theme::dim()),
+        ]
+    })
+}
+
 /// The commands that match what is typed.
 fn draw_commands(f: &mut Frame, app: &App, input: Rect) -> Option<(Rect, usize)> {
+    let files = app.file_matches();
+    if !files.is_empty() {
+        return draw_files(f, &files, app.slash_selected, input);
+    }
     let matches = app.slash_matches();
     let chosen = app.slash_selected.min(matches.len().saturating_sub(1));
     // The names of skills can be long; the descriptions keep their column.
@@ -1442,9 +1470,12 @@ fn draw_composer(
             Phase::Running { .. } if app.runs_command() => {
                 "working… esc stops it, ctrl+b moves the command to the background"
             }
+            Phase::Running { .. } if app.can_steer => {
+                "working… esc stops it, or write what it should know"
+            }
             Phase::Running { .. } => "working… esc stops it, or type to queue a message",
-            _ if app.has_shell => "Ask anything   (/ for commands, ! for the shell)",
-            _ => "Ask anything   (/ for commands)",
+            _ if app.has_shell => "Ask anything   (/ for commands, @ for files, ! for the shell)",
+            _ => "Ask anything   (/ for commands, @ for files)",
         };
         f.render_widget(
             Paragraph::new(Span::styled(
@@ -1561,13 +1592,17 @@ fn short_place(folder: &str, branch: Option<&str>, room: usize) -> String {
 /// Draws the help from row `scroll` on, or the last row that makes sense,
 /// and returns that row.
 fn draw_help(f: &mut Frame, area: Rect, scroll: usize) -> usize {
-    const KEYS: [(&str, &str); 21] = [
+    const KEYS: [(&str, &str); 22] = [
         ("/", "all commands"),
-        ("!", "run a command yourself, in agentos code"),
-        ("enter", "send, or queue while an answer runs"),
+        ("@", "name a file; the agent gets its text with the message"),
+        ("!", "run a command yourself"),
+        (
+            "enter",
+            "send; a working agent reads it at its next step, if it can",
+        ),
         (
             "ctrl+enter",
-            "send into the running answer, without waiting for its end",
+            "send; an agent that cannot read while it works stops first",
         ),
         ("shift+enter", "new line, also ctrl+j"),
         ("esc", "stop the running answer"),

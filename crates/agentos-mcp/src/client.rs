@@ -61,6 +61,14 @@ use crate::McpError;
 /// the connection down.
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Pauses before a refused connection is tried again. A server with a short
+/// queue refuses some of several calls that come at once, and one refusal
+/// must not count as a server that is down.
+const CONNECT_PAUSES: [Duration; 3] = [
+    Duration::from_millis(30),
+    Duration::from_millis(120),
+    Duration::from_millis(400),
+];
 /// First reconnect delay after a failed revive; doubles per failure.
 const REVIVE_BACKOFF_BASE: Duration = Duration::from_secs(1);
 /// Upper bound on the delay between reconnect attempts.
@@ -1104,7 +1112,20 @@ impl Client {
             .lock()
             .expect("session lock poisoned")
             .is_some();
-        let mut response = request.send().await.map_err(|e| {
+        let mut pauses = CONNECT_PAUSES.iter();
+        let sent = loop {
+            let Some(again) = request.try_clone() else {
+                break request.send().await;
+            };
+            match (again.send().await, pauses.next()) {
+                // A connection that timed out has waited long enough.
+                (Err(e), Some(pause)) if e.is_connect() && !e.is_timeout() => {
+                    tokio::time::sleep(*pause).await;
+                }
+                (sent, _) => break sent,
+            }
+        };
+        let mut response = sent.map_err(|e| {
             if e.is_connect() {
                 McpError::NotDelivered(format!("http connect failed: {e}"))
             } else {

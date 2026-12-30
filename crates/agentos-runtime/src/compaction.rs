@@ -155,6 +155,8 @@ const SUMMARY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_SUMMARY_BLOCK_CHARS: usize = 6_000;
 /// Whole summary input, about 25k tokens.
 const MAX_SUMMARY_INPUT_CHARS: usize = 100_000;
+/// The same when the person asked for the summary and waits for it.
+const MAX_WHOLE_INPUT_CHARS: usize = 400_000;
 const MAX_CACHED_SUMMARIES: usize = 256;
 
 const SUMMARY_INSTRUCTIONS: &str = "Summarize the conversation record below in at most 20 short \
@@ -218,7 +220,7 @@ fn clip(text: &str, max: usize) -> String {
 /// Renders messages as the summarizer's input. Tool calls and results are
 /// included because they are often the only record of what a turn found.
 /// Skill bodies are left out: [`retain_loaded_skills`] keeps those verbatim.
-fn render_transcript(messages: &[Message]) -> String {
+fn render_transcript(messages: &[Message], max: usize) -> String {
     let skill_results: std::collections::HashSet<&str> = successful_skill_loads(messages)
         .into_iter()
         .filter_map(|(tool_use, _, _)| match tool_use {
@@ -254,7 +256,7 @@ fn render_transcript(messages: &[Message]) -> String {
             });
         }
     }
-    clip(&lines.join("\n"), MAX_SUMMARY_INPUT_CHARS)
+    clip(&lines.join("\n"), max)
 }
 
 /// Asks the model to summarize the droppable prefix. A provider failure, a
@@ -282,6 +284,21 @@ impl SummarizingCompactor {
             .summaries
             .get(&key)
             .cloned()
+    }
+
+    /// A summary of the whole conversation, because the person asked for it.
+    /// Unlike the automatic one it fails when the model fails.
+    pub async fn summarize_all(
+        &self,
+        messages: &[Message],
+        origin: RequestOrigin,
+    ) -> Result<String, CompactError> {
+        let input = render_transcript(messages, MAX_WHOLE_INPUT_CHARS);
+        let summary = self.summarize(input, origin).await?;
+        match summary.trim().is_empty() {
+            true => Err(CompactError::Summarize("the summary is empty".into())),
+            false => Ok(summary),
+        }
     }
 
     async fn summarize(
@@ -367,7 +384,8 @@ impl ContextCompactor for SummarizingCompactor {
         let summary = if summarized_to == dropping {
             prior
         } else {
-            let mut input = render_transcript(&messages[summarized_to..dropping]);
+            let mut input =
+                render_transcript(&messages[summarized_to..dropping], MAX_SUMMARY_INPUT_CHARS);
             if let Some(earlier) = &prior {
                 input = format!("Earlier summary:\n{earlier}\n\nConversation since then:\n{input}");
             }
@@ -583,6 +601,29 @@ pub fn pairing_is_intact(messages: &[Message]) -> bool {
     open.is_empty()
 }
 
+/// Begins a stored message that stands for the whole conversation before it.
+/// The messages before it stay in the store, for the person to read.
+pub const COMPACTED: &str = "<summary-of-the-conversation-so-far>\n";
+const COMPACTED_END: &str = "\n</summary-of-the-conversation-so-far>";
+
+/// The message to store for `summary`.
+pub fn compacted_message(summary: &str) -> Message {
+    let summary = summary.trim();
+    Message::user_text(format!("{COMPACTED}{summary}{COMPACTED_END}"))
+}
+
+/// Leaves out what the newest [`compacted_message`] stands for.
+pub fn drop_compacted(messages: &mut Vec<Message>) {
+    let is_summary = |message: &Message| {
+        message.role == agentos_core::message::Role::User
+            && matches!(&message.content[..],
+                [ContentBlock::Text { text }] if text.starts_with(COMPACTED) && text.ends_with(COMPACTED_END))
+    };
+    if let Some(at) = messages.iter().rposition(is_summary) {
+        messages.drain(..at);
+    }
+}
+
 /// Repairs a persisted conversation loaded mid-run (interrupted/crashed):
 /// pops trailing messages until tool-use/result pairing is intact again,
 /// returning the number of messages dropped.
@@ -634,6 +675,22 @@ mod tests {
             .await
             .expect("compact");
         retain_loaded_skills(messages, compacted)
+    }
+
+    #[test]
+    fn only_what_follows_the_newest_summary_is_left() {
+        let texts =
+            |messages: &[Message]| -> Vec<String> { messages.iter().map(Message::text).collect() };
+        let mut messages = vec![Message::user_text("one"), Message::user_text("two")];
+        drop_compacted(&mut messages);
+        assert_eq!(texts(&messages), ["one", "two"]);
+        messages.push(compacted_message("first"));
+        messages.push(compacted_message(" second\n"));
+        // The words of the person are never taken for one.
+        messages.push(Message::user_text(format!("{COMPACTED}what is this?")));
+        drop_compacted(&mut messages);
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0].text().contains("second"));
     }
 
     #[tokio::test]

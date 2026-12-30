@@ -121,9 +121,16 @@ async fn play(scenario: &str) {
     };
     let read = |path: String| std::fs::read_to_string(path).unwrap();
     let mcp = after("--mcp-config").map(|path| serde_json::from_str::<Value>(&read(path)).unwrap());
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line).unwrap();
-    let input: Value = serde_json::from_str(&line).unwrap();
+    // Repeats what it reads, as `--replay-user-messages` asks for.
+    let hear = || {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+        let mut input: Value = serde_json::from_str(&line).unwrap();
+        input["isReplay"] = true.into();
+        say(input.clone());
+        input
+    };
+    let input = hear();
     let env: Vec<String> = std::env::vars().map(|(name, _)| name).collect();
     note(
         json!({ "pid": std::process::id(), "args": args, "env": env, "mcp": mcp,
@@ -171,7 +178,16 @@ async fn play(scenario: &str) {
                 "delta": { "type": "text_delta", "text": "first" } }));
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
-        "tools" => {
+        // Answers each message with how many it has had.
+        "chat" => {
+            for count in 1.. {
+                text_answer(&[&format!("answer {count}")]);
+                say(json!({ "type": "result", "is_error": false, "result": "" }));
+                let heard = hear();
+                note(json!({ "heard": heard["message"]["content"] }));
+            }
+        }
+        "tools" | "steered" => {
             note(json!({ "listed": rpc("tools/list", json!({})).await["result"]["tools"] }));
             tool_calls(&[
                 ("toolu_1", "read_file", json!({ "path": "a" })),
@@ -182,6 +198,9 @@ async fn play(scenario: &str) {
                 call("toolu_2", "read_file", json!({ "path": "b" })),
             );
             note(json!({ "results": [one["result"], two["result"]] }));
+            if scenario == "steered" {
+                note(json!({ "heard": hear()["message"]["content"] }));
+            }
             text_answer(&["both read"]);
         }
         "crash" => {
@@ -459,7 +478,7 @@ async fn the_program_starts_with_nothing_of_its_own() {
 // spec: claude-subscription.R-011, claude-subscription.R-012, claude-subscription.R-013
 #[tokio::test]
 async fn tool_calls_run_in_agentos_and_the_same_program_goes_on() {
-    let stand_in = StandIn::new("tools");
+    let stand_in = StandIn::new("steered");
     let provider = stand_in.provider();
     let origin = owner();
     let mut messages = vec![Message::user_text("read both")];
@@ -500,9 +519,12 @@ async fn tool_calls_run_in_agentos_and_the_same_program_goes_on() {
         result("toolu_1", &long, false),
         result("toolu_2", "denied by user", true),
     ];
-    results.push(ContentBlock::Text {
-        text: "<message-while-working>\nhurry\n</message-while-working>".into(),
-    });
+    for text in [
+        "a note of AgentOS",
+        "<message-while-working>\nhurry\n</message-while-working>",
+    ] {
+        results.push(ContentBlock::Text { text: text.into() });
+    }
     messages.push(Message::tool_results(results));
     let answer = ask(&provider, &request(messages), origin).await.unwrap();
     assert_eq!(answer.text(), "both read");
@@ -522,8 +544,55 @@ async fn tool_calls_run_in_agentos_and_the_same_program_goes_on() {
     assert_eq!(results[0]["isError"], false);
     assert_eq!(results[1]["isError"], true);
     let second = results[1]["content"][0]["text"].as_str().unwrap();
-    assert!(second.starts_with("denied by user"));
-    assert!(second.contains("hurry"));
+    assert_eq!(second, "denied by user\n\na note of AgentOS");
+    // The person's words come as theirs, not as the result of a tool.
+    let heard = stand_in.logged("heard").await;
+    assert_eq!(heard, json!([{ "type": "text", "text": "hurry" }]));
+}
+
+// spec: claude-subscription.R-031, claude-subscription.R-016
+#[tokio::test]
+async fn the_next_message_goes_to_the_program_that_knows_the_conversation() {
+    let stand_in = StandIn::new("chat");
+    let provider = stand_in.provider();
+    // What was looked up for a message stands in front of it, and is not in
+    // the stored conversation.
+    let first = request(vec![Message::user_text("a memory\n\nhello")]);
+    let answer = ask(&provider, &first, owner()).await.unwrap();
+    assert_eq!(answer.text(), "answer 1");
+    let mut messages = vec![
+        Message::user_text("hello"),
+        Message::assistant(answer.content),
+        Message::user_text("and now?"),
+    ];
+    let answer = ask(&provider, &request(messages.clone()), owner()).await;
+    let answer = answer.unwrap();
+    assert_eq!(answer.text(), "answer 2");
+    assert_eq!(stand_in.starts().len(), 1, "one program for both");
+    let heard = stand_in.logged("heard").await;
+    assert_eq!(heard, json!([{ "type": "text", "text": "and now?" }]));
+
+    // Another conversation, or another system prompt, is not its own.
+    let other = request(vec![
+        Message::user_text("hi"),
+        Message::assistant(answer.content.clone()),
+        Message::user_text("and now?"),
+    ]);
+    ask(&provider, &other, owner()).await.unwrap();
+    assert_eq!(stand_in.starts().len(), 2);
+    messages.push(Message::assistant(answer.content));
+    messages.push(Message::user_text("still there?"));
+    let mut changed = request(messages);
+    changed.system = Some("Another role.".into());
+    ask(&provider, &changed, owner()).await.unwrap();
+    assert_eq!(stand_in.starts().len(), 3);
+
+    // Two are kept at most, and none outlives the provider.
+    let pid = |at: usize| stand_in.starts()[at]["pid"].as_u64().unwrap();
+    assert_gone_within_5s(&[pid(0)]).await;
+    assert!(alive(pid(1)) && alive(pid(2)));
+    drop(provider);
+    assert_gone_within_5s(&[pid(1), pid(2)]).await;
 }
 
 // spec: claude-subscription.R-016

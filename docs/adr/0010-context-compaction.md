@@ -30,6 +30,14 @@ is required between "fail" and "unbounded growth".
   fails loudly if compaction cannot get under the budget.
 - `ContextCompacted` events let UIs show when compaction happened.
 
+## Asked for by the person (2026-12-30)
+
+`/compact` in the chat and in an editor stores a summary of the whole
+conversation as one more message (`compacted_message`). A run reads the
+stored conversation from the newest such message on (`drop_compacted`), so
+the summary also counts after a restart and nothing is deleted. Unlike the
+automatic one it fails when the model fails, and changes nothing then.
+
 ## Revisit criteria
 
 Provider prompt-token reports (where available) should replace chars/4 in

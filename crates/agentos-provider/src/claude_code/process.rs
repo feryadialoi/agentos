@@ -11,7 +11,7 @@ use std::time::Duration;
 use agentos_core::model::Effort;
 use agentos_core::provider::ProviderError;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 
 use crate::mcp_bridge::McpBridge;
@@ -80,22 +80,25 @@ pub(super) fn child_env(
     env
 }
 
-/// Runs the program with its input from a file, and ends it when AgentOS is
-/// gone, however that happened: a `claude` nobody listens to would go on
-/// using the owner's plan.
+/// Runs the program with its first message from a file and the later ones
+/// from AgentOS, and ends it when AgentOS is gone, however that happened: a
+/// `claude` nobody listens to would go on using the owner's plan.
 ///
-/// Standard input is a pipe on which AgentOS never writes. The system closes
-/// it when AgentOS ends, also after `kill -9` or Ctrl+C. The watcher waits
-/// for that, then ends the process group: SIGTERM, and SIGKILL 2 s later. The
+/// Standard input is a pipe on which AgentOS writes the later messages. The
+/// system closes it when AgentOS ends, also after `kill -9` or Ctrl+C. The
+/// watcher passes on what comes, and after the end of the pipe it ends the
+/// process group: SIGTERM, and SIGKILL 2 s later. The
 /// shell itself outlives SIGTERM (`trap :`) so that it ends after the
 /// program and not before.
 const RUN_WITH_LIFELINE: &str = r#"
 dir=$1; shift
 trap : TERM
+mkfifo -m 600 "$dir/input" || exit 1
 exec 3<&0
-( trap '' TERM; cat <&3; kill -TERM 0; rm -rf "$dir"; sleep 2; kill -KILL 0 ) >/dev/null 2>&1 &
+( trap '' TERM; cat "$dir/first.json" - <&3 >"$dir/input"
+  kill -TERM 0; rm -rf "$dir"; sleep 2; kill -KILL 0 ) >/dev/null 2>&1 &
 exec 3<&-
-"$@" <"$dir/input.json"
+"$@" <"$dir/input"
 "#;
 
 /// Where the program is. Looked up here because the shell that starts it
@@ -130,8 +133,9 @@ pub(super) struct Process {
     lines: Lines<BufReader<ChildStdout>>,
     stderr: Arc<Mutex<String>>,
     child: Option<tokio::process::Child>,
-    /// Open as long as AgentOS wants the program ([`RUN_WITH_LIFELINE`]).
-    _lifeline: Option<ChildStdin>,
+    /// Takes messages, and is open as long as AgentOS wants the program
+    /// ([`RUN_WITH_LIFELINE`]).
+    lifeline: Option<ChildStdin>,
     /// Holds the prompt and the bridge's token; removed with the child.
     files: Option<tempfile::TempDir>,
 }
@@ -163,11 +167,8 @@ impl Process {
         let cwd = files.path().join("cwd");
         std::fs::create_dir(&cwd).map_err(setup)?;
 
-        let input = json!({
-            "type": "user",
-            "message": { "role": "user", "content": launch.content },
-        });
-        private_file(&files.path().join("input.json"), &format!("{input}\n")).map_err(setup)?;
+        let first = user_line(&launch.content);
+        private_file(&files.path().join("first.json"), &first).map_err(setup)?;
         let mut command = Command::new("/bin/sh");
         command
             .args(["-c", RUN_WITH_LIFELINE, "agentos-claude"])
@@ -186,6 +187,8 @@ impl Process {
             .args(["--disable-slash-commands", "--no-session-persistence"])
             .args(["--input-format", "stream-json"])
             .args(["--output-format", "stream-json"])
+            // It repeats each message when it reads it.
+            .arg("--replay-user-messages")
             .args(["--include-partial-messages", "--verbose"])
             // Else the thinking comes without its text.
             .args(["--settings", r#"{"showThinkingSummaries":true}"#]);
@@ -234,9 +237,26 @@ impl Process {
             lines: BufReader::new(stdout).lines(),
             stderr: tail,
             child: Some(child),
-            _lifeline: lifeline,
+            lifeline,
             files: Some(files),
         })
+    }
+
+    /// Gives the child another message of the person. One that works reads it
+    /// after its current tool calls.
+    pub(super) async fn say(&mut self, content: &[Value]) -> std::io::Result<()> {
+        let Some(input) = &mut self.lifeline else {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        };
+        input.write_all(user_line(content).as_bytes()).await?;
+        input.flush().await
+    }
+
+    pub(super) fn has_ended(&mut self) -> bool {
+        let Some(child) = &mut self.child else {
+            return true;
+        };
+        !matches!(child.try_wait(), Ok(None))
     }
 
     /// The next event; `None` when the child has ended.
@@ -280,6 +300,15 @@ impl Drop for Process {
             let _ = child.wait().await;
         });
     }
+}
+
+/// A message of the person, as the program reads it.
+fn user_line(content: &[Value]) -> String {
+    let message = json!({
+        "type": "user",
+        "message": { "role": "user", "content": content },
+    });
+    format!("{message}\n")
 }
 
 fn signal_group(group: i32, signal: i32) {

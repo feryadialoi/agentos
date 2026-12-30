@@ -9,6 +9,7 @@
 
 pub mod gate;
 pub mod runtime;
+pub mod scripts;
 pub mod source;
 pub mod tools;
 
@@ -17,5 +18,6 @@ pub use gate::{
     McpCapabilitySource, ServerAvailability, ToolSummary,
 };
 pub use runtime::{ExecutionSummary, RuntimeLimits, execute};
+pub use scripts::ScriptStore;
 pub use source::{BridgeEntry, PolicyGate, ToolSource};
 pub use tools::{McpDiscoverTool, McpExecuteTool, declared_tool_ids};

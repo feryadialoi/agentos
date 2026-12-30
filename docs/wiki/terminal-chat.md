@@ -30,8 +30,13 @@ flowchart LR
   `Effect`. The loop draws only after input, a message or, while something runs, a tick of 120 ms for the spinner.
 - **Size.** The chat fills the window from edge to edge at every width, and the status is its last row.
 - **Conversation.** Rows are cached per entry and width. Only a running tool is drawn anew each time.
-- **Messages while the agent works** are queued and sent when the turn ends. Esc stops the turn; what a stopped
-  command had printed stays in its details.
+- **Messages while the agent works** go into the running turn with enter, through the run's `SteerQueue`: the model
+  reads them together with the next tool results. The row above the input says "at the next step" until then. A
+  message with an image, a skill and a `!` command wait for the end of the turn ("after this answer"), and so does
+  everything for an agent that cannot read while it works. What a turn did not read starts the next one, plain
+  messages together (`App::next_waiting`). A message that waits when a call needs a card ends the wait for that card:
+  the model reads the message first. Auto mode counts these messages as the person's words. Esc stops the turn and
+  puts unread messages back into the input; what a stopped command had printed stays in its details.
 - **Tool calls** are one row each; a click or Ctrl+O shows input and result. A running command shows its last 4
   lines, whole lines only, known secrets masked, without color codes. A task list is shown as a list, the newest
   one open.
@@ -52,6 +57,16 @@ flowchart LR
 - **Auto-approve** (Shift+Tab or `/auto`) allows what "always" could allow. Risky calls still ask.
 - **Auto mode** (`permissions.mode: "auto"`) works as in `agentos run` and in the editor, with these cards.
 - **`/undo`** takes back the file changes of the last run that made any. **`/mcp`** shows the MCP servers.
+- **`@`** lists the files of the folder that git does not ignore; they are read again at each `@`. The text of a
+  named file goes with the message (`chat_text::named_files`), up to 40 KiB each and 10 files, so the model needs no
+  step to read it. A longer one it reads itself. A message that joins a running turn carries only the name.
+- **`!`** runs a command of the person. The agent gets what it printed with the next message.
+- **`/context`** shows what fills the context: estimated parts, and the total that the provider counted.
+- **`/compact`** stores a summary as a message that stands for everything before it (`agentos::COMPACTED`). Each later
+  run reads the conversation from there on, also after a restart. The earlier messages stay in the store and on the
+  screen. A conversation under about 2,000 tokens stays as it is.
+- **Saved scripts** of code mode show as "runs the saved script X"
+  ([code mode](../architecture/code-mode.md), rule 8).
 - **`/memory` and `/fleet`** (`agentos code`) open a panel beside the conversation, 30 columns wide, or over its end
   in a narrow window. Tab moves the keys between panel and input. `/memory` shows what the agent recalled and saved
   and searches; `/fleet` shows the other agents that FleetOS knows, opens the messages with one and writes to it.
@@ -105,7 +120,8 @@ Not there: skills as commands (the model loads them itself), and answering while
 - `crates/agentos-cli/src/tui/memory.rs`, `fleet.rs`: the panels; drawn by `draw_side` in `view.rs`
 - `crates/agentos-cli/src/tui/status.rs`: `Status`, the program status; `crates/agentos-cli/src/hooked.rs`: `Hooked`
 - `crates/agentos-cli/src/approval.rs`: `grant_of`, `warnings`, shared with the editor server
-- `crates/agentos-cli/src/chat_text.rs`: live output, `/undo` and `/mcp`, shared with the editor server
+- `crates/agentos-cli/src/chat_text.rs`: live output, `/undo`, `/mcp`, `/context`, `/compact` and named files,
+  shared with the editor server; `crates/agentos-cli/src/tui/files.rs`: the list of `@`
 
 ## Related
 

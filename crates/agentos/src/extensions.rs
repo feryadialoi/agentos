@@ -111,13 +111,20 @@ pub struct Extensions {
     pub found: Vec<Extension>,
     /// Files that cannot be used, and why.
     pub warnings: Vec<String>,
+    /// Where scripts that worked are kept.
+    pub scripts: Option<agentos_codemode::ScriptStore>,
 }
 
 impl Extensions {
     /// Reads those beside the user's configuration file.
     pub fn load() -> Self {
-        let folder = Config::user_folder().map(|folder| folder.join("extensions"));
-        folder.map(|folder| Self::read(&folder)).unwrap_or_default()
+        let Some(folder) = Config::user_folder() else {
+            return Self::default();
+        };
+        Self {
+            scripts: Some(agentos_codemode::ScriptStore::new(folder.join("scripts"))),
+            ..Self::read(&folder.join("extensions"))
+        }
     }
 
     /// Reads every extension in `folder`, sorted by the name of its file.

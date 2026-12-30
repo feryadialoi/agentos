@@ -57,6 +57,7 @@ struct Checker {
     takes: fn(usize) -> Duration,
     /// Also for messages, not only for files.
     recalls: bool,
+    timeout: Duration,
     asked: Mutex<Vec<String>>,
 }
 
@@ -73,7 +74,7 @@ impl Extensions for Checker {
             input: json!({ "about": about }),
             about,
             clean: clean.map(str::to_owned),
-            timeout: Duration::from_secs(1),
+            timeout: self.timeout,
         }]
     }
 
@@ -161,6 +162,7 @@ fn files(answer: Answer) -> Checker {
         answer,
         takes: |_| Duration::ZERO,
         recalls: false,
+        timeout: Duration::from_secs(1),
         asked: Mutex::default(),
     }
 }
@@ -222,6 +224,29 @@ async fn the_same_answer_is_told_once_until_it_was_well_between() {
 
     let back = files(|before| Ok(if before == 1 { "fine" } else { "old warning" }.into()));
     assert_eq!(told(&run(back, &["go"], turns()).await), 2);
+}
+
+// spec: extensions.R-027
+#[tokio::test]
+async fn a_slow_lookup_does_not_hold_the_model_and_joins_the_next_step() {
+    let slow = |takes| Checker {
+        recalls: true,
+        takes,
+        timeout: Duration::from_secs(5),
+        ..files(|before| Ok(if before == 0 { "known" } else { "fine" }.into()))
+    };
+    // Comes while the check of the changed file is waited for.
+    let checker = slow(|before| Duration::from_millis([1_300, 900][before.min(1)]));
+    let turns = vec![write(&["a.py"]), done()];
+    let ran = run(checker, &["go"], turns).await;
+    assert!(!ran.requests[0].contains("known"));
+    assert!(ran.requests[1].contains("known"), "{:?}", ran.requests);
+
+    // The answer does not wait for it, and its row ends.
+    let started = std::time::Instant::now();
+    let ran = run(slow(|_| Duration::from_secs(4)), &["go"], vec![done()]).await;
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(matches!(&ran.ended[..], [AutomaticOutcome::Failed { .. }]));
 }
 
 // spec: extensions.R-009

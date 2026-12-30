@@ -21,6 +21,10 @@ const MAX_ANSWER: usize = 16 * 1024;
 /// the model goes on, and the check beside it.
 const PATIENCE: Duration = Duration::from_secs(5);
 
+/// So long the first model request waits for what is looked up for the
+/// message. What comes later goes with the next tool results.
+const HOLD: Duration = Duration::from_secs(1);
+
 const STILL_LOADING: &str = "it is not ready yet, so this was not checked";
 
 /// When an extension may call its tool.
@@ -171,15 +175,58 @@ pub(crate) struct OfRun {
     beside: Option<Beside>,
     /// Changed since the check beside the model began.
     unchecked: BTreeSet<String>,
+    /// What is looked up for the message and has not come yet.
+    late: Option<Late>,
+}
+
+/// A lookup that runs while the model works.
+struct Late {
+    answers: JoinHandle<Answers>,
+    why: Arc<OnceLock<String>>,
+    /// Stops it, also when the run is dropped.
+    stop: DropGuard,
 }
 
 impl OfRun {
-    /// What is known about the message `text`, for the model to read.
+    /// What is known about the message `text`, for the model to read. Waits
+    /// only for a short time; [`Self::late`] has what comes after it.
     pub(crate) async fn message(&mut self, text: &str, around: Around) -> Vec<String> {
         let moment = Moment::Message(text);
         let calls = around.extensions.calls(moment, &around.context.workspace);
-        let answers = around.make(calls, true, Arc::default()).await;
-        self.for_model(moment, answers)
+        if calls.is_empty() {
+            return Vec::new();
+        }
+        let why = Arc::new(OnceLock::new());
+        let stop = around.context.cancellation.child_token();
+        let mut around = around;
+        around.context.cancellation = stop.clone();
+        let stop = stop.drop_guard();
+        let mut answers = tokio::spawn(around.make(calls, true, why.clone()));
+        match tokio::time::timeout(HOLD, &mut answers).await {
+            Ok(answers) => self.for_model(moment, answers.unwrap_or_default()),
+            Err(_) => {
+                self.late = Some(Late { answers, why, stop });
+                Vec::new()
+            }
+        }
+    }
+
+    /// What was looked up for the message and has come since the last time.
+    pub(crate) async fn late(&mut self) -> Vec<String> {
+        let Some(late) = self.late.take_if(|late| late.answers.is_finished()) else {
+            return Vec::new();
+        };
+        let answers = late.answers.await.unwrap_or_default();
+        self.for_model(Moment::Message(""), answers)
+    }
+
+    /// Ends a lookup whose answer nobody needs any more.
+    async fn forget_late(&mut self) {
+        if let Some(late) = self.late.take() {
+            let _ = late.why.set("the answer was ready first".to_owned());
+            drop(late.stop);
+            let _ = late.answers.await;
+        }
     }
 
     /// After a round of tool calls that changed the files `changed`: starts a
@@ -239,6 +286,7 @@ impl OfRun {
     /// what the run broke is not missed. A tool that has never answered here
     /// is not waited for.
     pub(crate) async fn last(&mut self, around: Around) -> Vec<String> {
+        self.forget_late().await;
         let start = Instant::now();
         loop {
             let texts = self.round(Vec::new(), around.clone()).await;
@@ -263,6 +311,7 @@ impl OfRun {
 
     /// Ends the check that is still open, when the run ends in another way.
     pub(crate) async fn stop(&mut self) {
+        self.forget_late().await;
         self.give_up("stopped".to_owned()).await;
     }
 

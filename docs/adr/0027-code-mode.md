@@ -1,7 +1,10 @@
 # ADR 0027: Code Mode — programmable MCP interface with a sandboxed QuickJS runtime
 
 Date: 2026-10-25
-Status: Accepted; in-flight asks are superseded by ADR 0037.
+Status: Accepted; in-flight asks are superseded by ADR 0037. Since 2026-12-30
+the tools stand in the system prompt, one line each with their arguments, when
+they fit in 12 KiB: looking them up first cost a model step per question. The
+schemas still do not. See rules 7 to 9 in `docs/architecture/code-mode.md`.
 
 ## Context
 

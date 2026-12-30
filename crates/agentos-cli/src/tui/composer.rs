@@ -79,6 +79,35 @@ impl Composer {
         self.text.is_empty()
     }
 
+    /// The `@file` that is typed at the cursor: where it begins, and what
+    /// stands after the `@`.
+    pub fn mention(&self) -> Option<(usize, &str)> {
+        let before = &self.text[..self.cursor];
+        let line = before.rfind('\n').map_or(0, |at| at + 1);
+        let begins = |at: &usize| {
+            before[..*at]
+                .chars()
+                .next_back()
+                .is_none_or(char::is_whitespace)
+        };
+        let found = before[line..].rmatch_indices('@').map(|(at, _)| line + at);
+        let at = found.into_iter().find(begins)?;
+        let typed = &before[at + 1..];
+        match typed.strip_prefix('"') {
+            Some(quoted) => (!quoted.contains('"')).then_some((at, quoted)),
+            None => (!typed.contains(char::is_whitespace)).then_some((at, typed)),
+        }
+    }
+
+    /// Puts `with` in the place of the text from `from` to the cursor.
+    pub fn complete(&mut self, from: usize, with: &str) {
+        self.begin(Change::Other);
+        self.text.replace_range(from..self.cursor, with);
+        self.cursor = from + with.len();
+        self.anchor = None;
+        self.browsing = None;
+    }
+
     /// Replaces the text (history browsing, restoring queued messages).
     pub fn set(&mut self, text: &str) {
         self.begin(Change::Other);

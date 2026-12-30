@@ -1069,8 +1069,13 @@ space turns it off or on, for every client of the gateway. The panel asks the
   `"asksEachTime": ["gate.run_script"]`: it is asked about each time.
 
 - Only a tool that its server marks as read-only (`readOnlyHint`) is called by itself.
-- A call that fails or takes longer than `timeoutSeconds` (20 when left out)
-  is shown to you and not told to the model. The run goes on.
+- After a change the model waits at most 5 seconds for the check. A slower
+  check runs on beside it, and the model reads the answer when it is there.
+- Before a turn ends it waits up to `timeoutSeconds` (20 when left out) for a
+  check that is still open. A tool that has not answered yet in this project,
+  such as a language server that loads it, is not waited for.
+- A call that fails or is given up is shown to you and not told to the model.
+  The run goes on.
 - For a server with the same name, your configuration wins.
 - A file with a mistake is named in a warning, and the others still work.
 

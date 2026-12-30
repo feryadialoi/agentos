@@ -53,7 +53,8 @@ type Answer = fn(usize) -> Result<String, String>;
 /// Answers with `answer` of how many calls there were before.
 struct Checker {
     answer: Answer,
-    takes: Duration,
+    /// How long, also by how many calls there were before.
+    takes: fn(usize) -> Duration,
     /// Also for messages, not only for files.
     recalls: bool,
     asked: Mutex<Vec<String>>,
@@ -72,7 +73,7 @@ impl Extensions for Checker {
             input: json!({ "about": about }),
             about,
             clean: clean.map(str::to_owned),
-            timeout: Duration::from_millis(300),
+            timeout: Duration::from_secs(1),
         }]
     }
 
@@ -82,7 +83,7 @@ impl Extensions for Checker {
             asked.push(format!("{} {}", call.tool, call.about));
             asked.len() - 1
         };
-        tokio::time::sleep(self.takes).await;
+        tokio::time::sleep((self.takes)(before)).await;
         (self.answer)(before)
     }
 }
@@ -158,7 +159,7 @@ async fn run(checker: Checker, inputs: &[&str], turns: Vec<MockTurn>) -> Ran {
 fn files(answer: Answer) -> Checker {
     Checker {
         answer,
-        takes: Duration::ZERO,
+        takes: |_| Duration::ZERO,
         recalls: false,
         asked: Mutex::default(),
     }
@@ -240,18 +241,69 @@ async fn what_is_known_goes_before_the_model_starts_and_is_not_kept() {
 // spec: extensions.R-011
 #[tokio::test]
 async fn a_failed_or_slow_call_does_not_stop_the_run_or_reach_the_model() {
+    let failed = |why: &str| AutomaticOutcome::Failed { why: why.into() };
+    let turns = || vec![write(&["a.py"]), write(&["a.py"]), done()];
+
+    let checker = files(|_| Err("not connected".into()));
+    let ran = run(checker, &["go"], turns()).await;
+    assert_eq!(
+        ran.ended,
+        [failed("not connected"), failed("not connected")]
+    );
+    assert!(!ran.requests[2].contains("<extension"));
+
+    // It has answered before, so it is waited for, but not for ever.
     let slow = Checker {
-        takes: Duration::from_secs(30),
+        takes: |before| Duration::from_secs(30 * before as u64),
+        ..files(|_| Ok("fine".into()))
+    };
+    let ran = run(slow, &["go"], turns()).await;
+    let ended = [AutomaticOutcome::Clean, failed("no answer within 1s")];
+    assert_eq!(ran.ended, ended);
+    assert!(!ran.requests[2].contains("<extension"));
+}
+
+// spec: extensions.R-026
+#[tokio::test]
+async fn a_tool_that_still_loads_holds_the_run_up_only_once() {
+    let loads = Checker {
+        takes: |_| Duration::from_secs(30),
         ..files(|_| Ok("late".into()))
     };
-    for (checker, why) in [
-        (files(|_| Err("not connected".into())), "not connected"),
-        (slow, "no answer within 300ms"),
-    ] {
-        let ran = run(checker, &["go"], vec![write(&["a.py"]), done()]).await;
-        assert_eq!(ran.ended, [AutomaticOutcome::Failed { why: why.into() }]);
-        assert!(!ran.requests[1].contains("<extension"));
-    }
+    let turns = (0..4).map(|_| write(&["a.py"])).chain([done()]).collect();
+    let ran = run(loads, &["go"], turns).await;
+    // Only a round that asks waits.
+    assert_eq!(ran.asked.len(), 1);
+    let why = "it is not ready yet, so this was not checked".into();
+    assert_eq!(ran.ended, [AutomaticOutcome::Failed { why }]);
+}
+
+// spec: extensions.R-026
+#[tokio::test]
+async fn a_late_answer_still_reaches_the_model_before_the_run_ends() {
+    let late = Checker {
+        takes: |before| Duration::from_millis(1400 * before as u64),
+        ..files(|before| Ok(["fine", "a.py:1 wrong type"][before].into()))
+    };
+    let turns = vec![write(&["a.py"]), write(&["a.py"]), done(), done()];
+    let ran = run(late, &["go"], turns).await;
+    assert!(!ran.requests[2].contains("wrong type"));
+    assert!(ran.requests[3].contains("a.py:1 wrong type"));
+}
+
+// spec: extensions.R-026
+#[tokio::test]
+async fn an_answer_about_files_that_changed_again_is_not_told_but_asked_for_anew() {
+    let late = Checker {
+        takes: |before| Duration::from_millis(if before == 1 { 1400 } else { 0 }),
+        ..files(|before| Ok(["fine", "out of date", "b.py:1 wrong type"][before].into()))
+    };
+    let writes = [write(&["a.py"]), write(&["a.py"]), write(&["b.py"])];
+    let turns = writes.into_iter().chain([done(), done()]).collect();
+    let ran = run(late, &["go"], turns).await;
+    assert_eq!(ran.asked[2], "check.files a.py,b.py");
+    let last = ran.requests.last().unwrap();
+    assert!(last.contains("b.py:1 wrong type") && !last.contains("out of date"));
 }
 
 // spec: extensions.R-012

@@ -56,6 +56,24 @@ sequenceDiagram
     end
 ```
 
+A check that takes long:
+
+```mermaid
+flowchart TD
+    edit["A round changed files"] --> open{"A check is<br/>still open?"}
+    open -->|yes| on["The model goes on"]
+    open -->|no| wait["Starts a check,<br/>waits up to 5 s"]
+    wait -->|answer| model["Goes to the model"]
+    wait -->|"no answer yet"| on
+    on --> later{"The answer is there"}
+    later -->|"files unchanged since"| model
+    later -->|"files changed since"| wait
+    on --> last{"The turn would end"}
+    last -->|"the tool answered before"| rest["Waits up to timeoutSeconds"]
+    rest -->|answer| later
+    last -->|"it never answered yet"| said["The person reads that<br/>it was not ready"]
+```
+
 ## The file
 
 `~/.config/agentos/extensions/codeos.jsonc`:
@@ -99,15 +117,22 @@ For MemoryOS it is `"message": { "tool": "memoryos.recall", "input": { "query": 
 - R-005: After a round of tool calls that changed files in the workspace, the `filesChanged` tool is called once
   with all of them. A change by a shell command counts too. Files that `match` does not name are left out, and
   with none left there is no call.
-- R-006: What it says goes to the model together with the results of the round.
+- R-006: What it says goes to the model together with the results of the round, or later when it comes later (R-026).
+- R-026: A round waits at most 5 s for the check of its changes. Then the model goes on and the check beside it. Its
+  answer goes to the model with the next results, or in a message of its own before the turn ends. An answer about
+  files that have changed since is not given to the model; the files are checked anew. At the end the turn waits up
+  to `timeoutSeconds` for an open check, but not for a tool that has not answered yet in this project since AgentOS
+  started: the person reads that it was not ready. Asked by 兴来大人 on 2026-12-30.
+  Why: CodeOS took 121 s for its first answer in a fresh copy of a large Rust project, and every edit until then
+  waited 20 s for nothing.
 - R-007: An answer equal to `clean` is not given to the model.
 - R-008: The same answer about the same files is given to the model once.
   Why: old warnings in a file would otherwise come back with every edit.
 - R-009: On a new message of the person the `message` tool is called before the model starts, and its answer goes
   to the model as background, marked as data and not as instructions.
 - R-010: Only a tool that its server marks as read-only is called by itself. Another one is refused with a warning.
-- R-011: When the server is not connected, the tool fails, or it takes longer than `timeoutSeconds` (default 20),
-  the run goes on without it. The model is not told.
+- R-011: When the server is not connected, the tool fails, or the run has waited longer than `timeoutSeconds`
+  (default 20) for it, the run goes on without it. The model is not told.
 - R-012: An answer over 16 KiB is cut, and the text says so.
 
 ### Messages of other agents

@@ -25,7 +25,7 @@ use super::markdown::picture_rows;
 use super::memory::Memory;
 use super::transcript::{NOBODY, Rendered};
 use super::wrap::{line_text, slice_cols, truncate, width, wrap};
-use super::{dragon, fleet, theme, themes};
+use super::{dragon, fleet, links, theme, themes};
 use crate::acp::records::ms_of;
 use crate::approval::shown_tool;
 use crate::settings::Setting;
@@ -177,6 +177,7 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
         None if app.approvals.is_empty() => app.regions.commands = draw_commands(f, app, panel),
         None => {}
     }
+    app.regions.links = links::take(f.buffer_mut());
     let screen = f.buffer_mut().clone();
     if let Some((area, sel)) = app.screen_selection {
         highlight(f, area, 0, sel);
@@ -1582,7 +1583,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: usize) -> usize {
         ("ctrl+x", "cut; ctrl+z undoes, ctrl+shift+z does it again"),
         ("ctrl+w", "delete a word; ctrl+u and ctrl+k up to an end"),
         ("pgup pgdn", "scroll; ctrl+home and ctrl+end to the ends"),
-        ("click", "on a tool row: show or hide its details"),
+        ("click", "open a link; on a tool row: its details"),
         ("drag", "select text; it is copied on release"),
         ("double click", "copy a word or path; three clicks a line"),
         ("ctrl+c", "copy, clear or stop; twice quits"),
@@ -2192,6 +2193,77 @@ mod tests {
         app.slash_selected = COMMANDS.len() - 1;
         let s = screen(&mut app, 60, 14);
         assert!(s.iter().any(|l| l.starts_with("▎ /quit")), "{s:?}");
+    }
+
+    // spec: agentos-code.R-023
+    #[test]
+    fn a_click_on_a_link_opens_it_and_a_drag_over_it_copies() {
+        let long = format!("https://x.dev/{}", "long/".repeat(30));
+        let mut app = App::new("/w".into(), None, "x/m".into(), None);
+        app.phase = Phase::Ready;
+        app.transcript
+            .push(Entry::User("read https://x.dev/user".into()));
+        let text = format!(
+            "The [文档 `docs`](https://x.dev/label) and [code](src/main.rs).\n\n{long}\n\n\
+             | page | about |\n|--|--|\n| {long} | {} |\n",
+            "many words ".repeat(12)
+        );
+        app.transcript.push(Entry::Assistant { text });
+        let shell = "shell".to_owned();
+        let mut tool = Tool::new("1".into(), shell, json!({}), ToolStatus::Done);
+        tool.output = Some(format!("serving {long}"));
+        app.transcript.push(Entry::Tool(tool.into()));
+
+        let mut t = Terminal::new(TestBackend::new(80, 60)).unwrap();
+        let mut info = None;
+        t.draw(|f| info = Some(draw(f, &mut app))).unwrap();
+        let info = info.unwrap();
+        // The marks never reach the terminal.
+        let cells = info.screen.content();
+        assert!(cells.iter().all(|c| c.underline_color == Color::Reset));
+        let s: Vec<String> = screen_lines(&info.screen, *t.backend().buffer().area())
+            .iter()
+            .map(line_text)
+            .collect();
+
+        let mut mouse = |kind, column, row| {
+            let modifiers = KeyModifiers::NONE;
+            let event = MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers,
+            };
+            app.on_mouse(event, info.top, &info.rendered)
+        };
+        let left = MouseButton::Left;
+        let mut click = |text: &str, nth: usize| {
+            let mut rows = s.iter().enumerate().filter(|(_, row)| row.contains(text));
+            let (y, row) = rows.nth(nth).expect(text);
+            let x = width(row.split(text).next().unwrap()) as u16;
+            mouse(MouseEventKind::Down(left), x, y as u16);
+            mouse(MouseEventKind::Up(left), x, y as u16).0
+        };
+        let opens = |url: &str| [Effect::OpenLink(url.to_owned())];
+        assert_eq!(click("https://x.dev/user", 0), opens("https://x.dev/user"));
+        // The label, both halves of a wide character in it, and the address.
+        for text in ["文档", "docs", "https://x.dev/label"] {
+            assert_eq!(click(text, 0), opens("https://x.dev/label"), "{text}");
+        }
+        // Text beside a link, and a path, open nothing.
+        assert!(click("The ", 0).is_empty() && click("code (src", 0).is_empty());
+        // Broken over rows, in a column of a table and cut at the edge.
+        let rows = s.iter().filter(|row| row.contains("long/")).count();
+        assert!(rows > 4, "{s:#?}");
+        for nth in 0..rows {
+            assert_eq!(click("long/", nth), opens(&long), "{nth}: {s:#?}");
+        }
+
+        let y = s.iter().position(|row| row.contains("x.dev/user")).unwrap() as u16;
+        mouse(MouseEventKind::Down(left), 8, y);
+        mouse(MouseEventKind::Drag(left), 20, y);
+        let (effects, copies) = mouse(MouseEventKind::Up(left), 20, y);
+        assert!(effects.is_empty() && copies);
     }
 
     #[test]

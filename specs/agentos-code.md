@@ -72,6 +72,9 @@ The screen. The panel is only there when it was opened:
 - R-005: Thinking folds away when the answer begins.
 - R-006: A new width keeps the place in the conversation. Each size of the window shows a usable screen.
 - R-007: Dragging selects and copies on every part of the screen.
+- R-023: A click opens a web or mail address in the browser or mail program, on its label too, and also where the
+  address is broken over rows, stands in a table or is cut at the edge. Links are underlined. Paths and other
+  addresses open nothing.
 
 ### Input
 

@@ -28,6 +28,7 @@ mod fleet;
 mod gate;
 mod graphics;
 mod images;
+mod links;
 mod markdown;
 mod memory;
 mod pictures;
@@ -1257,6 +1258,10 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
                             app.toast("could not reach the clipboard");
                         }
                     }
+                    Effect::OpenLink(url) => match crate::mcp_sign_in::open(&url) {
+                        Ok(()) => app.toast(format!("opening {url}")),
+                        Err(why) => app.toast(format!("could not open your browser: {why}")),
+                    },
                 }
             }
             effects = next;

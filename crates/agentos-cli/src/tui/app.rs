@@ -25,6 +25,7 @@ use super::dragon::Dragon;
 use super::fleet;
 use super::gate;
 use super::images::{Attachment, Thumb};
+use super::links;
 use super::memory::{self, Panel};
 use super::shell::Exit;
 use super::status::Status;
@@ -58,6 +59,8 @@ pub enum Effect {
     SetModel(String),
     SetAutoApprove(bool),
     Copy(String),
+    /// Open this link in the browser.
+    OpenLink(String),
     /// Take back the file changes of the last run.
     Undo,
     /// Ask how the MCP servers are.
@@ -473,6 +476,8 @@ pub struct Regions {
     pub dragon: Option<Rect>,
     /// Where text is typed.
     pub cursor: Option<(u16, u16)>,
+    /// What opens with a click.
+    pub links: links::Places,
 }
 
 pub struct App {
@@ -2969,6 +2974,11 @@ impl App {
         Some((top + (y - r.y) as usize, (x - r.x) as usize))
     }
 
+    /// The link under the mouse.
+    fn link_at(&self, m: &MouseEvent) -> Option<String> {
+        links::address(*self.regions.links.get(&(m.column, m.row))?)
+    }
+
     /// Handles a mouse event. `top` is the transcript's first visible row
     /// at the last frame, `owner` maps transcript rows to entries.
     /// Returns effects and whether the selection finished (text to copy is
@@ -3163,6 +3173,9 @@ impl App {
                 let gate = self.gate.as_mut().map(|p| std::mem::take(&mut p.pressed));
                 if !some {
                     self.screen_selection = None;
+                    if let Some(link) = self.link_at(&m) {
+                        return (vec![Effect::OpenLink(link)], false);
+                    }
                     if gate == Some(true) {
                         return (self.do_at_gate(gate::Panel::enter), false);
                     }
@@ -3194,8 +3207,12 @@ impl App {
                 if let Some(sel) = self.selection {
                     if sel.dragging {
                         if sel.anchor == sel.head {
-                            // A click: toggle the tool under it.
+                            // A click: open the link or toggle the tool
+                            // under it.
                             self.selection = None;
+                            if let Some(link) = self.link_at(&m) {
+                                return (vec![Effect::OpenLink(link)], false);
+                            }
                             if let Some(&i) = rendered.owner.get(sel.anchor.0) {
                                 let first = rendered.owner.iter().position(|o| *o == i);
                                 let rows = rendered.owner.iter().filter(|o| **o == i).count();

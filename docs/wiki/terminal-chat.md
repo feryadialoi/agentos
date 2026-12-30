@@ -87,6 +87,9 @@ flowchart LR
   `working` with the message, `blocked` with the call that needs an answer, `done` with the answer or `error` until
   the person comes back. It is taken back at the end. Other terminals ignore it, and tmux may not pass it on.
 - **Images** are pasted or dropped. A thumbnail needs a terminal with kitty graphics; else a caption shows.
+- **Links.** A click opens a web or mail address (underlined) in the browser of the computer the chat runs on, also
+  one that is broken over rows or cut. `links.rs` marks them in the style of the text and takes the marks off the
+  screen before it is shown. The first row of a tool call and changes to files have no links.
 - **Copying.** Dragging selects and copies on release: in the conversation, the start screen, a card and the status
   row. In the conversation a double click copies a word or path, a triple click a line. Ctrl+C or Cmd+C while text
   is marked copies it again and does nothing else.

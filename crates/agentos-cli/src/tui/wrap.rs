@@ -6,6 +6,8 @@ use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use super::links;
+
 pub fn width(s: &str) -> usize {
     UnicodeWidthStr::width(s)
 }
@@ -39,7 +41,8 @@ fn is_space(c: &Cell) -> bool {
 
 /// Wraps styled text to `width` columns. `first` prefixes the first row and
 /// `rest` every following row (hanging indent, quote bars, gutters). A `\n`
-/// inside the text starts a new row. Always returns at least one row.
+/// inside the text starts a new row. Always returns at least one row. Web
+/// addresses become links.
 pub fn wrap(
     spans: &[Span<'_>],
     width: usize,
@@ -50,7 +53,8 @@ pub fn wrap(
     let rest_w = prefix_width(rest);
     let mut rows: Vec<Vec<Cell>> = Vec::new();
     let mut paragraph: Vec<Cell> = Vec::new();
-    for c in cells(spans) {
+    let marked = links::mark(spans);
+    for c in marked.as_deref().map_or_else(|| cells(spans), cells) {
         if c.g == "\n" || c.g == "\r\n" {
             wrap_paragraph(&paragraph, width, first_w, rest_w, &mut rows);
             paragraph.clear();

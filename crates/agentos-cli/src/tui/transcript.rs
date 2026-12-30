@@ -19,7 +19,7 @@ use super::images::{Thumb, human_size};
 use super::markdown::{self, on_surface, picture_rows};
 use super::pictures::{Kind, Pictures, Shown};
 use super::wrap::{truncate, width, wrap};
-use super::{memory, theme};
+use super::{links, memory, theme};
 use crate::acp::plan::{FINISH, HAND_IN, PLAN};
 use crate::chat_text::whole_lines;
 
@@ -474,7 +474,7 @@ impl Transcript {
             }
             for row in rows {
                 let words = row.spans.into_iter().map(|mut span| {
-                    span.style = theme::dim();
+                    span.style = links::keep(theme::dim(), span.style);
                     span
                 });
                 out.push(Line::from_iter([Span::raw("  ")].into_iter().chain(words)));
@@ -670,7 +670,7 @@ fn readable(output: &str) -> (String, Option<Language>) {
 fn cut_row(cells: Vec<Span<'static>>, cols: usize) -> Line<'static> {
     let mut room = cols;
     let mut row = Vec::new();
-    for cell in cells {
+    for cell in links::mark(&cells).unwrap_or(cells) {
         let text = truncate(&plain(&cell.content), room);
         room = room.saturating_sub(width(&text));
         row.push(Span::styled(text, cell.style));
@@ -927,9 +927,9 @@ fn tool_rows(tool: &Tool, cols: usize, pictures: &Pictures) -> Vec<Line<'static>
             out.push(more(rest, "earlier "));
         }
         for line in &lines[rest..] {
-            let line = truncate(&plain(line), cols.saturating_sub(INDENT + 4));
-            let line = Span::styled(line, theme::dim());
-            out.push(Line::from([gutter.clone(), vec![line]].concat()));
+            let room = cols.saturating_sub(INDENT + 4);
+            let line = links::row(&plain(line), theme::dim(), room);
+            out.push(Line::from([gutter.clone(), line].concat()));
         }
     }
     if tool.status == ToolStatus::Running {
@@ -937,22 +937,17 @@ fn tool_rows(tool: &Tool, cols: usize, pictures: &Pictures) -> Vec<Line<'static>
         let printed = whole_lines(&tool.live).unwrap_or_default();
         let lines: Vec<&str> = printed.trim_end().lines().collect();
         for line in &lines[lines.len().saturating_sub(rows)..] {
-            let line = truncate(&plain(line), cols.saturating_sub(INDENT + 4));
-            let line = Span::styled(line, theme::dim());
-            out.push(Line::from([gutter.clone(), vec![line]].concat()));
+            let room = cols.saturating_sub(INDENT + 4);
+            let line = links::row(&plain(line), theme::dim(), room);
+            out.push(Line::from([gutter.clone(), line].concat()));
         }
     }
     if let Some(err) = &tool.error {
         if !full {
             let first = err.lines().next().unwrap_or("");
-            let msg = truncate(first, cols.saturating_sub(INDENT + 4));
-            out.push(Line::from(
-                gutter
-                    .iter()
-                    .cloned()
-                    .chain([Span::styled(msg, Style::default().fg(theme::ERR))])
-                    .collect::<Vec<_>>(),
-            ));
+            let style = Style::default().fg(theme::ERR);
+            let msg = links::row(first, style, cols.saturating_sub(INDENT + 4));
+            out.push(Line::from([gutter.clone(), msg].concat()));
         }
     }
     if !full {

@@ -11,8 +11,8 @@ use super::code::{self, Language};
 use super::graphics::{id_color, placeholder};
 use super::images::Thumb;
 use super::pictures::{Kind, Pictures, Shown};
-use super::theme;
 use super::wrap::{truncate, width, wrap};
+use super::{links, theme};
 
 pub fn render(md: &str, cols: usize, indent: usize, pictures: &Pictures) -> Vec<Line<'static>> {
     let mut r = Renderer {
@@ -277,6 +277,7 @@ impl Renderer<'_> {
             Event::Text(t) => self.text(&t),
             Event::Code(t) => {
                 let style = Style::default().fg(theme::CODE);
+                let style = links::keep(style, self.style());
                 self.put(Span::styled(t.into_string(), style));
             }
             Event::SoftBreak => {
@@ -367,7 +368,8 @@ impl Renderer<'_> {
                 self.push_style(Style::default().add_modifier(Modifier::CROSSED_OUT))
             }
             Tag::Link { dest_url, .. } => {
-                self.push_style(theme::accent().add_modifier(Modifier::UNDERLINED));
+                let link = links::style(&dest_url).unwrap_or_default();
+                self.push_style(theme::accent().patch(link));
                 self.link = Some((dest_url.into_string(), self.spans.len()));
             }
             Tag::Image { dest_url, .. } => {
@@ -441,7 +443,10 @@ impl Renderer<'_> {
                         .map(|s| s.content.as_ref())
                         .collect();
                     if !dest.is_empty() && shown != dest && !dest.starts_with('#') {
-                        self.put(Span::styled(format!(" ({dest})"), theme::dim()));
+                        let link = links::style(&dest).unwrap_or_default();
+                        self.put(Span::styled(" (", theme::dim()));
+                        self.put(Span::styled(dest, theme::dim().patch(link)));
+                        self.put(Span::styled(")", theme::dim()));
                     }
                 }
             }

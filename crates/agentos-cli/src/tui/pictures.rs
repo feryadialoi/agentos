@@ -14,6 +14,7 @@ use resvg::tiny_skia::{self, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use resvg::usvg;
 
 use super::diff::Change;
+use super::graphics::MAX_COLS;
 use super::images::Thumb;
 use super::{charts, theme};
 
@@ -110,6 +111,7 @@ impl Pictures {
         if !self.on {
             return Shown::Never;
         }
+        let cols = cols.min(MAX_COLS);
         let mut hasher = DefaultHasher::new();
         (kind, source).hash(&mut hasher);
         let key = hasher.finish();
@@ -475,6 +477,18 @@ mod tests {
         pictures.drawn(asked[0].key, Ok(thumb));
         show(30);
         assert_eq!(pictures.take_wanted()[0].cols, 30);
+    }
+
+    #[test]
+    fn a_picture_is_no_wider_than_its_cells_can_count() {
+        let pictures = Pictures {
+            on: true,
+            ..Pictures::default()
+        };
+        pictures.show(Kind::Mermaid, DIAGRAM, 400);
+        assert_eq!(pictures.take_wanted()[0].cols, MAX_COLS);
+        // The last column has a cell.
+        crate::tui::graphics::placeholder(0, MAX_COLS - 1);
     }
 
     #[test]

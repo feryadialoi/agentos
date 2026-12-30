@@ -217,6 +217,9 @@ pub fn kitty_delete(id: u32) -> Vec<u8> {
     format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\").into_bytes()
 }
 
+/// The widest an image gets, in columns: placeholders cannot count further.
+pub const MAX_COLS: u16 = DIACRITICS.len() as u16;
+
 /// The text of one placeholder cell at `row`, `col` of an image.
 pub fn placeholder(row: u16, col: u16) -> String {
     let mut s = String::with_capacity(12);

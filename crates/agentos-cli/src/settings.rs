@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use agentos::Config;
-use agentos::config::{PermissionCards, ToolCallView};
+use agentos::config::{MascotColor, PermissionCards, ToolCallView};
 use anyhow::{Context as _, Result, anyhow};
 use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::{CstInputValue, CstObject, CstRootNode};
@@ -26,6 +26,8 @@ pub enum Setting {
     ToolCalls,
     /// How it asks there before a tool runs.
     PermissionCards,
+    /// The color of the dragon there.
+    MascotColor,
 }
 
 impl Setting {
@@ -36,7 +38,10 @@ impl Setting {
 
     /// It is one of a few words, each of which says what it does.
     pub fn is_listed(self) -> bool {
-        matches!(self, Self::ToolCalls | Self::PermissionCards)
+        matches!(
+            self,
+            Self::ToolCalls | Self::PermissionCards | Self::MascotColor
+        )
     }
 }
 
@@ -50,6 +55,7 @@ pub struct Settings {
     pub theme: Option<String>,
     pub tool_calls: ToolCallView,
     pub permission_cards: PermissionCards,
+    pub mascot_color: MascotColor,
     /// The file they are saved in, as it is shown.
     pub file: String,
 }
@@ -66,6 +72,7 @@ impl Settings {
             theme: resolved.theme,
             tool_calls: resolved.tool_calls,
             permission_cards: resolved.permission_cards,
+            mascot_color: resolved.mascot_color,
             file: Config::user_file().map_or_else(String::new, |f| crate::tui::home_relative(&f)),
         })
     }
@@ -78,6 +85,7 @@ impl Settings {
             Setting::Theme => self.theme.as_deref(),
             Setting::ToolCalls => Some(self.tool_calls.as_str()),
             Setting::PermissionCards => Some(self.permission_cards.as_str()),
+            Setting::MascotColor => Some(self.mascot_color.as_str()),
         }
     }
 }
@@ -141,6 +149,7 @@ fn changed(text: &str, setting: Setting, value: Option<&str>) -> Result<String> 
         Setting::Theme => put(&top, "theme", value),
         Setting::ToolCalls => put(&top, "toolCalls", value),
         Setting::PermissionCards => put(&top, "permissionCards", value),
+        Setting::MascotColor => put(&top, "mascotColor", value),
         // It can be a section of its own too.
         Setting::Model => match top.object_value("model") {
             Some(model) => put(&model, "name", value),
@@ -191,6 +200,12 @@ mod tests {
         let named = changed(&named, Setting::Model, Some("c/d")).unwrap();
         let named = changed(&named, Setting::ToolCalls, Some("collapsed")).unwrap();
         let named = changed(&named, Setting::PermissionCards, Some("letters")).unwrap();
+        // Every name in the list is one that loads.
+        for color in MascotColor::ALL {
+            let named = changed(&named, Setting::MascotColor, Some(color.as_str())).unwrap();
+            let config: Config = json5::from_str(&named).unwrap();
+            assert_eq!(config.mascot_color, Some(color));
+        }
         for kept in [
             "// mine",
             "// the good one",

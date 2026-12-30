@@ -803,6 +803,7 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
     app.transcript.pictures.on = caps.kitty;
     app.transcript.fold = resolved.tool_calls.into();
     app.cards = resolved.permission_cards;
+    app.mascot_color = resolved.mascot_color;
     let mut resolved = resolved;
     // Those of the agent here, to say what a reload changed.
     let mut skills = Vec::new();

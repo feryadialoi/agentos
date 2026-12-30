@@ -301,6 +301,7 @@ async fn the_server_of_an_extension_is_connected_and_only_its_reading_tools_run(
 // spec: coding-harness.R-008
 #[tokio::test(flavor = "multi_thread")]
 async fn what_a_server_says_about_its_tools_is_ready_for_the_prompt() {
+    without_user_config();
     let dir = tempfile::tempdir().expect("tmp");
     let long = format!("Use echo to repeat. {}", "x".repeat(5000));
     let command = env!("CARGO_BIN_EXE_fake-mcp-server");

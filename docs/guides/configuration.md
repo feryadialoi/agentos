@@ -1024,8 +1024,8 @@ file (`~/.config/agentos/extensions/`). A project cannot bring one, and
 "message": { "tool": "memoryos.recall", "input": { "query": "${message}" }, "timeoutSeconds": 5 }
 ```
 
-`channel` lets other agents write to a conversation in `agentos code` or an
-editor. The server gets the variables in `env` and sends the messages as they
+`channel` lets other agents write to a conversation in the chat (`agentos`),
+in `agentos code` or in an editor. The server gets the variables in `env` and sends the messages as they
 come. `${address}` is the name the conversation had before, so that it keeps
 it; the variable is left out the first time.
 

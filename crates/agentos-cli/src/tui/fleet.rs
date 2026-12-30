@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::transcript::{Entry, ToolStatus, Transcript};
+use crate::acp::mail::Letter;
 
 /// Who came and who is gone.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -156,6 +157,17 @@ pub struct Mail {
     pub kind: String,
     pub id: String,
     pub text: String,
+}
+
+impl From<&Letter> for Mail {
+    fn from(letter: &Letter) -> Self {
+        Self {
+            with: letter.from.clone(),
+            kind: letter.kind.clone(),
+            id: letter.id.clone(),
+            text: letter.said().to_owned(),
+        }
+    }
 }
 
 impl Mail {

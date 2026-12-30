@@ -10,7 +10,8 @@ sources: [ADR 0056, docs/wiki/acp-server.md]
 
 `agentos` without a command (also `agentos chat`) opens a full-screen chat for the folder it is started in. It is
 the agent of `agentos run`, with the same rules and tools, for people who work in a terminal and want to see and
-allow what the agent does. It keeps no state of its own: conversations are in the session store of the folder.
+allow what the agent does. Conversations are in the session store of the folder; the chat itself keeps only the
+messages of other agents that the conversation does not have yet.
 
 ## How it works
 
@@ -67,12 +68,12 @@ flowchart LR
   screen. A conversation under about 2,000 tokens stays as it is.
 - **Saved scripts** of code mode show as "runs the saved script X"
   ([code mode](../architecture/code-mode.md), rule 8).
-- **`/memory` and `/fleet`** (`agentos code`) open a panel beside the conversation, 30 columns wide, or over its end
+- **`/memory` and `/fleet`** open a panel beside the conversation, 30 columns wide, or over its end
   in a narrow window. Tab moves the keys between panel and input. `/memory` shows what the agent recalled and saved
   and searches; `/fleet` shows the other agents that FleetOS knows, opens the messages with one and writes to it.
   A session that the person opened shows only as "open": FleetOS does not know whether it works. The list is read
   again when the panel opens, on mail, on news of a worker and when an agent comes or goes.
-- **Agents that come and go** are named on one quiet line, which is changed in place while it is the last one. During
+- **Agents that come and go** (`agentos code`) are named on one quiet line, which is changed in place while it is the last one. During
   a turn it waits for the end, and on the start screen it shows for a moment only.
 - **MCP sign-ins** are in `~/.config/agentos/mcp-auth.json`, by the address of the server, so they count in every
   project. Programs that run at the same time lock it while one of them renews a token. `agentos serve` has its own
@@ -80,7 +81,12 @@ flowchart LR
 - **`/gate`** is a panel of the same kind for the connections behind a gateway: what works, what needs a sign-in, and
   the latest calls. Enter tests the chosen one or opens its page to sign in; space turns it off or on for every client.
   It is read again when the panel opens, after each action, when a turn ends and when the terminal gets the focus.
-- **Messages of other agents** show as `⇄ name asks`. See [the editor server](acp-server.md).
+- **Messages of other agents** show as `⇄ name asks`, by the same rules as in [the editor server](acp-server.md) and
+  in the same files, named by the conversation. In `agentos code` the agent behind ACP keeps them; the plain chat does
+  it itself (`Post`), because its agent runs in the same process. One that arrives during `/context`, `/compact` or a
+  `!` command starts a turn afterwards. When a turn fails before the conversation has them, they wait for the next
+  message instead of failing again. For another model, `/reload` or a new nickname the old connection is closed before
+  the new one is made, because FleetOS gives a name to one connection at a time.
 - **Hooks.** `/hooks` lists the commands of the person that run at fixed moments. One that stops something, fails or
   has a message shows in the conversation; one that only works does not.
 - **Program status.** The chat tells the terminal what it does with OSC 7501, which Rex shows in its tabs: `idle`,
@@ -121,6 +127,7 @@ Not there: skills as commands (the model loads them itself), and answering while
 - `crates/agentos-cli/src/tui/view.rs`: `draw`, `approval_lines`, `draw_help`
 - `crates/agentos-cli/src/tui/transcript.rs`: `Transcript`, `render_tool`; `markdown.rs`, `wrap.rs`, `composer.rs`
 - `crates/agentos-cli/src/tui/memory.rs`, `fleet.rs`: the panels; drawn by `draw_side` in `view.rs`
+- `crates/agentos-cli/src/tui/post.rs`: `Post`, messages of other agents in the plain chat; `tests/chat_mail.rs`
 - `crates/agentos-cli/src/tui/status.rs`: `Status`, the program status; `crates/agentos-cli/src/hooked.rs`: `Hooked`
 - `crates/agentos-cli/src/approval.rs`: `grant_of`, `warnings`, shared with the editor server
 - `crates/agentos-cli/src/chat_text.rs`: live output, `/undo`, `/mcp`, `/context`, `/compact` and named files,

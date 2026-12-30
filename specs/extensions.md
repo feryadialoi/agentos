@@ -163,12 +163,15 @@ sequenceDiagram
     FleetOS->>Other: the answer
 ```
 
-- R-015: `channel` names a server whose messages of other agents reach the conversation, idle or working.
+- R-015: `channel` names a server whose messages of other agents reach the conversation, idle or working: in the plain
+  chat (`agentos`), in `agentos code` and in an editor. The plain chat was asked by 兴来大人 on 2026-12-30.
 - R-016: Such a message is shown with its sender and is never taken for the person's words. It allows nothing.
 - R-017: A message is kept until the conversation has it, also when the process ends.
 - R-018: After 10 such messages without one of the person, the model gets no more until the person says so.
   Why: two agents that answer each other never stop.
 - R-019: A conversation that is opened again keeps its name among the agents, unless another one has it.
+- R-028: The plain chat keeps its name when it gets another model or reads its configuration again.
+  Why: who asked before would otherwise write to a name that is gone.
 - R-025: `agentos code` says which other agents come and go, on one quiet line that is kept up to date and never cuts
   an answer. One that is back within 3 s is no news, and the model gets nothing of it. It follows
   `fleetos events --sessions`; with a FleetOS that does not know the flag it says nothing. Approved on 2026-12-30.

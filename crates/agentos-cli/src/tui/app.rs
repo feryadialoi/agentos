@@ -2128,6 +2128,11 @@ impl App {
                 // A typed `provider/model` not in the list is used as is.
                 let model = chosen.or_else(|| (typed.contains('/')).then_some(typed));
                 match model {
+                    // Another agent wrote while the list was open.
+                    Some(_) if self.running() => {
+                        self.toast("stop the running answer before switching models");
+                        Vec::new()
+                    }
                     Some(m) if m != self.model => {
                         self.model = m.clone();
                         self.phase = Phase::Starting;
@@ -2510,10 +2515,7 @@ impl App {
                 match (m.role, b) {
                     (Role::User, ContentBlock::Text { text }) => {
                         for letter in crate::acp::content::letters(text) {
-                            let note = &letter.update()["_meta"]["agentos.dev/mail"];
-                            if let Some(mail) = fleet::Mail::of(note) {
-                                self.transcript.push(Entry::Mail(mail));
-                            }
+                            self.transcript.push(Entry::Mail((&letter).into()));
                         }
                         let text = crate::acp::content::persons_text(text, has_results);
                         let Some(text) = text else { continue };

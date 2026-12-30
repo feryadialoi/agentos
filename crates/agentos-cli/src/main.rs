@@ -728,7 +728,8 @@ async fn try_build_agent(
     approvals: Option<Arc<dyn ApprovalHandler>>,
 ) -> Result<Option<Agent>> {
     let fallback = model_fallback_of(resolved);
-    let builder = build_agent_builder(resolved, &fallback, store, approvals, None, None).await?;
+    let builder =
+        build_agent_builder(resolved, &fallback, store, approvals, None, None, None).await?;
     // Only its owner uses the command line.
     let agent = match builder.owner_runs(true).build() {
         Ok(agent) => Some(agent),
@@ -858,7 +859,8 @@ fn model_note(resolved: &ResolvedConfig) -> String {
 
 /// Assembles the agent builder from resolved configuration (open-ended so
 /// `serve` can compose on top with a mock fallback). `host` is what a code
-/// editor adds to the agent.
+/// editor adds to the agent. `listener` takes the messages of other agents
+/// where there is no editor.
 async fn build_agent_builder(
     resolved: &ResolvedConfig,
     model_fallback: &agentos::ModelFallback,
@@ -866,6 +868,7 @@ async fn build_agent_builder(
     approvals: Option<Arc<dyn ApprovalHandler>>,
     memory: Option<Arc<dyn agentos_memory::Memory>>,
     host: Option<&crate::acp::host::HostSession>,
+    listener: Option<agentos::mcp_registration::Listener>,
 ) -> Result<AgentBuilder> {
     // No persona here: the interactive modes (TUI, run, REPL) answer as
     // plain agentos. Bot mode adds the companion persona with
@@ -1027,12 +1030,18 @@ async fn build_agent_builder(
             otherwise: gate,
         });
     }
+    let listening = listener.map(|listener| agentos::mcp_registration::HostServers {
+        // Where they start without a host, too.
+        folder: std::env::current_dir().unwrap_or_else(|_| resolved.workspace.clone()),
+        listener: Some(listener),
+        ..Default::default()
+    });
     let (mut builder, loaded) = agentos::mcp_registration::register_with(
         builder,
         &resolved.workspace,
         gate,
         None,
-        host.map(|host| &host.servers),
+        host.map(|host| &host.servers).or(listening.as_ref()),
         &resolved.extensions,
     )
     .await
@@ -1595,6 +1604,7 @@ async fn serve(
         Some(store.clone()),
         None,
         memory.clone(),
+        None,
         None,
     )
     .await?;

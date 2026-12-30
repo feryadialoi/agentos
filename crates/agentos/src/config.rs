@@ -95,7 +95,7 @@ pub struct Config {
     pub permission_cards: Option<PermissionCards>,
     /// The color of the dragon in the terminal chat: `"green"` (the default),
     /// `"cyan"`, `"blue"`, `"violet"`, `"pink"`, `"red"` or `"gold"`, or one
-    /// of the dark ones: `"obsidian"`, `"midnight"` or `"shadow"`.
+    /// of the dark ones: `"onyx"`, `"obsidian"`, `"midnight"` or `"shadow"`.
     #[serde(rename = "mascotColor")]
     pub mascot_color: Option<MascotColor>,
     /// A bare model spec (`..."openai/gpt-5"`) or a `[model]` section
@@ -351,6 +351,8 @@ pub enum MascotColor {
     Pink,
     Red,
     Gold,
+    /// Charcoal all over, with a silver eye.
+    Onyx,
     /// Charcoal with crimson wings and an amber eye.
     Obsidian,
     /// Navy with violet wings and an ice blue eye.
@@ -360,7 +362,7 @@ pub enum MascotColor {
 }
 
 impl MascotColor {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Green,
         Self::Cyan,
         Self::Blue,
@@ -368,6 +370,7 @@ impl MascotColor {
         Self::Pink,
         Self::Red,
         Self::Gold,
+        Self::Onyx,
         Self::Obsidian,
         Self::Midnight,
         Self::Shadow,
@@ -383,6 +386,7 @@ impl MascotColor {
             Self::Pink => "pink",
             Self::Red => "red",
             Self::Gold => "gold",
+            Self::Onyx => "onyx",
             Self::Obsidian => "obsidian",
             Self::Midnight => "midnight",
             Self::Shadow => "shadow",

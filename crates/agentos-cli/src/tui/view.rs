@@ -2025,7 +2025,7 @@ mod tests {
         assert!(s[1].contains('█'), "the dragon: {}", s[1]);
         assert!(s[2].contains("opencode/glm-5.3"), "{}", s[2]);
         assert!(s[3].contains("~/Project/app · main"), "{}", s[3]);
-        assert!(s[7].contains("fix the failing test"), "{}", s[7]);
+        assert!(s[8].contains("fix the failing test"), "{}", s[8]);
 
         // A new chat: the same header above the key list. A narrow window
         // keeps the words.

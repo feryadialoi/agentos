@@ -10,58 +10,64 @@ use ratatui::text::Span;
 
 use super::theme::{self, Rgb, blend};
 
-pub const COLS: u16 = 18;
-pub const ROWS: u16 = 5;
+pub const COLS: u16 = 14;
+pub const ROWS: u16 = 6;
 
 /// Each cell holds two pixels, one above the other: the body `g`, the wing
 /// `d`, the horns and belly `l` and the eye `e`. What is not drawn shows the
 /// terminal.
-type Frame = [&'static str; 10];
+type Frame = [&'static str; 12];
 
 const REST: Frame = [
-    "............l..l..",
-    "............gggg..",
-    "....ddd....ggegggg",
-    "...ddddd...ggggggg",
-    "...dddddd..gggg...",
-    "...d..dddggggl....",
-    "g......dggggll....",
-    "gg...ggggggglll...",
-    ".gggggggggggll....",
-    "......gg..gg......",
+    ".......l...l..",
+    "..dd...ggggg..",
+    ".dddd..gggeggg",
+    ".ddddd.ggggggg",
+    ".d.dddggggg...",
+    "....ddgggll...",
+    "....dggggll...",
+    "g..gggggglll..",
+    "gg.ggggggll...",
+    ".gggggggglll..",
+    "..gggggggll...",
+    "...gg..gg.....",
 ];
 
 const WINGS_UP: Frame = [
-    "....dd......l..l..",
-    "...dddd.....gggg..",
-    "...ddddd...ggegggg",
-    "...d.dddd..ggggggg",
-    "......ddd..gggg...",
-    ".......ddggggl....",
-    ".g.....dggggll....",
-    "gg...ggggggglll...",
-    ".gggggggggggll....",
-    "......gg..gg......",
+    ".dd....l...l..",
+    "dddd...ggggg..",
+    "ddddd..gggeggg",
+    "d.ddd..ggggggg",
+    "...dddggggg...",
+    "....ddgggll...",
+    ".g..dggggll...",
+    "gg.gggggglll..",
+    "g..ggggggll...",
+    ".gggggggglll..",
+    "..gggggggll...",
+    "...gg..gg.....",
 ];
 
 /// The wing lies over the body, clear of the tail.
 const WINGS_DOWN: Frame = [
-    "............l..l..",
-    "............gggg..",
-    "...........ggegggg",
-    "...........ggggggg",
-    "...........gggg...",
-    "......dddggggl....",
-    "g....ddddgggll....",
-    "gg...ddddggglll...",
-    ".ggggddgggggll....",
-    "......gg..gg......",
+    ".......l...l..",
+    ".......ggggg..",
+    ".......gggeggg",
+    ".......ggggggg",
+    "......ggggg...",
+    "....dddggll...",
+    "...dddddgll...",
+    "g..dddddglll..",
+    "gg.ddddgggll..",
+    ".gggddggglll..",
+    "..gggggggll...",
+    "...gg..gg.....",
 ];
 
 const BLINK: Frame = [
     REST[0],
     REST[1],
-    "....ddd....ggggggg",
+    ".dddd..ggggggg",
     REST[3],
     REST[4],
     REST[5],
@@ -69,6 +75,8 @@ const BLINK: Frame = [
     REST[7],
     REST[8],
     REST[9],
+    REST[10],
+    REST[11],
 ];
 
 const FLAP: [&Frame; 4] = [&REST, &WINGS_UP, &REST, &WINGS_DOWN];
@@ -102,6 +110,13 @@ impl Scales {
             M::Pink => Self::bright((236, 112, 176), Color::LightMagenta, Color::Magenta),
             M::Red => Self::bright((232, 92, 86), Color::LightRed, Color::Red),
             M::Gold => Self::bright((236, 178, 62), Color::LightYellow, Color::Yellow),
+            // The wing is lighter than the body, to show on a black terminal.
+            M::Onyx => Self {
+                body: theme::exact((50, 52, 61), Color::DarkGray),
+                wing: theme::exact((74, 77, 90), Color::DarkGray),
+                light: theme::exact((96, 100, 114), Color::Gray),
+                eye: Some(theme::exact((214, 222, 235), Color::White)),
+            },
             M::Obsidian => Self {
                 body: theme::exact((74, 78, 92), Color::DarkGray),
                 wing: theme::exact((158, 38, 52), Color::Red),
@@ -226,12 +241,19 @@ mod tests {
     // spec: agentos-code.R-026
     #[test]
     fn the_wing_never_touches_the_tail() {
-        // The tail is what stands up at the left end.
         for frame in FLAP {
-            for row in &frame[..8] {
-                let tail = row.bytes().take_while(|p| *p == b'g').count().max(2);
-                let wing = row.find('d').unwrap_or(COLS as usize);
-                assert!(wing > tail, "{row}");
+            let places = |pixel: u8| {
+                let rows = frame.iter().enumerate();
+                rows.flat_map(move |(y, row)| {
+                    let row = row.bytes().enumerate();
+                    row.filter(move |(_, p)| *p == pixel)
+                        .map(move |(x, _)| (x, y))
+                })
+            };
+            // The tail is what stands up at the left end.
+            for (x, y) in places(b'g').filter(|(x, y)| *x < 2 && *y < 9) {
+                let near = |(a, b): (usize, usize)| a.abs_diff(x) < 2 && b.abs_diff(y) < 2;
+                assert!(!places(b'd').any(near), "{frame:?}");
             }
         }
     }
@@ -240,6 +262,7 @@ mod tests {
     #[test]
     fn a_dark_one_has_an_eye_that_glows_and_closes() {
         for color in [
+            MascotColor::Onyx,
             MascotColor::Obsidian,
             MascotColor::Midnight,
             MascotColor::Shadow,

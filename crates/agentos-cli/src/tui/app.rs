@@ -302,6 +302,7 @@ fn listed(setting: Setting) -> Vec<(&'static str, &'static str)> {
         Setting::MascotColor => MascotColor::ALL
             .map(|color| {
                 let what = match color {
+                    MascotColor::Onyx => "dark: all charcoal, silver eye",
                     MascotColor::Obsidian => "dark: charcoal, crimson wings, amber eye",
                     MascotColor::Midnight => "dark: navy, violet wings, ice blue eye",
                     MascotColor::Shadow => "dark: plum, teal wings, gold eye",

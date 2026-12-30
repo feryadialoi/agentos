@@ -140,7 +140,7 @@
       ]
     },
     "mascotColor": {
-      "description": "The color of the dragon in the terminal chat: `\"green\"` (the default),\n`\"cyan\"`, `\"blue\"`, `\"violet\"`, `\"pink\"`, `\"red\"` or `\"gold\"`, or one\nof the dark ones: `\"obsidian\"`, `\"midnight\"` or `\"shadow\"`.",
+      "description": "The color of the dragon in the terminal chat: `\"green\"` (the default),\n`\"cyan\"`, `\"blue\"`, `\"violet\"`, `\"pink\"`, `\"red\"` or `\"gold\"`, or one\nof the dark ones: `\"onyx\"`, `\"obsidian\"`, `\"midnight\"` or `\"shadow\"`.",
       "anyOf": [
         {
           "$ref": "#/$defs/MascotColor"
@@ -1086,6 +1086,11 @@
             "red",
             "gold"
           ]
+        },
+        {
+          "description": "Charcoal all over, with a silver eye.",
+          "type": "string",
+          "const": "onyx"
         },
         {
           "description": "Charcoal with crimson wings and an amber eye.",

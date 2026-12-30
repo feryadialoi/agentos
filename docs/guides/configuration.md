@@ -83,7 +83,7 @@ In a `list` you choose with the arrows and enter, or by number. Esc denies, and 
 }
 ```
 
-The colors are `green`, `cyan`, `blue`, `violet`, `pink`, `red` and `gold`. Three are dark, with an eye that glows: `obsidian` (charcoal, crimson wings), `midnight` (navy, violet wings) and `shadow` (plum, teal wings). `/config` shows each one on the dragon while you move through the list; enter keeps it.
+The colors are `green`, `cyan`, `blue`, `violet`, `pink`, `red` and `gold`. Four are dark, with an eye that glows: `onyx` (charcoal all over), `obsidian` (charcoal, crimson wings), `midnight` (navy, violet wings) and `shadow` (plum, teal wings). `/config` shows each one on the dragon while you move through the list; enter keeps it.
 
 ## Changes while the chat is open
 

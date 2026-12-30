@@ -28,6 +28,7 @@ use self::content::Prompt;
 use self::host::{AskUser, EditorFiles, HostSession, SystemPrompt};
 use self::records::{Record, Records, now_ms, rfc3339, same_folder};
 use self::rpc::{AUTH_REQUIRED, Client, INVALID_REQUEST, RpcError, lock};
+pub(crate) use self::session::stop_servers;
 use self::session::{Abilities, Conversation, Parts, Session, Settings};
 use self::setup::SignIn;
 use crate::config_resolve::ResolvedConfig;
@@ -502,12 +503,11 @@ impl Server {
         let mut settings = Settings::new(&resolved, models.unwrap_or_default());
         let host = self.host(abilities, id, params, system, &cwd, &resolved)?;
 
-        let (conversation, store, kept) = match live {
+        let (conversation, store, kept) = match &live {
             Some(session) => {
                 lock(&self.sessions).remove(id);
                 session.close("resume").await;
-                let old = lock(&session.settings).clone();
-                (settings.mode, settings.model) = (old.mode, old.model);
+                settings.keep_open(&lock(&session.settings), &resolved);
                 let conversation = lock(&session.conversation).clone();
                 (
                     conversation,
@@ -559,7 +559,11 @@ impl Server {
         if let Some(title) = title {
             session.update(&json!({ "sessionUpdate": "session_info_update", "title": title }));
         }
-        let answer = session.setup_json();
+        let mut answer = session.setup_json();
+        if let Some(old) = live {
+            let changes = session.take_over(&old);
+            answer["_meta"] = json!({ "agentos.dev/reloaded": changes });
+        }
         lock(&self.sessions).insert(id.to_owned(), session);
         Ok(answer)
     }

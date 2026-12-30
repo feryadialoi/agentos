@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use agentos::Config;
+use agentos::config::{PermissionCards, ToolCallView};
 use anyhow::{Context as _, Result, anyhow};
 use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::{CstInputValue, CstObject, CstRootNode};
@@ -21,6 +22,22 @@ pub enum Setting {
     Model,
     /// The colors of the terminal chat.
     Theme,
+    /// How much of each tool call shows there.
+    ToolCalls,
+    /// How it asks there before a tool runs.
+    PermissionCards,
+}
+
+impl Setting {
+    /// It is typed, not chosen from a list.
+    pub fn is_typed(self) -> bool {
+        matches!(self, Self::UserNickname | Self::AgentNickname)
+    }
+
+    /// It is one of a few words, each of which says what it does.
+    pub fn is_listed(self) -> bool {
+        matches!(self, Self::ToolCalls | Self::PermissionCards)
+    }
 }
 
 /// The settings as they count in one folder, the file of the project
@@ -31,6 +48,8 @@ pub struct Settings {
     pub agent_nickname: Option<String>,
     pub model: Option<String>,
     pub theme: Option<String>,
+    pub tool_calls: ToolCallView,
+    pub permission_cards: PermissionCards,
     /// The file they are saved in, as it is shown.
     pub file: String,
 }
@@ -45,6 +64,8 @@ impl Settings {
             agent_nickname: Some(resolved.agent_name),
             model: resolved.model,
             theme: resolved.theme,
+            tool_calls: resolved.tool_calls,
+            permission_cards: resolved.permission_cards,
             file: Config::user_file().map_or_else(String::new, |f| crate::tui::home_relative(&f)),
         })
     }
@@ -55,6 +76,8 @@ impl Settings {
             Setting::AgentNickname => self.agent_nickname.as_deref(),
             Setting::Model => self.model.as_deref(),
             Setting::Theme => self.theme.as_deref(),
+            Setting::ToolCalls => Some(self.tool_calls.as_str()),
+            Setting::PermissionCards => Some(self.permission_cards.as_str()),
         }
     }
 }
@@ -116,6 +139,8 @@ fn changed(text: &str, setting: Setting, value: Option<&str>) -> Result<String> 
         Setting::UserNickname => put(&section(&top, "user")?, "nickname", value),
         Setting::AgentNickname => put(&section(&top, "agent")?, "nickname", value),
         Setting::Theme => put(&top, "theme", value),
+        Setting::ToolCalls => put(&top, "toolCalls", value),
+        Setting::PermissionCards => put(&top, "permissionCards", value),
         // It can be a section of its own too.
         Setting::Model => match top.object_value("model") {
             Some(model) => put(&model, "name", value),
@@ -164,6 +189,8 @@ mod tests {
         let named = changed(&file, Setting::UserNickname, Some("Aloi \"A\"")).unwrap();
         let named = changed(&named, Setting::AgentNickname, Some("智能")).unwrap();
         let named = changed(&named, Setting::Model, Some("c/d")).unwrap();
+        let named = changed(&named, Setting::ToolCalls, Some("collapsed")).unwrap();
+        let named = changed(&named, Setting::PermissionCards, Some("letters")).unwrap();
         for kept in [
             "// mine",
             "// the good one",
@@ -174,6 +201,8 @@ mod tests {
         }
         let config: Config = json5::from_str(&named).unwrap();
         assert_eq!(config.model_name().as_deref(), Some("c/d"));
+        assert_eq!(config.tool_calls, Some(ToolCallView::Collapsed));
+        assert_eq!(config.permission_cards, Some(PermissionCards::Letters));
         assert_eq!(config.user.unwrap().nickname.unwrap(), "Aloi \"A\"");
         assert_eq!(config.agent.unwrap().nickname.unwrap(), "智能");
 

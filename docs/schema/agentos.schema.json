@@ -181,6 +181,17 @@
         }
       ]
     },
+    "permissionCards": {
+      "description": "How the terminal chat asks before a tool runs: `\"list\"` (the default)\nhas one answer per row, chosen with the arrows and enter or by number;\n`\"letters\"` has them in one row, answered with y, a or n.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PermissionCards"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "permissions": {
       "anyOf": [
         {
@@ -249,6 +260,17 @@
         "null"
       ],
       "default": null
+    },
+    "toolCalls": {
+      "description": "How much of each tool call the terminal chat shows: `\"collapsed\"`,\n`\"preview\"` (the default) or `\"expanded\"`. A click opens one, and\n`/tools` changes all of them until the chat ends.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ToolCallView"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "user": {
       "anyOf": [
@@ -1301,6 +1323,21 @@
       },
       "additionalProperties": false
     },
+    "PermissionCards": {
+      "description": "How the terminal chat asks before a tool runs.",
+      "oneOf": [
+        {
+          "description": "One answer per row, chosen with the arrows and enter or by number.",
+          "type": "string",
+          "const": "list"
+        },
+        {
+          "description": "The answers in one row, each with its letter.",
+          "type": "string",
+          "const": "letters"
+        }
+      ]
+    },
     "PermissionsSection": {
       "type": "object",
       "properties": {
@@ -1910,6 +1947,27 @@
         }
       },
       "additionalProperties": false
+    },
+    "ToolCallView": {
+      "description": "How much of a tool call the terminal chat shows.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "expanded"
+          ]
+        },
+        {
+          "description": "One row.",
+          "type": "string",
+          "const": "collapsed"
+        },
+        {
+          "description": "The row and the first lines of what it did.",
+          "type": "string",
+          "const": "preview"
+        }
+      ]
     },
     "UserSection": {
       "description": "`user`: the person at this machine. Bots for other people do not use it.",

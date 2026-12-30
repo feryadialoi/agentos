@@ -858,6 +858,58 @@ async fn tool_servers_of_the_editor_run_in_the_folder_of_the_session() {
     assert!(answered.contains(&expected), "{answered}");
 }
 
+// spec: agentos-code.R-018
+#[tokio::test]
+async fn resuming_an_open_session_loads_what_was_added_since() {
+    let home = Home::new([say("one"), say("two")]).await;
+    let mut editor = home.editor();
+    editor.hello(abilities()).await;
+    let session = editor.new_session(&home.project()).await;
+    let effort = json!({ "sessionId": session, "configId": "effort", "value": "high" });
+    editor.request("session/set_config_option", effort).await;
+    editor.prompt(&session, "count").await;
+    editor.take();
+
+    // A file with a mistake leaves the session as it is.
+    let params = json!({ "sessionId": session, "cwd": home.project() });
+    home.write_config(&json!({ "no such setting": 1 }));
+    let broken = editor.try_request("session/resume", params.clone()).await;
+    assert!(broken.is_err());
+    home.configure(json!({}));
+    editor.prompt(&session, "/mcp").await;
+
+    let server = json!({ "command": "/bin/sh", "args": ["-c", SERVER] });
+    home.configure(json!({ "mcpServers": { "added": server } }));
+    let skill = home.folder("project/.agents/skills/release-notes");
+    let text = "---\nname: release-notes\ndescription: Writes them\n---\nWrite them.\n";
+    std::fs::write(skill.join("SKILL.md"), text).unwrap();
+    editor.take();
+    let now = editor.request("session/resume", params).await;
+    assert_eq!(
+        now["_meta"]["agentos.dev/reloaded"],
+        "reloaded: new MCP server added; new skill release-notes"
+    );
+    let options = now["configOptions"].as_array().unwrap();
+    let effort = options.iter().find(|option| option["id"] == "effort");
+    assert_eq!(effort.unwrap()["currentValue"], "high");
+
+    editor.prompt(&session, "/mcp").await;
+    let shown = editor.take();
+    let commands = json!(of(&shown, "available_commands_update")).to_string();
+    assert!(commands.contains("release-notes"), "{commands}");
+    let servers = text_of(&shown, "agent_message_chunk");
+    assert!(
+        servers.contains("- **added**: connected, 1 tool"),
+        "{servers}"
+    );
+    editor.prompt(&session, "go on").await;
+    let asked = home.model.last_request();
+    assert!(
+        asked.contains("count") && asked.contains("go on"),
+        "{asked}"
+    );
+}
+
 /// Has a tool that runs the tool named in its input, and one for scripts.
 const GATEWAY: &str = r#"
 while read -r line; do

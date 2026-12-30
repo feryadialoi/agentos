@@ -5,6 +5,7 @@
 
 use std::time::Instant;
 
+use agentos::config::PermissionCards;
 use agentos_codemode::tools::EXECUTE_TOOL_NAME;
 use agentos_tools::web_fetch::WEB_FETCH;
 use ratatui::Frame;
@@ -136,10 +137,10 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
     let asked = app.approvals.front().filter(|_| !picking);
     let asked = asked.map(|a| {
         let waiting = app.approvals.len() - 1;
-        approval_lines(a, waiting, text_w, main.height as usize)
+        approval_lines(a, waiting, text_w, main.height as usize, app.cards)
     });
     let panel_h = match &asked {
-        Some((lines, _)) => lines.len() as u16 + 2,
+        Some(card) => card.lines.len() as u16 + 2,
         None => comp_rows + 3 + room,
     };
     let chips_h = u16::from(!app.attachments.is_empty());
@@ -158,7 +159,7 @@ pub fn draw(f: &mut Frame, app: &mut App) -> FrameInfo {
         draw_queue(f, app, queue, text_w);
     }
     match asked {
-        Some((lines, buttons)) => draw_approval(f, app, panel, lines, buttons),
+        Some(card) => draw_approval(f, app, panel, card),
         None => draw_composer(f, app, panel, room, comp_layout, comp_rows),
     }
     draw_status(f, app, status);
@@ -842,32 +843,103 @@ fn draw_welcome(f: &mut Frame, app: &App, r: Rect) {
 /// Where in the card an answer is.
 type Buttons = Vec<(Answer, Rect)>;
 
-/// A question with several ways to go on, one per row.
-fn question_lines(question: &Question, w: usize) -> (Vec<Line<'static>>, Buttons) {
+/// The text of a card, where its answers are in it, and where the person
+/// types.
+struct Card {
+    lines: Vec<Line<'static>>,
+    buttons: Buttons,
+    cursor: Option<(u16, u16)>,
+}
+
+/// A question and the ways to answer it. `height` is that of the window.
+fn question_lines(
+    a: &super::app::PendingApproval,
+    question: &Question,
+    w: usize,
+    height: usize,
+) -> Card {
     let title = Span::styled(question.title.clone(), theme::bold());
     let mut out = wrap(&[title], w, &[], &[]);
+    let most = (height / 3).max(1);
+    if out.len() > most {
+        out.truncate(most);
+        out.push(Line::styled("…", theme::dim()));
+    }
     if !question.about.is_empty() {
         let about = Span::styled(question.about.clone(), theme::dim());
         out.extend(wrap(&[about], w, &[], &[]).into_iter().take(4));
     }
     out.push(Line::default());
-    let mut buttons = Vec::new();
-    let choices = question.choices.iter().enumerate();
-    let choices = choices.map(|(at, words)| {
-        let key = (at + 1).to_string();
-        (Answer::Choice(at), key, words.clone(), theme::ACCENT)
-    });
-    let leave = (Answer::Deny, "esc".into(), "leave it".into(), theme::WARN);
-    for (answer, key, words, color) in choices.chain([leave]) {
-        let words = truncate(&words, w.saturating_sub(6));
-        let wide = 3 + key.len() + width(&words);
-        buttons.push((answer, Rect::new(0, out.len() as u16, wide as u16, 1)));
-        out.push(Line::from(vec![
-            Span::styled(format!(" {key} "), theme::button(color)),
-            Span::raw(format!(" {words}")),
-        ]));
+    // Long answers show in full where there is room.
+    let card = answer_rows(a, w, 3, out.clone());
+    match card.lines.len() + 6 > height {
+        true => answer_rows(a, w, 1, out),
+        false => card,
     }
-    (out, buttons)
+}
+
+/// The answers of a card below `out`, each in at most `most` rows; the
+/// chosen one stands out, and takes the words where it asks for some.
+fn answer_rows(
+    a: &super::app::PendingApproval,
+    w: usize,
+    most: usize,
+    mut out: Vec<Line<'static>>,
+) -> Card {
+    let (mut buttons, mut cursor) = (Vec::new(), None);
+    for (at, (answer, words)) in a.rows().into_iter().enumerate() {
+        let (key, color) = match answer {
+            Answer::Deny => ("esc".to_owned(), theme::WARN),
+            _ => ((at + 1).to_string(), theme::ACCENT),
+        };
+        let chosen = at == a.draft.at;
+        let takes_words = matches!(answer, Answer::Say(_));
+        let first = out.len();
+        let indent = key.len() + 3;
+        let lead = [
+            Span::styled(format!(" {key} "), theme::button(color)),
+            Span::raw(" "),
+        ];
+        let gap = [Span::raw(" ".repeat(indent))];
+        if takes_words && !a.draft.text.is_empty() {
+            // The hard space is where the cursor stands.
+            let text = Span::raw(format!("{}\u{a0}", a.draft.text));
+            let rows = wrap(&[text], w, &lead, &gap);
+            // The end of a long answer is what is being typed.
+            let skipped = rows.len().saturating_sub(most);
+            out.extend(rows.into_iter().skip(skipped));
+            let end = out.last().map_or(0, Line::width).saturating_sub(1);
+            cursor = chosen.then_some((end as u16, out.len() as u16 - 1));
+        } else {
+            let style = if takes_words {
+                theme::dim()
+            } else {
+                Style::default()
+            };
+            // As much as fits in the rows that it can have.
+            let room = (w.saturating_sub(indent) * most).saturating_sub((most - 1) * 8);
+            let words = Span::styled(truncate(&words, room), style);
+            let rows = wrap(&[words], w, &lead, &gap);
+            out.extend(rows.into_iter().take(most));
+            if chosen && takes_words {
+                cursor = Some((indent as u16, first as u16));
+            }
+        }
+        if chosen {
+            for line in &mut out[first..] {
+                let wide = line.width();
+                line.push_span(Span::raw(" ".repeat(w.saturating_sub(wide))));
+                line.style = theme::chosen();
+            }
+        }
+        let high = (out.len() - first) as u16;
+        buttons.push((answer, Rect::new(0, first as u16, w as u16, high)));
+    }
+    Card {
+        lines: out,
+        buttons,
+        cursor,
+    }
 }
 
 /// The script in the input of a gateway's tool, below the tools it names.
@@ -912,9 +984,10 @@ fn approval_lines(
     waiting: usize,
     w: usize,
     height: usize,
-) -> (Vec<Line<'static>>, Buttons) {
+    cards: PermissionCards,
+) -> Card {
     if let Some(question) = &a.question {
-        return question_lines(question, w);
+        return question_lines(a, question, w, height);
     }
     let get = |k: &str| a.input.get(k).and_then(Value::as_str);
     let (text, language) = match (a.tool.as_str(), &a.change) {
@@ -947,7 +1020,12 @@ fn approval_lines(
         .collect();
 
     // The answers always fit, and some of the conversation with them.
-    let room = height.saturating_sub(warnings.len() + 8).clamp(1, 26);
+    let answers = match cards {
+        PermissionCards::List => a.rows().len(),
+        PermissionCards::Letters => 1,
+    };
+    let room = height.saturating_sub(warnings.len() + 7 + answers);
+    let room = room.clamp(1, 26);
     let lines = code::lines(language, &text);
     let mut hidden = lines.len().saturating_sub(8);
     let mut body: Vec<Line> = lines
@@ -986,6 +1064,9 @@ fn approval_lines(
     out.extend(body);
     out.extend(warnings);
     out.push(Line::default());
+    if cards == PermissionCards::List {
+        return answer_rows(a, w, if height >= 30 { 3 } else { 1 }, out);
+    }
 
     let always = a.always.as_ref().map(|covers| {
         // The rest of the row: three keys, the other words and the gaps.
@@ -1017,17 +1098,15 @@ fn approval_lines(
         spans.push(Span::raw(format!(" {words}   ")));
     }
     out.push(Line::from(spans));
-    (out, buttons)
+    Card {
+        lines: out,
+        buttons,
+        cursor: None,
+    }
 }
 
 /// The question about a tool call, in the place of the input.
-fn draw_approval(
-    f: &mut Frame,
-    app: &mut App,
-    r: Rect,
-    lines: Vec<Line<'static>>,
-    buttons: Buttons,
-) {
+fn draw_approval(f: &mut Frame, app: &mut App, r: Rect, card: Card) {
     draw_surface(f, r, theme::WARN, Edge::Fade);
     let inner = Rect {
         x: r.x + 2,
@@ -1035,7 +1114,10 @@ fn draw_approval(
         width: r.width.saturating_sub(4),
         height: r.height.saturating_sub(2),
     };
-    f.render_widget(Paragraph::new(lines), inner);
+    f.render_widget(Paragraph::new(card.lines), inner);
+    if let Some((x, y)) = card.cursor.filter(|(_, y)| *y < inner.height) {
+        draw_cursor(f, app, inner.x + x, inner.y + y);
+    }
     let place = |(answer, at): (Answer, Rect)| {
         let button = Rect {
             x: inner.x + at.x,
@@ -1044,7 +1126,7 @@ fn draw_approval(
         };
         (button.intersection(inner), answer)
     };
-    app.regions.buttons = buttons.into_iter().map(place).collect();
+    app.regions.buttons = card.buttons.into_iter().map(place).collect();
     app.regions.texts.push(inner);
 }
 
@@ -1649,6 +1731,7 @@ fn draw_picker(f: &mut Frame, app: &mut App, input: Rect, room: u16) {
             let name = row.map_or("", |(_, name, _)| name);
             match app.setting {
                 Setting::Model => (name, "type to filter, or type provider/model"),
+                setting if setting.is_listed() => (name, row.map_or("", |(_, _, what)| what)),
                 _ => (name, "type a name; empty takes it out"),
             }
         }
@@ -1682,7 +1765,7 @@ fn draw_picker(f: &mut Frame, app: &mut App, input: Rect, room: u16) {
         0 if p.kind == PickerKind::Skills && p.items.is_empty() => {
             "none yet, add one as .agents/skills/<name>/SKILL.md".to_owned()
         }
-        _ if p.kind == PickerKind::Setting && app.setting != Setting::Model => {
+        _ if p.kind == PickerKind::Setting && app.setting.is_typed() => {
             "enter saves, esc goes back".to_owned()
         }
         0 => "nothing matches".to_owned(),
@@ -1729,7 +1812,8 @@ fn draw_picker(f: &mut Frame, app: &mut App, input: Rect, room: u16) {
                 | PickerKind::Hooks
                 | PickerKind::Config
                 | PickerKind::Choice(_)
-        ) {
+        ) || (p.kind == PickerKind::Setting && app.setting.is_listed())
+        {
             let name = truncate(&it.label, names.min(cols));
             let about = truncate(&it.detail, cols.saturating_sub(names + 2));
             let gap = " ".repeat(names.saturating_sub(width(&name)) + 2);
@@ -1890,6 +1974,7 @@ mod tests {
                 change: None,
                 question: None,
                 always: Some("`echo`".into()),
+                draft: Default::default(),
             });
         };
         let models = |app: &mut App| {
@@ -1922,8 +2007,11 @@ mod tests {
                     let roomy = w >= 44 && h >= 12;
                     if name == "ask" && roomy {
                         assert_eq!(app.regions.buttons.len(), 3, "{w}x{h}");
-                        let keys = s.iter().find(|l| l.contains(" allow")).expect("answers");
-                        assert!(keys.contains("deny"), "{w}x{h}: {keys}");
+                        // Each stands on the screen where a click finds it.
+                        for (at, words) in ["allow", "always", "deny"].iter().enumerate() {
+                            let row = &s[app.regions.buttons[at].0.y as usize];
+                            assert!(row.contains(words), "{w}x{h}: {row}");
+                        }
                     }
                     if name == "models" && roomy {
                         assert!(s.iter().any(|l| l.contains("switch the model")), "{w}x{h}");
@@ -1997,6 +2085,7 @@ mod tests {
     #[test]
     fn approval_card_shows_command_and_buttons() {
         let mut app = sample();
+        app.cards = PermissionCards::Letters;
         app.approval_requested(crate::tui::app::PendingApproval {
             id: 1,
             tool: "shell".into(),
@@ -2006,6 +2095,7 @@ mod tests {
             change: None,
             question: None,
             always: Some("`git commit`".into()),
+            draft: Default::default(),
         });
         let s = screen(&mut app, 90, 24);
         if std::env::var("SHOW").is_ok() {
@@ -2245,7 +2335,9 @@ mod tests {
                 title: "Plan: specs/discount.md".into(),
                 about: "2 requirements, 2 tasks".into(),
                 choices: vec!["Approve, ask me before changes".into(), "Change it".into()],
+                takes_words: false,
             }),
+            draft: Default::default(),
         });
         // Auto-approve leaves it to the person.
         assert_eq!(app.approvals.len(), 1);
@@ -2260,8 +2352,7 @@ mod tests {
                 assert_eq!(button.unwrap().0.y as usize, row(text));
             }
         }
-        // Neither enter nor a number without a choice answers.
-        assert!(app.on_key(KeyCode::Enter.into()).is_empty());
+        // A number without a choice is no answer.
         assert!(app.on_key(KeyCode::Char('3').into()).is_empty());
         app.on_key(KeyCode::PageUp.into());
         assert_eq!(app.scroll, 10);
@@ -2284,12 +2375,58 @@ mod tests {
             question: None,
             warnings: vec!["Careful: runs as root.".into()],
             always: None,
+            draft: Default::default(),
         });
-        let s = screen(&mut app, 90, 30).join("\n");
-        assert!(s.contains("Careful: runs as root."), "{s}");
-        assert!(s.contains("… 2 more lines"), "{s}");
-        assert!(!s.contains("always allow"), "{s}");
-        let offered: Vec<Answer> = app.regions.buttons.iter().map(|(_, a)| *a).collect();
-        assert_eq!(offered, [Answer::Allow, Answer::Deny]);
+        for (cards, no) in [
+            (PermissionCards::List, Answer::Say(String::new())),
+            (PermissionCards::Letters, Answer::Deny),
+        ] {
+            app.cards = cards;
+            let s = screen(&mut app, 90, 30).join("\n");
+            assert!(s.contains("Careful: runs as root."), "{s}");
+            assert!(s.contains("… 2 more lines"), "{s}");
+            assert!(!s.contains("always allow"), "{s}");
+            let offered: Vec<Answer> = app.regions.buttons.iter().map(|b| b.1.clone()).collect();
+            assert_eq!(offered, [Answer::Allow, no]);
+        }
+    }
+
+    // spec: agentos-code.R-021
+    #[test]
+    fn long_answers_show_in_full_and_words_wrap_in_their_row() {
+        use crossterm::event::KeyCode;
+        let mut app = sample();
+        let long = "Keep the old table and copy the rows over in the background, a few at a time";
+        app.approval_requested(crate::tui::app::PendingApproval {
+            id: 1,
+            tool: "ask_user".into(),
+            input: json!({}),
+            risk: String::new(),
+            warnings: Vec::new(),
+            change: None,
+            always: None,
+            question: Some(Question {
+                title: "How should the rows move?".into(),
+                choices: vec![long.into(), "All at once".into()],
+                takes_words: true,
+                ..Question::default()
+            }),
+            draft: Default::default(),
+        });
+        let s = screen(&mut app, 60, 30);
+        if std::env::var("SHOW").is_ok() {
+            println!("{}", s.join("\n"));
+        }
+        let row = |s: &[String], text: &str| s.iter().position(|l| l.contains(text)).expect(text);
+        assert!(row(&s, "a few at a time") > row(&s, "1  Keep the old"));
+        assert!(app.regions.cursor.is_none());
+
+        app.on_key(KeyCode::Char('3').into());
+        app.on_paste(&"word ".repeat(12));
+        let s = screen(&mut app, 60, 30);
+        let first = row(&s, "3  word");
+        // It stands after the last word, on the second row.
+        assert_eq!(app.regions.cursor.expect("a cursor").1 as usize, first + 1);
+        assert!(row(&s, "esc  leave it") == first + 2);
     }
 }

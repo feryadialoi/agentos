@@ -25,6 +25,7 @@ use super::host::HostSession;
 use super::mail::{Letter, Mailbox};
 use super::records::{Record, Records, now_ms, rfc3339};
 use super::rpc::{Client, RpcError, lock};
+use crate::chat_text::Loaded;
 use crate::config_resolve::ResolvedConfig;
 use crate::hooked::{self, Hooked};
 
@@ -183,17 +184,32 @@ impl Settings {
 
     /// Takes over what was chosen before, where it still exists.
     pub fn restore(&mut self, record: &Record, resolved: &ResolvedConfig) {
-        if let Some(mode) = Mode::find(&record.mode, resolved) {
+        let (model, effort) = (record.model.as_deref(), record.effort.as_deref());
+        self.keep(&record.mode, model, effort, resolved);
+    }
+
+    /// The same for a session that is still open.
+    pub fn keep_open(&mut self, old: &Self, resolved: &ResolvedConfig) {
+        let effort = old.effort.map(Effort::as_str);
+        self.keep(old.mode.id(), old.model.as_deref(), effort, resolved);
+    }
+
+    fn keep(
+        &mut self,
+        mode: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+        resolved: &ResolvedConfig,
+    ) {
+        if let Some(mode) = Mode::find(mode, resolved) {
             self.mode = mode;
         }
-        if let Some(model) = &record.model {
-            if usable(model, resolved) {
-                self.model = Some(model.clone());
-            }
+        if let Some(model) = model.filter(|model| usable(model, resolved)) {
+            self.model = Some(model.to_owned());
         }
         self.effort = efforts(self.model.as_deref(), resolved)
             .into_iter()
-            .find(|effort| Some(effort.as_str()) == record.effort.as_deref());
+            .find(|known| Some(known.as_str()) == effort);
     }
 
     pub fn modes_json(&self, resolved: &ResolvedConfig) -> Value {
@@ -441,6 +457,16 @@ impl Session {
             }
         });
         session
+    }
+
+    /// Goes on from `old`, the same session, which is closed: what "always"
+    /// covers and the messages of other agents stay. Returns what is
+    /// different now, for the person.
+    pub fn take_over(&self, old: &Self) -> String {
+        *lock(&self.grants) = std::mem::take(&mut *lock(&old.grants));
+        *lock(&self.mail) = std::mem::take(&mut *lock(&old.mail));
+        let loaded = |session: &Self| Loaded::new(&session.resolved, &session.skills);
+        loaded(old).changes(&loaded(self))
     }
 
     /// Another agent wrote: the running turn reads it at its next step, else
@@ -996,7 +1022,7 @@ fn hooks(parts: &Parts, session: &Weak<Session>) -> Option<Arc<Hooked>> {
     )
 }
 
-async fn stop_servers(agent: &Agent) {
+pub async fn stop_servers(agent: &Agent) {
     let Some(hub) = agent.mcp_hub() else {
         return;
     };

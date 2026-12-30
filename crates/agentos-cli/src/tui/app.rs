@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use agentos::config::{PermissionCards, ToolCallView};
 use agentos::hooks::HookInfo;
 use agentos::session::SessionSummary;
 use agentos_core::events::{AgentEvent, AutomaticOutcome};
@@ -48,6 +49,9 @@ pub enum Effect {
     Background,
     Answer(u64, Answer),
     NewSession,
+    /// Read the configuration, the skills and the hooks again, and go on in
+    /// this session.
+    Reload,
     OpenSession(agentos::SessionId),
     LoadSessions,
     LoadModels,
@@ -93,13 +97,16 @@ pub enum Effect {
     Quit,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer {
     Allow,
     Always,
     Deny,
     /// The way to go on with this number, from 0.
     Choice(usize),
+    /// The person's own words: the answer to a question, or what to do
+    /// instead of a call.
+    Say(String),
 }
 
 /// A message typed while an answer runs, sent when it ends.
@@ -126,13 +133,56 @@ pub struct PendingApproval {
     /// Set when there are several ways to go on, as after a plan, instead
     /// of allowing a call.
     pub question: Option<Question>,
+    pub draft: Draft,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// The answer that the person is about to give.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Draft {
+    /// The chosen row.
+    pub at: usize,
+    /// What is typed in the row that takes words.
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Question {
     pub title: String,
     pub about: String,
     pub choices: Vec<String>,
+    /// It takes an answer in the person's own words too.
+    pub takes_words: bool,
+}
+
+impl PendingApproval {
+    /// The answers of a card with one per row, and what each says.
+    pub fn rows(&self) -> Vec<(Answer, String)> {
+        let words = || Answer::Say(String::new());
+        if let Some(question) = &self.question {
+            let choices = question.choices.iter().enumerate();
+            let choices = choices.map(|(at, choice)| (Answer::Choice(at), choice.clone()));
+            let own = match question.choices.is_empty() {
+                true => "your answer",
+                false => "another answer",
+            };
+            let own = question.takes_words.then(|| (words(), own.to_owned()));
+            let leave = (Answer::Deny, "leave it".to_owned());
+            return choices.chain(own).chain([leave]).collect();
+        }
+        let always = self.always.as_ref();
+        let always = always.map(|covers| (Answer::Always, format!("always allow {covers}")));
+        let instead = (words(), "deny, and say what to do instead".to_owned());
+        [Some((Answer::Allow, "allow".into())), always, Some(instead)]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// The chosen row is the one that takes words.
+    pub fn is_typing(&self) -> bool {
+        let rows = self.rows();
+        matches!(rows.get(self.draft.at), Some((Answer::Say(_), _)))
+    }
 }
 
 /// The chart of token use, as uploaded to the terminal.
@@ -189,7 +239,7 @@ pub struct Choice {
 }
 
 /// The rows of `/config`.
-pub const SETTINGS: [(Setting, &str, &str); 4] = [
+pub const SETTINGS: [(Setting, &str, &str); 6] = [
     (
         Setting::UserNickname,
         "user nickname",
@@ -206,7 +256,36 @@ pub const SETTINGS: [(Setting, &str, &str); 4] = [
         "what a new session starts with",
     ),
     (Setting::Theme, "theme", "it follows your terminal"),
+    (
+        Setting::ToolCalls,
+        "tool calls",
+        "how much of each one shows",
+    ),
+    (
+        Setting::PermissionCards,
+        "permission cards",
+        "how you answer before a tool runs",
+    ),
 ];
+
+/// The words that a setting can have, with what each does.
+fn listed(setting: Setting) -> Vec<(&'static str, &'static str)> {
+    match setting {
+        Setting::ToolCalls => ToolCallView::ALL
+            .map(|view| (view.as_str(), Fold::from(view).words()))
+            .to_vec(),
+        Setting::PermissionCards => PermissionCards::ALL
+            .map(|cards| {
+                let what = match cards {
+                    PermissionCards::List => "choose with ↑ ↓ and enter, or by number",
+                    PermissionCards::Letters => "press y, a or n",
+                };
+                (cards.as_str(), what)
+            })
+            .to_vec(),
+        _ => Vec::new(),
+    }
+}
 
 /// What the rows above the tools of an MCP server do.
 const CONNECT: &str = "connect";
@@ -322,6 +401,10 @@ pub const COMMANDS: &[Command] = &[
         help: "show the skills and use one",
     },
     Command {
+        name: "/reload",
+        help: "use MCP servers, skills and settings added since the start",
+    },
+    Command {
         name: "/hooks",
         help: "show your commands that run at fixed moments",
     },
@@ -354,8 +437,12 @@ pub const COMMANDS: &[Command] = &[
         help: "keys and commands",
     },
     Command {
+        name: "/exit",
+        help: "leave the chat",
+    },
+    Command {
         name: "/quit",
-        help: "exit agentos",
+        help: "the same as /exit",
     },
 ];
 
@@ -427,6 +514,8 @@ pub struct App {
     /// The name of the one that is open.
     pub server: String,
     pub approvals: VecDeque<PendingApproval>,
+    /// How a card about a tool call is answered.
+    pub cards: PermissionCards,
     pub queue: Vec<Queued>,
     /// Images to send with the next message.
     pub attachments: Vec<Attachment>,
@@ -524,6 +613,7 @@ impl App {
             servers: Vec::new(),
             server: String::new(),
             approvals: VecDeque::new(),
+            cards: PermissionCards::default(),
             queue: Vec::new(),
             dragon: Dragon::default(),
             attachments: Vec::new(),
@@ -739,7 +829,7 @@ impl App {
             "/auto" if self.auto_approve => "on".into(),
             "/auto" => "off".into(),
             "/usage" if self.session_tokens > 0 => tokens(self.session_tokens),
-            "/quit" => "ctrl+d".into(),
+            "/exit" => "ctrl+d".into(),
             _ => String::new(),
         }
     }
@@ -1006,12 +1096,8 @@ impl App {
             "/effort" => self.open_picker(PickerKind::Choice(EFFORT)),
             "/auto" => self.toggle_auto(),
             "/tools" => {
-                let shows = match self.transcript.fold_next() {
-                    Fold::Full => "tool calls: everything shows",
-                    Fold::Closed => "tool calls: one row each",
-                    Fold::Preview => "tool calls: the first lines show",
-                };
-                self.toast(shows);
+                let shows = self.transcript.fold_next().words();
+                self.toast(format!("tool calls: {shows}"));
                 Vec::new()
             }
             "/copy" => match self.transcript.last_answer() {
@@ -1034,6 +1120,7 @@ impl App {
                 Vec::new()
             }
             "/undo" => vec![Effect::Undo],
+            "/reload" => self.reload(),
             "/mcp" => self.open_picker(PickerKind::Servers),
             "/skills" => self.open_picker(PickerKind::Skills),
             "/hooks" => self.open_picker(PickerKind::Hooks),
@@ -1073,7 +1160,7 @@ impl App {
             }
             "/theme" => self.open_picker(PickerKind::Theme),
             "/config" => self.open_picker(PickerKind::Config),
-            "/quit" => vec![Effect::Quit],
+            "/exit" | "/quit" => vec![Effect::Quit],
             _ => Vec::new(),
         }
     }
@@ -1085,6 +1172,33 @@ impl App {
         }
         self.clear_session(None);
         vec![Effect::NewSession]
+    }
+
+    fn reload(&mut self) -> Vec<Effect> {
+        match self.phase {
+            Phase::Running { .. } => self.toast("stop the running answer first (esc)"),
+            Phase::Starting => self.toast("still starting"),
+            Phase::Ready | Phase::Unavailable(_) => return vec![Effect::Reload],
+        }
+        Vec::new()
+    }
+
+    /// The session goes on with what was read again; `changes` says what is
+    /// different.
+    pub fn reloaded(&mut self, changes: String) -> Vec<Effect> {
+        match self.transcript.is_empty() {
+            // Not in the place of the welcome.
+            true => self.toast(changes),
+            false => self.notice(Level::Info, changes),
+        }
+        let mut effects = Vec::new();
+        if self.fleet.is_some() {
+            effects.push(Effect::Fleet(Some(true)));
+        }
+        if self.gate.is_some() {
+            effects.push(Effect::Gate(None));
+        }
+        effects
     }
 
     /// Shift+Tab: the next mode of an agent that has modes, else
@@ -1175,6 +1289,21 @@ impl App {
                 Effect::Settings
             }
             PickerKind::Setting if self.setting == Setting::Model => Effect::LoadModels,
+            PickerKind::Setting if self.setting.is_listed() => {
+                let ways = listed(self.setting);
+                let now = self.settings.get(self.setting);
+                let at = ways.iter().position(|(word, _)| Some(*word) == now);
+                picker.selected = at.unwrap_or(0);
+                let items = ways.into_iter().map(|(word, what)| PickItem {
+                    label: word.to_owned(),
+                    detail: what.to_owned(),
+                    value: word.to_owned(),
+                });
+                picker.items = items.collect();
+                picker.loading = false;
+                self.overlay = Some(Overlay::Picker(picker));
+                return Vec::new();
+            }
             PickerKind::Setting => {
                 let now = self.settings.get(self.setting);
                 picker.query = now.unwrap_or_default().to_owned();
@@ -1589,6 +1718,24 @@ impl App {
                 Some(model) => Some(model),
                 None => return Vec::new(),
             },
+            Setting::ToolCalls => {
+                let all = ToolCallView::ALL.into_iter();
+                let mut chosen = all.filter(|view| Some(view.as_str()) == chosen.as_deref());
+                let Some(view) = chosen.next() else {
+                    return Vec::new();
+                };
+                self.transcript.fold_all(view.into());
+                Some(view.as_str().to_owned())
+            }
+            Setting::PermissionCards => {
+                let all = PermissionCards::ALL.into_iter();
+                let mut chosen = all.filter(|cards| Some(cards.as_str()) == chosen.as_deref());
+                let Some(cards) = chosen.next() else {
+                    return Vec::new();
+                };
+                self.cards = cards;
+                Some(cards.as_str().to_owned())
+            }
             _ => Some(typed).filter(|name| !name.is_empty()),
         };
         let mut effects = Vec::new();
@@ -2358,13 +2505,108 @@ impl App {
                 if a.question.is_some() {
                     self.scroll = 0;
                 }
-                if let (Answer::Always, Some(covers)) = (answer, &a.always) {
+                if let (Answer::Always, Some(covers)) = (&answer, &a.always) {
                     self.toast(format!("always allowed until you quit: {covers}"));
                 }
-                vec![Effect::Answer(a.id, answer)]
+                match answer {
+                    // The words first, so that the turn has them when it
+                    // goes on.
+                    Answer::Say(text) if a.question.is_none() => {
+                        let mut effects = self.tell(text);
+                        effects.push(Effect::Answer(a.id, Answer::Deny));
+                        effects
+                    }
+                    answer => vec![Effect::Answer(a.id, answer)],
+                }
             }
             None => Vec::new(),
         }
+    }
+
+    /// Takes a row of the card: its answer, or the row itself when that
+    /// takes words.
+    fn press(&mut self, answer: Answer) -> Vec<Effect> {
+        if !matches!(answer, Answer::Say(_)) {
+            return self.answer(answer);
+        }
+        if let Some(asks) = self.approvals.front_mut() {
+            let mut rows = asks.rows().into_iter();
+            asks.draft.at = rows.position(|(row, _)| row == answer).unwrap_or(0);
+        }
+        Vec::new()
+    }
+
+    /// A key while a card with one answer per row shows.
+    fn card_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Some(asks) = self.approvals.front_mut() else {
+            return Vec::new();
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let is_question = asks.question.is_some();
+        let is_typing = asks.is_typing();
+        let rows = asks.rows();
+        let last = rows.len() - 1;
+        let draft = &mut asks.draft;
+        match key.code {
+            KeyCode::Esc => return self.answer(Answer::Deny),
+            KeyCode::Up => draft.at = draft.at.checked_sub(1).unwrap_or(last),
+            KeyCode::Down | KeyCode::Tab => draft.at = (draft.at + 1) % rows.len(),
+            KeyCode::PageUp => self.scroll += 10,
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
+            KeyCode::BackTab if !is_question => return self.next_mode(),
+            KeyCode::Enter if is_typing => {
+                let text = draft.text.trim().to_owned();
+                return match (text.is_empty(), is_question) {
+                    (false, _) => self.answer(Answer::Say(text)),
+                    (true, false) => self.answer(Answer::Deny),
+                    (true, true) => {
+                        self.toast("type an answer first, or press esc to leave it");
+                        Vec::new()
+                    }
+                };
+            }
+            KeyCode::Enter => {
+                let (answer, _) = rows[draft.at].clone();
+                return self.press(answer);
+            }
+            KeyCode::Backspace if is_typing => {
+                draft.text.pop();
+            }
+            KeyCode::Char('u') if ctrl && is_typing => draft.text.clear(),
+            KeyCode::Char('w') if ctrl && is_typing => {
+                let rest = draft.text.trim_end();
+                let end = rest.rfind(' ').map_or(0, |at| at + 1);
+                draft.text.truncate(end);
+            }
+            KeyCode::Char(c) if is_typing && !ctrl => draft.text.push(c),
+            // The last row of a question goes by esc.
+            KeyCode::Char(c @ '1'..='9')
+                if !ctrl && (c as usize - '1' as usize) < rows.len() - usize::from(is_question) =>
+            {
+                return self.press(rows[c as usize - '1' as usize].0.clone());
+            }
+            _ => {
+                let no = if is_question { "leave it" } else { "deny" };
+                self.toast(format!("choose with ↑ ↓ and enter, or esc to {no}"));
+            }
+        }
+        Vec::new()
+    }
+
+    /// Whether the card that shows has one answer per row.
+    pub fn is_list(&self) -> bool {
+        let asks = self.approvals.front();
+        asks.is_some_and(|a| a.question.is_some() || self.cards == PermissionCards::List)
+    }
+
+    /// Sends `text` into the running turn.
+    fn tell(&mut self, text: String) -> Vec<Effect> {
+        self.queue.push(Queued {
+            text: text.clone(),
+            attachments: Vec::new(),
+            now: true,
+        });
+        vec![Effect::SendNow(vec![text])]
     }
 
     // ----- keys -----
@@ -2390,6 +2632,12 @@ impl App {
         } else if let Some(Overlay::Picker(p)) = &mut self.overlay {
             p.query.push_str(text.lines().next().unwrap_or(""));
             p.selected = 0;
+        } else if self.is_list() {
+            let typing = self.approvals.front_mut().filter(|asks| asks.is_typing());
+            if let Some(asks) = typing {
+                let text = text.lines().collect::<Vec<_>>().join(" ");
+                asks.draft.text.push_str(&text);
+            }
         }
         Vec::new()
     }
@@ -2430,7 +2678,11 @@ impl App {
                 self.overlay = None;
                 return Vec::new();
             }
-            if !self.approvals.is_empty() {
+            if let Some(asks) = self.approvals.front_mut() {
+                if asks.is_typing() && !asks.draft.text.is_empty() {
+                    asks.draft.text.clear();
+                    return Vec::new();
+                }
                 return self.answer(Answer::Deny);
             }
             if let Some(text) = self.composer.selected_text() {
@@ -2507,29 +2759,10 @@ impl App {
             };
         }
 
-        if let Some(asks) = self.approvals.front() {
-            if let Some(question) = &asks.question {
-                let most = question.choices.len();
-                return match key.code {
-                    KeyCode::Esc => self.answer(Answer::Deny),
-                    KeyCode::Char(c @ '1'..='9') if (c as usize - '1' as usize) < most => {
-                        self.answer(Answer::Choice(c as usize - '1' as usize))
-                    }
-                    KeyCode::PageUp | KeyCode::Up => {
-                        self.scroll += if key.code == KeyCode::Up { 1 } else { 10 };
-                        Vec::new()
-                    }
-                    KeyCode::PageDown | KeyCode::Down => {
-                        let rows = if key.code == KeyCode::Down { 1 } else { 10 };
-                        self.scroll = self.scroll.saturating_sub(rows);
-                        Vec::new()
-                    }
-                    _ => {
-                        self.toast(format!("choose with 1 to {most}, or esc to leave it"));
-                        Vec::new()
-                    }
-                };
-            }
+        if self.is_list() {
+            return self.card_key(key);
+        }
+        if !self.approvals.is_empty() {
             return match key.code {
                 KeyCode::Char('y') | KeyCode::Enter => self.answer(Answer::Allow),
                 KeyCode::Char('a') => self.answer(Answer::Always),
@@ -2835,7 +3068,7 @@ impl App {
                 }
                 for (r, a) in self.regions.buttons.clone() {
                     if hit(r) {
-                        return (self.answer(a), false);
+                        return (self.press(a), false);
                     }
                 }
                 if let Some(j) = self.regions.jump {
@@ -3149,7 +3382,143 @@ mod tests {
             always: Some("`ls`".into()),
             change: None,
             question: None,
+            draft: Draft::default(),
         }
+    }
+
+    // spec: agentos-code.R-021
+    #[test]
+    fn a_card_is_answered_by_choosing_a_row() {
+        let press = |app: &mut App, codes: &[KeyCode]| {
+            let effects = codes.iter().flat_map(|code| app.on_key(key(*code)));
+            effects.collect::<Vec<_>>()
+        };
+        let mut app = ready();
+        app.approval_requested(approval(1));
+        // A letter is not an answer: it may be of a message.
+        assert!(press(&mut app, &[KeyCode::Char('y')]).is_empty());
+        let always = [KeyCode::Down, KeyCode::Enter];
+        assert_eq!(
+            press(&mut app, &always),
+            [Effect::Answer(1, Answer::Always)]
+        );
+        app.approval_requested(approval(2));
+        let allowed = press(&mut app, &[KeyCode::Enter]);
+        assert_eq!(allowed, [Effect::Answer(2, Answer::Allow)]);
+        app.approval_requested(approval(3));
+        let by_number = press(&mut app, &[KeyCode::Char('2')]);
+        assert_eq!(by_number, [Effect::Answer(3, Answer::Always)]);
+        app.approval_requested(approval(4));
+        let denied = press(&mut app, &[KeyCode::Esc]);
+        assert_eq!(denied, [Effect::Answer(4, Answer::Deny)]);
+    }
+
+    // spec: agentos-code.R-021
+    #[test]
+    fn a_denied_call_can_say_what_to_do_instead() {
+        let mut app = ready();
+        typed(&mut app, "go");
+        app.on_key(key(KeyCode::Enter));
+        app.approval_requested(approval(1));
+        app.on_key(key(KeyCode::Up));
+        // Digits and letters are words here.
+        for c in "use 2 y".chars() {
+            assert!(app.on_key(key(KeyCode::Char(c))).is_empty());
+        }
+        app.on_paste("  files\nonly");
+        let said = "use 2 y  files only";
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter)),
+            [
+                Effect::SendNow(vec![said.into()]),
+                Effect::Answer(1, Answer::Deny)
+            ]
+        );
+        app.joined(said);
+        assert!(app.queue.is_empty());
+        // Without words it is a plain no, and ctrl+c first takes them out.
+        app.approval_requested(approval(2));
+        app.on_key(key(KeyCode::Char('3')));
+        app.on_key(key(KeyCode::Char('x')));
+        assert!(app.on_key(ctrl('c')).is_empty());
+        let denied = app.on_key(key(KeyCode::Enter));
+        assert_eq!(denied, [Effect::Answer(2, Answer::Deny)]);
+    }
+
+    // spec: agentos-code.R-022
+    #[test]
+    fn a_question_takes_a_choice_or_words() {
+        let ask = |app: &mut App, choices: &[&str]| {
+            app.approval_requested(PendingApproval {
+                always: None,
+                question: Some(Question {
+                    title: "Which color?".into(),
+                    choices: choices.iter().map(|c| (*c).to_owned()).collect(),
+                    takes_words: true,
+                    ..Question::default()
+                }),
+                ..approval(1)
+            });
+        };
+        let mut app = ready();
+        // It is for the person, whatever the setting and the mode are.
+        app.cards = PermissionCards::Letters;
+        app.toggle_auto();
+        ask(&mut app, &["red", "blue"]);
+        app.on_key(key(KeyCode::Down));
+        let blue = app.on_key(key(KeyCode::Enter));
+        assert_eq!(blue, [Effect::Answer(1, Answer::Choice(1))]);
+        ask(&mut app, &["red", "blue"]);
+        app.on_key(key(KeyCode::Char('3')));
+        // Nothing to send yet.
+        assert!(app.on_key(key(KeyCode::Enter)).is_empty());
+        for c in "teal".chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        let teal = app.on_key(key(KeyCode::Enter));
+        assert_eq!(teal, [Effect::Answer(1, Answer::Say("teal".into()))]);
+        // Without choices the words are typed at once.
+        ask(&mut app, &[]);
+        app.on_key(key(KeyCode::Char('1')));
+        let one = app.on_key(key(KeyCode::Enter));
+        assert_eq!(one, [Effect::Answer(1, Answer::Say("1".into()))]);
+    }
+
+    // spec: agentos-code.R-018
+    #[test]
+    fn reload_waits_for_the_turn_and_says_what_changed() {
+        let mut app = ready();
+        assert_eq!(app.command("/reload"), [Effect::Reload]);
+        typed(&mut app, "go");
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.command("/reload").is_empty());
+        app.run_ended(None);
+        app.reloaded("reloaded: new skill tidy".into());
+        assert!(matches!(
+            app.transcript.last(),
+            Some(Entry::Notice { text, .. }) if text.contains("new skill tidy")
+        ));
+    }
+
+    // spec: agentos-code.R-020
+    #[test]
+    fn the_listed_settings_count_at_once() {
+        let mut app = ready();
+        app.set_settings(Settings::default());
+        let mut set = |setting: Setting, word: &str| {
+            app.setting = setting;
+            app.open_picker(PickerKind::Setting);
+            for c in word.chars() {
+                app.on_key(key(KeyCode::Char(c)));
+            }
+            let effects = app.on_key(key(KeyCode::Enter));
+            let saved = Effect::SaveSetting(setting, Some(word.into()));
+            assert!(effects.contains(&saved), "{effects:?}");
+        };
+        set(Setting::ToolCalls, "collapsed");
+        set(Setting::PermissionCards, "letters");
+        assert!(app.transcript.fold == Fold::Closed);
+        assert_eq!(app.cards, PermissionCards::Letters);
     }
 
     #[test]
@@ -3316,6 +3685,7 @@ mod tests {
     #[test]
     fn approval_keys_answer_in_order_and_block_typing() {
         let mut app = ready();
+        app.cards = PermissionCards::Letters;
         app.approval_requested(approval(1));
         app.approval_requested(approval(2));
         assert!(app.on_key(key(KeyCode::Char('x'))).is_empty());
@@ -3360,6 +3730,16 @@ mod tests {
         assert_eq!(app.on_key(ctrl('c')), vec![Effect::Quit]);
     }
 
+    // spec: agentos-code.R-019
+    #[test]
+    fn exit_leaves_the_chat() {
+        for name in ["/exit", "/quit"] {
+            let mut app = ready();
+            typed(&mut app, name);
+            assert_eq!(app.on_key(key(KeyCode::Enter)), [Effect::Quit]);
+        }
+    }
+
     #[test]
     fn slash_popup_completes_and_runs() {
         let mut app = ready();
@@ -3385,7 +3765,7 @@ mod tests {
         // A skill cannot take the place of a command of the chat.
         app.set_skills([skill("release-notes"), skill("mcp")]);
         assert_eq!(app.skills.len(), 1);
-        typed(&mut app, "/rel");
+        typed(&mut app, "/rele");
         app.on_key(key(KeyCode::Enter));
         assert_eq!(app.composer.text(), "/release-notes ");
         typed(&mut app, "v2");

@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use agentos::config::PermissionCards;
+use agentos::config::{MascotColor, PermissionCards};
 use agentos_codemode::tools::EXECUTE_TOOL_NAME;
 use agentos_tools::web_fetch::WEB_FETCH;
 use ratatui::Frame;
@@ -21,6 +21,7 @@ use super::app::{
     short_model, tokens,
 };
 use super::code::{self, Language};
+use super::dragon::Scales;
 use super::markdown::picture_rows;
 use super::memory::Memory;
 use super::transcript::{NOBODY, Rendered};
@@ -745,7 +746,7 @@ fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect) -> (usize, Rendered) {
 fn header_lines(app: &App, cols: usize) -> Vec<Line<'static>> {
     let dragon = match cols < DRAGON_FROM as usize {
         true => Vec::new(),
-        false => app.dragon.rows(app.running()),
+        false => app.dragon.rows(app.running(), app.shown_mascot()),
     };
     let beside = if dragon.is_empty() {
         0
@@ -1832,6 +1833,20 @@ fn draw_picker(f: &mut Frame, app: &mut App, input: Rect, room: u16) {
             for color in sample.into_iter().flatten() {
                 row.push(Span::styled("● ", Style::new().fg(color)));
             }
+            return row;
+        }
+        // The colors themselves: the dragon can be scrolled out of sight.
+        if let Some(color) = MascotColor::named(&it.value)
+            .filter(|_| p.kind == PickerKind::Setting && app.setting == Setting::MascotColor)
+        {
+            let scales = Scales::of(color);
+            let about = truncate(&it.detail, cols.saturating_sub(names + 9));
+            let name = truncate(&format!("{:<names$}  ", it.label), cols);
+            let mut row = vec![Span::styled(name, bold)];
+            for color in scales.sample() {
+                row.push(Span::styled("● ", Style::new().fg(color)));
+            }
+            row.push(Span::styled(format!(" {about}"), theme::dim()));
             return row;
         }
         // What a tool does stands behind its name, as far as it fits.

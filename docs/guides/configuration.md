@@ -75,6 +75,18 @@ A server (`agentos serve`) does not use `user.nickname`: its bots talk with many
 
 In a `list` you choose with the arrows and enter, or by number. Esc denies, and in the last row you write what to do instead. `/config` changes both, at once and for later sessions.
 
+## The dragon in the terminal chat
+
+```jsonc
+{
+  "mascotColor": "obsidian"   // default: "green"
+}
+```
+
+The colors are `green`, `cyan`, `blue`, `violet`, `pink`, `red` and `gold`. Three are dark, with an eye that glows: `obsidian` (charcoal, crimson wings), `midnight` (navy, violet wings) and `shadow` (plum, teal wings). `/config` shows each one on the dragon while you move through the list; enter keeps it.
+
+## Changes while the chat is open
+
 After you add an MCP server, a skill or a hook, type `/reload` in the chat: it goes on in the same session with them.
 
 ## Skills

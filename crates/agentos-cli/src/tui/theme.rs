@@ -162,12 +162,9 @@ pub fn ramp(part: f32) -> Color {
     })
 }
 
-/// The two shades of the mascot: its body, and its wing behind it.
-pub fn dragon(body: bool) -> Color {
-    match body {
-        true => tint((47, 185, 143), 1.0).unwrap_or(Color::LightGreen),
-        false => tint((28, 127, 99), 1.0).unwrap_or(Color::Green),
-    }
+/// `color` itself, or `plain` in a terminal that cannot show it.
+pub fn exact(color: Rgb, plain: Color) -> Color {
+    tint(color, 1.0).unwrap_or(plain)
 }
 
 fn accent_rgb() -> Rgb {

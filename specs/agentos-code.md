@@ -123,6 +123,9 @@ flowchart LR
   (`agentos code --session <id>`). Nothing is printed when nothing was saved. Asked on 2026-12-30.
 - R-020: `/config` changes how much of each call shows (`toolCalls`: collapsed, preview, expanded) and how cards are
   answered (`permissionCards`). Both count at once and in later sessions. Asked on 2026-12-30.
+- R-026: `/config` changes the color of the dragon (`mascotColor`). The dragon shows each color while the person moves
+  through the list, enter keeps it and esc takes it back. Three of the colors are dark, with an eye that glows. The
+  wings never touch the tail. Asked on 2026-12-30.
 
 ### Sign-in to tool servers
 

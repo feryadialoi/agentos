@@ -1,63 +1,67 @@
-//! The mascot: a small dragon in blocks of two shades. It flaps its wings
-//! while the agent works, blinks now and then, and wiggles when clicked.
+//! The mascot: a small dragon in blocks, in the color of the person's choice.
+//! It flaps its wings while the agent works, blinks now and then, and wiggles
+//! when clicked.
 
 use std::time::{Duration, Instant};
 
-use ratatui::style::Style;
+use agentos::config::MascotColor;
+use ratatui::style::{Color, Style};
 use ratatui::text::Span;
 
-use super::theme;
+use super::theme::{self, Rgb, blend};
 
-pub const COLS: u16 = 16;
+pub const COLS: u16 = 18;
 pub const ROWS: u16 = 5;
 
-/// Each cell holds two pixels, one above the other; what is not drawn shows
-/// the terminal.
+/// Each cell holds two pixels, one above the other: the body `g`, the wing
+/// `d`, the horns and belly `l` and the eye `e`. What is not drawn shows the
+/// terminal.
 type Frame = [&'static str; 10];
 
 const REST: Frame = [
-    "..........g..g..",
-    "...d......gggg..",
-    ".ddd.....gg.gggg",
-    "ddddd....ggggggg",
-    "ddddd....gggg...",
-    "d.dddd..ggggg...",
-    "....ddggggggg...",
-    "g...gggggggggg..",
-    "gggggggggggg....",
-    "....gg...gg.....",
+    "............l..l..",
+    "............gggg..",
+    "....ddd....ggegggg",
+    "...ddddd...ggggggg",
+    "...dddddd..gggg...",
+    "...d..dddggggl....",
+    "g......dggggll....",
+    "gg...ggggggglll...",
+    ".gggggggggggll....",
+    "......gg..gg......",
 ];
 
 const WINGS_UP: Frame = [
-    ".dd.......g..g..",
-    "dddd......gggg..",
-    "ddddd....gg.gggg",
-    "d.dddd...ggggggg",
-    "...ddd...gggg...",
-    "...dddd.ggggg...",
-    "gg..ddggggggg...",
-    ".g..gggggggggg..",
-    ".ggggggggggg....",
-    "....gg...gg.....",
+    "....dd......l..l..",
+    "...dddd.....gggg..",
+    "...ddddd...ggegggg",
+    "...d.dddd..ggggggg",
+    "......ddd..gggg...",
+    ".......ddggggl....",
+    ".g.....dggggll....",
+    "gg...ggggggglll...",
+    ".gggggggggggll....",
+    "......gg..gg......",
 ];
 
+/// The wing lies over the body, clear of the tail.
 const WINGS_DOWN: Frame = [
-    "..........g..g..",
-    "..........gggg..",
-    ".........gg.gggg",
-    ".........ggggggg",
-    "..dddd...gggg...",
-    ".ddddd..ggggg...",
-    "dddddddgggggg...",
-    "dd.dgggggggggg..",
-    "d.gggggggggg....",
-    "gg..gg...gg.....",
+    "............l..l..",
+    "............gggg..",
+    "...........ggegggg",
+    "...........ggggggg",
+    "...........gggg...",
+    "......dddggggl....",
+    "g....ddddgggll....",
+    "gg...ddddggglll...",
+    ".ggggddgggggll....",
+    "......gg..gg......",
 ];
 
 const BLINK: Frame = [
     REST[0],
     REST[1],
-    ".ddd.....ggggggg",
+    "....ddd....ggggggg",
     REST[3],
     REST[4],
     REST[5],
@@ -77,6 +81,69 @@ const CALM: u64 = 9000;
 const BLINK_AT: u64 = 4000;
 const FLAP_AT: u64 = CALM - 4 * STEP;
 
+/// The colors of one dragon.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Scales {
+    body: Color,
+    wing: Color,
+    light: Color,
+    /// A bright one has a hole for an eye, a dark one an eye that glows.
+    eye: Option<Color>,
+}
+
+impl Scales {
+    pub fn of(color: MascotColor) -> Self {
+        use MascotColor as M;
+        match color {
+            M::Green => Self::bright((47, 185, 143), Color::LightGreen, Color::Green),
+            M::Cyan => Self::bright((54, 190, 214), Color::LightCyan, Color::Cyan),
+            M::Blue => Self::bright((84, 148, 245), Color::LightBlue, Color::Blue),
+            M::Violet => Self::bright((158, 122, 245), Color::LightMagenta, Color::Magenta),
+            M::Pink => Self::bright((236, 112, 176), Color::LightMagenta, Color::Magenta),
+            M::Red => Self::bright((232, 92, 86), Color::LightRed, Color::Red),
+            M::Gold => Self::bright((236, 178, 62), Color::LightYellow, Color::Yellow),
+            M::Obsidian => Self {
+                body: theme::exact((74, 78, 92), Color::DarkGray),
+                wing: theme::exact((158, 38, 52), Color::Red),
+                light: theme::exact((134, 140, 158), Color::Gray),
+                eye: Some(theme::exact((255, 184, 64), Color::LightYellow)),
+            },
+            M::Midnight => Self {
+                body: theme::exact((58, 74, 124), Color::Blue),
+                wing: theme::exact((104, 78, 196), Color::Magenta),
+                light: theme::exact((134, 156, 216), Color::LightBlue),
+                eye: Some(theme::exact((110, 232, 255), Color::LightCyan)),
+            },
+            M::Shadow => Self {
+                body: theme::exact((82, 66, 108), Color::Magenta),
+                wing: theme::exact((48, 132, 124), Color::Cyan),
+                light: theme::exact((156, 134, 190), Color::LightMagenta),
+                eye: Some(theme::exact((255, 214, 92), Color::LightYellow)),
+            },
+        }
+    }
+
+    /// Three colors to know it by in a list. The body of a dark one would not
+    /// show on the chosen row.
+    pub fn sample(self) -> [Color; 3] {
+        match self.eye {
+            Some(eye) => [self.light, self.wing, eye],
+            None => [self.body, self.wing, self.light],
+        }
+    }
+
+    /// One color, with a darker wing and a lighter belly. A terminal with 16
+    /// colors has no lighter one.
+    fn bright(body: Rgb, plain: Color, dark: Color) -> Self {
+        Self {
+            body: theme::exact(body, plain),
+            wing: theme::exact(blend(body, (0, 0, 0), 0.33), dark),
+            light: theme::exact(blend(body, (255, 255, 255), 0.45), plain),
+            eye: None,
+        }
+    }
+}
+
 pub struct Dragon {
     woken: Instant,
 }
@@ -94,8 +161,8 @@ impl Dragon {
         self.woken = Instant::now();
     }
 
-    pub fn rows(&self, working: bool) -> Vec<Vec<Span<'static>>> {
-        rows(pose(self.age(), working).0)
+    pub fn rows(&self, working: bool, color: MascotColor) -> Vec<Vec<Span<'static>>> {
+        rows(pose(self.age(), working).0, Scales::of(color))
     }
 
     /// When it looks different next.
@@ -122,10 +189,12 @@ fn pose(age: u64, working: bool) -> (&'static Frame, u64) {
     }
 }
 
-fn rows(frame: &Frame) -> Vec<Vec<Span<'static>>> {
+fn rows(frame: &Frame, scales: Scales) -> Vec<Vec<Span<'static>>> {
     let color = |pixel: u8| match pixel {
-        b'g' => Some(theme::dragon(true)),
-        b'd' => Some(theme::dragon(false)),
+        b'g' => Some(scales.body),
+        b'd' => Some(scales.wing),
+        b'l' => Some(scales.light),
+        b'e' => scales.eye,
         _ => None,
     };
     let cell = |(top, bottom): (u8, u8)| match (color(top), color(bottom)) {
@@ -149,8 +218,40 @@ mod tests {
     fn every_frame_has_the_same_size() {
         for frame in FLAP.into_iter().chain([&BLINK]) {
             assert!(frame.iter().all(|row| row.len() == COLS as usize));
-            assert_eq!(rows(frame).len(), ROWS as usize);
+            let scales = Scales::of(MascotColor::Green);
+            assert_eq!(rows(frame, scales).len(), ROWS as usize);
         }
+    }
+
+    // spec: agentos-code.R-026
+    #[test]
+    fn the_wing_never_touches_the_tail() {
+        // The tail is what stands up at the left end.
+        for frame in FLAP {
+            for row in &frame[..8] {
+                let tail = row.bytes().take_while(|p| *p == b'g').count().max(2);
+                let wing = row.find('d').unwrap_or(COLS as usize);
+                assert!(wing > tail, "{row}");
+            }
+        }
+    }
+
+    // spec: agentos-code.R-026
+    #[test]
+    fn a_dark_one_has_an_eye_that_glows_and_closes() {
+        for color in [
+            MascotColor::Obsidian,
+            MascotColor::Midnight,
+            MascotColor::Shadow,
+        ] {
+            let scales = Scales::of(color);
+            let glows = |frame| {
+                let cells = rows(frame, scales).concat();
+                cells.iter().any(|cell| cell.style.fg == scales.eye)
+            };
+            assert!(scales.eye.is_some() && glows(&REST) && !glows(&BLINK));
+        }
+        assert_eq!(Scales::of(MascotColor::Green).eye, None);
     }
 
     #[test]

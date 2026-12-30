@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use agentos::config::{PermissionCards, ToolCallView};
+use agentos::config::{MascotColor, PermissionCards, ToolCallView};
 use agentos::hooks::HookInfo;
 use agentos::session::SessionSummary;
 use agentos_core::events::{AgentEvent, AutomaticOutcome};
@@ -250,7 +250,7 @@ pub struct Choice {
 }
 
 /// The rows of `/config`.
-pub const SETTINGS: [(Setting, &str, &str); 6] = [
+pub const SETTINGS: [(Setting, &str, &str); 7] = [
     (
         Setting::UserNickname,
         "user nickname",
@@ -277,6 +277,11 @@ pub const SETTINGS: [(Setting, &str, &str); 6] = [
         "permission cards",
         "how you answer before a tool runs",
     ),
+    (
+        Setting::MascotColor,
+        "mascot color",
+        "the dragon at the top, enter keeps it, esc takes it back",
+    ),
 ];
 
 /// The words that a setting can have, with what each does.
@@ -292,6 +297,17 @@ fn listed(setting: Setting) -> Vec<(&'static str, &'static str)> {
                     PermissionCards::Letters => "press y, a or n",
                 };
                 (cards.as_str(), what)
+            })
+            .to_vec(),
+        Setting::MascotColor => MascotColor::ALL
+            .map(|color| {
+                let what = match color {
+                    MascotColor::Obsidian => "dark: charcoal, crimson wings, amber eye",
+                    MascotColor::Midnight => "dark: navy, violet wings, ice blue eye",
+                    MascotColor::Shadow => "dark: plum, teal wings, gold eye",
+                    _ => "",
+                };
+                (color.as_str(), what)
             })
             .to_vec(),
         _ => Vec::new(),
@@ -537,6 +553,8 @@ pub struct App {
     pub approvals: VecDeque<PendingApproval>,
     /// How a card about a tool call is answered.
     pub cards: PermissionCards,
+    /// The color the dragon has, see `shown_mascot`.
+    pub mascot_color: MascotColor,
     pub queue: Vec<Queued>,
     /// Images to send with the next message.
     pub attachments: Vec<Attachment>,
@@ -639,6 +657,7 @@ impl App {
             server: String::new(),
             approvals: VecDeque::new(),
             cards: PermissionCards::default(),
+            mascot_color: MascotColor::default(),
             queue: Vec::new(),
             dragon: Dragon::default(),
             attachments: Vec::new(),
@@ -1787,6 +1806,20 @@ impl App {
         }
     }
 
+    /// The color of the dragon now: in the list of colors, the one of the row
+    /// the person is on.
+    pub fn shown_mascot(&self) -> MascotColor {
+        let Some(Overlay::Picker(p)) = &self.overlay else {
+            return self.mascot_color;
+        };
+        if p.kind != PickerKind::Setting || self.setting != Setting::MascotColor {
+            return self.mascot_color;
+        }
+        let row = p.visible().get(p.selected).map(|&i| &p.items[i].value);
+        row.and_then(|name| MascotColor::named(name))
+            .unwrap_or(self.mascot_color)
+    }
+
     /// Opens a setting, or saves what was typed or chosen for it.
     fn pick_setting(&mut self, chosen: Option<String>, typed: String) -> Vec<Effect> {
         let kind = match &self.overlay {
@@ -1829,6 +1862,14 @@ impl App {
                 };
                 self.cards = cards;
                 Some(cards.as_str().to_owned())
+            }
+            Setting::MascotColor => {
+                let Some(color) = chosen.as_deref().and_then(MascotColor::named) else {
+                    return Vec::new();
+                };
+                self.mascot_color = color;
+                self.dragon.wake();
+                Some(color.as_str().to_owned())
             }
             _ => Some(typed).filter(|name| !name.is_empty()),
         };
@@ -3639,6 +3680,29 @@ mod tests {
         set(Setting::PermissionCards, "letters");
         assert!(app.transcript.fold == Fold::Closed);
         assert_eq!(app.cards, PermissionCards::Letters);
+    }
+
+    // spec: agentos-code.R-026
+    #[test]
+    fn the_dragon_shows_a_color_while_it_is_chosen_and_esc_takes_it_back() {
+        let mut app = ready();
+        app.set_settings(Settings::default());
+        app.setting = Setting::MascotColor;
+        app.open_picker(PickerKind::Setting);
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.shown_mascot(), MascotColor::Cyan);
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.shown_mascot(), MascotColor::Green);
+
+        app.setting = Setting::MascotColor;
+        app.open_picker(PickerKind::Setting);
+        for c in "obsi".chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        let effects = app.on_key(key(KeyCode::Enter));
+        let saved = Effect::SaveSetting(Setting::MascotColor, Some("obsidian".into()));
+        assert!(effects.contains(&saved), "{effects:?}");
+        assert_eq!(app.shown_mascot(), MascotColor::Obsidian);
     }
 
     #[test]

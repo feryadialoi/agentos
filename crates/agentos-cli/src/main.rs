@@ -869,6 +869,7 @@ async fn build_agent_builder(
         builder = builder.project_rules(true);
         builder = builder.undoable(true);
         builder = builder.with_tool(Arc::new(agentos_tools::TaskListTool::new()));
+        builder = builder.with_tool(Arc::new(agentos_tools::WebFetchTool::new()?));
     }
     builder = builder.finish_check(resolved.finish_check.clone());
     if let Some(host) = host {
@@ -1239,6 +1240,10 @@ fn default_tool_summaries() -> Vec<(&'static str, &'static str)> {
             "Read or stop a command the shell started in the background",
         ),
         ("task_list", "Keep a list of tasks (coding profile)"),
+        (
+            "web_fetch",
+            "Read a public web page (coding profile, requires approval)",
+        ),
     ]
 }
 

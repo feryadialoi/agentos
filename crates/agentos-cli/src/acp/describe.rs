@@ -7,6 +7,7 @@ use agentos_core::events::AutomaticOutcome;
 use agentos_tools::fs_safety;
 use agentos_tools::host::HostFiles;
 use agentos_tools::task_list::TASK_LIST;
+use agentos_tools::web_fetch::WEB_FETCH;
 
 use super::plan;
 use crate::approval::shown_tool;
@@ -54,6 +55,7 @@ pub fn title_and_kind(tool: &str, input: &Value) -> (String, &'static str) {
             format!("Find files matching {}", code(&text("pattern"))),
             "search",
         ),
+        WEB_FETCH => (format!("Read {}", text("url")), "fetch"),
         "write_file" => (format!("Write {}", text("path")), "edit"),
         "edit_file" => (format!("Edit {}", text("path")), "edit"),
         "git_status" => ("Show git status".into(), "read"),

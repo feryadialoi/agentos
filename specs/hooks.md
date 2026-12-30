@@ -99,8 +99,8 @@ In `~/.config/agentos/agentos.jsonc`, the same as `hooks` in a `settings.json` o
 - R-017: `continue: false` ends the turn, and the person sees `stopReason`.
 - R-018: Text from a hook over 10,000 characters is cut, and the text says so.
 
-- R-021: `if` on a hook of a tool call, such as `Bash(git push *)` or `Edit(src/**)`, narrows it to the calls that
-  the permission rule fits. With `args`, `command` is a program that runs without a shell.
+- R-021: `if` on a hook of a tool call, such as `Bash(git push *)`, `Edit(src/**)` or `WebFetch(domain:docs.rs)`,
+  narrows it to the calls that the permission rule fits. With `args`, `command` is a program that runs without a shell.
 - R-022: `"onFailure": "block"` makes a PreToolUse, UserPromptSubmit or Stop hook that fails or takes too long
   block. Without it a failure blocks nothing (R-010).
 - R-023: `terminalSequence` reaches the terminal only when it consists of OSC 0, 1, 2, 9, 99 or 777, or a bell. Any

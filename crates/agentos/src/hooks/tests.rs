@@ -40,7 +40,7 @@ fn what_agentos_does_not_have_is_named_and_does_not_run() {
         "PreToolUse": [{ "hooks": [
             { "type": "command", "command": "a", "timeout": 5, "statusMessage": "x" },
             { "type": "http", "url": "https://example.com" },
-            { "type": "command", "command": "b", "if": "WebFetch(domain:x)" },
+            { "type": "command", "command": "b", "if": "WebSearch(x)" },
         ]}],
         "PreCompact": [{ "hooks": [{ "type": "command", "command": "c" }] }],
         "SessionStart": [{ "matcher": "startup", "hooks": [
@@ -67,7 +67,7 @@ fn what_agentos_does_not_have_is_named_and_does_not_run() {
         ]
     );
     let warnings = read.warnings.join("\n");
-    for named in ["PreCompact", "`http`", "WebFetch(domain:x)"] {
+    for named in ["PreCompact", "`http`", "WebSearch(x)"] {
         assert!(warnings.contains(named), "{named} in {warnings}");
     }
     assert!(set(json!({ "hooks": config, "disableAllHooks": true })).is_empty());

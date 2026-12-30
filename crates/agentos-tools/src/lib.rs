@@ -31,6 +31,7 @@ pub mod shell;
 pub mod task_list;
 pub mod trunc;
 pub mod undo;
+pub mod web_fetch;
 pub mod write_file;
 
 pub use edit_file::EditFileTool;
@@ -44,4 +45,5 @@ pub use sandbox::SandboxPreference;
 #[cfg(unix)]
 pub use shell::{ShellConfig, ShellTool};
 pub use task_list::TaskListTool;
+pub use web_fetch::WebFetchTool;
 pub use write_file::WriteFileTool;

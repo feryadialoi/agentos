@@ -39,6 +39,11 @@ task list, background commands and undo.
 - **Task list.** With `task_list` the model keeps a list for longer work. The CLI prints it
   at every change. It belongs to one run and is repeated to the model after compaction.
   Coding profile only.
+- **Web pages.** `web_fetch` reads one page as Markdown, 40,000 characters at a time. It asks
+  per host, and "always" covers that host for the session. It refuses hosts of this computer
+  and its network after resolving the name, and hands a redirect to another host back to the
+  model. For a server on `localhost` the model uses the shell. Coding profile only. The rules
+  are in `specs/web-fetch.md`.
 - **Background commands.** `shell` with `background: true` returns at once with an id such
   as `b1`. It has the checks and the approval of any shell command. `background_command`
   reads the new output, waits up to 120 s for some, or stops the command, and is allowed
@@ -59,7 +64,7 @@ task list, background commands and undo.
 |---|---|---|
 | `agent.finishCheck` | none | Shell command, such as `cargo test` or `specos check`. Runs without an approval, up to 10 minutes |
 | `mcpServers.<name>.trustReadOnly` | `false` | Believe the server's read-only marks |
-| `agent.profile` | `coding` | `assistant` turns project rules, the task list and undo off |
+| `agent.profile` | `coding` | `assistant` turns project rules, the task list, `web_fetch` and undo off |
 
 ```jsonc
 "agent": { "finishCheck": "specos check" },
@@ -91,7 +96,7 @@ task list, background commands and undo.
 - `crates/agentos-runtime/src/project_rules.rs`, `finish_check.rs`; `executor.rs`:
   `drive_loop`, `run_finish_check`.
 - `crates/agentos-tools/src/capture.rs`, `shell.rs`; `fs_safety.rs`: `lock_for_change`.
-- `crates/agentos-tools/src/background.rs`, `task_list.rs`, `undo.rs`; `registry.rs`:
+- `crates/agentos-tools/src/background.rs`, `task_list.rs`, `undo.rs`, `web_fetch.rs`; `registry.rs`:
   `for_run`; `crates/agentos-core/src/tool.rs`: `for_run`, `take_notice`, `after_compaction`.
 - `crates/agentos-mcp/src/tool.rs`: `trusting_read_only`; `crates/agentos/src/mcp_hub.rs`,
   `mcp_registration.rs`: `server_instructions`.

@@ -1017,7 +1017,7 @@ it; the variable is left out the first time.
 // ~/.config/agentos/extensions/fleetos.jsonc
 {
   "name": "fleetos",
-  "mcpServers": { "fleetos": { "command": "fleetos", "args": ["mcp", "--kind", "claude"] } },
+  "mcpServers": { "fleetos": { "command": "fleetos", "args": ["mcp", "--kind", "agentos"] } },
   "channel": {
     "server": "fleetos",
     "env": { "FLEETOS_CHANNEL": "1", "FLEETOS_ENDPOINT": "${address}" }
@@ -1106,7 +1106,8 @@ are read only from your own configuration file, never from one of a project.
   checks, with standard error as the reason. Any other failure is shown to you
   and stops nothing, unless the hook has `"onFailure": "block"`.
 - `matcher` and `if` know a tool by its name here and by the one in Claude
-  Code: `Bash` is `shell`, `Edit` is `edit_file`. A tool of an MCP server is
+  Code: `Bash` is `shell`, `Edit` is `edit_file`, `WebFetch` is `web_fetch`, with
+  `"if": "WebFetch(domain:docs.rs)"` for one host. A tool of an MCP server is
   `mcp__<server>__<tool>`.
 - `args` runs `command` as a program without a shell, `timeout` is in seconds,
   and `"async": true` does not wait for the hook.

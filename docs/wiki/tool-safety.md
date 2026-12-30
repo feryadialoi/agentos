@@ -1,7 +1,7 @@
 ---
 title: Tool safety
-last_synthesized: 2026-11-16
-sources: [ADR 0049, ADR 0041, ADR 0003, ADR 0014, ADR 0043]
+last_synthesized: 2026-12-29
+sources: [ADR 0049, ADR 0041, ADR 0003, ADR 0014, ADR 0043, specs/web-fetch.md]
 ---
 
 # Tool safety
@@ -35,6 +35,10 @@ level per finding, is `docs/security/tool-safety-audit.md`.
   loopback, RFC1918, `100.64/10`, link-local and metadata addresses (decimal, hex,
   octal, `127.1`, IPv4-mapped IPv6) and the compose service names when used as
   hosts. Default off for local CLI use.
+- **Web pages.** `web_fetch` (coding profile only) resolves the name itself, refuses
+  such addresses, and dials the ones it checked, so a public name that leads inside
+  does not pass. It uses no proxy. It asks per host, and a redirect to another host is
+  not followed (`crates/agentos-tools/src/web_fetch.rs`, `specs/web-fetch.md`).
 - **Trust labelling.** Both system prompts say content read from tools, files,
   pages and bots is data and only the person gives instructions. Peer messages are
   labelled `[name, a bot]`. Recalled memory is one line per item with wrapper tags

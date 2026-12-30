@@ -690,6 +690,7 @@ mod tests {
     }
 
     // spec: acp-server.R-017
+    // spec: web-fetch.R-007
     #[test]
     fn always_allow_names_what_it_covers_and_never_covers_a_dangerous_call() {
         let dir = tempfile::tempdir().unwrap();
@@ -715,6 +716,13 @@ mod tests {
         };
         assert_eq!(write("src/a.rs").unwrap().keys, [EDITS]);
         assert!(write("AGENTS.md").is_none());
+        let page = json!({ "url": "https://www.docs.rs/tokio" });
+        let page = request("web_fetch", SideEffect::Network, page);
+        let grant = grant_of(&page, &folder, &Wraps::default()).unwrap();
+        assert_eq!(
+            (&*grant.keys[0], &*grant.covers),
+            ("web:docs.rs", "pages of docs.rs")
+        );
         let mut again = request("notes.add", SideEffect::Network, json!({}));
         let mut wraps = Wraps::default();
         let grant = grant_of(&again, &folder, &wraps).unwrap();

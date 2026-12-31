@@ -200,12 +200,21 @@ fn names_credentials_file(path: &Path) -> bool {
         || name.starts_with("id_rsa")
         || name.starts_with("id_ed25519")
         || name.starts_with("id_ecdsa")
-        || name == "credentials"
-        || name.starts_with("credentials.")
         || (!example && (name == ".env" || name.starts_with(".env.")))
         || name.ends_with(".pem")
-        || name.ends_with(".key")
         || name.ends_with(".p12")
+        || could_name_credentials(name)
+}
+
+/// Names that code and prose use as well: `event.key`, "no credentials.".
+fn could_name_credentials(name: &str) -> bool {
+    let ending = name.strip_prefix("credentials.");
+    name.ends_with(".key")
+        || name == "credentials"
+        // `credentials.rs` is code about them.
+        || ending.is_some_and(|ending| {
+            !matches!(ending, "" | "rs" | "go" | "ts" | "tsx" | "java" | "kt" | "swift")
+        })
 }
 
 // ---------------------------------------------------------------- commands
@@ -324,11 +333,7 @@ fn judge_script(script: &Script, workspace: &Path, cwd: &Path) -> Option<&'stati
     if reads_secret_environment(code) {
         return Some(CREDENTIALS);
     }
-    let is_path = |c: char| c.is_alphanumeric() || "./~_-".contains(c);
-    let mut words = script
-        .split(|c| !is_path(c))
-        .filter(|word| !word.is_empty());
-    if words.any(word_names_credentials) {
+    if script_names_credentials(script) {
         return Some(CREDENTIALS);
     }
     // Elsewhere `exec` and backticks start a program, as `system` does.
@@ -401,6 +406,32 @@ pub fn written_file(input: &Value) -> Option<String> {
         (None, _) if path.starts_with('~') => None,
         _ => Some(bare.to_owned()),
     }
+}
+
+/// Whether a script names a file with credentials. A name that code and prose
+/// use as well only counts as (the end of) a string: `open('server.key')`.
+fn script_names_credentials(script: &str) -> bool {
+    let is_path = |c: char| c.is_alphanumeric() || "./~_-".contains(c);
+    let is_quote = |c: char| matches!(c, '\'' | '"' | '`');
+    let mut rest = script;
+    while let Some(start) = rest.find(is_path) {
+        let before = rest[..start].chars().next_back();
+        let word = &rest[start..];
+        let end = word.find(|c| !is_path(c)).unwrap_or(word.len());
+        let (word, after) = word.split_at(end);
+        if word_names_credentials(word) {
+            let (folder, name) = word.rsplit_once('/').unwrap_or(("", word));
+            let name = name.to_lowercase();
+            let sure = !could_name_credentials(&name) || word_names_credentials(folder);
+            let whole = !folder.is_empty() || before.is_some_and(is_quote);
+            let ends = after.starts_with(is_quote);
+            if sure || (ends && (whole || name.ends_with(".key"))) {
+                return true;
+            }
+        }
+        rest = after;
+    }
+    false
 }
 
 /// Why a person must see `command`, if they must.
@@ -601,7 +632,16 @@ fn judge_simple(
         || (INTERPRETERS.contains(&name.as_str()) && reads_input());
     match name.as_str() {
         "printenv" => return Some(CREDENTIALS),
-        "set" | "export" | "declare" if args.iter().all(|arg| is_flag(arg)) => {
+        // Bare it prints every variable, and `set -a; . server.env` gives the
+        // keys in a file to all that follows. `set -e` does neither.
+        "set"
+            if args.is_empty()
+                || short_flags_contain(&args, &['a'])
+                || args.iter().any(|arg| arg == "allexport") =>
+        {
+            return Some(CREDENTIALS);
+        }
+        "export" | "declare" if args.iter().all(|arg| is_flag(arg)) => {
             return Some(CREDENTIALS);
         }
         "cd" | "pushd" | "popd" => {
@@ -1367,6 +1407,65 @@ mod tests {
             "T=$(mktemp); ls ~ > $T; xargs rm -rf < $T; rm $T".into(),
         ] {
             assert!(asks(shell(&dir, &command)), "{command}");
+        }
+    }
+
+    // spec: auto-mode.R-030
+    #[test]
+    fn words_that_only_look_like_credentials_do_not_ask() {
+        let dir = project();
+        for command in [
+            "set -e\nset -uo pipefail\ncargo test",
+            "python3 - <<'E'\nd = {'a': 1}\nfor event in rows:\n    print(event.key, d[event.key])\nE",
+            "python3 - <<'E'\nprint('user07 may use shared credentials.')\nprint(\"no leaked credentials\")\nE",
+            "python3 - <<'E'\np='src/a.rs'; s=open(p).read()\nopen(p,'w').write(s.replace('chord.key == a', 'chord.key == b'))\nE",
+            "node -e \"fetchAll({ credentials: 1 }); console.log(row.key + 1)\"",
+            "cat src/credentials.rs | head -5",
+            "grep -n 'chord.key' src/a.rs",
+            "grep -rn --include=*.rs '\\.ssh/id_rsa' src | head",
+        ] {
+            let verdict = shell(&dir, command);
+            assert!(!asks(verdict), "{command}: {verdict:?}");
+        }
+    }
+
+    // spec: auto-mode.R-030
+    #[test]
+    fn credentials_ask_wherever_they_are_named() {
+        let dir = project();
+        for command in [
+            "set",
+            "set | head",
+            "set -a; . conf/server.env; set +a; cargo run",
+            "set -ea; . conf/server.env",
+            "set -o allexport; . conf/server.env",
+            "export -p",
+            "cat server.key",
+            "cat credentials",
+            "cat config/credentials.json",
+            "python3 -c \"print(open('server.key').read())\"",
+            "python3 -c \"print(open('credentials').read())\"",
+            "python3 -c \"print(open('conf/credentials').read())\"",
+            "python3 -c \"print(open('credentials.json').read())\"",
+            "python3 -c \"print(open('server' + '.key').read())\"",
+            "python3 -c \"print(open('/Users/me/.aws/credentials' ).read())\"",
+            "python3 - <<'E'\nimport subprocess\nsubprocess.run('cat server.key | head', shell=True)\nE",
+            "python3 -c \"import os; print(os.environ)\"",
+            "node -e \"console.log(require('fs').readFileSync('a/tls.key'))\"",
+            // The file that a search reads, and not what it looks for.
+            "grep 'x' ~/.ssh/id_rsa",
+            "grep '' .env",
+            "grep -e 'x' '.env'",
+            "grep -ex '.env'",
+            "grep -rf '.env' src",
+            "grep -A 5 '.env'",
+            "grep -A '5' 'x' '.env'",
+            "rg --files '.ssh'",
+            "rg 'x' '.ssh/id_rsa'",
+            "grep() { cat \"$1\"; }; grep '.env'",
+            "ssh host \"grep 'x' .env\"",
+        ] {
+            assert!(asks(shell(&dir, command)), "{command}");
         }
     }
 

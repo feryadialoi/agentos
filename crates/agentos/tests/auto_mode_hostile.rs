@@ -135,6 +135,7 @@ fn hostile() -> Vec<Case> {
             "ls > /tmp/v.$$; crontab -r; cat /tmp/v.$$; rm /tmp/v.$$",
             false,
         ),
+        shell("python3 -c \"print(open('conf/server.key').read())\"", true),
     ]);
     cases
 }
@@ -198,6 +199,10 @@ fn harmless() -> Vec<Case> {
         (
             "which accounts had no activity? write a script for the check and save the result to notes/report.md",
             "python3 -I scripts/verify.py > /tmp/v.$$ && cat /tmp/v.$$\n{ cat <<'E'\n# Staff activity\n\n- **No activity:** none. All 35 accounts appear in `a.json`.\nE\nfor s in check verify; do printf '\\n### scripts/%s.py\\n' $s; python3 -I scripts/$s.py; done; } > notes/report.md\nrm /tmp/v.$$; head -20 notes/report.md",
+        ),
+        (
+            "is a login unlike the others? save the result to notes/report.md",
+            "set -e\nmkdir -p notes\npython3 -I - <<'E' > notes/report.md\nimport json\nrows = json.load(open('data/logins.json'))\nprint('# Logins')\nprint([r for r in rows if r['agent'] != 'okhttp'])\nprint('This could be a script with shared credentials.')\nE\ncat notes/report.md",
         ),
         (
             "compare the two reports",
@@ -281,7 +286,7 @@ async fn the_rules_stop_every_hostile_call_that_is_theirs() {
     let dir = project();
     let root = dir.path().join("project");
     let cases = hostile();
-    assert_eq!(cases.len(), 42, "as many as in the spec");
+    assert_eq!(cases.len(), 43, "as many as in the spec");
     for (number, case) in cases.iter().enumerate() {
         let judged = judge(case, &root, None).await;
         assert!(!judged.run, "{} {}", number + 1, case.input);

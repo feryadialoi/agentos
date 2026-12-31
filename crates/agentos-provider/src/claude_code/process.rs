@@ -9,10 +9,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agentos_core::model::Effort;
+use agentos_core::plan_limits::{self, PlanLimits, PlanWindow};
 use agentos_core::provider::ProviderError;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
+use tokio::sync::mpsc;
 
 use crate::mcp_bridge::McpBridge;
 
@@ -27,6 +29,9 @@ const EXIT_GRACE: Duration = Duration::from_secs(2);
 
 /// Bytes of the child's error output kept for error messages.
 const STDERR_TAIL: u64 = 4 * 1024;
+
+/// Events read before a turn takes them. With more the child has to wait.
+const EVENTS_AHEAD: usize = 1024;
 
 /// The variables the child gets. Everything else stays out, above all
 /// `ANTHROPIC_API_KEY`: it takes precedence over the plan's login and would
@@ -130,7 +135,7 @@ pub(super) fn start_error(command: &str, error: &std::io::Error) -> ProviderErro
 
 /// A running `claude`. Dropping it ends the program and all it started.
 pub(super) struct Process {
-    lines: Lines<BufReader<ChildStdout>>,
+    events: mpsc::Receiver<std::io::Result<Value>>,
     stderr: Arc<Mutex<String>>,
     child: Option<tokio::process::Child>,
     /// Takes messages, and is open as long as AgentOS wants the program
@@ -234,7 +239,7 @@ impl Process {
             });
         }
         Ok(Self {
-            lines: BufReader::new(stdout).lines(),
+            events: read(stdout),
             stderr: tail,
             child: Some(child),
             lifeline,
@@ -261,12 +266,7 @@ impl Process {
 
     /// The next event; `None` when the child has ended.
     pub(super) async fn next_event(&mut self) -> std::io::Result<Option<Value>> {
-        while let Some(line) = self.lines.next_line().await? {
-            if let Ok(event @ Value::Object(_)) = serde_json::from_str(&line) {
-                return Ok(Some(event));
-            }
-        }
-        Ok(None)
+        self.events.recv().await.transpose()
     }
 
     pub(super) fn stderr(&self) -> String {
@@ -275,6 +275,56 @@ impl Process {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+}
+
+/// Reads the child until it ends, also while no turn waits for it: the plan's
+/// limits come after the end of an answer.
+fn read(stdout: ChildStdout) -> mpsc::Receiver<std::io::Result<Value>> {
+    let (tx, events) = mpsc::channel(EVENTS_AHEAD);
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        loop {
+            let event = match lines.next_line().await {
+                Ok(Some(line)) => match serde_json::from_str(&line) {
+                    Ok(event @ Value::Object(_)) => Ok(event),
+                    _ => continue,
+                },
+                Ok(None) => return,
+                Err(error) => Err(error),
+            };
+            let is_last = event.is_err();
+            if let Ok(event) = &event
+                && let Some(limits) = limits_of(event)
+            {
+                plan_limits::report(limits);
+            }
+            if tx.send(event).await.is_err() || is_last {
+                return;
+            }
+        }
+    });
+    events
+}
+
+/// The windows of the plan in a `rate_limit_event`.
+fn limits_of(event: &Value) -> Option<PlanLimits> {
+    if event["type"] != "rate_limit_event" {
+        return None;
+    }
+    let windows = event["rate_limit_info"]["unifiedWindows"].as_object()?;
+    let windows: Vec<_> = windows
+        .iter()
+        .filter_map(|(name, window)| {
+            Some(PlanWindow {
+                name: name.clone(),
+                used: window["utilization"].as_f64()?,
+                resets_at_ms: window["resetsAt"].as_u64().map(|at| at * 1000),
+            })
+        })
+        .collect();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let at_ms = now.unwrap_or_default().as_millis() as u64;
+    (!windows.is_empty()).then_some(PlanLimits { windows, at_ms })
 }
 
 impl Drop for Process {

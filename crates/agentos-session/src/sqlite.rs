@@ -14,7 +14,7 @@ use agentos_core::ids::{RunId, SessionId};
 use agentos_core::message::{ContentBlock, Message, Role};
 use agentos_core::state::AgentState;
 
-use crate::{RunSummary, SessionError, SessionStore, SessionSummary};
+use crate::{RunSummary, SessionError, SessionStore, SessionSummary, USAGE_SLICE_MS, UsageSlice};
 
 const MIGRATION: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -78,11 +78,7 @@ impl SqliteSessionStore {
             .connect_with(options)
             .await
             .map_err(|e| SessionError::Backend(e.to_string()))?;
-        sqlx::raw_sql(MIGRATION)
-            .execute(&pool)
-            .await
-            .map_err(|e| SessionError::Backend(e.to_string()))?;
-        Ok(Self { pool })
+        Self::from_pool(pool).await
     }
 
     /// Builds a store over an already-open pool (the shared-pool pattern:
@@ -92,7 +88,34 @@ impl SqliteSessionStore {
             .execute(&pool)
             .await
             .map_err(|e| SessionError::Backend(e.to_string()))?;
-        Ok(Self { pool })
+        let store = Self { pool };
+        store.add_cached_input_tokens().await?;
+        Ok(store)
+    }
+
+    /// Adds the column to a database from before it. SQLite has no
+    /// `ADD COLUMN IF NOT EXISTS`.
+    async fn add_cached_input_tokens(&self) -> Result<(), SessionError> {
+        let is_there = async || {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('runs') \
+                 WHERE name = 'cached_input_tokens')",
+            )
+            .fetch_one(&self.pool)
+            .await
+            .map_err(Self::store_error)
+        };
+        if is_there().await? {
+            return Ok(());
+        }
+        let added = sqlx::query("ALTER TABLE runs ADD COLUMN cached_input_tokens INTEGER")
+            .execute(&self.pool)
+            .await;
+        match added {
+            // Another program may have added it in between.
+            Err(error) if !is_there().await? => Err(Self::store_error(error)),
+            _ => Ok(()),
+        }
     }
 
     /// The store's pool; callers may share it with sibling stores.
@@ -352,8 +375,8 @@ impl SessionStore for SqliteSessionStore {
         sqlx::query(
             "INSERT OR REPLACE INTO runs \
              (run_id, session_id, model, turns, tool_calls, input_tokens, output_tokens, \
-              state, started_at_ms, finished_at_ms) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              state, started_at_ms, finished_at_ms, cached_input_tokens) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(run.run_id.to_string())
         .bind(uuid_string(&run.session_id))
@@ -365,10 +388,42 @@ impl SessionStore for SqliteSessionStore {
         .bind(serde_json::to_string(&run.state).unwrap_or_else(|_| "\"other\"".into()))
         .bind(i64::try_from(run.started_at_ms).unwrap_or(0))
         .bind(i64::try_from(run.finished_at_ms).unwrap_or(0))
+        .bind(
+            run.cached_input_tokens
+                .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX)),
+        )
         .execute(&self.pool)
         .await
         .map_err(Self::store_error)?;
         Ok(())
+    }
+
+    async fn usage_since(&self, since_ms: u64) -> Result<Vec<UsageSlice>, SessionError> {
+        type Row = (i64, String, i64, i64, i64, i64, i64);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT finished_at_ms / ?1 * ?1, model, count(*), \
+                    coalesce(sum(input_tokens), 0), coalesce(sum(output_tokens), 0), \
+                    coalesce(sum(cached_input_tokens), 0), \
+                    coalesce(sum(input_tokens) FILTER \
+                             (WHERE cached_input_tokens IS NOT NULL), 0) \
+             FROM runs WHERE finished_at_ms >= ?2 GROUP BY 1, 2 ORDER BY 1, 2",
+        )
+        .bind(USAGE_SLICE_MS as i64)
+        .bind(i64::try_from(since_ms).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Self::store_error)?;
+        let count = |value: i64| value.max(0) as u64;
+        let slices = rows.into_iter().map(|row| UsageSlice {
+            at_ms: count(row.0),
+            model: row.1,
+            runs: count(row.2),
+            input_tokens: count(row.3),
+            output_tokens: count(row.4),
+            cached_input_tokens: count(row.5),
+            cache_known_input_tokens: count(row.6),
+        });
+        Ok(slices.collect())
     }
 
     fn sqlite_pool_handle(&self) -> Option<sqlx::SqlitePool> {
@@ -379,7 +434,7 @@ impl SessionStore for SqliteSessionStore {
         let session_text = uuid_string(&session);
         let rows = sqlx::query(
             "SELECT run_id, session_id, model, turns, tool_calls, input_tokens, output_tokens, \
-                    state, started_at_ms, finished_at_ms \
+                    state, started_at_ms, finished_at_ms, cached_input_tokens \
              FROM runs WHERE session_id = ? ORDER BY started_at_ms DESC",
         )
         .bind(&session_text)
@@ -404,6 +459,10 @@ impl SessionStore for SqliteSessionStore {
                         as u64,
                     output_tokens: row.try_get::<i64, _>(6).map_err(Self::store_error)?.max(0)
                         as u64,
+                    cached_input_tokens: row
+                        .try_get::<Option<i64>, _>(10)
+                        .map_err(Self::store_error)?
+                        .map(|tokens| tokens.max(0) as u64),
                     state: serde_json::from_str::<AgentState>(&state_text)
                         .map_err(|e| SessionError::Backend(e.to_string()))?,
                     started_at_ms: row.try_get::<i64, _>(8).map_err(Self::store_error)?.max(0)

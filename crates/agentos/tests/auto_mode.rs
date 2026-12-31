@@ -84,12 +84,17 @@ struct Setup {
 }
 
 fn setup(mode: Mode, judge: Option<Arc<Judge>>, said: &[&str]) -> Setup {
+    setup_with(mode, judge, said, false)
+}
+
+fn setup_with(mode: Mode, judge: Option<Arc<Judge>>, said: &[&str], exact_grants: bool) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let notes = Arc::<Notes>::default();
     let auto = AutoMode {
         mode,
         reviewer: judge.map(|judge| Reviewer::new(judge, "small".into())),
         journal: notes.clone(),
+        exact_grants,
     };
     let said: Vec<String> = said.iter().map(|text| (*text).to_owned()).collect();
     let run = AutoRun::new(
@@ -198,6 +203,22 @@ async fn the_rules_come_first_and_nobody_overrules_them() {
             (Layer::Rules, false, Some(false))
         ]
     );
+}
+
+// spec: auto-mode.R-022
+#[tokio::test]
+async fn a_call_that_asks_first_runs_once_exactly_it_is_allowed() {
+    let look = json!({ "command": "terraform plan" });
+    for exact_grants in [true, false] {
+        let willing = judge(Ok(RUN), Duration::ZERO);
+        let auto = setup_with(Mode::Auto, Some(willing.clone()), &["go"], exact_grants);
+        assert!(!auto.call("shell", look.clone(), false, false).await);
+        let note = auto.last_note.lock().unwrap().clone().unwrap();
+        assert_eq!(note.once_only, !exact_grants, "whether always is offered");
+        let runs = auto.call("shell", look.clone(), true, false).await;
+        assert_eq!(runs, exact_grants);
+        assert!(willing.asked.lock().unwrap().is_empty(), "only the owner");
+    }
 }
 
 // spec: auto-mode.R-008, auto-mode.R-009, auto-mode.R-010

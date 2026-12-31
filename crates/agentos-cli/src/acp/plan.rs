@@ -639,7 +639,7 @@ async fn hand_in(session: &Arc<Session>, spec: &str) -> Result<String, String> {
         .map_err(|error| error.message)?;
     session.tell_mode();
     // The person has just read that the tasks are checked, and how.
-    lock(&session.grants).insert(format!("tool:{FINISH}"));
+    session.grants.add_here([format!("tool:{FINISH}")]);
     show_tasks(session, &plan);
     let tests = match specos {
         Some(_) => format!(

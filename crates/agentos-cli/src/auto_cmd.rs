@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use agentos::auto_mode::{AutoMode, AutoRun, Mode, Reviewer};
+use agentos::auto_mode::{AutoMode, AutoRun, Entry, Journal, Mode, Reviewer};
+use agentos::config::ProviderKind;
 use agentos::session::SessionStore;
 use agentos::{Agent, SessionId, SteerQueue};
 use agentos_core::message::{ContentBlock, Message, Role};
@@ -43,11 +44,34 @@ async fn open_log(resolved: &ResolvedConfig) -> Result<AutoLog> {
     log.map_err(|error| anyhow::anyhow!("opening {}: {error}", path.display()))
 }
 
+/// The reviewer of a chat for which none is configured: the small model of
+/// Claude where the chat runs on it, else the model of the chat itself.
+fn reviewer_beside(resolved: &ResolvedConfig, model: &str) -> String {
+    let mut names = resolved.providers.keys();
+    let (instance, entry) = match (model.split_once('/'), names.next(), names.next()) {
+        (Some((name, _)), ..) if resolved.providers.contains_key(name) => {
+            (name, resolved.providers.get(name))
+        }
+        // A bare name belongs to the only provider.
+        (_, Some(only), None) => (&**only, resolved.providers.get(only)),
+        _ => return model.to_owned(),
+    };
+    match entry.and_then(|entry| entry.kind) {
+        Some(ProviderKind::ClaudeCode) => format!("{instance}/haiku"),
+        Some(ProviderKind::Anthropic) => format!("{instance}/claude-haiku-5-5"),
+        _ => model.to_owned(),
+    }
+}
+
 /// The configured reviewer; an unusable one is an error, not a silent "none".
 pub fn reviewer(resolved: &ResolvedConfig) -> Result<Option<Reviewer>> {
-    let Some(spec) = &resolved.reviewer_model else {
-        return Ok(None);
-    };
+    match &resolved.reviewer_model {
+        Some(spec) => reviewer_named(resolved, spec).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn reviewer_named(resolved: &ResolvedConfig, spec: &str) -> Result<Reviewer> {
     let mut builder = Agent::builder();
     for (instance, provider) in crate::construct_provider_instances(resolved)? {
         builder = builder.with_named_provider(instance, provider);
@@ -55,25 +79,70 @@ pub fn reviewer(resolved: &ResolvedConfig) -> Result<Option<Reviewer>> {
     let (provider, model) = builder
         .resolve_model(spec)
         .with_context(|| format!("permissions.reviewer_model {spec:?}"))?;
-    Ok(Some(Reviewer::new(provider, model)))
+    Ok(Reviewer::new(provider, model))
 }
 
-/// Auto mode for one `agentos run`; `None` in mode `ask`. What the owner
-/// writes while it runs comes through `steer`.
+/// Keeps no decisions, where there is no place for them.
+struct NoLog;
+
+#[async_trait::async_trait]
+impl Journal for NoLog {
+    async fn record(&self, _: Entry) {}
+
+    async fn is_off(&self, _: &str) -> bool {
+        false
+    }
+}
+
+/// Auto mode for one run in a terminal or an editor.
+pub enum For<'a> {
+    /// `agentos run`, where it must be configured.
+    Command,
+    /// A chat with this model, where it is on unless the configuration says
+    /// otherwise.
+    Chat(Option<&'a str>),
+}
+
+/// Auto mode for one run; `None` in mode `ask`. What the owner writes while
+/// it runs comes through `steer`.
 pub async fn for_run(
     resolved: &ResolvedConfig,
+    run: For<'_>,
     store: Option<&Arc<dyn SessionStore>>,
     session: Option<SessionId>,
     prompt: &str,
     steer: Option<Arc<SteerQueue>>,
 ) -> Result<Option<Arc<AutoRun>>> {
-    if resolved.auto_mode == Mode::Ask {
+    let mode = match run {
+        For::Command => resolved.auto_mode.unwrap_or_default(),
+        For::Chat(_) => resolved.chat_mode(),
+    };
+    if mode == Mode::Ask {
         return Ok(None);
     }
+    // What nobody configured must not stop a chat when it does not work.
+    let reviewer = match (reviewer(resolved)?, run) {
+        (None, For::Chat(Some(model))) => {
+            let spec = reviewer_beside(resolved, model);
+            reviewer_named(resolved, &spec)
+                .inspect_err(|error| tracing::warn!("auto mode has no reviewer: {error:#}"))
+                .ok()
+        }
+        (reviewer, _) => reviewer,
+    };
+    let journal: Arc<dyn Journal> = match open_log(resolved).await {
+        Ok(log) => Arc::new(log),
+        Err(error) if resolved.auto_mode.is_none() => {
+            tracing::warn!("auto mode keeps no log: {error:#}");
+            Arc::new(NoLog)
+        }
+        Err(error) => return Err(error),
+    };
     let auto = AutoMode {
-        mode: resolved.auto_mode,
-        reviewer: reviewer(resolved)?,
-        journal: Arc::new(open_log(resolved).await?),
+        mode,
+        reviewer,
+        journal,
+        exact_grants: true,
     };
     let mut said = Vec::new();
     if let (Some(store), Some(session)) = (store, session) {

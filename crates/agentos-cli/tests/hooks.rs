@@ -83,7 +83,7 @@ async fn hooks_hear_every_moment_and_add_to_what_the_model_reads() {
     let start = format!(
         "{hear}; echo 'export GREETING=ahoy' >> \"$CLAUDE_ENV_FILE\"; echo 'talk like a pirate'"
     );
-    home.configure(hooks(&[
+    let mut config = hooks(&[
         ("SessionStart", &start),
         (
             "UserPromptSubmit",
@@ -94,7 +94,10 @@ async fn hooks_hear_every_moment_and_add_to_what_the_model_reads() {
         ("Notification", &hear),
         ("Stop", &hear),
         ("SessionEnd", &hear),
-    ]));
+    ]);
+    // The call has to show a card.
+    config["permissions"] = json!({ "mode": "ask" });
+    home.configure(config);
     let (mut editor, session) = open(&home).await;
     let answer = editor.prompt(&session, "greet me").await;
     assert_eq!(answer["stopReason"], "end_turn");

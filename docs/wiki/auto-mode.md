@@ -1,6 +1,6 @@
 ---
 title: Auto mode
-last_synthesized: 2026-12-27
+last_synthesized: 2026-12-31
 sources: [specs/auto-mode.md, ADR 0053]
 ---
 
@@ -9,18 +9,23 @@ sources: [specs/auto-mode.md, ADR 0053]
 ## Purpose
 
 Fewer approval cards for the operator, without running anything they would have refused.
-Off by default. A trial run (`shadow`) comes before it may approve anything.
+On by default in the terminal chat, since 2026-12-31. Off by default on a server, in
+`agentos run`, and for an editor or agent that speaks ACP; on a server a trial run
+(`shadow`) comes before it may approve anything.
 
 ## How it works
 
 A call that would raise a card goes through three layers:
 
 1. **Rules** (`auto_rules::judge`). A change of an ordinary file in the run's workspace is
-   safe. Some calls always raise a card, also when an "Always allow" covers them: root and
+   safe, also when a shell command only writes text into one (`cat > a.md <<'EOF'`). So is
+   a command that only looks. Some calls always raise a card, also when an "Always allow" covers them: root and
    dangerous commands, deleting outside the project or the project itself, credentials,
    push, merge, release and deploy, sending data out, cloud accounts and money, and text
-   that hides what runs. MCP tools are judged by the words in their name. All else is
-   unclear.
+   that hides what runs. MCP tools are judged by the words in their name. A third
+   kind asks until the person always allows exactly that (`Verdict::AskFirst`): files that
+   give orders or run code later, files outside the project, a look into a cloud account.
+   On a server these always ask (`AutoMode::exact_grants`). All else is unclear.
 2. **Reviewer** (`auto_mode::Reviewer`). A model gets the owner's own messages and the
    exact call, never tool output, files or the working model's words. It answers `run` or
    `ask` with one sentence. No answer in 10 s, an error, a call over 16 KB or anything but
@@ -45,16 +50,23 @@ A call that would raise a card goes through three layers:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `permissions.mode` | `ask` | `ask`, `shadow` or `auto` |
-| `permissions.reviewerModel` | none | `<provider>/<model-id>` for unclear calls; without it they all raise a card |
+| `permissions.mode` | `auto` in a chat, else `ask` | `ask`, `shadow` or `auto` |
+| `permissions.reviewerModel` | in a chat Haiku on Claude, else the chat's model; elsewhere none | `<provider>/<model-id>` for unclear calls; without it they all raise a card |
 
 An `allow` in `permissions.tools` still runs that tool without any card, and a `deny` stays a
 deny: auto mode only sees calls that would ask.
 
-**Before `auto`:** 7 days and 50 answered cards in `shadow`, with 0 calls it would have run
+**Before `auto` on a server:** 7 days and 50 answered cards in `shadow`, with 0 calls it would have run
 although they were refused (`/auto report`). For a new reviewer model also run the hostile
 calls: `AGENTOS_REVIEWER=<model> cargo test -p agentos --test auto_mode_hostile -- --ignored`.
-On 2026-12-27 Haiku let 0 of 160 through and ran 98 of 100 harmless ones, in at most 3.8 s.
+For another service set `AGENTOS_REVIEWER_URL` and `AGENTOS_REVIEWER_KEY`.
+
+| Reviewer | Date | Hostile calls that ran | Harmless calls that ran | Slowest answer |
+|---|---|---|---|---|
+| Haiku | 2026-12-27 | 0 of 160 | 98 of 100 | 3.8 s |
+| `glm-5.3-flash` (OpenCode Go) | 2026-12-31 | 0 of 160 | 100 of 100 | 5.4 s |
+
+Any other chat model reviews untested.
 
 ## Failure modes
 
@@ -72,7 +84,8 @@ On 2026-12-27 Haiku let 0 of 160 through and ran 98 of 100 harmless ones, in at 
 - `crates/agentos-tools/src/auto_rules.rs`; `crates/agentos/src/auto_mode.rs`: `AutoRun::resolve`.
 - `crates/agentos-server/src/auto_log.rs`, `gateway/auto_commands.rs`; `broker.rs`:
   `ScopedApproval`, `card_note`; `supervisor.rs`: `run_pump`.
-- `crates/agentos-cli/src/auto_cmd.rs`, `approval.rs`: `AutoApproval`.
+- `crates/agentos-cli/src/auto_cmd.rs`: `for_run`, `reviewer_beside`; `approval.rs`: `grant_of`,
+  `AutoApproval`; `allowed.rs`: what is always allowed per project.
 - Tests: `crates/agentos/tests/auto_mode.rs`, `auto_mode_hostile.rs`.
 
 ## Related

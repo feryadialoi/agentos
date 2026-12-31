@@ -1361,8 +1361,13 @@ fn info_line(app: &App, cols: usize) -> Line<'static> {
         return Line::from(vec![shell, Span::styled(says, theme::dim())]);
     }
     let mut left = Vec::new();
-    if let Some(mode) = &app.mode {
-        left.push(Span::styled(mode.clone(), theme::key()));
+    let mode = match &app.mode {
+        Some(mode) => Some(mode.clone()),
+        None if app.auto_approve => Some("Auto-approve".into()),
+        None => app.auto_mode.then(|| "Auto".into()),
+    };
+    if let Some(mode) = mode {
+        left.push(Span::styled(mode, theme::key()));
         left.push(Span::styled(" · ", theme::faint()));
     }
     let model = short_model(&app.model);
@@ -1769,6 +1774,10 @@ fn draw_picker(f: &mut Frame, app: &mut App, input: Rect, room: u16) {
         PickerKind::Skills => ("skills", "type to filter, enter puts it in your message"),
         PickerKind::Hooks if app.hooks_file.is_empty() => ("hooks", "type to filter"),
         PickerKind::Hooks => ("hooks", app.hooks_file.as_str()),
+        PickerKind::Allowed => (
+            "always allowed in this project",
+            "type to filter, enter takes one back",
+        ),
         PickerKind::Servers => ("mcp servers", "type to filter"),
         PickerKind::Server => (app.server.as_str(), "type to find a tool, esc goes back"),
     };
@@ -1792,6 +1801,9 @@ fn draw_picker(f: &mut Frame, app: &mut App, input: Rect, room: u16) {
         }
         0 if p.kind == PickerKind::Hooks && p.items.is_empty() => {
             "none yet, add one under hooks in agentos.jsonc".to_owned()
+        }
+        0 if p.kind == PickerKind::Allowed && p.items.is_empty() => {
+            "nothing yet, choose \"always allow\" on a card".to_owned()
         }
         0 if p.kind == PickerKind::Skills && p.items.is_empty() => {
             "none yet, add one as .agents/skills/<name>/SKILL.md".to_owned()
@@ -2049,6 +2061,7 @@ mod tests {
                 change: None,
                 question: None,
                 always: Some("`echo`".into()),
+                exact: false,
                 draft: Default::default(),
             });
         };
@@ -2170,6 +2183,7 @@ mod tests {
             change: None,
             question: None,
             always: Some("`git commit`".into()),
+            exact: false,
             draft: Default::default(),
         });
         let s = screen(&mut app, 90, 24);
@@ -2483,6 +2497,7 @@ mod tests {
                 choices: vec!["Approve, ask me before changes".into(), "Change it".into()],
                 takes_words: false,
             }),
+            exact: false,
             draft: Default::default(),
         });
         // Auto-approve leaves it to the person.
@@ -2521,6 +2536,7 @@ mod tests {
             question: None,
             warnings: vec!["Careful: runs as root.".into()],
             always: None,
+            exact: false,
             draft: Default::default(),
         });
         for (cards, no) in [
@@ -2557,6 +2573,7 @@ mod tests {
                 takes_words: true,
                 ..Question::default()
             }),
+            exact: false,
             draft: Default::default(),
         });
         let s = screen(&mut app, 60, 30);

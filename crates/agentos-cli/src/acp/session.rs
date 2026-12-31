@@ -1,6 +1,6 @@
 //! One session of the editor: its folder, settings, conversation and agent.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
@@ -25,6 +25,7 @@ use super::host::HostSession;
 use super::mail::{Letter, Mailbox};
 use super::records::{Record, Records, now_ms, rfc3339};
 use super::rpc::{Client, RpcError, lock};
+use crate::allowed::Allowed;
 use crate::chat_text::Loaded;
 use crate::config_resolve::ResolvedConfig;
 use crate::hooked::{self, Hooked};
@@ -112,15 +113,19 @@ impl Mode {
 
     pub fn available(resolved: &ResolvedConfig) -> Vec<Self> {
         let mut modes = vec![Self::Default, Self::AcceptEdits, Self::Plan];
-        if resolved.auto_mode == auto_mode::Mode::Auto {
+        if resolved.chat_mode() == auto_mode::Mode::Auto {
             modes.push(Self::Auto);
         }
         modes
     }
 
-    fn first(resolved: &ResolvedConfig) -> Self {
+    /// The mode of a new session. Whoever else opens one, an editor or
+    /// another agent, starts auto mode by asking for it, unless the
+    /// configuration does.
+    fn first(resolved: &ResolvedConfig, in_our_chat: bool) -> Self {
         match resolved.auto_mode {
-            auto_mode::Mode::Auto => Self::Auto,
+            Some(auto_mode::Mode::Auto) => Self::Auto,
+            None if in_our_chat => Self::Auto,
             _ => Self::Default,
         }
     }
@@ -162,7 +167,7 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub fn new(resolved: &ResolvedConfig, models: Vec<String>) -> Self {
+    pub fn new(resolved: &ResolvedConfig, models: Vec<String>, abilities: &Abilities) -> Self {
         // A bare name belongs to the only provider; the list has full ones.
         let model = resolved.model.clone().map(|model| {
             let mut names = resolved.providers.keys();
@@ -175,7 +180,7 @@ impl Settings {
             }
         });
         Self {
-            mode: Mode::first(resolved),
+            mode: Mode::first(resolved, abilities.terminal),
             effort: None,
             model,
             models,
@@ -361,8 +366,8 @@ pub struct Session {
     pub conversation: Mutex<Conversation>,
     /// Tokens of the latest model call.
     pub context_tokens: std::sync::atomic::AtomicU64,
-    /// What "Always allow" covers in this session.
-    pub grants: Mutex<HashSet<String>>,
+    /// What "Always allow" covers.
+    pub grants: Allowed,
     /// Name and description of each skill.
     pub skills: Vec<(String, String)>,
     agent: tokio::sync::Mutex<Option<(BuiltWith, Agent)>>,
@@ -423,6 +428,7 @@ impl Session {
         parts.host.planning.store(planning, Ordering::SeqCst);
         let file = parts.records.as_ref().and_then(|all| all.mail(&parts.id));
         let (notices, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        let grants = Allowed::of(&parts.root);
         let session = Arc::new_cyclic(|session: &Weak<Self>| Self {
             hooks: hooks(&parts, session),
             mail: Mutex::new(Mailbox::open(file)),
@@ -442,7 +448,7 @@ impl Session {
             settings: Mutex::new(parts.settings),
             conversation: Mutex::new(parts.conversation),
             context_tokens: std::sync::atomic::AtomicU64::new(0),
-            grants: Mutex::default(),
+            grants,
             agent: tokio::sync::Mutex::default(),
             turn: Mutex::default(),
             ended: Notify::new(),
@@ -466,7 +472,7 @@ impl Session {
     /// covers and the messages of other agents stay. Returns what is
     /// different now, for the person.
     pub fn take_over(&self, old: &Self) -> String {
-        *lock(&self.grants) = std::mem::take(&mut *lock(&old.grants));
+        self.grants.take_over(&old.grants);
         *lock(&self.mail) = std::mem::take(&mut *lock(&old.mail));
         let loaded = |session: &Self| Loaded::new(&session.resolved, &session.skills);
         loaded(old).changes(&loaded(self))

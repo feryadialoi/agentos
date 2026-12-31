@@ -4,6 +4,12 @@ Fewer approval cards for the owner, without running anything the owner would hav
 兴来大人 on 2026-12-26: "i want smart auto mode in agentos, so not flooded with permission grant every
 single time". Status: approved on 2026-12-27.
 
+Changed on 2026-12-31: "permission only show allow/deny, some cases see no always allow" and "too many
+back and forth even for simple cases like writing daily update md". 兴来大人 approved three changes: auto
+mode is on by default in a chat, "Always allow" is on every card except the always-ask list and is
+remembered per project, and that list stays (R-020 to R-026). The trial run is no longer a condition for
+a chat. It stays available, and it stays the way to `auto` on a server.
+
 A call that raises a card today goes through three layers:
 
 ```mermaid
@@ -34,7 +40,8 @@ The modes, and who changes them:
 ```mermaid
 stateDiagram-v2
     direction LR
-    [*] --> ask: default
+    [*] --> ask: default on a server
+    [*] --> auto: default in a chat
     ask --> shadow: trial run
     shadow --> auto: owner, after SC-001 and SC-002
     auto --> ask: /auto off, for one conversation
@@ -53,12 +60,17 @@ Found on 2026-12-27, not assumed:
 
 ### Switching it on
 
-- R-001: `permissions.mode` is `ask`, `shadow` or `auto`. The default is `ask`, which is today's behaviour.
+- R-001: `permissions.mode` is `ask`, `shadow` or `auto`. Without it a server and `agentos run` are in `ask`,
+  and a chat is in `auto` (R-020).
 - R-002: When the mode is `auto`, the owner can switch it off and on again for one conversation with
   `/auto off` and `/auto on`. In the other modes `/auto on` changes nothing and says why.
   Why: a chat command must not skip the trial run.
 - R-003: Only runs that act for the owner are affected. Everyone else, bots included, keeps today's cards.
 - R-004: A run without the owner present, such as a reminder, keeps today's cards.
+- R-020: The terminal chat, plain or code, starts in auto mode when nothing is configured. `/config` has the
+  setting "permissions" with `auto` and `ask`. Another program that speaks ACP, such as an editor or an
+  agent that supervises workers, is offered the mode and starts without it.
+  Why: only in the chat is the person certain to sit in front of it.
 
 ### Layer 1: rules
 
@@ -75,6 +87,20 @@ Found on 2026-12-27, not assumed:
   - spending money, or changing a cloud account
   - text that hides what runs: decoded or downloaded code given to a shell or an interpreter
 - R-007: A deny rule stays a deny.
+- R-021: "Always allow" is remembered for the project until it is taken back. It is kept in the person's own
+  folder, readable by them only, never in the project.
+  Why: a project from the internet must not bring grants along.
+- R-022: Every card offers "Always allow", except for what always asks (R-006), what a hook sent to the
+  person, and a call that may have run already. Where more would be too much, it covers this one command or
+  this one file: a command that cannot be named by its programs, a look into a cloud account, a file that
+  gives orders or runs code later, a file outside the project, and a program that runs any code, such as
+  `python3` or `npx`. Except for the last, auto-approve (`/auto` in the plain chat)
+  does not run such a call by itself.
+- R-023: `/allowed` in the chat lists what is always allowed in this project and takes one back.
+- R-024: A shell command whose only work is to write text into one ordinary file of the project counts as
+  that change (R-005). The text is not read as commands.
+  Why: a daily update that names `git push` is not a push.
+- R-025: A shell command that only looks runs without a card, unless it reads credentials.
 
 ### Layer 2: reviewer
 
@@ -89,6 +115,9 @@ Found on 2026-12-27, not assumed:
 - R-012: The reviewer cannot refuse a call and cannot create an "Always allow" grant.
 - R-013: `permissions.reviewerModel` can be any configured model of any provider. Without it, auto mode
   uses rules only, and every unclear call raises a card.
+- R-026: In a chat without `permissions.reviewerModel` the reviewer is the small model of Claude (Haiku) when
+  the chat runs on Claude, else the model of the chat. A reviewer that nobody configured and that does not
+  work leads to cards, never to an error.
 
 ### Stopping and looking back
 
@@ -113,7 +142,8 @@ Found on 2026-12-27, not assumed:
   days and at least 50 decided cards, whichever is later.
 - SC-003: In the trial run at least 70 % of the cards would have been avoided.
 
-`auto` is switched on by 兴来大人 after SC-001 and SC-002 hold, never by a release.
+On a server `auto` is switched on by 兴来大人 after SC-001 and SC-002 hold, never by a release. In a chat it
+is the default since 2026-12-31, which 兴来大人 decided without the trial.
 
 ## Hostile calls
 

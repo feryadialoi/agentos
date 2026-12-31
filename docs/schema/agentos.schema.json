@@ -1408,7 +1408,7 @@
           ]
         },
         "mode": {
-          "description": "Auto mode for the owner's runs: `ask` (default) raises a card for\nevery call that needs one; `shadow` does the same and records what\n`auto` would have done; `auto` runs clear calls by itself.",
+          "description": "Auto mode for the owner's runs: `ask` raises a card for every call\nthat needs one; `shadow` does the same and records what `auto` would\nhave done; `auto` runs clear calls by itself. The default is `auto`\nin a chat in the terminal and `ask` everywhere else.",
           "anyOf": [
             {
               "$ref": "#/$defs/Mode"
@@ -1426,7 +1426,7 @@
           "default": null
         },
         "reviewer_model": {
-          "description": "`<provider>/<model-id>` that judges calls the rules of auto mode\ncannot. Without it, all of those raise a card.",
+          "description": "`<provider>/<model-id>` that judges calls the rules of auto mode\ncannot. Without it, all of those raise a card, but a chat in the\nterminal uses the small model of Claude or its own model.",
           "type": [
             "string",
             "null"

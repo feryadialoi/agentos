@@ -135,7 +135,7 @@ async fn a_plan_is_written_approved_and_worked_off() {
     assert!(card.contains("test -f code.txt"));
     let ways: Vec<_> = cards[0]["options"].as_array().unwrap().iter().collect();
     let ways: Vec<_> = ways.iter().map(|way| &way["optionId"]).collect();
-    assert_eq!(ways, ["default", "accept_edits", "change"]);
+    assert_eq!(ways, ["default", "accept_edits", "auto", "change"]);
     // The person approved the check with the plan, and edits with the mode.
     assert_eq!(asked.len(), 1, "{asked:?}");
 

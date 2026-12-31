@@ -34,6 +34,7 @@ use super::{Msg, NOT_RELOADED};
 use crate::acp::plan::{PLAN, SWITCH_MODE};
 use crate::acp::records::Records;
 use crate::acp::rpc::lock;
+use crate::approval::EXACT;
 
 /// What the agent process has to say.
 pub enum News {
@@ -571,12 +572,15 @@ impl Inner {
             change,
             tool: tool.name,
             input: tool.input,
+            exact: always
+                .as_ref()
+                .is_some_and(|always| always["_meta"][EXACT] == true),
             draft: Default::default(),
         };
         let call_id = tool.id;
         let (reply, answer) = oneshot::channel();
         self.news(News::Asked(call.clone()));
-        let _ = self.tx.send(Msg::Approval(pending, reply));
+        let _ = self.tx.send(Msg::Approval(Box::new(pending), reply));
         let inner = self.clone();
         tokio::spawn(async move {
             // A dropped reply is a turn that was stopped.
@@ -628,10 +632,11 @@ impl Inner {
             change: None,
             tool: "ask_user".into(),
             input: Value::Null,
+            exact: false,
             draft: Default::default(),
         };
         let (reply, answer) = oneshot::channel();
-        let _ = self.tx.send(Msg::Approval(pending, reply));
+        let _ = self.tx.send(Msg::Approval(Box::new(pending), reply));
         let inner = self.clone();
         tokio::spawn(async move {
             // A dropped reply is a turn that was stopped.
@@ -1159,7 +1164,9 @@ fn risk(kind: &str) -> &'static str {
 fn covers(option: &Value) -> String {
     let name = option["name"].as_str().unwrap_or_default();
     let name = name.strip_prefix("Always allow").unwrap_or(name);
-    let name = name.trim().trim_end_matches("in this session").trim();
+    // Other agents allow it for the session.
+    let name = name.trim().trim_end_matches("in this session");
+    let name = name.trim_end_matches("in this project").trim();
     match name {
         "" => "calls like this".into(),
         name => name.to_owned(),
@@ -1575,6 +1582,7 @@ mod tests {
             named("Always allow file edits in this session"),
             "file edits"
         );
+        assert_eq!(named("Always allow `ls` in this project"), "`ls`");
         assert_eq!(named("Always allow"), "calls like this");
     }
 

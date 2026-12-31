@@ -44,8 +44,10 @@ pub struct ResolvedConfig {
     /// (ADR 0036): exact ids, flag patterns, server rules.
     pub mcp_rules: agentos::mcp_policy::McpToolRules,
     pub remember_approvals: bool,
-    /// `permissions.mode` and `permissions.reviewer_model`.
-    pub auto_mode: agentos::auto_mode::Mode,
+    /// `permissions.mode` and `permissions.reviewer_model`. Without a mode
+    /// a chat of the person is in auto mode ([`Self::chat_mode`]), and
+    /// everything else asks.
+    pub auto_mode: Option<agentos::auto_mode::Mode>,
     pub reviewer_model: Option<String>,
     pub sessions_enabled: bool,
     pub session_db: PathBuf,
@@ -92,6 +94,11 @@ impl ResolvedConfig {
         self.extensions = agentos::extensions::Extensions::load();
         self.extensions.add_servers(&mut self.mcp_servers);
         self
+    }
+
+    /// The mode of a chat with the person at this computer.
+    pub fn chat_mode(&self) -> agentos::auto_mode::Mode {
+        self.auto_mode.unwrap_or(agentos::auto_mode::Mode::Auto)
     }
 
     /// Resolves from `workspace` (config source) and CLI overrides.
@@ -208,11 +215,7 @@ impl ResolvedConfig {
             tool_permissions,
             mcp_rules,
             remember_approvals,
-            auto_mode: config
-                .permissions
-                .as_ref()
-                .and_then(|p| p.mode)
-                .unwrap_or_default(),
+            auto_mode: config.permissions.as_ref().and_then(|p| p.mode),
             reviewer_model: config
                 .permissions
                 .as_ref()

@@ -6,19 +6,26 @@ use std::sync::{Arc, Mutex};
 use agentos::auto_mode::{AutoRun, CardAnswer, CardNote};
 use agentos::wraps::Wraps;
 use agentos_core::permission::{ApprovalHandler, ApprovalOutcome, PermissionRequest};
-use agentos_core::tool::SideEffect;
-use agentos_server::broker::{grant_covers_whole_tool, shell_grant_names};
+use agentos_server::broker::shell_grant_names;
 use agentos_tools::auto_rules::{self, Verdict};
 use agentos_tools::command_risk;
 use agentos_tools::web_fetch::{self, WEB_FETCH};
 use async_trait::async_trait;
 
-/// What an "always allow" on a call covers, for the rest of a session.
+use crate::allowed::words;
+
+/// What an "always allow" on a call covers.
 pub struct Grant {
     pub keys: Vec<String>,
     /// For the person, such as "`cargo test`" or "file edits".
     pub covers: String,
+    /// It covers this one command or file, because more would be too much.
+    /// Auto-approve does not take such a call by itself.
+    pub exact: bool,
 }
+
+/// In the `_meta` of an "always allow" that has [`Grant::exact`].
+pub const EXACT: &str = "agentos.dev/exact";
 
 /// The key of all ordinary file edits.
 pub const EDITS: &str = "edits";
@@ -45,50 +52,72 @@ pub fn grant_of(
     folder: &std::path::Path,
     wraps: &Wraps,
 ) -> Option<Grant> {
-    if request.after_interruption
-        || wraps.asks_each_time(&request.tool, &request.input)
-        || command_risk::needs_fresh_approval(&request.tool, &request.input)
-    {
+    let (tool, input) = (&*request.tool, &request.input);
+    if request.after_interruption || wraps.asks_each_time(tool, input) {
         return None;
     }
     // The same keys as a call of one of them has: allowed is allowed.
-    if let Some(Some(tools)) = wraps.several(&request.tool, &request.input) {
-        let shown: Vec<String> = tools.iter().map(|tool| shown_tool(tool)).collect();
-        return Some(Grant {
+    if let Some(Some(tools)) = wraps.several(tool, input) {
+        let nothing = serde_json::Value::Null;
+        let always_asks =
+            |tool: &String| matches!(auto_rules::judge(tool, &nothing, folder), Verdict::Ask(_));
+        return (!tools.iter().any(always_asks)).then(|| Grant {
             keys: tools.iter().map(|tool| format!("tool:{tool}")).collect(),
-            covers: shown.join(", "),
+            covers: listed(tools.iter().map(|tool| shown_tool(tool))),
+            exact: false,
         });
     }
-    if request.tool == "shell" {
-        let names = shell_grant_names(&request.tool, &request.input);
-        let shown: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
-        return (!names.is_empty()).then(|| Grant {
-            keys: names.iter().map(|name| format!("shell:{name}")).collect(),
-            covers: shown.join(", "),
+    let one = |key: String, exact| Grant {
+        covers: words(&key),
+        keys: vec![key],
+        exact,
+    };
+    let verdict = auto_rules::judge(tool, input, folder);
+    if matches!(verdict, Verdict::Ask(_)) {
+        return None;
+    }
+    let text = |key: &str| input[key].as_str().map(str::to_owned);
+    let file = match tool {
+        "shell" => auto_rules::written_file(input),
+        "write_file" | "edit_file" => text("path"),
+        _ => None,
+    };
+    if let Some(path) = file {
+        return Some(match auto_rules::judge_file(&path, folder) {
+            Verdict::Safe(_) => one(EDITS.into(), false),
+            _ => one(format!("file:{path}"), true),
         });
     }
-    if request.tool == WEB_FETCH {
-        return web_fetch::site_of(&request.input).map(|site| Grant {
-            keys: vec![format!("web:{site}")],
-            covers: format!("pages of {site}"),
+    if tool == "shell" {
+        let names = shell_grant_names(tool, input);
+        let first = matches!(verdict, Verdict::AskFirst(_));
+        let too_much = names.iter().any(|name| auto_rules::runs_any_code(name));
+        if !names.is_empty() && !first && !too_much {
+            return Some(Grant {
+                keys: names.iter().map(|name| format!("shell:{name}")).collect(),
+                covers: listed(names.iter().map(|name| format!("`{name}`"))),
+                exact: false,
+            });
+        }
+        let command = text("command").or_else(|| text("cmd"))?;
+        let key = match text("cwd").filter(|cwd| cwd != ".") {
+            Some(cwd) => format!("exactly:{command} (in {cwd})"),
+            None => format!("exactly:{command}"),
+        };
+        return Some(Grant {
+            covers: "exactly this command".into(),
+            // Auto-approve runs a script as it always did.
+            ..one(key, first || names.is_empty())
         });
     }
-    if request.side_effect == SideEffect::MutatesWorkspace
-        && !grant_covers_whole_tool(&request.tool)
-    {
-        let ordinary = matches!(
-            auto_rules::judge(&request.tool, &request.input, folder),
-            Verdict::Safe(_)
-        );
-        return ordinary.then(|| Grant {
-            keys: vec![EDITS.into()],
-            covers: "file edits".into(),
-        });
+    if tool == WEB_FETCH {
+        return web_fetch::site_of(input).map(|site| one(format!("web:{site}"), false));
     }
-    Some(Grant {
-        keys: vec![format!("tool:{}", request.tool)],
-        covers: shown_tool(&request.tool),
-    })
+    Some(one(format!("tool:{tool}"), false))
+}
+
+fn listed(names: impl Iterator<Item = String>) -> String {
+    names.collect::<Vec<_>>().join(", ")
 }
 
 /// What a person should know before they answer: why the call is risky, that

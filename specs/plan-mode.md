@@ -76,7 +76,7 @@ A section of the spec, below the requirements:
 - R-004: The person sees the requirements, the diagrams and the tasks in the conversation with a card below them,
   and can approve the plan, ask for changes, or leave it. After "Ask for changes" the next message says what to
   change.
-- R-005: Approving asks how to go on: Manual, Accept edits, or Auto when it is configured. The session is in that
+- R-005: Approving asks how to go on: Manual, Accept edits, or Auto unless it is off. The session is in that
   mode from then on.
 - R-006: Nothing but the approval of the person leaves plan mode for the work. The model cannot do it.
 

@@ -264,6 +264,9 @@ pub struct AutoMode {
     /// Without one, every call the rules cannot clear raises a card.
     pub reviewer: Option<Reviewer>,
     pub journal: Arc<dyn Journal>,
+    /// An "Always allow" for a call that [`Verdict::AskFirst`] is about
+    /// covers that call alone, so it counts. Otherwise none is offered.
+    pub exact_grants: bool,
 }
 
 /// Returns what the owner said in the conversation so far, oldest first.
@@ -388,7 +391,10 @@ impl AutoRun {
     }
 
     fn rules(&self, request: &PermissionRequest) -> Verdict {
-        auto_rules::judge(&request.tool, &request.input, self.folder(request))
+        match auto_rules::judge(&request.tool, &request.input, self.folder(request)) {
+            Verdict::AskFirst(reason) if !self.auto.exact_grants => Verdict::Ask(reason),
+            verdict => verdict,
+        }
     }
 
     /// The rules, then the reviewer.
@@ -400,7 +406,7 @@ impl AutoRun {
         };
         match self.rules(request) {
             Verdict::Safe(reason) => return by_rules(true, reason),
-            Verdict::Ask(reason) => return by_rules(false, reason),
+            Verdict::Ask(reason) | Verdict::AskFirst(reason) => return by_rules(false, reason),
             Verdict::Unclear => {}
         }
         let Some(reviewer) = &self.auto.reviewer else {

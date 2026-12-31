@@ -52,7 +52,7 @@ sequenceDiagram
   that the diff has the old text. Results are cut at 48 KB on screen; the model gets the whole one.
 - **Live output.** The last 16 KB of a running command, whole lines only, at most 5 times a second.
 - **Permission.** Plan mode first, then the rules of the configuration, then the mode, the "Always allow" of the
-  session and auto mode, then the person. No answer means not run.
+  project (`allowed.rs`) and auto mode, then the person. No answer means not run.
 - **Plan mode** (`specs/plan-mode.md`, `plan.rs`) lets the model write `specs/<name>.md` and nothing else. The tool
   `hand_in_plan` checks the spec (also with `specos lint`), shows it as a call of the kind `switch_mode` and asks how
   to go on; only that answer or the person leaves the mode. The tool `finish_task` ticks a task after `specos check`,
@@ -88,8 +88,9 @@ sequenceDiagram
 
 - `agentos acp`: started by the editor. `agentos acp --setup`: questions in a terminal, writes the user
   configuration (mode 0600) when there is none.
-- Everything else comes from `agentos.jsonc` of the session's folder and of the user. The mode Auto is offered only
-  with `permissions.mode: "auto"`.
+- Everything else comes from `agentos.jsonc` of the session's folder and of the user. The mode Auto is offered
+  unless `permissions.mode` is `ask` or `shadow`. A session starts in it with `permissions.mode: "auto"`, and in
+  `agentos code` also when nothing is set; an editor or a supervising agent starts in Manual and may choose it.
 - How to add it to an editor: `docs/guides/editors.md`.
 
 ## Failure modes

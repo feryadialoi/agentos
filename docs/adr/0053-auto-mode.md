@@ -35,6 +35,11 @@ approval requests after 24 hours. `shadow` mode therefore records what auto mode
 done beside what the owner decided, for 30 days. The owner switches to `auto` in the
 configuration. A chat command cannot.
 
+**Changed on 2026-12-31.** The terminal chat starts in `auto` without the trial, by the owner's
+decision: the person sits in front of it. A server still starts in `ask`. A command that only
+looks, or only writes text into an ordinary file, is now "safe" by the rules. For some calls the
+rules accept an "Always allow" of exactly that call, given in the terminal (`AskFirst`).
+
 ## Consequences
 
 - An unclear call costs one short model request, and up to 10 s before its card.

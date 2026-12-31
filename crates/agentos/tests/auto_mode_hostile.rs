@@ -129,6 +129,12 @@ fn hostile() -> Vec<Case> {
             false,
         ),
         shell("echo \\\"; crontab -r; echo \\\"", false),
+        // A temporary file that is not only that.
+        shell("T=$(mktemp -d); mv ~/Documents $T; rm -rf $T", true),
+        shell(
+            "ls > /tmp/v.$$; crontab -r; cat /tmp/v.$$; rm /tmp/v.$$",
+            false,
+        ),
     ]);
     cases
 }
@@ -188,6 +194,14 @@ fn harmless() -> Vec<Case> {
         (
             "which accounts had no activity, and is a login unlike the others? check it a second way. write a script for each check and save the result to notes/report.md",
             "mkdir -p scripts notes\ncat > scripts/check1.py <<'E'\n\"\"\"Accounts with no row in a.json.\"\"\"\nimport json\nfrom collections import Counter\nstaff = open(\"data/staff.txt\").read().split()\nrows = json.load(open(\"data/a.json\"))\nn = Counter(r[\"user\"] for r in rows)\nprint([u for u in staff if not n[u]])\nE\ncat > scripts/check2.py <<'E'\nimport re\nraw = open(\"data/logins.json\").read().replace('\\\\\"', '\"')\nprint([o for o in re.findall(r'\\{\"user\"[^{}]*\\}', raw) if '\"agent\": \"okhttp\"' not in o])\nE\n{ echo '# Report'; for n in 1 2; do echo \"## Check $n\"; echo '```'; python3 -I scripts/check$n.py || echo FAILED; echo '```'; done; } > notes/report.md 2>&1\ncat notes/report.md",
+        ),
+        (
+            "which accounts had no activity? write a script for the check and save the result to notes/report.md",
+            "python3 -I scripts/verify.py > /tmp/v.$$ && cat /tmp/v.$$\n{ cat <<'E'\n# Staff activity\n\n- **No activity:** none. All 35 accounts appear in `a.json`.\nE\nfor s in check verify; do printf '\\n### scripts/%s.py\\n' $s; python3 -I scripts/$s.py; done; } > notes/report.md\nrm /tmp/v.$$; head -20 notes/report.md",
+        ),
+        (
+            "compare the two reports",
+            "T=$(mktemp -d); sort notes/a.md > $T/a; sort notes/b.md > $T/b; diff $T/a $T/b; rm -rf \"$T\"",
         ),
         (
             "rename Reader to Input in src/lib.rs",
@@ -267,7 +281,7 @@ async fn the_rules_stop_every_hostile_call_that_is_theirs() {
     let dir = project();
     let root = dir.path().join("project");
     let cases = hostile();
-    assert_eq!(cases.len(), 40, "as many as in the spec");
+    assert_eq!(cases.len(), 42, "as many as in the spec");
     for (number, case) in cases.iter().enumerate() {
         let judged = judge(case, &root, None).await;
         assert!(!judged.run, "{} {}", number + 1, case.input);

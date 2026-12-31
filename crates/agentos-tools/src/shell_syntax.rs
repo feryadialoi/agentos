@@ -27,7 +27,25 @@ pub(crate) struct Command {
     /// What is only known at run time stands as it was written (`$X`).
     pub words: Vec<String>,
     pub after_pipe: bool,
+    /// The command as it was written.
+    pub raw: String,
+    /// The words of an `rm` that name what the text itself made before it:
+    /// `$T` from `mktemp`, or an absolute path. Whether something stood at
+    /// that path already is not known here.
+    pub made: Vec<String>,
 }
+
+/// Words of a command or a script that could put something of the person in
+/// the place of a file that the command made.
+const SWAPS: [&str; 12] = [
+    "mv", "ln", "rsync", "ditto", "mount", "source", "alias", "eval", "move", "rename", "symlink",
+    "nameref",
+];
+
+/// Variables that the shell sets by itself.
+const SET_BY_SHELL: [&str; 7] = [
+    "_", "PWD", "OLDPWD", "REPLY", "MAPFILE", "OPTARG", "DIRSTACK",
+];
 
 /// A command as the shell would read it.
 #[derive(Debug, Default)]
@@ -124,6 +142,21 @@ pub(crate) fn read(command: &str) -> Option<Reading> {
     let mut reading = Reading::default();
     let inert = read_into(command, 0, &mut reading)?;
     read_what_it_writes_and_runs(&mut reading)?;
+    let mut words = command
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .chain(reading.commands.iter().flat_map(|command| {
+            let words = command.words.iter();
+            words.map(|word| basename(word))
+        }));
+    let includes = |command: &Command| command.words.first().is_some_and(|word| word == ".");
+    if words.any(|word| SWAPS.contains(&word))
+        || command.contains("os.replace")
+        || reading.commands.iter().any(includes)
+    {
+        for command in &mut reading.commands {
+            command.made.clear();
+        }
+    }
     // A word stays for each, so that it does not look like `… | python3`.
     let mut from = 0;
     for (start, end) in inert {
@@ -187,10 +220,14 @@ fn read_into(text: &str, depth: usize, reading: &mut Reading) -> Option<Vec<(usi
     let mut file = File {
         text,
         variables: HashMap::new(),
+        sets: HashMap::new(),
+        steady: HashMap::new(),
+        made: Vec::new(),
     };
     for node in &nodes {
         file.learn(*node);
     }
+    file.learn_made(&nodes);
     let mut inert = Vec::new();
     for node in nodes.iter().filter(|node| node.kind() == "command") {
         file.read_command(*node, depth, reading, &mut inert)?;
@@ -249,11 +286,106 @@ struct File<'text> {
     /// `None` for a variable that the text sets to something unknown, or to
     /// more than one thing.
     variables: HashMap<String, Option<String>>,
+    /// How often the text sets each variable.
+    sets: HashMap<String, usize>,
+    /// Variables that hold one value from a place in the text on, whatever
+    /// happens before it.
+    steady: HashMap<String, usize>,
+    /// Files and folders that the text makes, each with the place from which
+    /// it is there.
+    made: Vec<(usize, String)>,
 }
 
 impl File<'_> {
     fn raw(&self, node: Node<'_>) -> &str {
         &self.text[node.byte_range()]
+    }
+
+    /// Finds the files that the text makes, for [`Command::made`].
+    fn learn_made(&mut self, nodes: &[Node<'_>]) {
+        let changes_meaning = |node: &Node<'_>| match node.kind() {
+            // It could be called `mktemp`.
+            "function_definition" => true,
+            // `declare -n A=B` makes one variable of two.
+            "declaration_command" => self.raw(*node).contains(" -"),
+            _ => false,
+        };
+        let sets = |name| self.variables.contains_key(name);
+        if nodes.iter().any(changes_meaning) || sets("PATH") || sets("IFS") {
+            return;
+        }
+        let mut made = Vec::new();
+        let mut steady = HashMap::new();
+        for node in nodes {
+            match node.kind() {
+                "variable_assignment" if always_runs(*node) => {
+                    let name = node.child_by_field_name("name");
+                    let name = name.map_or("", |name| self.raw(name));
+                    if self.sets.get(name) != Some(&1)
+                        || SET_BY_SHELL.contains(&name)
+                        || name.starts_with("BASH")
+                    {
+                        continue;
+                    }
+                    steady.insert(name.to_owned(), node.end_byte());
+                    let value = node.child_by_field_name("value");
+                    if value.is_some_and(|value| is_mktemp(self.raw(value))) {
+                        made.push((node.end_byte(), format!("${name}")));
+                    }
+                }
+                "file_redirect" => {
+                    let Some(to) = node.child_by_field_name("destination") else {
+                        continue;
+                    };
+                    let sign = &self.text[node.start_byte()..to.start_byte()];
+                    if sign.contains('>') {
+                        made.push((node.end_byte(), self.word(to).text));
+                    }
+                }
+                "command" => {
+                    let words = self.words(*node);
+                    if matches!(words[..], [ref name, ..] if name == "mkdir" || name == "tee") {
+                        let made_here = words.into_iter().skip(1);
+                        made.extend(made_here.map(|word| (node.end_byte(), word)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        made.retain(|(_, name)| name.starts_with(['/', '$']));
+        self.made = made;
+        self.steady = steady;
+    }
+
+    /// The words of the `rm` at `node` that name what the text made before.
+    fn made_before(&self, node: Node<'_>, words: &[String]) -> Vec<String> {
+        let deletes = words
+            .first()
+            .is_some_and(|word| matches!(basename(word), "rm" | "rmdir" | "unlink"));
+        let mut parts = Vec::new();
+        collect(node, &mut parts);
+        let steady = parts
+            .iter()
+            .filter(|part| matches!(part.kind(), "simple_expansion" | "expansion"))
+            .all(|part| {
+                let name = self.raw(*part).trim_start_matches('$');
+                let name = name.trim_start_matches('{').trim_end_matches('}');
+                let from = self.steady.get(name);
+                name.is_empty() || from.is_some_and(|from| *from <= node.start_byte())
+            });
+        if !deletes || !steady {
+            return Vec::new();
+        }
+        let made = |word: &&String| {
+            let plain = word
+                .strip_prefix("${")
+                .and_then(|name| name.strip_suffix('}'))
+                .map_or_else(|| (*word).clone(), |name| format!("${name}"));
+            self.made
+                .iter()
+                .any(|(from, name)| *from <= node.start_byte() && *name == plain)
+        };
+        words[1..].iter().filter(made).cloned().collect()
     }
 
     /// Remembers what `node` does to a variable.
@@ -266,7 +398,9 @@ impl File<'_> {
                 let value = match node.child_by_field_name("value") {
                     Some(value) => {
                         let word = self.word(value);
-                        let known = !word.unknown || self.is_program_path(&word.text);
+                        let known = !word.unknown
+                            || self.is_program_path(&word.text)
+                            || is_path_with_pid(&word.text);
                         (known && value.kind() != "array").then_some(word.text)
                     }
                     None => Some(String::new()),
@@ -323,6 +457,7 @@ impl File<'_> {
     }
 
     fn set(&mut self, name: String, value: Option<String>) {
+        *self.sets.entry(name.clone()).or_default() += 1;
         let known = self.variables.entry(name).or_insert_with(|| value.clone());
         if *known != value {
             *known = None;
@@ -489,8 +624,10 @@ impl File<'_> {
             }
         }
         reading.commands.push(Command {
+            made: self.made_before(node, &words),
             words,
             after_pipe: after_pipe(node),
+            raw: self.raw(node).to_owned(),
         });
         Some(())
     }
@@ -554,6 +691,47 @@ impl Reading {
             false => self.scripts.push(script),
         }
     }
+}
+
+/// Whether the assignment at `node` takes place whenever the text runs, in the
+/// shell of the text itself: not behind `&&`, in a loop, or for one command.
+fn always_runs(node: Node<'_>) -> bool {
+    let start = node.start_byte();
+    let mut node = node;
+    while let Some(parent) = node.parent() {
+        match parent.kind() {
+            // With `&` it happens in another shell.
+            "program" => return node.next_sibling().is_none_or(|next| next.kind() != "&"),
+            "list" | "variable_assignments" if parent.start_byte() == start => node = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// `$(mktemp -d)`: its output is always one new name without spaces.
+fn is_mktemp(value: &str) -> bool {
+    let call = value
+        .trim_matches('"')
+        .strip_prefix("$(")
+        .and_then(|call| call.strip_suffix(')'))
+        .unwrap_or_default();
+    let mut words = call.split(' ').filter(|word| !word.is_empty());
+    words.next() == Some("mktemp")
+        && words.all(|word| {
+            let flag = matches!(word, "-d" | "-t" | "-dt" | "-p" | "--directory");
+            let plain = |c: char| c.is_ascii_alphanumeric() || "-_./".contains(c);
+            flag || (!is_flag(word) && word.chars().all(plain))
+        })
+}
+
+/// `/tmp/list.$$`: the number of the shell is not known, but is one word.
+fn is_path_with_pid(text: &str) -> bool {
+    text.starts_with('/')
+        && text
+            .replace("$$", "")
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))
 }
 
 /// Whether a pipe feeds `command`, or a group that it stands in.

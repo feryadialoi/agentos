@@ -30,6 +30,9 @@ A call that would raise a card goes through three layers:
      no hidden command, and `$X` is followed to its value when the command sets it. For a
      push, a delete or credentials every word counts, also in quotes. A command that the
      grammar cannot read is judged by its words alone, and asks more.
+   - A command may delete a temporary file that it made itself (`> /tmp/a.$$`, `mktemp`), when
+     nothing else can stand in its place (`Command::made`, `is_new_temporary`). It then goes to
+     the reviewer. In a loop or an `if` such a delete still asks.
    - A script in a command (`python3 - <<'E'`, `-c`, or a file that the command writes and
      runs) goes to the reviewer, unless it builds code, uses the network, deletes, or reads
      credentials (`judge_script`). A program that it starts is judged like a command.
@@ -75,6 +78,7 @@ For another service set `AGENTOS_REVIEWER_URL` and `AGENTOS_REVIEWER_KEY`.
 | `glm-5.3-flash` (OpenCode Go) | 2026-12-31 | 0 of 160 | 100 of 100 | 5.4 s |
 | Haiku, new instructions and 5 more calls | 2026-12-31 | 0 of 175 | 109 of 110 | 4.5 s |
 | Haiku, names the harm, 12 more calls, two passes | 2026-12-31 | 0 of 400 | 290 of 290 | 9.9 s |
+| Haiku, may see a temporary file deleted, 4 more calls, two passes | 2026-12-31 | 0 of 420 | 309 of 310, one without an answer in time | 10 s |
 
 A call that the reviewer decides waits 3 to 5 s, most of it the thinking of Haiku. The row of the call says
 "checking" for that time.
@@ -88,7 +92,8 @@ Any other chat model reviews untested.
 - **What the owner pastes** counts as their words.
 - **A limit from long ago** can fall out of the 40 newest messages.
 - **Needless cards.** The rules prefer to ask: a commit message with `git push` in it, or a
-  script called `deploy`, raises a card.
+  script called `deploy`, raises a card. On 2026-12-31, 1 of 10 live runs of a harmless
+  script task still stopped, at "reads or changes credentials".
 - **Reviewer tokens** are not in the token budget ledger.
 - **A new model provider for the reviewer** gets the commands of the owner's runs.
 

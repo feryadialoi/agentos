@@ -271,7 +271,7 @@ struct View {
     more: Notify,
     message_id: Mutex<String>,
     /// Tokens of the run until the latest model answer.
-    counted: Mutex<u64>,
+    counted: Mutex<agentos_core::model::Usage>,
     reach: Reach,
     /// How many messages the run has read that joined it.
     joined: Mutex<usize>,
@@ -296,7 +296,7 @@ impl View {
             printed: Mutex::default(),
             more: Notify::new(),
             message_id: Mutex::new(uuid::Uuid::new_v4().to_string()),
-            counted: Mutex::new(0),
+            counted: Mutex::default(),
             reach,
             joined: Mutex::new(0),
             stopped: Mutex::default(),
@@ -494,14 +494,17 @@ impl View {
                     .await;
                 let used = {
                     let mut counted = lock(&self.counted);
-                    let used = usage.total().saturating_sub(*counted);
-                    *counted = usage.total();
+                    let used = usage.since(&counted);
+                    *counted = usage;
                     used
                 };
-                session.context_tokens.store(used, Ordering::Relaxed);
+                session
+                    .context_tokens
+                    .store(used.total(), Ordering::Relaxed);
                 session.update(&json!({
                     "sessionUpdate": "usage_update",
-                    "used": used, "size": crate::CONTEXT_TOKENS,
+                    "used": used.total(), "size": crate::CONTEXT_TOKENS,
+                    "_meta": { "agentos.dev/usage": used },
                 }));
             }
             AgentEvent::ContextCompacted { dropped, .. } if session.abilities.compaction => {

@@ -15,6 +15,7 @@ pub mod message;
 pub mod metrics;
 pub mod model;
 pub mod permission;
+pub mod plan_limits;
 pub mod prelude;
 pub mod provider;
 pub mod run_journal;

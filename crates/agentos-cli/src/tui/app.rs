@@ -12,6 +12,7 @@ use agentos_core::events::{AgentEvent, AutomaticOutcome};
 use agentos_core::hooks::HookNoteKind;
 use agentos_core::message::{ContentBlock, Message, Role};
 use agentos_core::model::Usage;
+use agentos_core::plan_limits::PlanLimits;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use serde_json::Value;
@@ -79,6 +80,8 @@ pub enum Effect {
     /// List what is always allowed in this project, after taking this one
     /// back.
     Allowed(Option<String>),
+    /// Read what the last days used.
+    LoadUsage,
     /// Read the settings of `/config`.
     Settings,
     /// Write one of them; nothing takes it out.
@@ -371,7 +374,7 @@ pub enum Overlay {
     Picker(Picker),
     /// The keys and commands, from this row on.
     Help(usize),
-    /// The tokens of this session.
+    /// The plan, and the tokens of this session and the last days.
     Usage,
 }
 
@@ -434,7 +437,7 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "/usage",
-        help: "show the tokens of this session as a chart",
+        help: "show the Claude plan, tokens and cache",
     },
     Command {
         name: "/context",
@@ -631,6 +634,14 @@ pub struct App {
     /// Tokens of each model call.
     pub calls: Vec<u64>,
     pub chart: Option<Chart>,
+    /// What this session used since it was opened here.
+    pub since_open: crate::usage::Total,
+    /// What the last days used, once `/usage` has read it.
+    pub history: Option<Result<crate::usage::History, String>>,
+    /// How much of the Claude plan is used, as last heard.
+    pub plan: Option<PlanLimits>,
+    /// The providers that answer from that plan.
+    pub on_plan: Vec<String>,
     /// What the run has used up to its last model call.
     run_usage: Usage,
     /// `session_tokens` when the run began.
@@ -716,6 +727,10 @@ impl App {
             session_tokens: 0,
             calls: Vec::new(),
             chart: None,
+            since_open: Default::default(),
+            history: None,
+            plan: None,
+            on_plan: Vec::new(),
             run_usage: Usage::default(),
             run_from: 0,
             is_command: false,
@@ -789,9 +804,24 @@ impl App {
         self.shell_notes.clear();
         self.context_tokens = 0;
         self.session_tokens = 0;
+        self.since_open = Default::default();
         self.calls.clear();
         self.scroll = 0;
         self.selection = None;
+    }
+
+    /// Takes what was heard of the plan, unless something newer is known.
+    pub fn set_plan(&mut self, limits: PlanLimits) {
+        if self.plan.as_ref().is_none_or(|p| p.at_ms <= limits.at_ms) {
+            self.plan = Some(limits);
+        }
+    }
+
+    /// The limits of the plan while the model answers from it.
+    pub fn plan_in_use(&self) -> Option<&PlanLimits> {
+        let provider = self.model.split_once('/')?.0;
+        let is_used = self.on_plan.iter().any(|name| name == provider);
+        self.plan.as_ref().filter(|_| is_used)
     }
 
     /// A model call used this many tokens, of `size` that fit.
@@ -1247,7 +1277,7 @@ impl App {
             }
             "/usage" => {
                 self.overlay = Some(Overlay::Usage);
-                Vec::new()
+                vec![Effect::LoadUsage]
             }
             "/undo" | "/compact" | "/context" if self.running() => {
                 self.toast("stop the running answer first (esc)");
@@ -2365,7 +2395,9 @@ impl App {
             AgentEvent::TurnCompleted { usage, .. } => {
                 // The event carries the sum of the run up to here.
                 let before = std::mem::replace(&mut self.run_usage, usage);
-                self.used(usage.total().saturating_sub(before.total()), None);
+                let call = usage.since(&before);
+                self.used(call.total(), None);
+                self.since_open.add_call(&call);
             }
             AgentEvent::ModelFallback {
                 from,
@@ -2568,6 +2600,9 @@ impl App {
         }
         // It may have called tools of the gateway.
         let mut effects = self.look_at_gate();
+        if matches!(self.overlay, Some(Overlay::Usage)) {
+            effects.push(Effect::LoadUsage);
+        }
         effects.extend(match self.next_waiting() {
             None => self.read_mail(false),
             Some(next) => self.start_run(next),
@@ -3523,8 +3558,10 @@ pub fn ago(now: u64, then: u64) -> String {
 pub fn tokens(n: u64) -> String {
     if n < 1000 {
         n.to_string()
-    } else {
+    } else if n < 1_000_000 {
         format!("{:.1}k", n as f64 / 1000.0)
+    } else {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
     }
 }
 

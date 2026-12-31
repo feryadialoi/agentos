@@ -561,6 +561,7 @@ impl SessionHandle {
             tool_calls: run.tool_calls,
             input_tokens: run.usage.input_tokens,
             output_tokens: run.usage.output_tokens,
+            cached_input_tokens: Some(run.usage.cached_input_tokens),
             state: run.state,
             started_at_ms: run.started_at_ms,
             finished_at_ms: now_ms(),

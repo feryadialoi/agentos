@@ -7,9 +7,12 @@ use async_trait::async_trait;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use crate::{RunSummary, SessionError, SessionStore, SessionSummary};
+use crate::{RunSummary, SessionError, SessionStore, SessionSummary, USAGE_SLICE_MS, UsageSlice};
 
 const MIGRATION: &str = r#"
+-- One program at a time, until the end of these statements: they are one
+-- transaction. Two that start together would block each other for good.
+SELECT pg_advisory_xact_lock(4707175936158023);
 CREATE TABLE IF NOT EXISTS sessions (
     id UUID PRIMARY KEY,
     title TEXT NOT NULL,
@@ -43,6 +46,13 @@ CREATE INDEX IF NOT EXISTS ix_runs_session_started
     ON runs (session_id, started_at_ms DESC);
 CREATE INDEX IF NOT EXISTS ix_sessions_title_updated
     ON sessions (title, updated_at_ms DESC, created_at_ms DESC);
+-- Asked first, because ALTER TABLE locks the table even with nothing to do.
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_attribute
+                   WHERE attrelid = 'runs'::regclass AND attname = 'cached_input_tokens') THEN
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS cached_input_tokens BIGINT;
+    END IF;
+END $$;
 "#;
 
 /// PostgreSQL-backed [`SessionStore`].
@@ -222,13 +232,14 @@ impl SessionStore for PostgresSessionStore {
         sqlx::query(
             "INSERT INTO runs
              (run_id, session_id, model, turns, tool_calls, input_tokens, output_tokens,
-              state, started_at_ms, finished_at_ms)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+              state, started_at_ms, finished_at_ms, cached_input_tokens)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
              ON CONFLICT (run_id) DO UPDATE SET
                session_id=EXCLUDED.session_id, model=EXCLUDED.model, turns=EXCLUDED.turns,
                tool_calls=EXCLUDED.tool_calls, input_tokens=EXCLUDED.input_tokens,
                output_tokens=EXCLUDED.output_tokens, state=EXCLUDED.state,
-               started_at_ms=EXCLUDED.started_at_ms, finished_at_ms=EXCLUDED.finished_at_ms",
+               started_at_ms=EXCLUDED.started_at_ms, finished_at_ms=EXCLUDED.finished_at_ms,
+               cached_input_tokens=EXCLUDED.cached_input_tokens",
         )
         .bind(run.run_id.as_uuid())
         .bind(run.session_id.as_uuid())
@@ -240,6 +251,7 @@ impl SessionStore for PostgresSessionStore {
         .bind(sqlx::types::Json(&run.state))
         .bind(signed(run.started_at_ms))
         .bind(signed(run.finished_at_ms))
+        .bind(run.cached_input_tokens.map(signed))
         .execute(&self.pool)
         .await
         .map_err(backend)?;
@@ -249,7 +261,7 @@ impl SessionStore for PostgresSessionStore {
     async fn list_runs(&self, session: SessionId) -> Result<Vec<RunSummary>, SessionError> {
         let rows = sqlx::query(
             "SELECT run_id, session_id, model, turns, tool_calls, input_tokens, output_tokens,
-                    state, started_at_ms, finished_at_ms
+                    state, started_at_ms, finished_at_ms, cached_input_tokens
              FROM runs WHERE session_id=$1 ORDER BY started_at_ms DESC",
         )
         .bind(session.as_uuid())
@@ -257,6 +269,34 @@ impl SessionStore for PostgresSessionStore {
         .await
         .map_err(backend)?;
         rows.into_iter().map(run_from_row).collect()
+    }
+
+    async fn usage_since(&self, since_ms: u64) -> Result<Vec<UsageSlice>, SessionError> {
+        type Row = (i64, String, i64, i64, i64, i64, i64);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT finished_at_ms / $1 * $1, model, count(*),
+                    coalesce(sum(input_tokens), 0)::BIGINT,
+                    coalesce(sum(output_tokens), 0)::BIGINT,
+                    coalesce(sum(cached_input_tokens), 0)::BIGINT,
+                    coalesce(sum(input_tokens) FILTER
+                             (WHERE cached_input_tokens IS NOT NULL), 0)::BIGINT
+             FROM runs WHERE finished_at_ms >= $2 GROUP BY 1, 2 ORDER BY 1, 2",
+        )
+        .bind(signed(USAGE_SLICE_MS))
+        .bind(signed(since_ms))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        let slices = rows.into_iter().map(|row| UsageSlice {
+            at_ms: unsigned(row.0),
+            model: row.1,
+            runs: unsigned(row.2),
+            input_tokens: unsigned(row.3),
+            output_tokens: unsigned(row.4),
+            cached_input_tokens: unsigned(row.5),
+            cache_known_input_tokens: unsigned(row.6),
+        });
+        Ok(slices.collect())
     }
 
     async fn delete_session(&self, session: SessionId) -> Result<(), SessionError> {
@@ -301,6 +341,10 @@ fn run_from_row(row: sqlx::postgres::PgRow) -> Result<RunSummary, SessionError> 
         tool_calls: unsigned(row.try_get("tool_calls").map_err(backend)?) as u32,
         input_tokens: unsigned(row.try_get("input_tokens").map_err(backend)?),
         output_tokens: unsigned(row.try_get("output_tokens").map_err(backend)?),
+        cached_input_tokens: row
+            .try_get::<Option<i64>, _>("cached_input_tokens")
+            .map_err(backend)?
+            .map(unsigned),
         state: state.0,
         started_at_ms: unsigned(row.try_get("started_at_ms").map_err(backend)?),
         finished_at_ms: unsigned(row.try_get("finished_at_ms").map_err(backend)?),

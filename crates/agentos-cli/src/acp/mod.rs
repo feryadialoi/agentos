@@ -402,6 +402,14 @@ impl Server {
                 "args": ["--setup"],
             }));
         }
+        if lock(&self.abilities).is_none() {
+            let client = abilities.usage.then(|| self.client.clone());
+            crate::usage::follow_limits(move |limits| {
+                if let Some(client) = &client {
+                    client.notify("_agentos/plan_limits", &json!(limits));
+                }
+            });
+        }
         *lock(&self.abilities) = Some(abilities);
         Ok(json!({
             // An editor that wants another version decides whether it goes on.

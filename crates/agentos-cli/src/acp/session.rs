@@ -46,6 +46,8 @@ pub struct Abilities {
     pub peers: bool,
     /// It writes what a hook has for the terminal to its own.
     pub terminal: bool,
+    /// It shows how much of the Claude plan is used.
+    pub usage: bool,
 }
 
 impl Abilities {
@@ -63,6 +65,7 @@ impl Abilities {
             mail: on("/_meta/agentos/mail"),
             peers: on("/_meta/agentos/peers"),
             terminal: on("/_meta/agentos/terminal"),
+            usage: on("/_meta/agentos/usage"),
         }
     }
 }

@@ -3,7 +3,7 @@ use agentos_core::message::{ContentBlock, Message};
 use agentos_core::state::AgentState;
 use agentos_session::memory::MemoryStore;
 use agentos_session::sqlite::SqliteSessionStore;
-use agentos_session::{RunSummary, SessionError, SessionStore};
+use agentos_session::{RunSummary, SessionError, SessionStore, USAGE_SLICE_MS, UsageSlice};
 
 fn sample_messages() -> Vec<Message> {
     vec![
@@ -60,6 +60,7 @@ async fn store_roundtrip(store: &dyn SessionStore) {
             tool_calls: 1,
             input_tokens: 100,
             output_tokens: 50,
+            cached_input_tokens: Some(80),
             state: AgentState::Completed,
             started_at_ms: started,
             finished_at_ms: started + 400,
@@ -69,6 +70,34 @@ async fn store_roundtrip(store: &dyn SessionStore) {
     let runs = store.list_runs(session).await.expect("list runs");
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].state, AgentState::Completed);
+    assert_eq!(runs[0].cached_input_tokens, Some(80));
+
+    // spec: usage.R-005, usage.R-006
+    let before_the_cache_was_recorded = RunSummary {
+        run_id: RunId::new(),
+        cached_input_tokens: None,
+        ..runs[0].clone()
+    };
+    let long_ago = RunSummary {
+        run_id: RunId::new(),
+        finished_at_ms: started - 1000,
+        ..runs[0].clone()
+    };
+    for run in [&before_the_cache_was_recorded, &long_ago] {
+        store.record_run(run).await.expect("record run");
+    }
+    let used = store.usage_since(started).await.expect("usage");
+    let at_ms = (started + 400) / USAGE_SLICE_MS * USAGE_SLICE_MS;
+    let expected = UsageSlice {
+        at_ms,
+        model: "mock/m".into(),
+        runs: 2,
+        input_tokens: 200,
+        output_tokens: 100,
+        cached_input_tokens: 80,
+        cache_known_input_tokens: 100,
+    };
+    assert_eq!(used, [expected]);
 
     // Listing (most recent first)
     store.create_session("older").await.expect("create 2");
@@ -117,6 +146,39 @@ async fn sqlite_store_roundtrip_and_reopen() {
         .await
         .expect("load after reopen");
     assert_eq!(loaded[3].text(), "Fixed it.");
+}
+
+// spec: usage.R-006
+#[tokio::test]
+async fn a_database_from_before_the_cache_was_recorded_still_opens() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("sessions.sqlite3");
+    let store = SqliteSessionStore::open(&path).await.expect("open");
+    let session = store.create_session("old").await.expect("create");
+    for change in [
+        "ALTER TABLE runs DROP COLUMN cached_input_tokens".to_owned(),
+        format!(
+            "INSERT INTO runs (run_id, session_id, model, turns, tool_calls, input_tokens, \
+                               output_tokens, state, started_at_ms, finished_at_ms) VALUES \
+             ('{}', '{session}', 'mock/m', 1, 0, 70, 5, '\"completed\"', 1, 2)",
+            RunId::new()
+        ),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(change))
+            .execute(store.pool())
+            .await
+            .expect("an old database");
+    }
+    drop(store);
+
+    let store = SqliteSessionStore::open(&path).await.expect("reopen");
+    let runs = store.list_runs(session).await.expect("runs");
+    assert_eq!(runs[0].cached_input_tokens, None);
+    let used = store.usage_since(0).await.expect("usage");
+    assert_eq!(
+        (used[0].input_tokens, used[0].cache_known_input_tokens),
+        (70, 0)
+    );
 }
 
 /// The newest session by exact title, as the chat gateway re-binds a

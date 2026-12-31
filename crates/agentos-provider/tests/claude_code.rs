@@ -166,6 +166,18 @@ async fn play(scenario: &str) {
     };
     match scenario {
         "text" => text_answer(&["Hel", "lo"]),
+        // As 2.1.358 does: the limits come after the end of the answer.
+        "plan" => {
+            text_answer(&["Hello"]);
+            say(json!({ "type": "rate_limit_event", "rate_limit_info": {
+                "status": "allowed", "resetsAt": 1_798_700_400, "rateLimitType": "five_hour",
+                "unifiedWindows": {
+                    "five_hour": { "utilization": 0.03, "resetsAt": 1_798_700_400 },
+                    "seven_day": { "utilization": 0.43, "resetsAt": 1_799_002_800 },
+                } } }));
+            say(json!({ "type": "result", "is_error": false, "result": "" }));
+            hear();
+        }
         "lingers" => {
             text_answer(&["Hello"]);
             tokio::time::sleep(Duration::from_secs(300)).await;
@@ -625,6 +637,32 @@ async fn a_changed_conversation_gets_a_new_program() {
         assert!(told.contains(part), "missing {part:?} in {told}");
     }
     assert_gone_within_5s(&[old]).await;
+}
+
+// spec: usage.R-001
+#[tokio::test]
+async fn the_limits_that_follow_an_answer_are_reported() {
+    let mut limits = agentos_core::plan_limits::watch();
+    let stand_in = StandIn::new("plan");
+    let provider = stand_in.provider();
+    let request = request(vec![Message::user_text("hi")]);
+    ask(&provider, &request, owner()).await.unwrap();
+
+    let told = limits.wait_for(Option::is_some);
+    let told = tokio::time::timeout(Duration::from_secs(10), told).await;
+    let told = told.expect("the limits come").unwrap().clone().unwrap();
+    let windows: Vec<_> = told
+        .windows
+        .iter()
+        .map(|w| (w.name.as_str(), w.used, w.resets_at_ms))
+        .collect();
+    assert_eq!(
+        windows,
+        [
+            ("five_hour", 0.03, Some(1_798_700_400_000)),
+            ("seven_day", 0.43, Some(1_799_002_800_000)),
+        ]
+    );
 }
 
 // spec: claude-subscription.R-019

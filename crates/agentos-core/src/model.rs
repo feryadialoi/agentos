@@ -60,6 +60,17 @@ impl Usage {
             .saturating_add(other.cached_input_tokens);
     }
 
+    /// What was used after `earlier`, of which this is a later sum.
+    pub fn since(&self, earlier: &Usage) -> Usage {
+        Usage {
+            input_tokens: self.input_tokens.saturating_sub(earlier.input_tokens),
+            output_tokens: self.output_tokens.saturating_sub(earlier.output_tokens),
+            cached_input_tokens: self
+                .cached_input_tokens
+                .saturating_sub(earlier.cached_input_tokens),
+        }
+    }
+
     /// Total tokens reported for this usage record.
     pub fn total(&self) -> u64 {
         self.input_tokens.saturating_add(self.output_tokens)

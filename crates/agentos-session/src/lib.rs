@@ -51,10 +51,33 @@ pub struct RunSummary {
     pub tool_calls: u32,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// The part of `input_tokens` that came from the provider's cache.
+    /// `None` for a run from before this was recorded.
+    #[serde(default)]
+    pub cached_input_tokens: Option<u64>,
     /// Terminal agent state at run end.
     pub state: agentos_core::state::AgentState,
     pub started_at_ms: u64,
     pub finished_at_ms: u64,
+}
+
+/// Length of a [`UsageSlice`]. Every time zone begins its days on one.
+pub const USAGE_SLICE_MS: u64 = 15 * 60 * 1000;
+
+/// What the runs with one model used in a quarter of an hour, by when they
+/// ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct UsageSlice {
+    /// Its begin, in Unix epoch milliseconds.
+    pub at_ms: u64,
+    pub model: String,
+    pub runs: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: u64,
+    /// The input of the runs that recorded what came from the cache:
+    /// `cached_input_tokens` is a part of this.
+    pub cache_known_input_tokens: u64,
 }
 
 /// Storage abstraction for sessions, messages and runs.
@@ -112,6 +135,32 @@ pub trait SessionStore: Send + Sync {
 
     /// Lists most recent runs for a session.
     async fn list_runs(&self, session: SessionId) -> Result<Vec<RunSummary>, SessionError>;
+
+    /// What all runs that ended at `since_ms` or later used, oldest first.
+    ///
+    /// The default reads the runs of every session; the bundled databases
+    /// add them up themselves.
+    async fn usage_since(&self, since_ms: u64) -> Result<Vec<UsageSlice>, SessionError> {
+        let mut slices = std::collections::BTreeMap::<(u64, String), UsageSlice>::new();
+        for session in self.list_sessions().await? {
+            for run in self.list_runs(session.id).await? {
+                if run.finished_at_ms < since_ms {
+                    continue;
+                }
+                let at_ms = run.finished_at_ms / USAGE_SLICE_MS * USAGE_SLICE_MS;
+                let slice = slices.entry((at_ms, run.model.clone())).or_default();
+                (slice.at_ms, slice.model) = (at_ms, run.model);
+                slice.runs += 1;
+                slice.input_tokens += run.input_tokens;
+                slice.output_tokens += run.output_tokens;
+                if let Some(cached) = run.cached_input_tokens {
+                    slice.cached_input_tokens += cached;
+                    slice.cache_known_input_tokens += run.input_tokens;
+                }
+            }
+        }
+        Ok(slices.into_values().collect())
+    }
 
     /// Deletes a session, its messages and run records.
     ///

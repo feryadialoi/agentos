@@ -126,6 +126,11 @@ flowchart LR
 - R-026: `/config` changes the color of the dragon (`mascotColor`). The dragon shows each color while the person moves
   through the list, enter keeps it and esc takes it back. Four of the colors are dark, with an eye that glows. The
   wings never touch the tail. Asked on 2026-12-30.
+- R-027: `agentos --continue` (`-c`, also with `chat`, `code` and `run`) goes on with the last conversation of the
+  folder, never with one of another folder or of a bot, also when all are in one database. Without one, a chat says so
+  and begins a new session, and `run` ends with an error. The last one is where the person wrote last: in the chat or
+  with `agentos run`, but not `run --output-format json`, which is for programs. `agentos code` asks its agent for the
+  newest session of the folder. Asked on 2026-12-31.
 
 ### Sign-in to tool servers
 

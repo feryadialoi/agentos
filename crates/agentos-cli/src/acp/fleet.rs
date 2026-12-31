@@ -14,7 +14,7 @@ use tokio::process::Command;
 use tokio::sync::Notify;
 
 /// Several events come at once; one look at the end is enough.
-pub const SETTLED: Duration = Duration::from_millis(300);
+const SETTLED: Duration = Duration::from_millis(300);
 
 /// An agent that only connects again is back within this time, also after a
 /// restart of FleetOS, and is no news.
@@ -132,6 +132,28 @@ pub async fn follow(entry: &McpServerEntry, more: &[&str], news: &Notify) -> boo
     // An older FleetOS does not know the flag and never will.
     let status = child.wait().await;
     status.is_ok_and(|status| status.code() != Some(UNKNOWN_FLAG))
+}
+
+/// Calls `look` after a worker did something, until the feed ends or `look`
+/// says that nobody wants to know any more.
+pub async fn on_news<F>(entry: &McpServerEntry, mut look: impl FnMut() -> F)
+where
+    F: Future<Output = bool>,
+{
+    let news = Notify::new();
+    let tell = async {
+        loop {
+            news.notified().await;
+            tokio::time::sleep(SETTLED).await;
+            if !look().await {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        _ = follow(entry, &[], &news) => {}
+        () = tell => {}
+    }
 }
 
 /// How a command says that it does not know its arguments.

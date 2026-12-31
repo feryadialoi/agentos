@@ -33,6 +33,7 @@ mod links;
 mod markdown;
 mod memory;
 mod pictures;
+mod post;
 mod shell;
 mod status;
 mod theme;
@@ -58,6 +59,7 @@ use agentos_core::message::Message;
 use agentos_core::permission::{ApprovalHandler, ApprovalOutcome, PermissionRequest};
 use agentos_core::run_journal::{RunJournal, RunProgress};
 use agentos_core::tool::SideEffect;
+use agentos_mcp::client::Notice;
 use anyhow::Result;
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
@@ -74,6 +76,8 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::acp::content::Prompt;
+use crate::acp::mail::Letter;
+use crate::acp::records::Records;
 use crate::acp::stop_servers;
 use crate::approval::{Grant, card_answer, grant_of, note_of_hook, warnings};
 use crate::chat_text;
@@ -82,11 +86,15 @@ use crate::hooked::Hooked;
 use crate::mcp_sign_in;
 use crate::settings::{self, Setting, Settings};
 use app::{Answer, App, Effect, PendingApproval};
+use post::{Listening, Post};
+use transcript::Entry;
 
 /// Messages from background tasks to the event loop.
 enum Msg {
     AgentReady(Result<(Arc<Agent>, String), String>),
     Event(AgentEvent),
+    /// The conversation has the message that begins the run.
+    RunBegan,
     RunEnded {
         session: Option<SessionId>,
         error: Option<String>,
@@ -122,6 +130,10 @@ enum Msg {
     Recalled(String, Result<String, String>),
     /// The name of this session among the agents, and the others.
     Fleet(Option<String>, Result<Vec<fleet::Agent>, String>),
+    /// Only the name of this chat among the agents.
+    KnownAs(String),
+    /// The channel to the other agents says something.
+    Notice(Notice),
     /// The connections behind the gateway.
     Gate(Result<serde_json::Value, String>),
     /// To whom the person wrote what, and whether it went out.
@@ -511,20 +523,34 @@ fn git_branch(path: &std::path::Path) -> Option<String> {
     (out.status.success() && !b.is_empty()).then_some(b)
 }
 
-/// Builds the agent for `model` in the background.
+/// Builds the agent for `model` in the background, in the place of `old`.
 fn spawn_build(
     resolved: ResolvedConfig,
     store: Option<Arc<dyn SessionStore>>,
     approval: Arc<TuiApproval>,
     tx: mpsc::UnboundedSender<Msg>,
+    listening: Option<Listening>,
+    old: Option<Arc<Agent>>,
 ) {
     tokio::spawn(async move {
+        if let Some(old) = old {
+            // Its name among the agents is free only when it is gone.
+            stop_servers(&old).await;
+        }
         let fallback = crate::model_fallback_of(&resolved);
         let result = async {
-            let builder =
-                crate::build_agent_builder(&resolved, &fallback, store, Some(approval), None, None)
-                    .await
-                    .map_err(|e| format!("{e:#}"))?;
+            let listener = listening.as_ref().map(|to| to.listener.clone());
+            let builder = crate::build_agent_builder(
+                &resolved,
+                &fallback,
+                store,
+                Some(approval),
+                None,
+                None,
+                listener,
+            )
+            .await
+            .map_err(|e| format!("{e:#}"))?;
             match builder.build() {
                 Ok(agent) => {
                     let model = resolved
@@ -542,7 +568,14 @@ fn spawn_build(
             }
         }
         .await;
+        let agent = result.as_ref().ok().map(|(agent, _)| agent.clone());
         let _ = tx.send(Msg::AgentReady(result));
+        // Nobody has to wait for the name.
+        if let Some((agent, listening)) = agent.zip(listening)
+            && let Some(name) = listening.keep_name(&agent).await
+        {
+            let _ = tx.send(Msg::KnownAs(name));
+        }
     });
 }
 
@@ -593,6 +626,12 @@ struct Run {
     steer: Arc<SteerQueue>,
     /// How many of those it has read are in the conversation.
     joined: usize,
+    /// The model answers, so it reads what comes. A command does not.
+    is_turn: bool,
+    /// What other agents wrote before it.
+    letters: Vec<Letter>,
+    /// The conversation has them.
+    has_begun: bool,
 }
 
 impl Run {
@@ -600,7 +639,13 @@ impl Run {
     fn show_joined(&mut self, app: &mut App) {
         let read = self.steer.read_so_far();
         for text in &read[self.joined..] {
-            app.joined(text);
+            let letters = Letter::all_in(text);
+            if letters.is_empty() {
+                app.joined(text);
+            }
+            for letter in &letters {
+                app.transcript.push(Entry::Mail(letter.into()));
+            }
         }
         self.joined = read.len();
     }
@@ -611,6 +656,8 @@ impl Run {
 struct LoopState {
     agent: Option<Arc<Agent>>,
     run: Option<Run>,
+    /// Messages of other agents; an agent behind ACP keeps them itself.
+    post: Option<Post>,
     /// Stops the command that the person runs.
     shell: Option<CancellationToken>,
     /// Waiting approvals: the reply channel of each.
@@ -623,6 +670,37 @@ struct LoopState {
 }
 
 impl LoopState {
+    /// Lets the screen know which messages of other agents wait.
+    fn tell_mail(&self, app: &mut App) -> Vec<Effect> {
+        let waiting = self.post.as_ref().map(Post::waiting);
+        waiting.map_or_else(Vec::new, |(from, held)| app.mail_waits(from, held))
+    }
+
+    /// Takes the agent away for one that gets its name.
+    fn make_way(&mut self) -> (Option<Listening>, Option<Arc<Agent>>) {
+        let listening = self.post.as_ref().and_then(|post| post.listening(true));
+        (listening, self.agent.take())
+    }
+
+    /// Looks at the other agents again when their panel is open.
+    fn look_again(&mut self, resolved: &ResolvedConfig, tx: &mpsc::UnboundedSender<Msg>) {
+        if let Some(post) = self.post.as_mut().filter(|post| post.is_followed) {
+            post.look(Some(true), self.agent.as_ref(), resolved, tx);
+        }
+    }
+
+    /// What a turn that begins now reads of other agents. `goes_on`: the
+    /// person wrote it, or lets them go on.
+    fn take_mail(&mut self, goes_on: bool) -> Vec<Letter> {
+        let Some(post) = &mut self.post else {
+            return Vec::new();
+        };
+        if goes_on {
+            post.go_on();
+        }
+        post.take()
+    }
+
     /// Uploads an image to the terminal.
     fn upload(&mut self, image: &pictures::Image) -> Option<images::Thumb> {
         let id = graphics::alloc_id();
@@ -807,6 +885,7 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
     let mut resolved = resolved;
     // Those of the agent here, to say what a reload changed.
     let mut skills = Vec::new();
+    let mut st = LoopState::default();
     let client = match behind {
         Behind::Acp { agent, model } => {
             app.model = model.clone().unwrap_or_else(|| "connecting…".into());
@@ -823,6 +902,12 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
             for problem in &resolved.hooks.warnings {
                 app.notice(transcript::Level::Warn, problem);
             }
+            let records = app.sessions_off.is_none().then(Records::open);
+            let mut post = Post::new(&resolved, records, tx.clone());
+            // The name it had before, for the connection made below.
+            post.go_to(stored);
+            let listening = post.listening(true);
+            st.post = Some(post);
             match (stored, store.clone()) {
                 (Some(id), Some(store)) => {
                     approval.open_hooks(&resolved, id.to_string(), "resume", "other");
@@ -835,6 +920,8 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
                 store.clone(),
                 approval.clone(),
                 tx.clone(),
+                listening,
+                None,
             );
             load_sessions(&store, &tx);
             None
@@ -934,7 +1021,6 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
     let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
     terminal.clear()?;
 
-    let mut st = LoopState::default();
     let mut input = EventStream::new();
     let mut info = None::<view::FrameInfo>;
     if let Some(name) = &resolved.theme {
@@ -990,7 +1076,7 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
                     ask_ground = matches!(msg, Msg::Appearance);
                     let mut handle = |app: &mut App, msg| match (msg, &client) {
                         (Msg::Acp(news), Some(client)) => client.show(app, news),
-                        (msg, _) => handle_msg(app, msg, &mut st, &store, &tx),
+                        (msg, _) => handle_msg(app, msg, &mut st, &store, &resolved, &tx),
                     };
                     effects = handle(&mut app, msg);
                     // Take everything else already waiting, then draw once.
@@ -1034,10 +1120,11 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
                     }
                     Effect::Send(prompt, attachments) => match st.agent.clone() {
                         Some(a) => {
+                            let letters = st.take_mail(true);
                             st.run = Some(start_run(
                                 a,
-                                prompt,
-                                (attachments, app.take_shell_notes()),
+                                Some(prompt),
+                                (attachments, app.take_shell_notes(), letters),
                                 app.session.as_ref().map(|s| s.id),
                                 store.clone(),
                                 resolved.clone(),
@@ -1046,6 +1133,24 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
                         }
                         None => next.extend(app.run_ended(Some("the agent is not ready".into()))),
                     },
+                    // An agent behind ACP reads them by itself.
+                    Effect::ReadMail(go_on) => {
+                        let letters = st.take_mail(go_on);
+                        match st.agent.clone().filter(|_| !letters.is_empty()) {
+                            Some(agent) => {
+                                st.run = Some(start_run(
+                                    agent,
+                                    None,
+                                    (Vec::new(), app.take_shell_notes(), letters),
+                                    app.session.as_ref().map(|s| s.id),
+                                    store.clone(),
+                                    resolved.clone(),
+                                    approval.clone(),
+                                ))
+                            }
+                            None => next.extend(app.run_ended(None)),
+                        }
+                    }
                     Effect::Thumbnail(key, data) => {
                         if caps.kitty {
                             let tx = tx.clone();
@@ -1083,6 +1188,9 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
                         if let Some(r) = &st.run {
                             give(r.steer.clone(), approval.hooks(), texts);
                         }
+                        if let Some(post) = &mut st.post {
+                            post.go_on();
+                        }
                     }
                     Effect::Cancel => {
                         if let Some(r) = &st.run {
@@ -1102,6 +1210,10 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
                         .store(on, std::sync::atomic::Ordering::Relaxed),
                     Effect::NewSession => {
                         approval.open_hooks(&resolved, new_id(), "startup", "clear");
+                        if let Some(post) = &mut st.post {
+                            post.go_to(None);
+                        }
+                        next.extend(st.tell_mail(&mut app));
                         app.toast("new session: your next message starts it");
                     }
                     Effect::OpenSession(id) => {
@@ -1130,15 +1242,18 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
                                 let id = app.session.as_ref().map(|s| s.id.to_string());
                                 let id = id.unwrap_or_else(new_id);
                                 approval.open_hooks(&resolved, id, "resume", "resume");
-                                if let Some(old) = st.agent.take() {
-                                    tokio::spawn(async move { stop_servers(&old).await });
+                                if let Some(post) = &mut st.post {
+                                    post.reloaded(&resolved);
                                 }
                                 app.phase = app::Phase::Starting;
+                                let (listening, old) = st.make_way();
                                 spawn_build(
                                     resolved.clone(),
                                     store.clone(),
                                     approval.clone(),
                                     tx.clone(),
+                                    listening,
+                                    old,
                                 );
                                 next.extend(app.reloaded(changes));
                                 for problem in &resolved.hooks.warnings {
@@ -1151,12 +1266,14 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
                     Effect::LoadModels => load_models(&resolved, app.model.clone(), &tx),
                     Effect::SetModel(model) => {
                         resolved.model = Some(model);
-                        st.agent = None;
+                        let (listening, old) = st.make_way();
                         spawn_build(
                             resolved.clone(),
                             store.clone(),
                             approval.clone(),
                             tx.clone(),
+                            listening,
+                            old,
                         );
                     }
                     Effect::LoadFiles => {
@@ -1206,11 +1323,15 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
                         }
                     },
                     Effect::Hooks => app.set_hooks(resolved.hooks.list()),
-                    // Only an agent behind ACP takes messages of others.
-                    Effect::ReadMail(_) | Effect::WriteTo(..) | Effect::Fleet(Some(false)) => {}
-                    Effect::Fleet(_) => {
-                        let why = "start `agentos code` to be among other agents".to_owned();
-                        app.set_fleet(None, Err(why));
+                    Effect::Fleet(follow) => {
+                        if let Some(post) = &mut st.post {
+                            post.look(follow, st.agent.as_ref(), &resolved, &tx);
+                        }
+                    }
+                    Effect::WriteTo(to, text) => {
+                        if let Some(post) = &st.post {
+                            post.write((to, text), st.agent.clone(), tx.clone());
+                        }
                     }
                     Effect::Gate(action) => {
                         let (resolved, tx) = (resolved.clone(), tx.clone());
@@ -1288,11 +1409,24 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
                                     resolved.user_nickname = now.user_nickname.clone();
                                     resolved.agent_name =
                                         now.agent_nickname.clone().unwrap_or_default();
+                                    let listens = resolved.extensions.channel().is_some();
+                                    let is_free = matches!(app.phase, app::Phase::Ready);
+                                    let (listening, old) = if listens && is_free {
+                                        app.phase = app::Phase::Starting;
+                                        st.make_way()
+                                    } else {
+                                        // The old one may be at work and
+                                        // keeps its name.
+                                        let post = st.post.as_ref();
+                                        (post.and_then(|post| post.listening(false)), None)
+                                    };
                                     spawn_build(
                                         resolved.clone(),
                                         store.clone(),
                                         approval.clone(),
                                         tx.clone(),
+                                        listening,
+                                        old,
                                     );
                                 }
                                 app.set_settings(now);
@@ -1413,12 +1547,38 @@ fn handle_msg(
     msg: Msg,
     st: &mut LoopState,
     store: &Option<Arc<dyn SessionStore>>,
+    resolved: &ResolvedConfig,
     tx: &mpsc::UnboundedSender<Msg>,
 ) -> Vec<Effect> {
     match msg {
         Msg::AgentReady(Ok((a, model))) => {
             st.agent = Some(a);
+            st.look_again(resolved, tx);
             app.agent_ready(Ok(model))
+        }
+        Msg::KnownAs(name) => {
+            if let Some(post) = &mut st.post {
+                post.known_as(name);
+            }
+            st.look_again(resolved, tx);
+            Vec::new()
+        }
+        Msg::Notice(notice) => {
+            let run = st.run.as_ref();
+            let post = st.post.as_mut();
+            match post.is_some_and(|post| post.arrived(&notice, run)) {
+                true => Vec::new(),
+                false => st.tell_mail(app),
+            }
+        }
+        Msg::RunBegan => {
+            if let Some(run) = &mut st.run {
+                run.has_begun = true;
+                for letter in &run.letters {
+                    app.transcript.push(Entry::Mail(letter.into()));
+                }
+            }
+            Vec::new()
         }
         Msg::AgentReady(Err(why)) => app.agent_ready(Err(why)),
         Msg::Event(e) => {
@@ -1429,11 +1589,20 @@ fn handle_msg(
             Vec::new()
         }
         Msg::RunEnded { session, error } => {
+            let mut effects = Vec::new();
             if let Some(mut run) = st.run.take() {
                 // Nothing reads messages any more; the unread ones start
                 // the next turn.
                 run.steer.close();
                 run.show_joined(app);
+                // What a turn that never began should have read waits for the
+                // person or the next message: it would only fail again.
+                if run.has_begun {
+                    if let Some(post) = &mut st.post {
+                        post.read(&run.letters, &run.steer.read_so_far());
+                    }
+                    effects = st.tell_mail(app);
+                }
             }
             st.replies.clear();
             if let (Some(id), Some(store)) = (session, store.clone()) {
@@ -1445,9 +1614,13 @@ fn handle_msg(
                 });
             }
             load_sessions(store, tx);
-            app.run_ended(error)
+            effects.extend(app.run_ended(error));
+            effects
         }
         Msg::SessionCreated(s) => {
+            if let Some(post) = &mut st.post {
+                post.go_to(Some(s.id));
+            }
             app.session_created(s);
             Vec::new()
         }
@@ -1455,7 +1628,14 @@ fn handle_msg(
             app.set_sessions(list);
             Vec::new()
         }
-        Msg::SessionLoaded(s, m) => app.load_session(s, m),
+        Msg::SessionLoaded(s, m) => {
+            if let Some(post) = &mut st.post {
+                post.go_to(Some(s.id));
+            }
+            let mut effects = app.load_session(s, m);
+            effects.extend(st.tell_mail(app));
+            effects
+        }
         Msg::Attach(Ok((label, p))) => {
             app.toast(format!("attached {label}"));
             app.attach(label, p.media_type, p.data, p.dims)
@@ -1560,9 +1740,11 @@ fn handle_msg(
 
 fn start_run(
     agent: Arc<Agent>,
-    prompt: String,
-    // The images, and the commands of the person with what they printed.
-    (attachments, notes): (Vec<images::Attachment>, Vec<(String, String)>),
+    // `None`: only other agents wrote.
+    written: Option<String>,
+    // The images, the commands of the person with what they printed, and the
+    // messages of other agents.
+    (attachments, notes, letters): (Vec<images::Attachment>, Vec<(String, String)>, Vec<Letter>),
     session: Option<SessionId>,
     store: Option<Arc<dyn SessionStore>>,
     resolved: ResolvedConfig,
@@ -1576,6 +1758,12 @@ fn start_run(
     let hooks = cards.hooks();
     let steer = Arc::new(SteerQueue::default());
     let heard = steer.clone();
+    let prompt = written.clone().unwrap_or_default();
+    let title = match (&written, letters.first()) {
+        (None, Some(letter)) => format!("Message from {}", letter.from),
+        _ => prompt.clone(),
+    };
+    let from_others: Vec<_> = letters.iter().map(Letter::for_model).collect();
     let mut options = RunOptions {
         tool_policy: RunToolPolicy {
             steer: Some(steer.clone()),
@@ -1603,7 +1791,7 @@ fn start_run(
         };
         if let Some(hooks) = &hooks {
             let added = tokio::select! {
-                added = hooks.submitted(Some(&prompt)) => added,
+                added = hooks.submitted(written.as_deref()) => added,
                 () = token.cancelled() => None,
             };
             let Some(added) = added else {
@@ -1620,12 +1808,13 @@ fn start_run(
         );
         let named = chat_text::named_files(&agent, &prompt, &message.attached).await;
         message.attached.extend(named);
+        message.attached.extend(from_others);
         // The first message of a new conversation creates its session, so
         // the next message continues it.
         let session = match (session, &store) {
             (Some(id), _) => Some(id),
             (None, Some(store)) => {
-                let title: String = prompt
+                let title: String = title
                     .lines()
                     .next()
                     .unwrap_or("")
@@ -1677,6 +1866,7 @@ fn start_run(
                 return;
             }
         };
+        let _ = tx.send(Msg::RunBegan);
         while let Some(event) = stream.next().await {
             if tx.send(Msg::Event(event)).is_err() {
                 return;
@@ -1696,6 +1886,9 @@ fn start_run(
         leave,
         steer,
         joined: 0,
+        is_turn: true,
+        letters,
+        has_begun: false,
     }
 }
 
@@ -1738,6 +1931,9 @@ fn conversation_command(
         leave: Arc::default(),
         steer: Arc::default(),
         joined: 0,
+        is_turn: false,
+        letters: Vec::new(),
+        has_begun: false,
     }
 }
 

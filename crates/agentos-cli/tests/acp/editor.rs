@@ -144,11 +144,10 @@ impl Home {
         std::fs::write(path, config.to_string()).unwrap();
     }
 
-    pub fn editor(&self) -> Editor {
-        let mut process = Command::new(env!("CARGO_BIN_EXE_agentos"))
-            .arg("acp")
-            // As an editor does: not in the folder of a project.
-            .current_dir(self.folder("elsewhere"))
+    /// `program` on this machine.
+    pub fn command(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
+        command
             .env("HOME", self.dir.path())
             // Not the programs that the developer has installed.
             .env(
@@ -162,7 +161,16 @@ impl Home {
             .env_remove("AGENTOS_MODEL")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        command
+    }
+
+    pub fn editor(&self) -> Editor {
+        let mut process = self
+            .command(env!("CARGO_BIN_EXE_agentos"))
+            .arg("acp")
+            // As an editor does: not in the folder of a project.
+            .current_dir(self.folder("elsewhere"))
             .spawn()
             .unwrap();
         Editor {

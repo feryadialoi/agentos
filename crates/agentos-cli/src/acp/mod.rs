@@ -3,7 +3,7 @@
 
 pub mod content;
 pub mod describe;
-mod fleet;
+pub(crate) mod fleet;
 pub mod host;
 pub mod mail;
 pub mod plan;

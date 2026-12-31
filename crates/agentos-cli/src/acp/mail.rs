@@ -162,6 +162,21 @@ impl Mailbox {
         }
     }
 
+    /// Goes on with the conversation that keeps its messages in `file`. The
+    /// connection to the other agents stays, and with it the name. What has
+    /// no file yet belongs to no conversation and comes along.
+    pub fn go_to(&mut self, file: Option<PathBuf>) {
+        let last = std::mem::replace(self, Self::open(file));
+        self.address = last.address.or(self.address.take());
+        if last.file.is_none() {
+            self.waiting.extend(last.waiting);
+            self.in_a_row = last.in_a_row;
+        }
+        if self.address.is_some() || !self.waiting.is_empty() {
+            self.save();
+        }
+    }
+
     pub fn arrived(&mut self, letter: Letter) {
         self.waiting.push(letter);
         self.save();
@@ -246,5 +261,32 @@ mod tests {
         let last = Mailbox::open(file);
         assert_eq!(last.waiting().len(), 1);
         assert_eq!(last.waiting()[0].text, "two");
+    }
+
+    // spec: extensions.R-017
+    #[test]
+    fn letters_stay_with_their_conversation_and_the_name_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| Some(dir.path().join(name));
+        let texts = |mailbox: &Mailbox| {
+            let texts = mailbox.waiting().iter().map(|l| l.text.clone());
+            texts.collect::<Vec<_>>()
+        };
+        let mut mailbox = Mailbox {
+            address: Some("agentos.x.1".into()),
+            ..Mailbox::default()
+        };
+        // The conversation begins with this one.
+        mailbox.arrived(Letter::of(&notice("one")).unwrap());
+        mailbox.go_to(file("a.mail"));
+        assert_eq!(texts(&mailbox), ["one"]);
+        assert_eq!(texts(&Mailbox::open(file("a.mail"))), ["one"]);
+        mailbox.go_to(None);
+        assert!(mailbox.waiting().is_empty());
+        mailbox.go_to(file("b.mail"));
+        assert!(mailbox.waiting().is_empty());
+        assert_eq!(mailbox.address.as_deref(), Some("agentos.x.1"));
+        mailbox.go_to(file("a.mail"));
+        assert_eq!(texts(&mailbox), ["one"]);
     }
 }

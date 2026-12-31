@@ -549,23 +549,16 @@ impl Session {
         *following = Some(stop.clone().drop_guard());
         let (entry, weak) = (entry.clone(), Arc::downgrade(self));
         tokio::spawn(stop.run_until_cancelled_owned(async move {
-            let news = Notify::new();
-            let tell = async {
-                loop {
-                    news.notified().await;
-                    tokio::time::sleep(fleet::SETTLED).await;
-                    let Some(session) = weak.upgrade() else {
-                        return;
-                    };
-                    if let Ok(now) = session.fleet().await {
-                        session.client.notify("_agentos/fleet", &now);
-                    }
+            let look = || async {
+                let Some(session) = weak.upgrade() else {
+                    return false;
+                };
+                if let Ok(now) = session.fleet().await {
+                    session.client.notify("_agentos/fleet", &now);
                 }
+                true
             };
-            tokio::select! {
-                _ = fleet::follow(&entry, &[], &news) => {}
-                () = tell => {}
-            }
+            fleet::on_news(&entry, look).await;
         }));
     }
 
@@ -825,6 +818,7 @@ impl Session {
             Some(Arc::new(ApprovalChoice::DenyAll)),
             None,
             Some(&host),
+            None,
         )
         .await
         .map_err(|error| RpcError::internal(format!("{error:#}")))?;

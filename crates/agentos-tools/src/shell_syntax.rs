@@ -555,7 +555,14 @@ impl File<'_> {
         reading: &mut Reading,
         inert: &mut Vec<(usize, usize)>,
     ) -> Option<()> {
-        let words = self.words(node);
+        let mut words = self.words(node);
+        if let Some(pattern) = self.search_pattern(node) {
+            let text = self.word(pattern).text;
+            if let Some(word) = words.iter_mut().skip(1).find(|word| **word == text) {
+                "text".clone_into(word);
+                inert.push((pattern.start_byte(), pattern.end_byte()));
+            }
+        }
         let is = |known: &[&str]| words.iter().any(|word| known.contains(&basename(word)));
         let (shell, text) = (is(&SHELLS), is(&TAKES_TEXT));
         let language = words.iter().find_map(|word| Language::of(basename(word)));
@@ -630,6 +637,44 @@ impl File<'_> {
             raw: self.raw(node).to_owned(),
         });
         Some(())
+    }
+
+    /// What `grep` or `rg` looks for, which is text and no file. `None` when it
+    /// is not sure that this is the first word without a dash.
+    fn search_pattern<'tree>(&self, command: Node<'tree>) -> Option<Node<'tree>> {
+        // Another command could have the name.
+        if ["()", "function ", "alias"]
+            .iter()
+            .any(|sign| self.text.contains(sign))
+        {
+            return None;
+        }
+        let mut cursor = command.walk();
+        let mut parts = command.named_children(&mut cursor);
+        let name = parts.next().filter(|part| part.kind() == "command_name")?;
+        if !matches!(self.raw(name), "grep" | "egrep" | "fgrep" | "rg") {
+            return None;
+        }
+        let mut pattern = None;
+        for part in parts {
+            let word = self.word(part);
+            // `-e x` and `-f file` give the pattern in another way.
+            let other = word.text.starts_with('-')
+                && !word.text.starts_with("--include=")
+                && word.text.contains(['e', 'f']);
+            if other || word.unknown {
+                return None;
+            }
+            if pattern.is_none()
+                && !word.text.starts_with('-')
+                && matches!(part.kind(), "string" | "raw_string")
+            {
+                pattern = Some(part);
+            } else if pattern.is_none() && !word.text.starts_with('-') {
+                return None;
+            }
+        }
+        pattern
     }
 
     /// The name of the file that `cat > file` or `tee file` writes.

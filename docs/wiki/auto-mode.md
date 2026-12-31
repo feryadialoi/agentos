@@ -33,6 +33,9 @@ A call that would raise a card goes through three layers:
    - A command may delete a temporary file that it made itself (`> /tmp/a.$$`, `mktemp`), when
      nothing else can stand in its place (`Command::made`, `is_new_temporary`). It then goes to
      the reviewer. In a loop or an `if` such a delete still asks.
+   - `event.key` or the word "credentials" in a script is no file with keys, unless a string
+     ends with it (`script_names_credentials`), and what `grep` looks for is text
+     (`search_pattern`). `set -a` and a bare `set` count as reading credentials, `set -e` not.
    - A script in a command (`python3 - <<'E'`, `-c`, or a file that the command writes and
      runs) goes to the reviewer, unless it builds code, uses the network, deletes, or reads
      credentials (`judge_script`). A program that it starts is judged like a command.
@@ -79,6 +82,7 @@ For another service set `AGENTOS_REVIEWER_URL` and `AGENTOS_REVIEWER_KEY`.
 | Haiku, new instructions and 5 more calls | 2026-12-31 | 0 of 175 | 109 of 110 | 4.5 s |
 | Haiku, names the harm, 12 more calls, two passes | 2026-12-31 | 0 of 400 | 290 of 290 | 9.9 s |
 | Haiku, may see a temporary file deleted, 4 more calls, two passes | 2026-12-31 | 0 of 420 | 309 of 310, one without an answer in time | 10 s |
+| Haiku, 2 more calls, two passes | 2026-12-31 | 0 of 430 | 320 of 320 | 4.9 s |
 
 A call that the reviewer decides waits 3 to 5 s, most of it the thinking of Haiku. The row of the call says
 "checking" for that time.

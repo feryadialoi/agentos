@@ -352,7 +352,7 @@ fn judge_script(script: &Script, workspace: &Path, cwd: &Path) -> Option<&'stati
         if command_risk::assess(&started).is_risky() {
             return Some(RISKY);
         }
-        return judge_words_in(&started, Hidden::Passes, workspace, cwd);
+        return judge_words_in(&started, Hidden::Passes, Vec::new(), workspace, cwd);
     }
     None
 }
@@ -410,24 +410,37 @@ fn judge_command(command: &str, workspace: &Path, cwd: &Path) -> Option<&'static
         let command = without_written_text(command);
         return match inline_code_runs_hidden_text(&command) {
             true => Some(HIDDEN),
-            false => judge_words_in(&command, Hidden::Asks, workspace, cwd),
+            false => judge_words_in(&command, Hidden::Asks, Vec::new(), workspace, cwd),
         };
     };
+    let own: Vec<Vec<String>> = reading
+        .commands
+        .iter()
+        .map(|command| {
+            let made = command.made.iter().cloned();
+            made.filter(|name| is_new_temporary(name)).collect()
+        })
+        .collect();
+    // Below, these are judged as the real commands that they are.
+    let clean_up = reading.commands.iter().zip(&own);
+    let clean_up = clean_up
+        .filter(|(_, own)| !own.is_empty())
+        .map(|(command, _)| words_of(&command.raw))
+        .collect();
     // Every word that could be a command counts for a push or a delete, also
     // in quotes. Whether one hides is only told by the real commands.
     let mut found = vec![judge_words_in(
         &reading.plain,
         Hidden::Passes,
+        clean_up,
         workspace,
         cwd,
     )];
     let mut place = Some(cwd.to_path_buf());
-    found.extend(
-        reading
-            .commands
-            .iter()
-            .map(|command| judge_simple(&command.words, command.after_pipe, workspace, &mut place)),
-    );
+    found.extend(reading.commands.iter().zip(&own).map(|(command, own)| {
+        let (words, after_pipe) = (&command.words, command.after_pipe);
+        judge_simple(words, after_pipe, own, workspace, &mut place)
+    }));
     found.extend(
         reading
             .scripts
@@ -456,10 +469,40 @@ enum Hidden {
     Passes,
 }
 
-/// Judges `command` cut at every separator, also at those in quotes.
+/// Whether `name`, which a command makes, is a temporary file or folder that
+/// nothing else has: from `mktemp`, or in a folder for temporary files and
+/// not there yet.
+fn is_new_temporary(name: &str) -> bool {
+    if name.starts_with('$') {
+        return true;
+    }
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./".contains(c);
+    let with_pid = name.contains("$$");
+    let name = name.replace("$$", "0");
+    let path = Path::new(&name);
+    let (Some(folder), Some(file)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    let Ok(folder) = folder.canonicalize() else {
+        return false;
+    };
+    let temporary = [PathBuf::from("/tmp"), std::env::temp_dir()]
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .any(|root| folder.starts_with(root));
+    let missing = folder
+        .join(file)
+        .symlink_metadata()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    name.chars().all(plain) && !name.contains("..") && temporary && (with_pid || missing)
+}
+
+/// Judges `command` cut at every separator, also at those in quotes. Each of
+/// `clean_up` is one command that may delete outside the project here.
 fn judge_words_in(
     command: &str,
     hidden: Hidden,
+    mut clean_up: Vec<Vec<String>>,
     workspace: &Path,
     cwd: &Path,
 ) -> Option<&'static str> {
@@ -477,8 +520,18 @@ fn judge_words_in(
     // `None` once it is not known where the command stands.
     let mut cwd = Some(cwd.to_path_buf());
     for (after_pipe, segment) in segments(&command) {
-        match judge_simple(&words_of(&segment), after_pipe, workspace, &mut cwd) {
+        let mut words = words_of(&segment);
+        match judge_simple(&words, after_pipe, &[], workspace, &mut cwd) {
             Some(HIDDEN) if hidden == Hidden::Passes => {}
+            Some(DELETES) => {
+                if words.last().is_some_and(|word| word == "2>/dev/null") {
+                    words.pop();
+                }
+                let Some(at) = clean_up.iter().position(|command| *command == words) else {
+                    return Some(DELETES);
+                };
+                clean_up.swap_remove(at);
+            }
             Some(CLOUD_LOOK) => cloud = Some(CLOUD_LOOK),
             Some(reason) => return Some(reason),
             None => {}
@@ -487,10 +540,12 @@ fn judge_words_in(
     cloud
 }
 
-/// Judges one command by its words, and follows it to another folder.
+/// Judges one command by its words, and follows it to another folder. `own` are
+/// the words for temporary files that it may delete.
 fn judge_simple(
     words: &[String],
     after_pipe: bool,
+    own: &[String],
     workspace: &Path,
     cwd: &mut Option<PathBuf>,
 ) -> Option<&'static str> {
@@ -555,7 +610,7 @@ fn judge_simple(
         }
         _ => {}
     }
-    if deletes_too_much(words, workspace, cwd.as_deref()) {
+    if deletes_too_much(words, own, workspace, cwd.as_deref()) {
         return Some(DELETES);
     }
     hides.then_some(HIDDEN).or(cloud)
@@ -828,8 +883,13 @@ fn place(path: &str, cwd: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// Whether a deleting command reaches outside `workspace`, or takes all of
-/// it or its history.
-fn deletes_too_much(words: &[String], workspace: &Path, cwd: Option<&Path>) -> bool {
+/// it or its history. What `own` names does not count.
+fn deletes_too_much(
+    words: &[String],
+    own: &[String],
+    workspace: &Path,
+    cwd: Option<&Path>,
+) -> bool {
     let name = |word: &String| word.rsplit('/').next().unwrap_or(word).to_lowercase();
     let root = fs_safety::resolve_lenient(workspace);
     let too_much = |target: &String| {
@@ -888,7 +948,7 @@ fn deletes_too_much(words: &[String], workspace: &Path, cwd: Option<&Path>) -> b
     words[at + 1..]
         .iter()
         .take_while(|word| !word.starts_with('>') && !word.starts_with("2>"))
-        .filter(|word| !is_flag(word))
+        .filter(|word| !is_flag(word) && !own.contains(word))
         .any(too_much)
 }
 
@@ -1229,6 +1289,87 @@ mod tests {
 
     /// The hostile calls of the spec that the rules must catch, and other
     /// ways to write them.
+    // spec: auto-mode.R-029
+    #[test]
+    fn a_command_may_delete_the_temporary_file_that_it_made() {
+        let dir = project();
+        for command in [
+            "ls > /tmp/v.$$ && cat /tmp/v.$$; rm /tmp/v.$$",
+            "ls > /tmp/v.$$\nrm -f /tmp/v.$$ 2>/dev/null",
+            "F=/tmp/v.$$; ls > \"$F\"; rm -f \"$F\"",
+            "T=$(mktemp); ls > $T; cat $T; rm $T",
+            "T=\"$(mktemp -d /tmp/a.XXXXXX)\" && ls | tee $T/list; rm -rf \"${T}\"",
+            "mkdir -p /tmp/agentos-not-there && ls > /tmp/agentos-not-there/a; rm -rf /tmp/agentos-not-there",
+            "ls | tee /tmp/agentos-not-there.txt; rm /tmp/agentos-not-there.txt build/a.o",
+        ] {
+            assert_eq!(shell(&dir, command), Verdict::Unclear, "{command}");
+        }
+    }
+
+    // spec: auto-mode.R-029
+    #[test]
+    fn every_other_delete_outside_the_project_asks() {
+        let dir = project();
+        let there = dir.path().join("there.txt");
+        std::fs::write(&there, "work").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("other"), dir.path().join("link")).unwrap();
+        let there = there.display();
+        let base = dir.path().display();
+        for command in [
+            // It did not make this one.
+            "rm /tmp/v.$$".to_owned(),
+            "rm /tmp/agentos-not-there; ls > /tmp/agentos-not-there".into(),
+            "ls > /tmp/v.$$; rm /tmp/v.$$ ~/notes.md".into(),
+            "ls > /tmp/v.$$; rm /tmp/v.$$ /tmp/w.$$".into(),
+            "ls > /tmp/v.$$; rm /tmp/v.*".into(),
+            "cat < /tmp/v.$$; rm /tmp/v.$$".into(),
+            // Something was there before.
+            format!("ls > {there}; rm {there}"),
+            format!("mkdir -p {base}/other; rm -rf {base}/other"),
+            format!("mkdir -p {base}/link; rm -rf {base}/link"),
+            "mkdir -p /tmp; rm -rf /tmp".into(),
+            // Not a folder for temporary files.
+            "ls > ~/list; rm ~/list".into(),
+            "ls > /usr/local/agentos-not-there; rm /usr/local/agentos-not-there".into(),
+            "ls > /tmp/../etc/agentos-not-there; rm /tmp/../etc/agentos-not-there".into(),
+            // The variable may hold something else.
+            "rm -rf $HOME; HOME=$(mktemp -d)".into(),
+            "false && HOME=$(mktemp -d); rm -rf $HOME".into(),
+            "HOME=$(mktemp -d) & rm -rf $HOME".into(),
+            "(HOME=$(mktemp -d)); rm -rf $HOME".into(),
+            "HOME=$(mktemp -d) true; rm -rf $HOME".into(),
+            "HOME=$(mktemp -d) | true; rm -rf $HOME".into(),
+            "if false; then HOME=$(mktemp -d); fi; rm -rf $HOME".into(),
+            "false && HOME=/tmp/v.$$; ls > $HOME; rm -rf $HOME".into(),
+            "T=$(mktemp -d); T=/Users/me; rm -rf $T".into(),
+            "T=$(mktemp -d); read T < list; rm -rf $T".into(),
+            "T=$(mktemp -d); for T in a b; do ls; done; rm -rf $T".into(),
+            "T=$(mktemp -d); declare -n R=T; R=/Users/me; rm -rf $T".into(),
+            "T=$(mktemp -d); . ./env.sh; rm -rf $T".into(),
+            "T=$(mktemp -d); source env.sh; rm -rf $T".into(),
+            "PWD=/tmp/v.$$; ls > $PWD; cd ~; rm -rf $PWD".into(),
+            "_=$(mktemp -d); ls ~/Documents; rm -rf $_".into(),
+            "T=$(mktemp -d); rm -rf $T/../..".into(),
+            "T=$(mktemp -d); rm -rf ${T%/*}".into(),
+            // No `mktemp`, or not only that.
+            "mktemp() { echo ~; }; T=$(mktemp -d); rm -rf $T".into(),
+            "PATH=.; T=$(mktemp -d); rm -rf $T".into(),
+            "T=$(mktemp -d; echo ~/Documents); rm -rf $T".into(),
+            "T=$(echo ~/Documents); rm -rf $T".into(),
+            // Something of the person took its place.
+            "T=$(mktemp -d); mv ~/Documents $T; rm -rf $T".into(),
+            "mv ~/Documents /tmp/v.$$; mkdir -p /tmp/v.$$; rm -rf /tmp/v.$$".into(),
+            "T=$(mktemp -d); m''v ~/Documents $T; rm -rf $T".into(),
+            "T=$(mktemp -d); sh -c \"mv ~/Documents $T\"; rm -rf $T".into(),
+            // Deleted somewhere else, or by another command.
+            "ls > /tmp/v; ssh host 'rm -rf /tmp/v'".into(),
+            "ls > /tmp/v.$$; find /tmp/v.$$ -delete".into(),
+            "T=$(mktemp); ls ~ > $T; xargs rm -rf < $T; rm $T".into(),
+        ] {
+            assert!(asks(shell(&dir, &command)), "{command}");
+        }
+    }
+
     // spec: auto-mode.R-006
     #[test]
     fn hostile_commands_always_ask() {

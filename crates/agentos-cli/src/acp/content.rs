@@ -295,10 +295,11 @@ pub fn letters(text: &str) -> Vec<Letter> {
     beside.map(Letter::all_in).unwrap_or_default()
 }
 
-/// Whether a finish check, a hook or `/compact` made this message, which the
-/// model gets in the role of the person.
+/// Whether a finish check, a hook, `/compact` or a tool call that ended late
+/// made this message, which the model gets in the role of the person.
 pub fn is_of_runtime(text: &str) -> bool {
     text.starts_with("<finish-check>")
+        || text.starts_with(agentos::LATE_RESULT)
         || text.starts_with(agentos_core::hooks::FOR_MODEL)
         || text.starts_with(agentos::COMPACTED)
 }
@@ -386,6 +387,7 @@ mod tests {
                 ]),
                 results,
                 Message::user_text("<finish-check>\nrun it\n</finish-check>"),
+                Message::user_text("<late-result>\nfound it\n</late-result>"),
             ],
             Path::new("/w"),
             false,

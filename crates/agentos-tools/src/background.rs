@@ -321,8 +321,11 @@ impl Tool for BackgroundTool {
             } else if let Some(secs) = input.wait_secs {
                 let limit = Duration::from_secs(u64::from(secs.min(MAX_WAIT_SECS)));
                 let printed = |job: &Job| job.output.iter().any(|output| !output.is_empty());
-                job.wait(limit, |job| printed(job) || !job.is_running())
-                    .await;
+                // The command goes on; only the wait for it ends early.
+                tokio::select! {
+                    () = crate::host::message_waiting() => {}
+                    () = job.wait(limit, |job| printed(job) || !job.is_running()) => {}
+                }
             }
         };
         tokio::select! {

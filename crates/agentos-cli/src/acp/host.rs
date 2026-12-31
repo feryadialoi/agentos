@@ -275,6 +275,10 @@ impl Tool for AskUser {
         true
     }
 
+    fn waits_for_person(&self) -> bool {
+        true
+    }
+
     /// A person may come back to it much later; cancelling ends it.
     fn timeout(&self) -> Duration {
         Duration::from_secs(24 * 60 * 60)

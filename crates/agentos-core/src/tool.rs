@@ -187,6 +187,12 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    /// Whether a call waits for an answer of the person. Any other call goes
+    /// on beside the model when the person writes while it runs.
+    fn waits_for_person(&self) -> bool {
+        false
+    }
+
     /// Whether a call that a restart cut off may simply run again, because a
     /// second run does no more than the first. Not the same as
     /// [`SideEffect::ReadOnly`], which also marks tools that act without

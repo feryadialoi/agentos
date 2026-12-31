@@ -585,6 +585,10 @@ pub struct App {
     /// The text of the last finished selection.
     pub selected: String,
     pub toast: Option<(String, Instant)>,
+    /// What the model says next is an answer of its own.
+    next_answer: bool,
+    /// The answer that an agent behind ACP writes.
+    pub answer_id: Option<String>,
     pub auto_approve: bool,
     /// The mode of the agent, when it has modes.
     pub mode: Option<String>,
@@ -675,6 +679,8 @@ impl App {
             screen_selection: None,
             selected: String::new(),
             toast: None,
+            next_answer: false,
+            answer_id: None,
             auto_approve: false,
             mode: None,
             effort: None,
@@ -2211,9 +2217,14 @@ impl App {
 
     pub fn on_event(&mut self, event: AgentEvent) {
         match event {
+            AgentEvent::TurnStarted { .. } => self.next_answer = true,
             AgentEvent::ModelResponseChunk { text } => {
+                let next = std::mem::take(&mut self.next_answer);
                 let appended = self.transcript.update_last(|e| match e {
                     Entry::Assistant { text: t, .. } => {
+                        if next && !t.is_empty() {
+                            t.push_str("\n\n");
+                        }
                         t.push_str(&text);
                         true
                     }

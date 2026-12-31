@@ -5,6 +5,7 @@
 //! configured permission policy, and feeds results back to the model until
 //! the turn completes, the turn limit is reached, or execution is cancelled.
 
+mod aside;
 pub mod compaction;
 mod error;
 mod executor;
@@ -12,6 +13,7 @@ pub mod extension;
 mod finish_check;
 mod project_rules;
 
+pub use aside::LATE_RESULT;
 pub use compaction::{
     COMPACTED, CompactError, ContextCompactor, NoCompaction, SlidingWindowCompactor,
     SummarizingCompactor, droppable_prefix, pairing_is_intact, resume_safe_tail,

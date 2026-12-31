@@ -255,6 +255,8 @@ struct Call {
     /// The diff of a file tool, kept beside its result.
     change: Option<Value>,
     open: bool,
+    /// It runs, maybe longer than the turn that asked for it.
+    runs: bool,
 }
 
 /// What the editor sees of the run.
@@ -357,6 +359,7 @@ impl View {
             tool: tool.to_owned(),
             change: change.clone(),
             open,
+            runs: false,
         };
         calls.insert(id.to_owned(), call);
         drop(calls);
@@ -364,15 +367,16 @@ impl View {
         change
     }
 
-    /// Waits until the call is shown, so that its old text is read before
-    /// the tool changes the file.
-    async fn is_announced(&self, id: &str) {
+    /// The call is about to run. Waits until it is shown, so that its old
+    /// text is read before the tool changes the file.
+    async fn starts(&self, id: &str) {
         let wait = async {
             loop {
                 let announced = self.announced.notified();
                 tokio::pin!(announced);
                 announced.as_mut().enable();
-                if self.calls.lock().await.contains_key(id) {
+                if let Some(call) = self.calls.lock().await.get_mut(id) {
+                    call.runs = true;
                     return;
                 }
                 announced.await;
@@ -397,7 +401,7 @@ impl View {
     async fn end_open(&self, why: &str) {
         let open: Vec<String> = {
             let calls = self.calls.lock().await;
-            let open = calls.iter().filter(|(_, call)| call.open);
+            let open = calls.iter().filter(|(_, call)| call.open && !call.runs);
             open.map(|(id, _)| id.clone()).collect()
         };
         let mut stopped = std::mem::take(&mut *lock(&self.stopped));
@@ -577,7 +581,7 @@ impl RunJournal for Watching {
     }
 
     async fn started(&self, call: &String, _tool: &str) -> Result<(), String> {
-        self.0.is_announced(call).await;
+        self.0.starts(call).await;
         Ok(())
     }
 

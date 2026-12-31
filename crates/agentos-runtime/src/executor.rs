@@ -8,7 +8,8 @@ use std::time::Instant;
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tokio_util::task::AbortOnDropHandle;
+use tracing::{Instrument, warn};
 
 use agentos_core::events::{AgentEvent, ToolCallView};
 use agentos_core::hooks::{
@@ -25,12 +26,13 @@ use agentos_core::permission::{
 use agentos_core::provider::{Provider, ProviderError};
 use agentos_core::run_journal::{Resumption, RunJournal, RunProgress, SavedResult};
 use agentos_core::state::AgentState;
-use agentos_core::tool::{SideEffect, ToolContext, ToolError};
+use agentos_core::tool::{SideEffect, ToolContext, ToolError, ToolOutput};
 
 use agentos_session::SessionStore;
 
 use agentos_tools::ToolRegistry;
 
+use crate::aside::{self, Aside};
 use crate::compaction::{
     ContextCompactor, keep_last_within_budget, pairing_is_intact, reclaimable_tokens,
     retain_loaded_skills, successful_skill_loads,
@@ -113,7 +115,8 @@ pub struct SteerQueue {
     inner: std::sync::Mutex<(bool, Vec<String>)>,
     /// Messages the run has read.
     read: std::sync::Mutex<Vec<String>>,
-    /// Wakes a run waiting on a permission card when a message arrives.
+    /// Wakes a run waiting on a permission card or a command when a message
+    /// arrives.
     arrived: tokio::sync::Notify,
 }
 
@@ -151,14 +154,17 @@ impl SteerQueue {
             // Registered before the check, so a push between the check and
             // the await still wakes this waiter.
             arrived.as_mut().enable();
-            {
-                let inner = self.inner.lock().expect("steer queue");
-                if !inner.0 && !inner.1.is_empty() {
-                    return;
-                }
+            if self.is_waiting() {
+                return;
             }
             arrived.await;
         }
+    }
+
+    /// Whether a message is there that the run has not read.
+    pub fn is_waiting(&self) -> bool {
+        let inner = self.inner.lock().expect("steer queue");
+        !inner.0 && !inner.1.is_empty()
     }
 
     /// Takes the waiting messages (none once closed).
@@ -469,7 +475,7 @@ impl RunResult {
     }
 }
 
-type EventSink = Option<mpsc::Sender<AgentEvent>>;
+pub(crate) type EventSink = Option<mpsc::Sender<AgentEvent>>;
 
 /// Validates a state transition, records it, and reports internal errors.
 async fn transition(
@@ -596,6 +602,7 @@ struct RunSoFar {
     note: Option<&'static str>,
     hooks: Option<Arc<RunHooks>>,
     extensions: extension::OfRun,
+    aside: Aside,
 }
 
 /// So often a hook can make the model go on without a tool call in between.
@@ -635,6 +642,7 @@ impl RunSoFar {
             note: None,
             hooks: None,
             extensions: extension::OfRun::default(),
+            aside: Aside::default(),
         }
     }
 
@@ -1870,6 +1878,46 @@ impl Executor {
                     return Err(AgentError::MaxOutputTokens);
                 }
                 *final_text = messages.last().map(Message::text).unwrap_or_default();
+                // Calls that went on for a message end with the run, so it
+                // waits for them, and again reads what the person writes.
+                if !so_far.aside.is_empty() {
+                    let message_waiting = async {
+                        match &tool_policy.steer {
+                            Some(steer) => steer.message_waiting().await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    let pausing = async {
+                        match &tool_policy.pause {
+                            Some(pause) => pause.cancelled().await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    let first = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+                        _ = pausing => return Err(AgentError::Paused),
+                        _ = message_waiting => None,
+                        ended = so_far.aside.next() => ended,
+                    };
+                    let ended = first.into_iter().chain(so_far.aside.ended()).collect();
+                    let (hooks, journal) = (so_far.hooks.as_ref(), tool_policy.journal.as_deref());
+                    let mut texts = aside::results(ended, hooks, events, journal).await;
+                    let written = tool_policy.steer.iter().flat_map(|steer| steer.drain());
+                    texts.extend(
+                        written.map(|text| format!("{STEERED_PREFIX}{text}{STEERED_SUFFIX}")),
+                    );
+                    let mut message = Message::user_text("");
+                    message.content = texts
+                        .into_iter()
+                        .map(|text| ContentBlock::Text { text })
+                        .collect();
+                    if let Some(handle) = session {
+                        handle.persist(&message).await;
+                    }
+                    messages.push(message);
+                    continue;
+                }
                 if let Some(around) = around() {
                     let texts = so_far.extensions.last(around).await;
                     if cancel.is_cancelled() {
@@ -2042,7 +2090,10 @@ impl Executor {
             if let Some(text) = stuck_note {
                 results_message.content.push(ContentBlock::Text { text });
             }
-            for text in self.registry.take_notices() {
+            let ended = so_far.aside.ended();
+            let (hooks, journal) = (so_far.hooks.as_ref(), tool_policy.journal.as_deref());
+            let late = aside::results(ended, hooks, events, journal).await;
+            for text in self.registry.take_notices().into_iter().chain(late) {
                 results_message.content.push(ContentBlock::Text { text });
             }
             if let Some(hooks) = &so_far.hooks {
@@ -2417,8 +2468,33 @@ impl Executor {
         let workspace = tool_policy.workspace.as_deref().unwrap_or(&self.workspace);
         let approval = &approval;
         let hooks = so_far.hooks.as_ref();
+        let aside = &so_far.aside;
         let mut executed = futures::stream::iter(runnable)
             .map(|(i, call)| async move {
+                // The model chose this call before it could read the message,
+                // which may change or stop just that. Looked at when the call
+                // would start, so of many calls only those that already run
+                // come before the message. A read does no harm.
+                let reads = self
+                    .registry
+                    .get(&call.1)
+                    .is_some_and(|tool| tool.side_effect() == SideEffect::ReadOnly);
+                if !reads && tool_policy.steer.as_ref().is_some_and(|s| s.is_waiting()) {
+                    let resolved = AgentEvent::ToolCallResolved {
+                        call_id: call.0.clone(),
+                        approved: false,
+                    };
+                    emit(events, resolved).await;
+                    let not_run = ContentBlock::ToolResult {
+                        tool_use_id: call.0,
+                        content: "not run: the person sent a new message before this call \
+                                  started. Read it together with what they asked before, then \
+                                  call what is still right."
+                            .into(),
+                        is_error: true,
+                    };
+                    return (i, Some(not_run));
+                }
                 let done = self.execute_one(
                     &call,
                     cancel,
@@ -2427,6 +2503,7 @@ impl Executor {
                     approval,
                     tool_policy,
                     hooks,
+                    aside,
                 );
                 (i, done.await)
             })
@@ -2546,6 +2623,7 @@ impl Executor {
         approval: &Arc<dyn ApprovalHandler>,
         tool_policy: &RunToolPolicy,
         hooks: Option<&Arc<RunHooks>>,
+        aside: &Aside,
     ) -> Option<ContentBlock> {
         let (id, name, input) = call;
         let started = Instant::now();
@@ -2564,6 +2642,7 @@ impl Executor {
 
         let journal = tool_policy.journal.as_deref();
         let mut saved_start = false;
+        let mut goes_on = false;
         let outcome = match self.registry.get(name) {
             None => Err(ToolError::Execution(format!("unknown tool {name:?}"))),
             Some(tool) => match self.registry.validate(name, input) {
@@ -2585,24 +2664,70 @@ impl Executor {
                         caller: tool_policy.caller.clone(),
                         owner: tool_policy.owner,
                     };
-                    let fut = tool.execute(input, &ctx);
-                    let fut = async {
-                        match &tool_policy.output {
-                            Some(view) => {
-                                let (view, id) = (view.clone(), id.clone());
-                                let leave = view.leave();
-                                let printed =
-                                    Arc::new(move |bytes: &[u8]| view.printed(&id, bytes));
-                                agentos_tools::host::show_output(printed, leave, fut).await
+                    let heeds = tool_policy.steer.clone();
+                    let heeds = heeds.filter(|_| !tool.waits_for_person());
+                    let limit = tool.timeout();
+                    let output = tool_policy.output.clone();
+                    let (call, own_input) = (id.clone(), input.clone());
+                    let (steer, hooks) = (heeds.clone(), hooks.cloned());
+                    // Owns all it needs, so that it can go on beside the model.
+                    let fut = async move {
+                        let fut = tool.execute(&own_input, &ctx);
+                        let fut = async {
+                            match output {
+                                Some(view) => {
+                                    let leave = view.leave();
+                                    let printed =
+                                        Arc::new(move |bytes: &[u8]| view.printed(&call, bytes));
+                                    agentos_tools::host::show_output(printed, leave, fut).await
+                                }
+                                None => fut.await,
                             }
-                            None => fut.await,
-                        }
+                        };
+                        let fut = async {
+                            match steer {
+                                Some(steer) => {
+                                    let message: agentos_tools::host::MessageWaiting =
+                                        Arc::new(move || {
+                                            let steer = steer.clone();
+                                            Box::pin(async move { steer.message_waiting().await })
+                                        });
+                                    agentos_tools::host::heeding_messages(message, fut).await
+                                }
+                                None => fut.await,
+                            }
+                        };
+                        let fut = hooks::within(hooks, fut);
+                        tokio::time::timeout(limit, fut)
+                            .await
+                            .unwrap_or(Err(ToolError::Timeout(limit)))
                     };
-                    let fut = hooks::within(hooks.cloned(), fut);
+                    let Some(steer) = heeds else {
+                        break 'run tokio::select! {
+                            _ = cancel.cancelled() => Err(ToolError::Cancelled),
+                            res = fut => res,
+                        };
+                    };
+                    let mut task = AbortOnDropHandle::new(tokio::spawn(fut.in_current_span()));
+                    let message = async {
+                        tokio::join!(
+                            steer.message_waiting(),
+                            tokio::time::sleep(aside::MESSAGE_WAITS)
+                        )
+                    };
                     tokio::select! {
+                        biased;
                         _ = cancel.cancelled() => Err(ToolError::Cancelled),
-                        _ = tokio::time::sleep(tool.timeout()) => Err(ToolError::Timeout(tool.timeout())),
-                        res = fut => res,
+                        res = &mut task => aside::outcome(res),
+                        _ = message => {
+                            goes_on = true;
+                            let call = HookedCall {
+                                id: id.to_string(),
+                                tool: name.clone(),
+                                input: input.clone(),
+                            };
+                            Ok(ToolOutput::text(aside.add(call, started, task)))
+                        }
                     }
                 }
             },
@@ -2618,8 +2743,10 @@ impl Executor {
         if cancelled && tool_policy.is_pausing() {
             return None;
         }
-        let save_result = saved_start && !cancelled;
+        // A call that goes on has ended for nobody but the model.
+        let save_result = saved_start && !cancelled && !goes_on;
         let (mut content, is_error) = match outcome {
+            Ok(output) if goes_on => (output.content, false),
             Ok(output) => {
                 metrics.tool_call(false);
                 emit(
@@ -2652,7 +2779,8 @@ impl Executor {
                 (error, true)
             }
         };
-        if let Some(hooks) = hooks.filter(|_| !cancelled) {
+        // The hooks see the result of a call that goes on when it ends.
+        if let Some(hooks) = hooks.filter(|_| !cancelled && !goes_on) {
             let call = HookedCall {
                 id: id.to_string(),
                 tool: name.clone(),
@@ -2699,11 +2827,11 @@ fn skill_request_key(input: &serde_json::Value) -> Option<String> {
     Some(format!("{name}:{resource}"))
 }
 
-fn elapsed_ms(started: Instant) -> u64 {
+pub(crate) fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-async fn emit(events: &EventSink, event: AgentEvent) {
+pub(crate) async fn emit(events: &EventSink, event: AgentEvent) {
     if let Some(sender) = events {
         // Bounded channel: awaits when the consumer is slow (backpressure).
         // A dropped consumer is fine; observation is best-effort.

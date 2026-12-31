@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use agentos_core::ids::RunId;
 use agentos_core::tool::{Tool, ToolContext, ToolError};
-use agentos_tools::host::show_output;
+use agentos_tools::host::{MessageWaiting, heeding_messages, show_output};
 use agentos_tools::undo::{Undone, undo};
 use agentos_tools::{EditFileTool, ShellTool, TaskListTool, ToolRegistry, WriteFileTool};
 use serde_json::{Value, json};
@@ -152,6 +152,35 @@ async fn the_end_of_the_run_ends_its_background_commands() {
     assert!(is_alive(&pid), "{report}");
     drop(run);
     eventually("ended", || !is_alive(&pid)).await;
+}
+
+// spec: coding-harness.R-020
+#[tokio::test]
+async fn a_message_ends_the_wait_and_not_the_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = one_run(dir.path());
+    // A message waits already: the model asked for the tool meanwhile.
+    let waiting: MessageWaiting = Arc::new(|| Box::pin(std::future::ready(())));
+    let started = Instant::now();
+
+    // A short command is not worth moving.
+    let quick = call(&run, "shell", json!({ "command": "echo quick" }));
+    let quick = heeding_messages(waiting.clone(), quick).await.unwrap();
+    assert!(quick.contains("quick") && !quick.contains("background"));
+
+    let long = json!({ "command": "echo one; until [ -e go ]; do sleep 0.05; done; echo two" });
+    let long = call(&run, "shell", long);
+    let long = heeding_messages(waiting.clone(), long).await.unwrap();
+    assert!(long.contains("wrote a message") && long.contains("background as b1"));
+
+    let read = json!({ "id": "b1", "wait_secs": 60 });
+    let read = call(&run, "background_command", read);
+    let read = heeding_messages(waiting, read).await.unwrap();
+    assert!(read.contains("is running"), "{read}");
+    assert!(started.elapsed() < Duration::from_secs(20));
+
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    assert!(until_the_end(&run, "b1").await.contains("two"));
 }
 
 #[tokio::test]

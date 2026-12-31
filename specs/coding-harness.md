@@ -92,6 +92,18 @@ flowchart TD
 - R-014: The shell tool can start a command in the background. The model can read its new output and stop it,
   and is told with the next result when it ends.
 - R-015: No background command outlives its run.
+- R-020: A message of the person never waits for a command. It ends the wait for a background command at once, and
+  a command that still runs 2 seconds after its start goes on in the background, so the model reads the message.
+  Asked on 2026-12-31, after two messages had waited for a `background_command` of 120 seconds.
+- R-021: The model is told that a message which arrives while it works comes first: it does what the message asks
+  before the work it was at, and drops what the message stopped or replaced.
+- R-022: A call that can change something does not start while a message of the person is unread. The model reads the
+  message together with the order before it and then calls what is still right. Of many calls in one step, only those
+  that already run come before the message. Calls that only read still run.
+  Why: "do a", then "with b" is one order. Doing a first makes all of a wrong. Asked on 2026-12-31.
+- R-023: Any other call that still runs 3 seconds after its start (an MCP call, a script, a subagent) goes on beside the
+  model when a message waits. The model gets its result when it ends, and the turn does not end before that. A
+  question to the person is no such call. Asked on 2026-12-31.
 
 ### Undo
 

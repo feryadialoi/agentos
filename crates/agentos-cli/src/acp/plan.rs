@@ -497,6 +497,10 @@ impl Tool for PlanTool {
         true
     }
 
+    fn waits_for_person(&self) -> bool {
+        true
+    }
+
     /// The person may come back to it much later; cancelling ends it.
     fn timeout(&self) -> Duration {
         Duration::from_secs(24 * 60 * 60)

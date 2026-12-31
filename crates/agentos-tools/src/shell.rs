@@ -81,6 +81,11 @@ struct ShellInput {
     /// limit and ends with your turn. Default: false.
     #[serde(default)]
     background: bool,
+    /// Always give it: what the command does, in 3 to 8 words, such as
+    /// "Run the parser tests". The person reads this in place of the command.
+    #[serde(default)]
+    #[allow(dead_code)]
+    about: Option<String>,
 }
 
 /// Executes shell commands inside the workspace (Unix only).

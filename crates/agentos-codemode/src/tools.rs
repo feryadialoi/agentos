@@ -74,7 +74,7 @@ fn execute_schema_with_saved() -> &'static Value {
             },
             "about": {
                 "type": "string",
-                "description": "With `code`: what the script does, in 3 to 8 English words. A script that worked is kept under it."
+                "description": "Always give it with `code`: what the script does, in 3 to 8 English words. The person reads this in place of the script, and a script that worked is kept under it."
             }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema"

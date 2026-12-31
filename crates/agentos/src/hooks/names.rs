@@ -28,6 +28,7 @@ const PAIRS: &[(&str, &str, &[Field])] = &[
             ("command", "command", Same),
             ("timeout_secs", "timeout", Time),
             ("background", "run_in_background", Same),
+            ("about", "description", Same),
         ],
     ),
     (
@@ -268,7 +269,7 @@ mod tests {
         let updated = json!({ "command": "make -j", "description": "Build", "timeout": 1500 });
         assert_eq!(
             input_here("shell", updated, &given, folder),
-            json!({ "command": "make -j", "timeout_secs": 2, "cwd": "web" })
+            json!({ "command": "make -j", "about": "Build", "timeout_secs": 2, "cwd": "web" })
         );
         let mcp = json!({ "path": "a" });
         assert_eq!(input_there("mcp__x__y", &mcp, folder), mcp);

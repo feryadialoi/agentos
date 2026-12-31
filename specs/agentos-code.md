@@ -70,6 +70,10 @@ The screen. The panel is only there when it was opened:
   the terminal can show pictures, else as their text. A short line keeps its line break; long lines that were wrapped
   by hand flow together.
 - R-005: Thinking folds away when the answer begins.
+- R-028: A command shows what it is for, not its text. Steps that went well fold into one row, with the thinking
+  between them: all but the newest 3 while the agent works, all of them once it goes on to something else. A click
+  opens the row. A step that failed, changed a file or needs a look keeps its own.
+  Why: rows of raw commands and thinking times hide what the agent does.
 - R-006: A new width keeps the place in the conversation. Each size of the window shows a usable screen.
 - R-007: Dragging selects and copies on every part of the screen.
 - R-023: A click opens a web or mail address in the browser or mail program, on its label too, and also where the

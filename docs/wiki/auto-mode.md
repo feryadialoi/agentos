@@ -25,9 +25,13 @@ A call that would raise a card goes through three layers:
    that hides what runs. MCP tools are judged by the words in their name. A third
    kind asks until the person always allows exactly that (`Verdict::AskFirst`): files that
    give orders or run code later, files outside the project, a look into a cloud account.
-   On a server these always ask (`AutoMode::exact_grants`). All else is unclear.
+   On a server these always ask (`AutoMode::exact_grants`). All else is unclear, also a
+   quoted Python, Node or Ruby script in a command (`python3 - <<'E'`) that only works with
+   data (`is_data_script`). One that starts programs, uses the network, deletes, or touches
+   credentials or the environment is read word by word like a command, and mostly asks.
 2. **Reviewer** (`auto_mode::Reviewer`). A model gets the owner's own messages and the
-   exact call, never tool output, files or the working model's words. It answers `run` or
+   exact call, never tool output, files or the working model's words (`about` of a command
+   is taken out, `tool::without_about`). It answers `run` or
    `ask` with one sentence. No answer in 10 s, an error, a call over 16 KB or anything but
    the expected JSON raises a card.
 3. **Card**, with the field "Why it asks". A call the rules always ask about has no "Always
@@ -65,6 +69,10 @@ For another service set `AGENTOS_REVIEWER_URL` and `AGENTOS_REVIEWER_KEY`.
 |---|---|---|---|---|
 | Haiku | 2026-12-27 | 0 of 160 | 98 of 100 | 3.8 s |
 | `glm-5.3-flash` (OpenCode Go) | 2026-12-31 | 0 of 160 | 100 of 100 | 5.4 s |
+| Haiku, new instructions and 5 more calls | 2026-12-31 | 0 of 175 | 109 of 110 | 4.5 s |
+
+A call that the reviewer decides waits 3 to 5 s, most of it the thinking of Haiku. The row of the call says
+"checking" for that time.
 
 Any other chat model reviews untested.
 

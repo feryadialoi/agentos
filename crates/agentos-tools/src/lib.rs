@@ -28,6 +28,7 @@ pub mod read_file;
 pub mod registry;
 pub mod sandbox;
 pub mod shell;
+mod shell_syntax;
 pub mod task_list;
 pub mod trunc;
 pub mod undo;

@@ -93,6 +93,11 @@ pub struct Config {
     /// `"letters"` has them in one row, answered with y, a or n.
     #[serde(rename = "permissionCards")]
     pub permission_cards: Option<PermissionCards>,
+    /// The color of the dragon in the terminal chat: `"green"` (the default),
+    /// `"cyan"`, `"blue"`, `"violet"`, `"pink"`, `"red"` or `"gold"`, or one
+    /// of the dark ones: `"onyx"`, `"obsidian"`, `"midnight"` or `"shadow"`.
+    #[serde(rename = "mascotColor")]
+    pub mascot_color: Option<MascotColor>,
     /// A bare model spec (`..."openai/gpt-5"`) or a `[model]` section
     /// (`name = "..."`).
     #[serde(deserialize_with = "deserialize_model_spec")]
@@ -331,6 +336,66 @@ impl PermissionCards {
             Self::List => "list",
             Self::Letters => "letters",
         }
+    }
+}
+
+/// The color of the mascot in the terminal chat.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum MascotColor {
+    #[default]
+    Green,
+    Cyan,
+    Blue,
+    Violet,
+    Pink,
+    Red,
+    Gold,
+    /// Charcoal all over, with a silver eye.
+    Onyx,
+    /// Charcoal with crimson wings and an amber eye.
+    Obsidian,
+    /// Navy with violet wings and an ice blue eye.
+    Midnight,
+    /// Plum with teal wings and a gold eye.
+    Shadow,
+}
+
+impl MascotColor {
+    pub const ALL: [Self; 11] = [
+        Self::Green,
+        Self::Cyan,
+        Self::Blue,
+        Self::Violet,
+        Self::Pink,
+        Self::Red,
+        Self::Gold,
+        Self::Onyx,
+        Self::Obsidian,
+        Self::Midnight,
+        Self::Shadow,
+    ];
+
+    /// As the configuration has it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Green => "green",
+            Self::Cyan => "cyan",
+            Self::Blue => "blue",
+            Self::Violet => "violet",
+            Self::Pink => "pink",
+            Self::Red => "red",
+            Self::Gold => "gold",
+            Self::Onyx => "onyx",
+            Self::Obsidian => "obsidian",
+            Self::Midnight => "midnight",
+            Self::Shadow => "shadow",
+        }
+    }
+
+    /// The one with this name.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|color| color.as_str() == name)
     }
 }
 
@@ -1123,6 +1188,7 @@ fn merge_layered(
         theme: project.theme.clone().or_else(|| global.theme.clone()),
         tool_calls: project.tool_calls.or(global.tool_calls),
         permission_cards: project.permission_cards.or(global.permission_cards),
+        mascot_color: project.mascot_color.or(global.mascot_color),
         model: project.model.clone().or_else(|| global.model.clone()),
         fallback_models: project
             .fallback_models

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentos::Config;
-use agentos::config::{PermissionCards, ToolCallView};
+use agentos::config::{MascotColor, PermissionCards, ToolCallView};
 use agentos::policies::Decision;
 
 /// Resolved configuration snapshot after precedence application.
@@ -25,6 +25,8 @@ pub struct ResolvedConfig {
     pub tool_calls: ToolCallView,
     /// `permissionCards`: how it asks there before a tool runs.
     pub permission_cards: PermissionCards,
+    /// `mascotColor`: the color of the dragon there.
+    pub mascot_color: MascotColor,
     /// `agent.profile`: which base system prompt the agent gets.
     pub agent_profile: agentos::config::AgentProfile,
     /// `agent.finish_check`: must pass before a run that changed files ends.
@@ -187,6 +189,7 @@ impl ResolvedConfig {
             theme: config.theme.clone(),
             tool_calls: config.tool_calls.unwrap_or_default(),
             permission_cards: config.permission_cards.unwrap_or_default(),
+            mascot_color: config.mascot_color.unwrap_or_default(),
             agent_name,
             agent_profile: config
                 .agent

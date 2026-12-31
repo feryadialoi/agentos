@@ -30,6 +30,8 @@ flowchart LR
 - **State and drawing.** `App` holds everything on screen and does no I/O; what must be done comes back as an
   `Effect`. The loop draws only after input, a message or, while something runs, a tick of 120 ms for the spinner.
 - **Size.** The chat fills the window from edge to edge at every width, and the status is its last row.
+- **The dragon** in the header (`dragon.rs`) flaps while the agent works. `/config` changes its color (`mascotColor`)
+  and shows each one on it while the person moves through the list. A dark color has an eye that glows.
 - **Conversation.** Rows are cached per entry and width. Only a running tool is drawn anew each time.
 - **Messages while the agent works** go into the running turn with enter, through the run's `SteerQueue`: the model
   reads them together with the next tool results. The row above the input says "at the next step" until then. A
@@ -52,7 +54,7 @@ flowchart LR
   a row for own words. A form that asks for more than one thing is declined, and the chat says so (`Form::read`).
 - **`/reload`** reads the configuration, MCP servers, skills and hooks again and goes on in the same session. In
   `agentos code` it is `session/resume` on the open session. With a mistake in the file everything stays as it was.
-  The theme, `toolCalls` and `permissionCards` are only read at the start.
+  The theme, `toolCalls`, `permissionCards` and `mascotColor` are only read at the start.
 - **On leaving** the terminal keeps the name of the session and the command that opens it again (`--session <id>`),
   when there is something to open.
 - **Auto-approve** (Shift+Tab or `/auto`) allows what "always" could allow. Risky calls still ask.
@@ -102,8 +104,8 @@ flowchart LR
 
 ## Configuration
 
-- Model, tools, permissions and MCP servers come from `agentos.jsonc`. Only for the chat are `theme`, `toolCalls` and
-  `permissionCards`.
+- Model, tools, permissions and MCP servers come from `agentos.jsonc`. Only for the chat are `theme`, `toolCalls`,
+  `permissionCards` and `mascotColor`.
 - `AGENTOS_TUI_IMAGES=off` switches thumbnails off.
 
 ## Failure modes

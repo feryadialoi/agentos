@@ -139,6 +139,17 @@
         }
       ]
     },
+    "mascotColor": {
+      "description": "The color of the dragon in the terminal chat: `\"green\"` (the default),\n`\"cyan\"`, `\"blue\"`, `\"violet\"`, `\"pink\"`, `\"red\"` or `\"gold\"`, or one\nof the dark ones: `\"onyx\"`, `\"obsidian\"`, `\"midnight\"` or `\"shadow\"`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MascotColor"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "mcp": {
       "anyOf": [
         {
@@ -1060,6 +1071,43 @@
         }
       },
       "additionalProperties": false
+    },
+    "MascotColor": {
+      "description": "The color of the mascot in the terminal chat.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "green",
+            "cyan",
+            "blue",
+            "violet",
+            "pink",
+            "red",
+            "gold"
+          ]
+        },
+        {
+          "description": "Charcoal all over, with a silver eye.",
+          "type": "string",
+          "const": "onyx"
+        },
+        {
+          "description": "Charcoal with crimson wings and an amber eye.",
+          "type": "string",
+          "const": "obsidian"
+        },
+        {
+          "description": "Navy with violet wings and an ice blue eye.",
+          "type": "string",
+          "const": "midnight"
+        },
+        {
+          "description": "Plum with teal wings and a gold eye.",
+          "type": "string",
+          "const": "shadow"
+        }
+      ]
     },
     "McpPermissionsSection": {
       "description": "Rule planes for underlying MCP tool calls. Precedence is fixed by the\nresolver: exact id → longest `flag_*` → server rule → `default`.",

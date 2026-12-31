@@ -1174,6 +1174,11 @@ fn show_update(app: &mut App, update: &Value, cwd: &std::path::Path) {
             if begins && !app.running() && after_question(app) {
                 app.say(String::new());
             }
+            let id = update["messageId"].as_str();
+            if id.is_some() && id != app.answer_id.as_deref() {
+                app.answer_id = id.map(str::to_owned);
+                app.on_event(AgentEvent::TurnStarted { index: 0 });
+            }
             let text = text().to_owned();
             app.on_event(AgentEvent::ModelResponseChunk { text });
         }
@@ -1548,6 +1553,18 @@ mod tests {
         assert!(matches!(
             app.transcript.last(),
             Some(Entry::Assistant { text }) if text == "hello"
+        ));
+        // Two answers with nothing between them stay two paragraphs.
+        for (id, text) in [("a", "One"), ("a", "."), ("b", "Two.")] {
+            let update = json!({
+                "sessionUpdate": "agent_message_chunk", "messageId": id,
+                "content": { "type": "text", "text": text },
+            });
+            show_update(&mut app, &update, cwd());
+        }
+        assert!(matches!(
+            app.transcript.last(),
+            Some(Entry::Assistant { text }) if text == "hello\n\nOne.\n\nTwo."
         ));
     }
 

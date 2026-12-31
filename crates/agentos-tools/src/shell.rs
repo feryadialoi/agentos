@@ -27,6 +27,10 @@ use crate::fs_safety::{canonical_workspace, effective_workspace, resolve_in_work
 use crate::sandbox;
 use crate::sandbox::SandboxPreference;
 
+/// How long a message of the person waits for a command to end before the
+/// command goes to the background.
+const MESSAGE_WAITS: Duration = Duration::from_secs(2);
+
 /// Behavior knobs for the shell tool.
 #[derive(Debug, Clone)]
 pub struct ShellConfig {
@@ -294,14 +298,27 @@ impl Tool for ShellTool {
                 async { child.wait().await }
             )
         });
-        let leave = self.jobs.as_ref().zip(crate::host::leave());
-        let leaving = async {
+        let leave = crate::host::leave();
+        let asked = async {
             match &leave {
-                Some((jobs, leave)) => {
-                    leave.notified().await;
-                    *jobs
-                }
+                Some(leave) => leave.notified().await,
                 None => std::future::pending().await,
+            }
+        };
+        // A command about to end is worth the short wait.
+        let message = async {
+            tokio::join!(
+                crate::host::message_waiting(),
+                tokio::time::sleep(MESSAGE_WAITS)
+            )
+        };
+        let leaving = async {
+            let Some(jobs) = &self.jobs else {
+                return std::future::pending().await;
+            };
+            tokio::select! {
+                () = asked => (jobs, "The person moved this command to the background"),
+                _ = message => (jobs, "The person wrote a message, so this command was moved to the background"),
             }
         };
 
@@ -322,13 +339,13 @@ impl Tool for ShellTool {
                 )));
             }
             result = &mut run => result,
-            jobs = leaving => {
+            (jobs, why) = leaving => {
                 watched.store(false, Ordering::Relaxed);
                 let printed = [out.take_text(), err.take_text()].join("\n");
                 let ending = async move { run.await.2 };
                 let id = jobs.adopt(&parsed.command, captured.to_vec(), changed, group, ending);
                 return Ok(ToolOutput::text(format!(
-                    "The person moved this command to the background as {id}; it still runs. Go \
+                    "{why} as {id}; it still runs. Go \
                      on without waiting for it. You are told when it ends. Read its output or \
                      stop it with `background_command`. It ends with your turn at the latest. It \
                      printed so far:\n{}",

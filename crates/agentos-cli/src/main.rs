@@ -1834,7 +1834,9 @@ each other in that one step: files to read, searches, commands, queries. Put rel
 into one command, and MCP work into one script. Do not check again what a result already showed. \
 Answer as soon as you know enough: the finding first, then details. When you find something the \
 person is waiting for, say it in a line before you go on. A message that arrives while you work \
-comes first: answer it, then go on.\n";
+comes first. Answer it at once, and when it asks for something, do that now, before the work you \
+were at. Then go on only with what still fits their words: drop what they stopped or replaced, and \
+do not go back to waiting for a command before what they asked is done.\n";
 
 /// System prompt note added when memory is on, so the agent does not tell
 /// people it forgets everything between conversations.

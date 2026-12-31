@@ -1,6 +1,6 @@
 ---
 title: Chat in the terminal
-last_synthesized: 2026-12-30
+last_synthesized: 2026-12-31
 sources: [ADR 0056, docs/wiki/acp-server.md]
 ---
 
@@ -38,8 +38,13 @@ flowchart LR
   message with an image, a skill and a `!` command wait for the end of the turn ("after this answer"), and so does
   everything for an agent that cannot read while it works. What a turn did not read starts the next one, plain
   messages together (`App::next_waiting`). A message that waits when a call needs a card ends the wait for that card:
-  the model reads the message first. Auto mode counts these messages as the person's words. Esc stops the turn and
-  puts unread messages back into the input; what a stopped command had printed stays in its details.
+  the model reads the message first. It also ends the wait for a background command, and a shell command that runs
+  longer than 2 seconds goes to the background for it. Any other call (MCP, a script, a subagent) goes on beside the
+  model after 3 seconds (`aside.rs` in `agentos-runtime`), and its result comes to the model when it ends. A call that
+  can change something and has not started is not run while a message is unread, and its row says "not run": the model
+  reads the message first and calls again what is still right. Auto mode counts these messages as the person's words.
+  Esc stops the turn and puts unread messages back into the input; what a stopped command had printed stays in its
+  details.
 - **Tool calls** are one row each; a click or Ctrl+O shows input and result. A running command shows its last 4
   lines, whole lines only, known secrets masked, without color codes. A task list is shown as a list, the newest
   one open.

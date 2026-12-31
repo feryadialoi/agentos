@@ -747,7 +747,8 @@ fn tool_rows(tool: &Tool, cols: usize, pictures: &Pictures) -> Vec<Line<'static>
             .map(|s| format_ms(s.elapsed().as_millis() as u64))
             .unwrap_or_default(),
         ToolStatus::Approval => "waiting for you".to_owned(),
-        ToolStatus::Denied => "denied".to_owned(),
+        // Also a call that a new message came before, which nobody denied.
+        ToolStatus::Denied => "not run".to_owned(),
         _ => tool.duration_ms.map(format_ms).unwrap_or_default(),
     };
     let tasks = (tool.name == TASK_LIST)

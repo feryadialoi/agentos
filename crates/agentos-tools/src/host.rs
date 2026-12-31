@@ -2,6 +2,7 @@
 //! from the tools: the text of files, and showing output while it is printed.
 
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use agentos_core::tool::ToolError;
@@ -55,6 +56,28 @@ pub async fn show_output<F: Future>(
     call: F,
 ) -> F::Output {
     PRINTED.scope(printed, LEAVE.scope(leave, call)).await
+}
+
+/// Resolves when a message of the person waits to be read, at once if one
+/// already does.
+pub type MessageWaiting = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+tokio::task_local! {
+    static MESSAGE: MessageWaiting;
+}
+
+/// Runs `call`, a tool call that a message of the person keeps from waiting:
+/// the model can read the message only once the call has returned.
+pub async fn heeding_messages<F: Future>(message: MessageWaiting, call: F) -> F::Output {
+    MESSAGE.scope(message, call).await
+}
+
+/// Resolves when a message waits for this tool call to return.
+pub(crate) async fn message_waiting() {
+    match MESSAGE.try_with(|message| message()) {
+        Ok(waiting) => waiting.await,
+        Err(_) => std::future::pending().await,
+    }
 }
 
 /// Who wants the output of the tool call this task runs.

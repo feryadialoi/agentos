@@ -435,6 +435,10 @@ impl Tool for AskUserTool {
         SideEffect::ReadOnly
     }
 
+    fn waits_for_person(&self) -> bool {
+        true
+    }
+
     /// It asks its question again.
     fn repeatable(&self) -> bool {
         true

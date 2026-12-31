@@ -2748,6 +2748,326 @@ async fn steered_messages_join_the_running_turn_after_tool_results() {
     assert!(!steer.push("too late"), "a closed queue refuses messages");
 }
 
+// spec: coding-harness.R-022
+#[tokio::test]
+async fn a_change_chosen_before_a_new_message_waits_until_it_is_read() {
+    /// Writes "a", then "a with b", and then answers. Records
+    /// each request's last message.
+    struct Writes(Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl Provider for Writes {
+        fn name(&self) -> &str {
+            "writes"
+        }
+
+        async fn complete_stream(
+            &self,
+            request: ModelRequest,
+        ) -> Result<ModelStream, ProviderError> {
+            let mut seen = self.0.lock().expect("capture lock");
+            seen.push(serde_json::to_string(&request.messages.last()).expect("json"));
+            let content = ["a", "a with b"].get(seen.len() - 1);
+            let response = ModelResponse {
+                stop_reason: match content {
+                    Some(_) => StopReason::ToolUse,
+                    None => StopReason::EndTurn,
+                },
+                content: vec![match content {
+                    Some(content) => ContentBlock::ToolUse {
+                        id: format!("call-{}", seen.len()),
+                        name: "write_file".into(),
+                        input: serde_json::json!({ "path": content, "content": content }),
+                    },
+                    None => ContentBlock::Text {
+                        text: "done".into(),
+                    },
+                }],
+                usage: Usage::default(),
+            };
+            Ok(Box::pin(futures::stream::iter([Ok(
+                ProviderEvent::Completed(Box::new(response)),
+            )])))
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut registry = ToolRegistry::new();
+    let write = agentos_tools::WriteFileTool::new(dir.path()).expect("write tool");
+    registry.register(Arc::new(write)).expect("register write");
+    let provider = Arc::new(Writes(Mutex::new(Vec::new())));
+    let executor = executor_with(
+        provider.clone(),
+        Arc::new(registry),
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        dir.path(),
+    );
+    let steer = Arc::new(SteerQueue::default());
+    // Arrives while the model still thinks about the first one.
+    assert!(steer.push("with b"));
+    let policy = RunToolPolicy::default().with_steer(steer);
+    let result = executor
+        .run_with_images_and_policy(
+            "do a",
+            Vec::new(),
+            CancellationToken::new(),
+            None,
+            None,
+            policy,
+        )
+        .await
+        .expect("run");
+
+    assert_eq!(result.text(), "done");
+    let seen = provider.0.lock().expect("capture lock").clone();
+    assert!(seen[1].contains("not run") && seen[1].contains("with b"));
+    assert!(!dir.path().join("a").exists(), "the wrong one was written");
+    assert!(dir.path().join("a with b").exists());
+}
+
+// spec: coding-harness.R-022
+#[tokio::test]
+async fn a_message_comes_before_the_calls_of_a_step_that_have_not_started() {
+    /// The person writes while the first call runs.
+    struct Works {
+        schema: serde_json::Value,
+        steer: Arc<SteerQueue>,
+        ran: Arc<Mutex<u32>>,
+    }
+
+    #[async_trait::async_trait]
+    impl agentos_core::tool::Tool for Works {
+        fn name(&self) -> &str {
+            "work"
+        }
+        fn description(&self) -> &str {
+            "works"
+        }
+        fn input_schema(&self) -> &serde_json::Value {
+            &self.schema
+        }
+        fn side_effect(&self) -> agentos_core::tool::SideEffect {
+            agentos_core::tool::SideEffect::ExternalProcess
+        }
+        async fn execute(
+            &self,
+            _input: &serde_json::Value,
+            _ctx: &agentos_core::tool::ToolContext,
+        ) -> Result<agentos_core::tool::ToolOutput, agentos_core::tool::ToolError> {
+            *self.ran.lock().expect("ran") += 1;
+            self.steer.push("message b");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            Ok(agentos_core::tool::ToolOutput::text("worked"))
+        }
+    }
+
+    /// Asks for 40 calls in one step, and then answers.
+    struct Many(Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl Provider for Many {
+        fn name(&self) -> &str {
+            "many"
+        }
+
+        async fn complete_stream(
+            &self,
+            request: ModelRequest,
+        ) -> Result<ModelStream, ProviderError> {
+            let mut seen = self.0.lock().expect("capture lock");
+            seen.push(serde_json::to_string(&request.messages.last()).expect("json"));
+            let first = seen.len() == 1;
+            let call = |n| ContentBlock::ToolUse {
+                id: format!("call-{n}"),
+                name: "work".into(),
+                input: serde_json::json!({ "n": n }),
+            };
+            let done = ContentBlock::Text {
+                text: "done".into(),
+            };
+            let response = ModelResponse {
+                stop_reason: match first {
+                    true => StopReason::ToolUse,
+                    false => StopReason::EndTurn,
+                },
+                content: match first {
+                    true => (0..40).map(call).collect(),
+                    false => vec![done],
+                },
+                usage: Usage::default(),
+            };
+            Ok(Box::pin(futures::stream::iter([Ok(
+                ProviderEvent::Completed(Box::new(response)),
+            )])))
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let steer = Arc::new(SteerQueue::default());
+    let ran = Arc::new(Mutex::new(0));
+    let mut registry = ToolRegistry::new();
+    let works = Works {
+        schema: serde_json::json!({ "type": "object" }),
+        steer: steer.clone(),
+        ran: ran.clone(),
+    };
+    registry.register(Arc::new(works)).expect("register work");
+    let provider = Arc::new(Many(Mutex::new(Vec::new())));
+    let executor = executor_with(
+        provider.clone(),
+        Arc::new(registry),
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        dir.path(),
+    );
+    let policy = RunToolPolicy::default().with_steer(steer);
+    executor
+        .run_with_images_and_policy(
+            "message a",
+            Vec::new(),
+            CancellationToken::new(),
+            None,
+            None,
+            policy,
+        )
+        .await
+        .expect("run");
+
+    let seen = provider.0.lock().expect("capture lock").clone();
+    assert!(seen[1].contains("message b"), "{}", seen[1]);
+    // Those that started together with the first one.
+    let ran = *ran.lock().expect("ran") as usize;
+    assert!(ran <= 8, "{ran} calls before the message");
+    assert_eq!(seen[1].matches("not run").count(), 40 - ran);
+}
+
+// spec: coding-harness.R-023
+#[tokio::test]
+async fn any_call_goes_on_beside_the_model_when_a_message_waits() {
+    /// Such as an MCP call: it ends only when the message is answered.
+    struct Slow {
+        schema: serde_json::Value,
+        steer: Arc<SteerQueue>,
+        answered: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl agentos_core::tool::Tool for Slow {
+        fn name(&self) -> &str {
+            "slow"
+        }
+        fn description(&self) -> &str {
+            "takes long"
+        }
+        fn input_schema(&self) -> &serde_json::Value {
+            &self.schema
+        }
+        fn side_effect(&self) -> agentos_core::tool::SideEffect {
+            agentos_core::tool::SideEffect::ExternalProcess
+        }
+        async fn execute(
+            &self,
+            _input: &serde_json::Value,
+            _ctx: &agentos_core::tool::ToolContext,
+        ) -> Result<agentos_core::tool::ToolOutput, agentos_core::tool::ToolError> {
+            self.steer.push("message b");
+            self.answered.notified().await;
+            Ok(agentos_core::tool::ToolOutput::text("what a wanted"))
+        }
+    }
+
+    struct Answers(Mutex<Vec<String>>, Arc<tokio::sync::Notify>);
+
+    #[async_trait::async_trait]
+    impl Provider for Answers {
+        fn name(&self) -> &str {
+            "answers"
+        }
+
+        async fn complete_stream(
+            &self,
+            request: ModelRequest,
+        ) -> Result<ModelStream, ProviderError> {
+            let mut seen = self.0.lock().expect("capture lock");
+            seen.push(serde_json::to_string(&request.messages.last()).expect("json"));
+            let say = |text: &str| ContentBlock::Text { text: text.into() };
+            let (block, stop_reason) = match seen.len() {
+                1 => {
+                    let call = ContentBlock::ToolUse {
+                        id: "call-1".into(),
+                        name: "slow".into(),
+                        input: serde_json::json!({}),
+                    };
+                    (call, StopReason::ToolUse)
+                }
+                2 => {
+                    self.1.notify_one();
+                    (say("b is done"), StopReason::EndTurn)
+                }
+                _ => (say("a is done too"), StopReason::EndTurn),
+            };
+            let response = ModelResponse {
+                content: vec![block],
+                stop_reason,
+                usage: Usage::default(),
+            };
+            Ok(Box::pin(futures::stream::iter([Ok(
+                ProviderEvent::Completed(Box::new(response)),
+            )])))
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let steer = Arc::new(SteerQueue::default());
+    let answered = Arc::new(tokio::sync::Notify::new());
+    let mut registry = ToolRegistry::new();
+    let slow = Slow {
+        schema: serde_json::json!({ "type": "object" }),
+        steer: steer.clone(),
+        answered: answered.clone(),
+    };
+    registry.register(Arc::new(slow)).expect("register slow");
+    let provider = Arc::new(Answers(Mutex::new(Vec::new()), answered));
+    let executor = executor_with(
+        provider.clone(),
+        Arc::new(registry),
+        Arc::new(FixedPolicy(Decision::Allow)),
+        Arc::new(FixedApproval(true)),
+        dir.path(),
+    );
+    let (events, mut told) = tokio::sync::mpsc::channel(100);
+    let run = executor.run_with_images_and_policy(
+        "message a",
+        Vec::new(),
+        CancellationToken::new(),
+        Some(events),
+        None,
+        RunToolPolicy::default().with_steer(steer),
+    );
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), run)
+        .await
+        .expect("the message waited for the call")
+        .expect("run");
+
+    // Whoever watches sees the call run until it has ended, and end once.
+    let (mut answers, mut ended_after) = (0, Vec::new());
+    while let Ok(event) = told.try_recv() {
+        match event {
+            AgentEvent::TurnStarted { .. } => answers += 1,
+            AgentEvent::ToolExecutionCompleted { .. } => ended_after.push(answers),
+            _ => {}
+        }
+    }
+    assert_eq!(ended_after, [2]);
+
+    assert_eq!(result.text(), "a is done too");
+    let seen = provider.0.lock().expect("capture lock").clone();
+    assert!(seen[1].contains("message b") && seen[1].contains("still runs"));
+    assert!(seen[2].contains("late-result") && seen[2].contains("what a wanted"));
+    assert_eq!(seen.len(), 3);
+}
+
 #[tokio::test]
 async fn a_new_message_ends_the_wait_on_an_unanswered_card() {
     /// First request asks for a tool; every later one answers. Records each

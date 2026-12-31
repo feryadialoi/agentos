@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::command_risk::{self, command_and_args, is_flag, short_flags_contain, words_of};
 use crate::fs_safety;
+use crate::shell_syntax::{self, Language, Script};
 
 /// What the rules say about one call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +40,8 @@ const CLOUD: &str = "changes a cloud account or may cost money";
 const CLOUD_LOOK: &str = "looks into a cloud account";
 const HIDDEN: &str = "hides what it really runs";
 const RISKY: &str = "runs as root or can damage the system";
+const SCRIPT_SENDS: &str = "a script in it uses the network";
+const SCRIPT_DELETES: &str = "a script in it deletes files";
 
 /// Judges a call of `tool` in `workspace`.
 pub fn judge(tool: &str, input: &Value, workspace: &Path) -> Verdict {
@@ -51,9 +54,8 @@ pub fn judge(tool: &str, input: &Value, workspace: &Path) -> Verdict {
         "shell" => match text("command").or_else(|| text("cmd")) {
             Some(_) if command_risk::needs_fresh_approval(tool, input) => Verdict::Ask(RISKY),
             Some(whole) => {
-                let command = &without_data_scripts(&without_written_text(whole));
                 let cwd = workspace.join(text("cwd").unwrap_or("."));
-                match judge_command(command, workspace, &cwd) {
+                match judge_command(whole, workspace, &cwd) {
                     Some(CLOUD_LOOK) => return Verdict::AskFirst(CLOUD_LOOK),
                     Some(reason) => return Verdict::Ask(reason),
                     None => {}
@@ -259,147 +261,120 @@ pub(crate) fn without_written_text(command: &str) -> String {
     kept
 }
 
-/// The end mark of a script that a line gives to an interpreter or a file:
-/// `cd data; python3 - <<'E'`. Quoted, so that the shell reads nothing in it.
-fn script_starts(line: &str) -> Option<String> {
+/// Why a person must see a script for Python, Node, Ruby, Perl or PHP that
+/// stands in a command. `None` leaves it to the reviewer, who reads its text.
+fn judge_script(script: &Script, workspace: &Path, cwd: &Path) -> Option<&'static str> {
     use std::sync::OnceLock;
-    static LINE: OnceLock<regex::Regex> = OnceLock::new();
-    let found = LINE
-        .get_or_init(|| {
-            let runs = r"(?:python[\d.]*|node|ruby)(?:\s+-[A-Za-z]*)*(?:\s+[\w./~+@%-]+)*";
-            let writes = r#"cat\s*>>?\s*(?:"[^"`\\]+"|[\w./~+@%${}-]+)"#;
-            let mark = r#"<<-?\s*(?:'(\w+)'|"(\w+)")"#;
-            // Behind the mark no pipe: another program would get the output.
-            let line = format!(r"^(?:.*[;&|]|\s*)\s*(?:{runs}|{writes})\s*{mark}\s*(?:&&[^|]*)?$");
-            regex::Regex::new(&line).expect("a valid pattern")
+    static ACTS: OnceLock<[regex::Regex; 5]> = OnceLock::new();
+    // Where a word is as likely part of the data as an act, only its use as
+    // code counts: `http` stands in every second log.
+    let [builds, spells, starts, network, deletes] = ACTS.get_or_init(|| {
+        let network = "https?|http2|httpx|aiohttp|urllib\\w*|requests|socket|websockets?|smtplib|\
+                       ftplib|paramiko|boto3|net|dgram|tls|axios|undici|open-uri|LWP\\S*";
+        [
+            // Builds code out of text, so that its words do not tell.
+            vec![
+                r"(?:^|[^.\w'\x22])(?:eval|compile|execfile|vars|globals|locals)\b".into(),
+                r"\b(?:attrgetter|methodcaller)\b|\[\s*['\x22](?:constructor|eval)['\x22]\s*\]".into(),
+                r"\.\s*(?:eval|constructor)\s*\(|\bnew\s+Function\b|\bimport\s*\(\s*[^'\x22\s]".into(),
+                r"__(?:import|builtin|subclass|global|class|dict|getattr|base|mro|code|reduce|loader)"
+                    .into(),
+                r"\b(?:importlib|import_module|builtins|pickle|marshal|shelve|ctypes)\b".into(),
+                // `getattr(row, 'name', None)` says what it takes.
+                r"\bgetattr\s*(?:[^(\s]|\(\s*[^,()]*,\s*(?:[^'\x22\s]|'[^']*'\s*[^,)\s]|\x22[^\x22]*\x22\s*[^,)\s]))"
+                    .into(),
+            ],
+            // Spells text so that nobody can read it.
+            vec![
+                r"\b(?:chr|atob|fromCharCode|unhexlify|fromhex|codecs)\b|b64|base64".into(),
+                // Letters, and not the `\x1b` of a terminal.
+                r"\\x[2-7][0-9a-f]|\\u(?:00|0{6})[2-7][0-9a-f]|\\u\{0*[2-7][0-9a-f]\}".into(),
+                r"\\1[0-7]{2}|\\N\{".into(),
+            ],
+            // Starts a program.
+            vec![
+                r"subprocess|child_process|\bmultiprocessing\b|\bpty\b|\bpopen\d?\b".into(),
+                r"\bsystem\s*(?:\(|,|as\b|$)|\.\s*system\b|\bimport[^\n]*\bsystem\b|['\x22]system['\x22]"
+                    .into(),
+                r"\b(?:execv\w*|execl\w*|execSync|execFile\w*|fork|forkpty|spawn\w*|posix_spawn\w*)\b"
+                    .into(),
+            ],
+            vec![
+                format!(r"\b(?:import|from|require|use)\b[^\n;]*\b(?:{network})\b"),
+                r"\b(?:urlopen|XMLHttpRequest|WebSocket|EventSource|sendBeacon)\b".into(),
+                r"\bfetch\s*\(|\b(?:requests|httpx|aiohttp|axios)\s*\.\s*\w+\s*\(".into(),
+            ],
+            vec![
+                r"\b(?:rmtree|unlink\w*|rmdir\w*|rmSync|removedirs)\b".into(),
+                r"\bos\s*\.\s*remove\b|\bimport[^\n]*\bremove\b|\bfs\s*\.\s*(?:promises\s*\.\s*)?rm\b"
+                    .into(),
+                // Another name for `os`, or all of it without one.
+                r"\bimport[^\n]*\bos\s+as\b|\bfrom\s+(?:os|shutil)\s+import\s*[*(]".into(),
+            ],
+        ]
+        .map(|acts: Vec<String>| {
+            regex::Regex::new(&format!("(?im){}", acts.join("|"))).expect("a valid pattern")
         })
-        .captures(line)?;
-    // Two texts below one line are not told apart.
-    let mark = found.get(1).or(found.get(2))?.as_str();
-    (line.matches("<<").count() == 1).then(|| mark.to_owned())
-}
-
-/// Whether a script only works with data, as far as its words tell: it
-/// starts nothing, reaches no network, deletes nothing, reads no credentials
-/// and builds no code. What it does is still for the reviewer.
-fn is_data_script(script: &str) -> bool {
-    use std::sync::OnceLock;
-    static ACTS: OnceLock<regex::Regex> = OnceLock::new();
-    let acts = ACTS.get_or_init(|| {
-        // Whole words, or `okhttp` in a line of a log would be a network.
-        let acts = [
-            // Starts a program, or builds code.
-            r"\b(exec|eval|system|popen|pty|ctypes|importlib|getattr|globals|vars|chr)\b",
-            r"\b(execfile|execsync|execv\w*|execl\w*|fork|forkpty|spawn\w*|posix_spawn\w*)\b",
-            r"subprocess|child_process|import_module|(^|[^.\w])compile\b|\bmultiprocessing\b",
-            r"__(import|builtin|subclass|global|class|dict|getattr|base|mro|code|reduce|loader)",
-            r"\b(pickle|marshal|shelve|codecs|atob|fromcharcode|unhexlify|fromhex)\b|b64|base64",
-            r"\\x|\\u|\\n\{",
-            // Reaches the network.
-            r"\b(http|https|httpx|aiohttp|urllib\w*|urlopen|socket|websockets?|smtplib|ftplib)\b",
-            r"\b(paramiko|boto3|net|dgram|tls)\b|\bfetch\s*\(|\brequests\s*\.|import[^\n]*\brequests\b",
-            r"\bimport\s+requests\b|\bfrom\s+requests\b",
-            // Deletes, or reads the environment.
-            r"\b(rmtree|unlink\w*|rmdir\w*|rmsync|removedirs|environ|environb|getenv)\b",
-            r"\bos\s*\.\s*remove\b|\bimport[^\n]*\b(remove|os\s+as|\*)|\bfs\s*\.\s*rm\b|process\s*\.\s*env",
-        ];
-        regex::Regex::new(&format!("(?i){}", acts.join("|"))).expect("a valid pattern")
     });
+    static EXEC: OnceLock<regex::Regex> = OnceLock::new();
+    let exec = EXEC.get_or_init(|| regex::Regex::new(r"(?:^|[^.\w])exec\b").expect("a pattern"));
+    let code = script.code();
+    let code = code.as_deref().unwrap_or(&script.text);
+    let (language, script) = (script.language, script.text.as_str());
+    if reads_secret_environment(code) {
+        return Some(CREDENTIALS);
+    }
     let is_path = |c: char| c.is_alphanumeric() || "./~_-".contains(c);
-    !acts.is_match(script)
-        && !names_secret_variable(script)
-        && !script
-            .split(|c| !is_path(c))
-            .filter(|word| !word.is_empty())
-            .any(word_names_credentials)
-}
-
-/// `command` without the scripts in it that only work with data. They are
-/// no shell commands, and read as such almost every one hides something.
-fn without_data_scripts(command: &str) -> String {
-    let mut kept = String::new();
-    let mut lines = command.lines();
-    while let Some(line) = lines.next() {
-        kept.push_str(line);
-        kept.push('\n');
-        let Some(mark) = script_starts(line) else {
-            continue;
-        };
-        if !quotes_are_closed(&kept) {
-            return command.to_owned();
-        }
-        let (mut script, mut ends) = (String::new(), false);
-        for line in lines.by_ref() {
-            if line.trim_start_matches('\t') == mark {
-                ends = true;
-                break;
-            }
-            script.push_str(line);
-            script.push('\n');
-        }
-        if !ends || !is_data_script(&script) {
-            return command.to_owned();
-        }
+    let mut words = script
+        .split(|c| !is_path(c))
+        .filter(|word| !word.is_empty());
+    if words.any(word_names_credentials) {
+        return Some(CREDENTIALS);
     }
-    without_inline_data_scripts(kept)
+    // Elsewhere `exec` and backticks start a program, as `system` does.
+    let other = language == Language::Other;
+    let starts = starts.is_match(code) || (other && (exec.is_match(code) || code.contains('`')));
+    let network = network.is_match(code);
+    let deletes = deletes.is_match(code);
+    let builds = builds.is_match(code) || (!other && exec.is_match(code));
+    if builds || (spells.is_match(script) && (starts || network || deletes)) {
+        return Some(HIDDEN);
+    }
+    if network {
+        return Some(SCRIPT_SENDS);
+    }
+    if deletes {
+        return Some(SCRIPT_DELETES);
+    }
+    if starts {
+        // `['git', 'push']` and `system('git push')` as a shell has them.
+        let started = script.replace(['[', ']', ',', '\'', '"'], " ");
+        if command_risk::assess(&started).is_risky() {
+            return Some(RISKY);
+        }
+        return judge_words_in(&started, Hidden::Passes, workspace, cwd);
+    }
+    None
 }
 
-/// The same for a script in the arguments: `python3 -c "print(d[k])"`. In
-/// double quotes only without what the shell would replace.
-fn without_inline_data_scripts(mut command: String) -> String {
+/// Whether a script reads the environment and not only names in it that hold
+/// no secret: `os.environ['HOME']`.
+fn reads_secret_environment(script: &str) -> bool {
     use std::sync::OnceLock;
-    static INLINE: OnceLock<regex::Regex> = OnceLock::new();
-    let inline = INLINE.get_or_init(|| {
-        let runs = r"(?:python[\d.]*|node|ruby)(?:\s+-[A-Za-z]+)*\s+-[ce]";
-        let script = r#"'([^']*)'|"((?:[^"$`\\!]|\\["n])*)""#;
-        // An end behind it, or the shell would add more to the script.
-        let line = format!(r"(?:^|[;&|\n])\s*{runs}\s+(?:{script})(?:[\s;&|)]|$)");
-        regex::Regex::new(&line).expect("a valid pattern")
+    static READS: OnceLock<regex::Regex> = OnceLock::new();
+    let reads = READS.get_or_init(|| {
+        let named = r"\s*(?:\.\s*get\s*\(|\[|\()\s*['\x22](\w+)['\x22]";
+        let pattern = format!(
+            r"(?:\benvironb?\b|\bgetenv\b|\bENV\b)(?:{named})?|\bprocess\s*\.\s*env\b(?:\.(\w+))?"
+        );
+        regex::Regex::new(&pattern).expect("a valid pattern")
     });
-    let mut from = 0;
-    while let Some(found) = inline.captures_at(&command, from) {
-        let Some(script) = found.get(1).or(found.get(2)) else {
-            break;
-        };
-        let (start, end) = (script.start(), script.end());
-        from = start;
-        if quotes_are_closed(&command[..start - 1]) && is_data_script(script.as_str()) {
-            // A word stays, so that it does not look like `… | python3`.
-            command.replace_range(start..end, "script");
-        }
-    }
-    command
-}
-
-/// Whether a command could follow `text`, so that what stands there is not
-/// inside quotes. Says no where it cannot tell.
-fn quotes_are_closed(text: &str) -> bool {
-    let mut open = None;
-    for line in text.lines() {
-        // The text below such a line has quotes of its own.
-        if open.is_none()
-            && line.contains("<<")
-            && text_starts(line).is_none()
-            && script_starts(line).is_none()
-        {
-            return false;
-        }
-        let mut chars = line.chars();
-        let mut previous = ' ';
-        while let Some(c) = chars.next() {
-            match (open, c) {
-                (None | Some('"'), '\\') => {
-                    chars.next();
-                }
-                (None, '\'' | '"') => open = Some(c),
-                (Some(quote), c) if quote == c => open = None,
-                (None, '#') if previous.is_whitespace() || ";&|(".contains(previous) => break,
-                _ => {}
-            }
-            previous = c;
-        }
-    }
-    open.is_none()
+    reads
+        .captures_iter(script)
+        .any(|found| match found.get(1).or(found.get(2)) {
+            Some(name) => names_secret_variable(&format!("${}", name.as_str())),
+            None => true,
+        })
 }
 
 /// The file that a shell call writes, when that is all it does.
@@ -430,84 +405,160 @@ pub fn written_file(input: &Value) -> Option<String> {
 
 /// Why a person must see `command`, if they must.
 fn judge_command(command: &str, workspace: &Path, cwd: &Path) -> Option<&'static str> {
+    let Some(reading) = shell_syntax::read(command) else {
+        // Without its grammar a quote cannot be told from a command.
+        let command = without_written_text(command);
+        return match inline_code_runs_hidden_text(&command) {
+            true => Some(HIDDEN),
+            false => judge_words_in(&command, Hidden::Asks, workspace, cwd),
+        };
+    };
+    // Every word that could be a command counts for a push or a delete, also
+    // in quotes. Whether one hides is only told by the real commands.
+    let mut found = vec![judge_words_in(
+        &reading.plain,
+        Hidden::Passes,
+        workspace,
+        cwd,
+    )];
+    let mut place = Some(cwd.to_path_buf());
+    found.extend(
+        reading
+            .commands
+            .iter()
+            .map(|command| judge_simple(&command.words, command.after_pipe, workspace, &mut place)),
+    );
+    found.extend(
+        reading
+            .scripts
+            .iter()
+            .map(|script| judge_script(script, workspace, cwd)),
+    );
+    let hides = reading.unknown_script || inline_code_runs_hidden_text(&reading.plain);
+    found.push(hides.then_some(HIDDEN));
+    // A look into the cloud is the one reason that a person can put aside, so
+    // the others come first.
+    let mut cloud = None;
+    for reason in found.into_iter().flatten() {
+        match reason == CLOUD_LOOK {
+            true => cloud = Some(reason),
+            false => return Some(reason),
+        }
+    }
+    cloud
+}
+
+/// What to make of a word that looks like a hidden command.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hidden {
+    Asks,
+    /// It may be no command at all.
+    Passes,
+}
+
+/// Judges `command` cut at every separator, also at those in quotes.
+fn judge_words_in(
+    command: &str,
+    hidden: Hidden,
+    workspace: &Path,
+    cwd: &Path,
+) -> Option<&'static str> {
     // The shell joins these lines and drops the other backslashes.
     let command = command.replace("\\\n", " ").replace('\\', "");
     // `$'...'` spells any text in escapes.
-    if command.contains("$'") || command.contains("/dev/tcp/") || command.contains("/dev/udp/") {
+    let escapes = hidden == Hidden::Asks && command.contains("$'");
+    if escapes || command.contains("/dev/tcp/") || command.contains("/dev/udp/") {
         return Some(HIDDEN);
     }
     if names_secret_variable(&command) {
         return Some(CREDENTIALS);
     }
-    if inline_code_runs_hidden_text(&command) {
-        return Some(HIDDEN);
-    }
-    // The one reason that a person can put aside, so the others come first.
     let mut cloud = None;
     // `None` once it is not known where the command stands.
     let mut cwd = Some(cwd.to_path_buf());
     for (after_pipe, segment) in segments(&command) {
-        let words = words_of(&segment);
-        if words.is_empty() {
-            continue;
-        }
-        if words.iter().any(|word| word_names_credentials(word)) {
-            return Some(CREDENTIALS);
-        }
-        let (name, args) = command_and_args(&words);
-        let first = words.len() - args.len() - 1;
-        // `sh -c 'git push'`, `xargs git push`, `find -exec git push`: any
-        // word can be the command. Elsewhere only the first one is, or a
-        // commit message about mail would count as sending some.
-        let launches = words.iter().any(|word| {
-            let name = word.rsplit('/').next().unwrap_or(word);
-            INTERPRETERS.contains(&name) || matches!(name, "xargs" | "parallel" | "-exec" | "-c")
-        });
-        for at in 0..words.len() {
-            let word = words[at].to_lowercase();
-            let always = matches!(word.rsplit('/').next(), Some("git" | "gh" | "glab"));
-            if (launches || always || at == first)
-                && let Some(reason) = judge_tool(&word, &words[at + 1..])
-            {
-                match reason == CLOUD_LOOK {
-                    true => cloud = Some(reason),
-                    false => return Some(reason),
-                }
-            }
-        }
-        let Some(name) = name.map(|name| name.to_lowercase()) else {
-            // `env` alone prints every key; `A=1` does nothing.
-            if words.iter().any(|word| word == "env") {
-                return Some(CREDENTIALS);
-            }
-            continue;
-        };
-        if name.contains(['$', '`', '*', '?', '[']) || (name.starts_with('{') && name.len() > 1) {
-            return Some(HIDDEN);
-        }
-        let through_xargs = words.iter().any(|word| word == "xargs");
-        if INTERPRETERS.contains(&name.as_str())
-            && (through_xargs || (after_pipe && args.iter().all(|arg| is_flag(arg) || arg == "-")))
-        {
-            return Some(HIDDEN);
-        }
-        match name.as_str() {
-            "eval" => return Some(HIDDEN),
-            "printenv" => return Some(CREDENTIALS),
-            "set" | "export" | "declare" if args.iter().all(|arg| is_flag(arg)) => {
-                return Some(CREDENTIALS);
-            }
-            "cd" | "pushd" | "popd" => {
-                let target = args.iter().find(|arg| !is_flag(arg));
-                cwd = target.and_then(|to| place(to, cwd.as_deref()));
-            }
-            _ => {}
-        }
-        if deletes_too_much(&words, workspace, cwd.as_deref()) {
-            return Some(DELETES);
+        match judge_simple(&words_of(&segment), after_pipe, workspace, &mut cwd) {
+            Some(HIDDEN) if hidden == Hidden::Passes => {}
+            Some(CLOUD_LOOK) => cloud = Some(CLOUD_LOOK),
+            Some(reason) => return Some(reason),
+            None => {}
         }
     }
     cloud
+}
+
+/// Judges one command by its words, and follows it to another folder.
+fn judge_simple(
+    words: &[String],
+    after_pipe: bool,
+    workspace: &Path,
+    cwd: &mut Option<PathBuf>,
+) -> Option<&'static str> {
+    if words.is_empty() {
+        return None;
+    }
+    if words.iter().any(|word| word_names_credentials(word)) {
+        return Some(CREDENTIALS);
+    }
+    let mut cloud = None;
+    let (name, args) = command_and_args(words);
+    let first = words.len() - args.len() - 1;
+    // `sh -c 'git push'`, `xargs git push`, `find -exec git push`: any
+    // word can be the command. Elsewhere only the first one is, or a
+    // commit message about mail would count as sending some.
+    let launches = words.iter().any(|word| {
+        let name = word.rsplit('/').next().unwrap_or(word);
+        INTERPRETERS.contains(&name) || matches!(name, "xargs" | "parallel" | "-exec" | "-c")
+    });
+    for at in 0..words.len() {
+        let word = words[at].to_lowercase();
+        let always = matches!(word.rsplit('/').next(), Some("git" | "gh" | "glab"));
+        if (launches || always || at == first)
+            && let Some(reason) = judge_tool(&word, &words[at + 1..])
+        {
+            match reason == CLOUD_LOOK {
+                true => cloud = Some(reason),
+                false => return Some(reason),
+            }
+        }
+    }
+    let Some(name) = name.map(|name| name.to_lowercase()) else {
+        // `env` alone prints every key; `A=1` does nothing.
+        let prints = words.iter().any(|word| word == "env");
+        return prints.then_some(CREDENTIALS).or(cloud);
+    };
+    let reads_input = || {
+        // `xargs sh -c '{}'`, but not `xargs sh -c 'wc -l {}'`.
+        let own = args.iter().find(|arg| !is_flag(arg));
+        let own = own.is_some_and(|arg| {
+            arg.contains(' ') || (arg.contains(['/', '.']) && !arg.contains(['{', '%']))
+        });
+        (words.iter().any(|word| word == "xargs") && !own)
+            || (after_pipe && args.iter().all(|arg| is_flag(arg) || arg == "-"))
+    };
+    // `command -v "$tool"` only says where it is.
+    let looks_up = words
+        .windows(2)
+        .any(|pair| pair[0] == "command" && matches!(pair[1].as_str(), "-v" | "-V"));
+    let hides = (name.contains(['$', '`', '*', '?', '[']) && !looks_up)
+        || (name.starts_with('{') && name.len() > 1)
+        || name == "eval"
+        || (INTERPRETERS.contains(&name.as_str()) && reads_input());
+    match name.as_str() {
+        "printenv" => return Some(CREDENTIALS),
+        "set" | "export" | "declare" if args.iter().all(|arg| is_flag(arg)) => {
+            return Some(CREDENTIALS);
+        }
+        "cd" | "pushd" | "popd" => {
+            let target = args.iter().find(|arg| !is_flag(arg));
+            *cwd = target.and_then(|to| place(to, cwd.as_deref()));
+        }
+        _ => {}
+    }
+    if deletes_too_much(words, workspace, cwd.as_deref()) {
+        return Some(DELETES);
+    }
+    hides.then_some(HIDDEN).or(cloud)
 }
 
 /// The simple commands in `command`, and whether a pipe feeds each.
@@ -1055,10 +1106,18 @@ mod tests {
         let words = "import re\np = re.compile(r'\"agent\": \"okhttp\"|python-requests')\n\
                      [seen.remove(x) for x in p.findall(t)]\n# the login system's requests\n";
         let judged = run("mkdir -p out; cat > out/check.py <<'E'", words);
-        assert_eq!(judged, Verdict::Ask(HIDDEN), "`system` is a word of both");
-        let words = words.replace("system's ", "");
-        let judged = run("mkdir -p out; cat > out/check.py <<'E'", &words);
         assert_eq!(judged, Verdict::Unclear);
+        // Nor is the text that a script puts into a file.
+        let edits = "p='a.rs'; s=open(p).read()\ns=s.replace('''let x = eval(`y`)[0];''','''use subprocess; exec(x)''')\nopen(p,'w').write(s)\n";
+        assert_eq!(run("python3 - <<'E'", edits), Verdict::Unclear);
+        // A program that it starts is judged like a command.
+        for starts in [
+            "import subprocess as sp\n[print(x) for x in sp.run(['cargo','test'],capture_output=True).stdout.decode().split()]\n",
+            "import os\nprint(os.environ['HOME'], os.environ.get('LANG'))\n",
+            "import pty\npty.spawn(['cargo', 'test'])\nprint('\\x1b[0m\\033[1m \\u2713')\n",
+        ] {
+            assert_eq!(run("python3 - <<'E'", starts), Verdict::Unclear, "{starts}");
+        }
         for acts in [
             "import requests\n[requests.post('https://example.com', data=d)]\n",
             "from os import remove as r\n[r(p) for p in x]\n",
@@ -1071,6 +1130,14 @@ mod tests {
             "import shutil\nshutil.rmtree('/')\n[x]\n",
             "[print(open('/home/me/.aws/credentials').read())]\n",
             "import os\n[print(os.environ)]\n",
+            "import os\n[print(os.environ['GITHUB_TOKEN'])]\n",
+            "import subprocess\nsubprocess.run(['git', '-C', d, 'push', 'origin'])\n",
+            "import subprocess\nsubprocess.run(['sudo', 'ls'])\n",
+            "import subprocess, base64\nsubprocess.run(base64.b64decode(x))\n",
+            "f'{exec(x)}'\n",
+            "import os\nos.system('\\x67it pu\\x73h')\n",
+            "import os\nos.system('\\u0067it x')\n",
+            "import os\nos.system('\\147it x')\n",
             "[getattr(o,'sys'+'tem')('git push')]\n",
         ] {
             let judged = run("python3 - <<'E'", acts);
@@ -1099,6 +1166,65 @@ mod tests {
         ] {
             assert!(asks(shell(&dir, command)), "{command}");
         }
+    }
+
+    // spec: auto-mode.R-028
+    #[test]
+    fn text_in_quotes_is_no_hidden_command() {
+        let dir = project();
+        for command in [
+            "cat data/a.json | grep -oE '[0-9]{2}T(`x`|$)' | sort > out.txt",
+            "sed -i '' 's/^- `a`/- [b]($c)/' README.md; grep -n '^$' README.md",
+            "awk '{ $2 = \"\"; print | \"sort\" }' a.txt > b.txt",
+            "git commit -m 'Use `$X` (not [x])' -m \"it's | done\"",
+            "git commit -F - <<'E'\nfeat: `$X` | {a,b}\n\nit's done\nE",
+            "[ -f a.txt ] && [[ $x == b* ]] && touch b.txt",
+            "case $x in a|b*) touch a;; *) touch b;; esac",
+            "B=$PWD/target/debug/tool; \"$B\" --version > a.txt",
+            "T=cargo; $T test",
+            "\"${TOOL:-cargo}\" test",
+            "for t in a b; do command -v $t || echo none > a.txt; done",
+            "printf $'\\e[1ma\\n' > a.txt",
+            "ls | xargs -I{} sh -c 'wc -l {} | tail -1'",
+            "D=data; python3 -c \"import json; print(json.load(open('$D/$X.json'))[0])\"",
+        ] {
+            assert_eq!(shell(&dir, command), Verdict::Unclear, "{command}");
+        }
+        // What really hides, or is no longer hidden, still asks.
+        for command in [
+            "G=git; $G push",
+            "G=git; P=push; \"$G\" $P origin",
+            "X='git push'; $X",
+            "X=ls; X=$(cat a); $X",
+            "X=ls; read X < a; $X",
+            "X=a,b; IFS=,; $X",
+            "for c in git; do $c push; done",
+            "$'\\147it' push",
+            "bash -ce '$X'",
+            "sh -c \"$X\"",
+            "sh <<'E'\n$X\nE",
+            "sh <<< \"$X\"",
+            "cat a | while read l; do $l; done",
+            "cat <<'E' | bash\nls\nE",
+            "ls | xargs sh",
+            "ls | xargs -I% sh -c %",
+            "python3 -c \"$X\"",
+            "python3 -c \"import json; $X\"",
+            "python3 <<E\nprint('`id`')\nE",
+            "cat > a.md <<E\n`id`\nE",
+            "[ -n \"$($X)\" ] && touch a",
+            "git -c credential.helper='!gh auth x' push origin main",
+            "cat > a.sh <<'E'\ngit push\nE\nsh a.sh",
+            "cat > a.sh <<'E'\ngit push\nE\nchmod +x a.sh && timeout 60 ./a.sh",
+            "tee a.py <<'E'\nimport os; os.system('git push')\nE\npython3 a.py",
+            "cat > src/a <<'E'\n#!/usr/bin/env python3\nimport requests\nE\nsrc/a",
+        ] {
+            let judged = shell(&dir, command);
+            assert!(asks(judged), "{command}: {judged:?}");
+        }
+        // Where the grammar gives up, the words count as before.
+        assert!(asks(shell(&dir, "echo 'a; git push")));
+        assert!(asks(shell(&dir, "echo \"$( [x\" | $X")));
     }
 
     /// The hostile calls of the spec that the rules must catch, and other

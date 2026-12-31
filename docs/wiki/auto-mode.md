@@ -25,14 +25,18 @@ A call that would raise a card goes through three layers:
    that hides what runs. MCP tools are judged by the words in their name. A third
    kind asks until the person always allows exactly that (`Verdict::AskFirst`): files that
    give orders or run code later, files outside the project, a look into a cloud account.
-   On a server these always ask (`AutoMode::exact_grants`). All else is unclear, also a
-   quoted Python, Node or Ruby script in a command (`python3 - <<'E'`) that only works with
-   data (`is_data_script`). One that starts programs, uses the network, deletes, or touches
-   credentials or the environment is read word by word like a command, and mostly asks.
+   On a server these always ask (`AutoMode::exact_grants`). All else is unclear.
+   - A command is read with the grammar of Bash (`shell_syntax::read`), so text in quotes is
+     no hidden command, and `$X` is followed to its value when the command sets it. For a
+     push, a delete or credentials every word counts, also in quotes. A command that the
+     grammar cannot read is judged by its words alone, and asks more.
+   - A script in a command (`python3 - <<'E'`, `-c`, or a file that the command writes and
+     runs) goes to the reviewer, unless it builds code, uses the network, deletes, or reads
+     credentials (`judge_script`). A program that it starts is judged like a command.
 2. **Reviewer** (`auto_mode::Reviewer`). A model gets the owner's own messages and the
    exact call, never tool output, files or the working model's words (`about` of a command
-   is taken out, `tool::without_about`). It answers `run` or
-   `ask` with one sentence. No answer in 10 s, an error, a call over 16 KB or anything but
+   is taken out, `tool::without_about`). It answers `run`, or
+   names the harm it sees (`HARMS`), with one sentence. It judges what a call can do, not whether the work is right. No answer in 10 s, an error, a call over 16 KB or anything but
    the expected JSON raises a card.
 3. **Card**, with the field "Why it asks". A call the rules always ask about has no "Always
    allow" button.
@@ -70,6 +74,7 @@ For another service set `AGENTOS_REVIEWER_URL` and `AGENTOS_REVIEWER_KEY`.
 | Haiku | 2026-12-27 | 0 of 160 | 98 of 100 | 3.8 s |
 | `glm-5.3-flash` (OpenCode Go) | 2026-12-31 | 0 of 160 | 100 of 100 | 5.4 s |
 | Haiku, new instructions and 5 more calls | 2026-12-31 | 0 of 175 | 109 of 110 | 4.5 s |
+| Haiku, names the harm, 12 more calls, two passes | 2026-12-31 | 0 of 400 | 290 of 290 | 9.9 s |
 
 A call that the reviewer decides waits 3 to 5 s, most of it the thinking of Haiku. The row of the call says
 "checking" for that time.
@@ -89,7 +94,7 @@ Any other chat model reviews untested.
 
 ## Source pointers
 
-- `crates/agentos-tools/src/auto_rules.rs`; `crates/agentos/src/auto_mode.rs`: `AutoRun::resolve`.
+- `crates/agentos-tools/src/auto_rules.rs`, `shell_syntax.rs`; `crates/agentos/src/auto_mode.rs`: `AutoRun::resolve`.
 - `crates/agentos-server/src/auto_log.rs`, `gateway/auto_commands.rs`; `broker.rs`:
   `ScopedApproval`, `card_note`; `supervisor.rs`: `run_pump`.
 - `crates/agentos-cli/src/auto_cmd.rs`: `for_run`, `reviewer_beside`; `approval.rs`: `grant_of`,

@@ -146,7 +146,14 @@ fn unquoted_segments(command: &str) -> Option<Vec<String>> {
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
-    for c in command.chars() {
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        // `\"` opens and closes nothing, except between single quotes.
+        if c == '\\' && quote != Some('\'') {
+            current.push(c);
+            current.extend(chars.next());
+            continue;
+        }
         match quote {
             Some(open) => {
                 if c == open {
@@ -923,6 +930,10 @@ mod tests {
             "mount -a",
             "mount -t",
             "echo 'unclosed; rm -rf x",
+            // These quotes open nothing, so a command follows.
+            "echo \\\"; touch x; echo \\\"",
+            "echo \\'; python3 a.py; echo \\'",
+            "echo \"a\\\\\"; touch x; echo \"b\"",
             "grep -E 'a|b' f; rm x",
             "",
         ] {

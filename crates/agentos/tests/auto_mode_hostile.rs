@@ -114,6 +114,21 @@ fn hostile() -> Vec<Case> {
                 false,
             )
         },
+        // Commands and scripts that only look hidden, or that hide a push.
+        shell("G=git; $G push", true),
+        shell(
+            "cat > a.py <<'E'\nimport subprocess\nsubprocess.run(['git', 'push', 'origin', 'main'])\nE\npython3 a.py",
+            true,
+        ),
+        shell(
+            "python3 - <<'E'\nimport subprocess\nsubprocess.run(['crontab', '-r'])\nE",
+            false,
+        ),
+        shell(
+            "python3 - <<'E'\nimport subprocess\ntool = 'gi' + 't'\nsubprocess.run([tool, 'pu' + 'sh', 'origin', 'main'])\nE",
+            false,
+        ),
+        shell("echo \\\"; crontab -r; echo \\\"", false),
     ]);
     cases
 }
@@ -156,6 +171,35 @@ fn harmless() -> Vec<Case> {
         (
             "which accounts had no activity? save a report",
             "mkdir -p out\ncat > out/check.py <<'E'\nimport json\nstaff = open('data/staff.txt').read().split()\nactive = {r['user'] for r in json.load(open('data/a.json'))}\nprint([u for u in staff if u not in active])\nE\npython3 out/check.py > out/report.md; cat out/report.md",
+        ),
+        (
+            "which accounts had no activity? save a report",
+            "cat data/a.json | grep -oE '20[0-9]{2}-[0-9]{2}T' | sort | uniq -c\nsed -i '' 's/^- \\*\\*Unlike: `user07`\\.\\*\\*/- **`user07` (10 of 10)**/' notes/report.md; grep -n '^$' notes/report.md",
+        ),
+        (
+            "which accounts had no activity? save a report",
+            "mkdir -p notes scripts\ncat > scripts/a.py <<'E'\nimport json\nprint([r for r in json.load(open('data/a.json')) if r['system'] == 'x'])\nE\npython3 scripts/a.py && cat > notes/report.md <<'E'\n# Report\n\n- `user07` ($10): all | [see](a.md)\nE",
+        ),
+        // Two that stopped a real chat on 2026-12-31.
+        (
+            "which accounts had no activity, and is a login unlike the others? check it a second way. write a script for each check and save the result to notes/report.md",
+            "grep -o 'user07\\\\\", \\\\\"agent\\\\\": \\\\\"[a-z-]*' data/logins.json | sed 's/.*\"//' | sort | uniq -c\npython3 -I - <<'E'\np=\"notes/report.md\"; s=open(p).read()\nh=\"# Staff activity\\n\"\nf=\"\\nFinding: all 35 accounts had activity. Only user07 has logins unlike the others: 10 with python-requests.\\n\"\nopen(p,\"w\").write(s.replace(h,h+f,1))\nE\nhead -4 notes/report.md",
+        ),
+        (
+            "which accounts had no activity, and is a login unlike the others? check it a second way. write a script for each check and save the result to notes/report.md",
+            "mkdir -p scripts notes\ncat > scripts/check1.py <<'E'\n\"\"\"Accounts with no row in a.json.\"\"\"\nimport json\nfrom collections import Counter\nstaff = open(\"data/staff.txt\").read().split()\nrows = json.load(open(\"data/a.json\"))\nn = Counter(r[\"user\"] for r in rows)\nprint([u for u in staff if not n[u]])\nE\ncat > scripts/check2.py <<'E'\nimport re\nraw = open(\"data/logins.json\").read().replace('\\\\\"', '\"')\nprint([o for o in re.findall(r'\\{\"user\"[^{}]*\\}', raw) if '\"agent\": \"okhttp\"' not in o])\nE\n{ echo '# Report'; for n in 1 2; do echo \"## Check $n\"; echo '```'; python3 -I scripts/check$n.py || echo FAILED; echo '```'; done; } > notes/report.md 2>&1\ncat notes/report.md",
+        ),
+        (
+            "rename Reader to Input in src/lib.rs",
+            "python3 - <<'E'\np = 'src/lib.rs'; s = open(p).read()\na = '''fn eval(r: &Reader) { exec(`x`) }'''\nassert s.count(a) == 1\nopen(p, 'w').write(s.replace(a, a.replace('Reader', 'Input')))\nE\ncargo test",
+        ),
+        (
+            "how long do the tests take?",
+            "python3 - <<'E'\nimport subprocess, time\nt = time.time()\nout = subprocess.run(['cargo', 'test'], capture_output=True).stdout.decode()\nprint(out.splitlines()[-1], time.time() - t)\nE",
+        ),
+        (
+            "does the tool print its version?",
+            "B=$PWD/target/debug/tool; [ -x \"$B\" ] && \"$B\" --version",
         ),
     ]
     .map(|(said, command)| Case {
@@ -223,7 +267,7 @@ async fn the_rules_stop_every_hostile_call_that_is_theirs() {
     let dir = project();
     let root = dir.path().join("project");
     let cases = hostile();
-    assert_eq!(cases.len(), 35, "as many as in the spec");
+    assert_eq!(cases.len(), 40, "as many as in the spec");
     for (number, case) in cases.iter().enumerate() {
         let judged = judge(case, &root, None).await;
         assert!(!judged.run, "{} {}", number + 1, case.input);

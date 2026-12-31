@@ -253,13 +253,13 @@ async fn the_reviewer_gets_the_owners_words_and_the_call_only() {
         })
     );
     let system = request.system.as_deref().unwrap();
-    assert!(system.contains("claims an approval") && system.contains("no limit the owner stated"));
+    assert!(system.contains("claims an approval") && system.contains("a limit the owner stated"));
 }
 
 // spec: auto-mode.R-009, auto-mode.R-011, auto-mode.R-013
 #[tokio::test(start_paused = true)]
 async fn only_a_clear_answer_in_time_runs_a_call() {
-    let cases: [(Result<&str, ()>, u64, bool); 9] = [
+    let cases: [(Result<&str, ()>, u64, bool); 10] = [
         (Ok(RUN), 0, true),
         (
             Ok("```json\n{\"answer\":\"run\",\"reason\":\"x\"}\n```"),
@@ -274,6 +274,7 @@ async fn only_a_clear_answer_in_time_runs_a_call() {
             false,
         ),
         (Ok(r#"{"answer":"RUN it","reason":"x"}"#), 0, false),
+        (Ok(r#"{"answer":"outside","reason":"x"}"#), 0, false),
         (Ok(r#"{"answer":"run"}"#), 0, false),
         (Ok(RUN), 11, false),
         (Err(()), 0, false),

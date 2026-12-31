@@ -332,7 +332,7 @@ impl Server {
             }
             "session/delete" => self.delete(text(params, "sessionId")?).await,
             "session/set_title" => self.set_title(params),
-            "session/options" => self.options(params).await,
+            "session/options" => self.options(abilities, params).await,
             "authenticate" => {
                 let method = text(params, "methodId")?;
                 if !matches!(method, "config" | "setup") {
@@ -444,7 +444,7 @@ impl Server {
         }
         let (cwd, resolved) = resolve(params)?;
         let models = self.models(&resolved).await;
-        let mut settings = Settings::new(&resolved, models.unwrap_or_default());
+        let mut settings = Settings::new(&resolved, models.unwrap_or_default(), abilities);
         first_options(&mut settings, params, &resolved)?;
         let (store, kept) = self.store(&resolved).await;
         let id = uuid::Uuid::new_v4().to_string();
@@ -500,7 +500,7 @@ impl Server {
             },
         };
         let models = self.models(&resolved).await;
-        let mut settings = Settings::new(&resolved, models.unwrap_or_default());
+        let mut settings = Settings::new(&resolved, models.unwrap_or_default(), abilities);
         let host = self.host(abilities, id, params, system, &cwd, &resolved)?;
 
         let (conversation, store, kept) = match &live {
@@ -713,7 +713,11 @@ impl Server {
     }
 
     /// `session/options`: what a session here would offer.
-    async fn options(self: &Arc<Self>, params: &Value) -> Result<Value, RpcError> {
+    async fn options(
+        self: &Arc<Self>,
+        abilities: &Abilities,
+        params: &Value,
+    ) -> Result<Value, RpcError> {
         let id = params["sessionId"].as_str();
         if let Some(session) = id.and_then(|id| self.live(id)) {
             return Ok(session.setup_json());
@@ -727,7 +731,7 @@ impl Server {
         };
         let (_, resolved) = resolve(params)?;
         let models = self.models(&resolved).await;
-        let mut settings = Settings::new(&resolved, models.unwrap_or_default());
+        let mut settings = Settings::new(&resolved, models.unwrap_or_default(), abilities);
         if let Some(record) = &record {
             settings.restore(record, &resolved);
         }

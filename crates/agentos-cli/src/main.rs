@@ -2,6 +2,7 @@
 
 /// The `agentos` command-line coding agent.
 mod acp;
+mod allowed;
 mod approval;
 mod auto_cmd;
 mod backup_cmd;
@@ -475,8 +476,9 @@ async fn main() -> Result<()> {
                 Some(text) => Some(parse_session_id(text)?),
                 None => None,
             };
+            let how = crate::auto_cmd::For::Command;
             let auto =
-                crate::auto_cmd::for_run(&resolved, store.as_ref(), session_id, &prompt, None)
+                crate::auto_cmd::for_run(&resolved, how, store.as_ref(), session_id, &prompt, None)
                     .await?;
             let approvals = auto.clone().map(|run| {
                 let approval = crate::approval::AutoApproval::new(run, resolved.remember_approvals);
@@ -556,9 +558,10 @@ async fn main() -> Result<()> {
             );
             println!("remember:        {}", resolved.remember_approvals);
             println!(
-                "auto mode:       {} (reviewer: {})",
-                resolved.auto_mode.as_str(),
-                resolved.reviewer_model.as_deref().unwrap_or("none")
+                "auto mode:       {} in a chat, {} elsewhere (reviewer: {})",
+                resolved.chat_mode().as_str(),
+                resolved.auto_mode.unwrap_or_default().as_str(),
+                resolved.reviewer_model.as_deref().unwrap_or("not set")
             );
             let session_location = if resolved.session_database_url.is_some() {
                 "PostgreSQL (URL redacted)".to_owned()
@@ -1321,7 +1324,7 @@ async fn run_hooked(
 ) -> Result<()> {
     let id = session.map_or_else(|| Uuid::new_v4().to_string(), |id| id.to_string());
     let mode = match resolved.auto_mode {
-        agentos::auto_mode::Mode::Auto => "auto",
+        Some(agentos::auto_mode::Mode::Auto) => "auto",
         _ => "default",
     };
     let tell = |note: agentos_core::hooks::HookNote| {
@@ -1772,9 +1775,11 @@ async fn serve(
         eprintln!("warning: backup.enabled is false: no SQLite snapshots are written");
     }
     server_config = server_config.with_backup(backup);
-    if resolved.auto_mode != agentos::auto_mode::Mode::Ask {
+    // Several people talk to a server, so there it must be configured.
+    let auto_mode = resolved.auto_mode.unwrap_or_default();
+    if auto_mode != agentos::auto_mode::Mode::Ask {
         let reviewer = crate::auto_cmd::reviewer(&resolved)?;
-        server_config = server_config.with_auto_mode(resolved.auto_mode, reviewer);
+        server_config = server_config.with_auto_mode(auto_mode, reviewer);
     }
     let state = ServerState::start(
         server_config

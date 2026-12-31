@@ -10,6 +10,8 @@
 
 use serde_json::Value;
 
+use crate::auto_rules::without_written_text;
+
 /// What was found in one command.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Risk {
@@ -47,7 +49,7 @@ pub fn assess_tool_call(tool: &str, input: &Value) -> Option<Risk> {
         .get("command")
         .or_else(|| input.get("cmd"))
         .and_then(Value::as_str)?;
-    Some(assess(command))
+    Some(assess(&without_written_text(command)))
 }
 
 /// Whether this tool call must always raise a card and never be covered by a

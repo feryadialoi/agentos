@@ -1158,12 +1158,13 @@ are read only from your own configuration file, never from one of a project.
 ### Auto mode (`permissions.mode`)
 
 Fewer approval cards for the operator. Everyone else, bots and reminder turns
-keep today's cards.
+keep today's cards. The chat in the terminal starts in `auto` when `mode` is not
+set; `/config` changes it there. A server and `agentos run` start in `ask`.
 
 ```jsonc
 {
   "permissions": {
-    "mode": "shadow",                      // ask (default) | shadow | auto
+    "mode": "shadow",                      // ask | shadow | auto
     "reviewerModel": "claude/haiku"        // judges calls the rules cannot
   }
 }
@@ -1175,11 +1176,12 @@ keep today's cards.
   the reviewer model finds fitting. Pushes, deploys, credentials, uploads,
   spending money and deleting outside the project always raise a card.
 
-Start with `shadow`. After 7 days and 50 answered cards, `/auto report` in Discord
+On a server start with `shadow`. After 7 days and 50 answered cards, `/auto report` in Discord
 or `agentos auto report` says whether `auto` would have run anything you refused.
 `/auto off` turns it off for one conversation, `/auto log` shows the latest
 decisions. Without `reviewerModel` only the rules work, and every unclear call
-raises a card. An `allow` in `permissions.tools` still runs that tool without any
+raises a card. A chat then uses Haiku when it runs on Claude, else its own model.
+An `allow` in `permissions.tools` still runs that tool without any
 card, also in auto mode. See `docs/wiki/auto-mode.md`.
 
 ### MCP tool policy (`permissions.mcp`, v0.14)

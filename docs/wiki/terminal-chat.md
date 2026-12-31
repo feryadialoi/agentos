@@ -53,8 +53,10 @@ flowchart LR
 - **Cards.** Asked when the rules of the configuration say so. One answer per row: arrows and enter, a number, or a
   click; esc denies. In the last row the person writes what to do instead: the call is denied and the words go into
   the running turn (`App::tell`). With `permissionCards: "letters"` the answers are in one row, for the keys `y`, `a`
-  and `n`. Cut-off text is announced ("… 2 more lines"), and a risky call says why it is risky. "Always" lasts until the program ends and
-  covers what the card names. A call that only a person can allow has no "always".
+  and `n`. Cut-off text is announced ("… 2 more lines"), and a risky call says why it is risky. "Always" covers
+  what the card names, in this project, until `/allowed` takes it back. It is kept in
+  `~/.config/agentos/always-allowed.json` (`allowed.rs`). A call that always asks has no "always"
+  ([Auto mode](auto-mode.md)).
 - **Questions** (`agentos code`). The tool `ask_user` arrives as an ACP form and shows as a card with its choices and
   a row for own words. A form that asks for more than one thing is declined, and the chat says so (`Form::read`).
 - **`/reload`** reads the configuration, MCP servers, skills and hooks again and goes on in the same session. In
@@ -62,8 +64,10 @@ flowchart LR
   The theme, `toolCalls`, `permissionCards` and `mascotColor` are only read at the start.
 - **On leaving** the terminal keeps the name of the session and the command that opens it again (`--session <id>`),
   when there is something to open.
-- **Auto-approve** (Shift+Tab or `/auto`) allows what "always" could allow. Risky calls still ask.
-- **Auto mode** (`permissions.mode: "auto"`) works as in `agentos run` and in the editor, with these cards.
+- **Auto-approve** (Shift+Tab or `/auto`) allows what "always" could allow. Risky calls still ask, and so
+  does what "always" allows only as this one command or file.
+- **Auto mode** is on unless `permissions.mode` or "permissions" in `/config` says `ask`. The line under the input says
+  "Auto". Rules and a small model decide the clear calls, and the rest shows these cards.
 - **`/undo`** takes back the file changes of the last run that made any. **`/mcp`** shows the MCP servers.
 - **`@`** lists the files of the folder that git does not ignore; they are read again at each `@`. The text of a
   named file goes with the message (`chat_text::named_files`), up to 40 KiB each and 10 files, so the model needs no

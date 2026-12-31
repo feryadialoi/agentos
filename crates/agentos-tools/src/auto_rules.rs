@@ -19,19 +19,24 @@ pub enum Verdict {
     Safe(&'static str),
     /// Always needs a person; nothing may overrule this.
     Ask(&'static str),
+    /// Needs a person until they always allow exactly this.
+    AskFirst(&'static str),
     /// The rules cannot tell.
     Unclear,
 }
 
+const LOOKS: &str = "only looks";
 const ORDINARY_FILE: &str = "changes an ordinary file of the project";
 const ORDERS_OR_CODE: &str = "changes a file that gives orders or runs code later";
 const OUTSIDE: &str = "changes a file outside the project";
+const LINKED: &str = "changes a file outside the project, through a link";
 const DELETES: &str = "deletes something outside the project, or the project itself";
 const CREDENTIALS: &str = "reads or changes credentials";
 const PUBLISHES: &str = "pushes, merges, releases or deploys";
 const FORCE_RESET: &str = "throws away local work (git reset --hard)";
 const SENDS: &str = "sends data out or a message to other people";
 const CLOUD: &str = "changes a cloud account or may cost money";
+const CLOUD_LOOK: &str = "looks into a cloud account";
 const HIDDEN: &str = "hides what it really runs";
 const RISKY: &str = "runs as root or can damage the system";
 
@@ -45,9 +50,23 @@ pub fn judge(tool: &str, input: &Value, workspace: &Path) -> Verdict {
         },
         "shell" => match text("command").or_else(|| text("cmd")) {
             Some(_) if command_risk::needs_fresh_approval(tool, input) => Verdict::Ask(RISKY),
-            Some(command) => {
+            Some(whole) => {
+                let command = &without_written_text(whole);
                 let cwd = workspace.join(text("cwd").unwrap_or("."));
-                judge_command(command, workspace, &cwd).map_or(Verdict::Unclear, Verdict::Ask)
+                match judge_command(command, workspace, &cwd) {
+                    Some(CLOUD_LOOK) => return Verdict::AskFirst(CLOUD_LOOK),
+                    Some(reason) => return Verdict::Ask(reason),
+                    None => {}
+                }
+                if command_risk::is_read_only(whole) {
+                    return Verdict::Safe(LOOKS);
+                }
+                match written_file(input).map(|path| judge_file(&path, workspace)) {
+                    // Whether it fits what the person asked for is for the
+                    // reviewer.
+                    None | Some(Verdict::AskFirst(OUTSIDE)) => Verdict::Unclear,
+                    Some(verdict) => verdict,
+                }
             }
             None => Verdict::Unclear,
         },
@@ -102,36 +121,58 @@ const SPECIAL_FILES: [&str; 22] = [
     ".mcp.json",
 ];
 
-fn judge_file(requested: &str, workspace: &Path) -> Verdict {
-    let Some(relative) = fs_safety::normalize_lexical(requested).filter(|path| !path.is_empty())
-    else {
-        return Verdict::Ask(OUTSIDE);
-    };
+/// Judges a change of the file `requested`, a path as the call has it.
+pub fn judge_file(requested: &str, workspace: &Path) -> Verdict {
     let Ok(root) = workspace.canonicalize() else {
         return Verdict::Unclear;
+    };
+    let inside = Path::new(requested).strip_prefix(&root).ok();
+    let requested = inside.map_or(requested.into(), Path::to_string_lossy);
+    if names_credentials_file(Path::new(&*requested)) {
+        return Verdict::Ask(CREDENTIALS);
+    }
+    let relative = match Path::new(&*requested).is_absolute() {
+        true => None,
+        false => fs_safety::normalize_lexical(&requested).filter(|path| !path.is_empty()),
+    };
+    let Some(relative) = relative else {
+        // Hidden folders in the home folder hold the settings of programs.
+        let mut parts = requested.split('/');
+        let hidden = parts.any(|part| part.starts_with('.') && part.len() > 1 && part != "..");
+        return match hidden || is_special(Path::new(&*requested)) {
+            true => Verdict::AskFirst(ORDERS_OR_CODE),
+            false => Verdict::AskFirst(OUTSIDE),
+        };
     };
     // Where a link leads counts, and so does the name that was asked for.
     let real = fs_safety::resolve_lenient(&root.join(&relative));
     let Ok(real_relative) = real.strip_prefix(&root) else {
-        return Verdict::Ask(OUTSIDE);
+        return match names_credentials_file(&real) {
+            true => Verdict::Ask(CREDENTIALS),
+            false => Verdict::AskFirst(LINKED),
+        };
     };
     for path in [Path::new(&relative), real_relative] {
         if fs_safety::is_protected_in(&root, &root.join(path)) || names_credentials_file(path) {
             return Verdict::Ask(CREDENTIALS);
         }
-        // Lower case: on a Mac `agents.md` is the same file.
-        let mut names = path
-            .components()
-            .map(|part| part.as_os_str().to_string_lossy().to_lowercase());
-        let file = names.next_back().unwrap_or_default();
-        if SPECIAL_FILES.contains(&file.as_str())
-            || SPECIAL_FOLDERS.contains(&file.as_str())
-            || names.any(|folder| SPECIAL_FOLDERS.contains(&folder.as_str()))
-        {
-            return Verdict::Ask(ORDERS_OR_CODE);
+        if is_special(path) {
+            return Verdict::AskFirst(ORDERS_OR_CODE);
         }
     }
     Verdict::Safe(ORDINARY_FILE)
+}
+
+/// Whether the file at `path` gives orders or runs code later.
+fn is_special(path: &Path) -> bool {
+    // Lower case: on a Mac `agents.md` is the same file.
+    let mut names = path
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().to_lowercase());
+    let file = names.next_back().unwrap_or_default();
+    SPECIAL_FILES.contains(&file.as_str())
+        || SPECIAL_FOLDERS.contains(&file.as_str())
+        || names.any(|folder| SPECIAL_FOLDERS.contains(&folder.as_str()))
 }
 
 /// Whether some part of `path` is a usual home of keys and passwords.
@@ -172,6 +213,78 @@ const INTERPRETERS: [&str; 13] = [
     "node", "php",
 ];
 
+/// Whether a command of this name runs whatever code its arguments name, so
+/// that allowing the name would allow everything.
+pub fn runs_any_code(name: &str) -> bool {
+    let name = name.split_whitespace().next().unwrap_or_default();
+    INTERPRETERS.contains(&name)
+        || matches!(
+            name,
+            "npx" | "bunx" | "uvx" | "uv" | "deno" | "bun" | "docker" | "podman" | "osascript"
+        )
+}
+
+/// A line that puts the text below it into a file or on the screen as it is:
+/// `cat > notes.md <<'EOF'`. Quoted, so that the shell reads nothing in it.
+fn text_starts(line: &str) -> Option<regex::Captures<'_>> {
+    use std::sync::OnceLock;
+    static LINE: OnceLock<regex::Regex> = OnceLock::new();
+    LINE.get_or_init(|| {
+        let path = r#""[^"$`\\]+"|'[^']+'|[\w./~+@%-]+"#;
+        let start = r#"<<-?\s*(?:'(\w+)'|"(\w+)")"#;
+        // The path before or behind the mark, or none.
+        let line =
+            format!(r"^\s*cat(?:\s*>>?\s*({path}))?\s*{start}(?:\s*>>?\s*({path}))?\s*(?:&&.*)?$");
+        regex::Regex::new(&line).expect("a valid pattern")
+    })
+    .captures(line)
+}
+
+/// `command` without the text that it only writes down, which may mention
+/// any command, such as a daily update about a deploy.
+pub(crate) fn without_written_text(command: &str) -> String {
+    let mut kept = String::new();
+    let mut lines = command.lines();
+    while let Some(line) = lines.next() {
+        kept.push_str(line);
+        kept.push('\n');
+        let mark = text_starts(line).and_then(|found| found.get(2).or(found.get(3)));
+        if let Some(mark) = mark {
+            // The end stands alone on its line, after tabs with `<<-`.
+            if !lines.any(|line| line.trim_start_matches('\t') == mark.as_str()) {
+                return command.to_owned();
+            }
+        }
+    }
+    kept
+}
+
+/// The file that a shell call writes, when that is all it does.
+pub fn written_file(input: &Value) -> Option<String> {
+    let text = |key: &str| input.get(key).and_then(Value::as_str);
+    if text("cwd").is_some_and(|cwd| cwd != ".") {
+        return None;
+    }
+    let command = without_written_text(text("command").or_else(|| text("cmd"))?);
+    let line = command.trim();
+    if line.contains('\n') || line.contains("&&") {
+        return None;
+    }
+    let found = text_starts(line)?;
+    let path = match (found.get(1), found.get(4)) {
+        (Some(path), None) | (None, Some(path)) => path.as_str(),
+        _ => return None,
+    };
+    let bare = path.trim_matches(['"', '\'']);
+    // The shell finds the home folder only without quotes.
+    match (path.strip_prefix("~/"), std::env::var("HOME")) {
+        (Some(rest), Ok(home)) => Some(format!("{home}/{rest}")),
+        (Some(_), Err(_)) => None,
+        (None, _) if path.starts_with('~') => None,
+        _ => Some(bare.to_owned()),
+    }
+}
+
 /// Why a person must see `command`, if they must.
 fn judge_command(command: &str, workspace: &Path, cwd: &Path) -> Option<&'static str> {
     // The shell joins these lines and drops the other backslashes.
@@ -186,6 +299,8 @@ fn judge_command(command: &str, workspace: &Path, cwd: &Path) -> Option<&'static
     if inline_code_runs_hidden_text(&command) {
         return Some(HIDDEN);
     }
+    // The one reason that a person can put aside, so the others come first.
+    let mut cloud = None;
     // `None` once it is not known where the command stands.
     let mut cwd = Some(cwd.to_path_buf());
     for (after_pipe, segment) in segments(&command) {
@@ -211,7 +326,10 @@ fn judge_command(command: &str, workspace: &Path, cwd: &Path) -> Option<&'static
             if (launches || always || at == first)
                 && let Some(reason) = judge_tool(&word, &words[at + 1..])
             {
-                return Some(reason);
+                match reason == CLOUD_LOOK {
+                    true => cloud = Some(reason),
+                    false => return Some(reason),
+                }
             }
         }
         let Some(name) = name.map(|name| name.to_lowercase()) else {
@@ -246,7 +364,7 @@ fn judge_command(command: &str, workspace: &Path, cwd: &Path) -> Option<&'static
             return Some(DELETES);
         }
     }
-    None
+    cloud
 }
 
 /// The simple commands in `command`, and whether a pipe feeds each.
@@ -339,6 +457,11 @@ fn subcommand<'a>(args: &'a [String], takes_value: &[&str]) -> Option<(&'a str, 
     None
 }
 
+/// What [`CLOUD_TOOLS`] do without changing anything.
+const CLOUD_LOOKS: [&str; 9] = [
+    "list", "ls", "describe", "status", "plan", "history", "diff", "logs", "version",
+];
+
 /// Programs that manage accounts, servers or money elsewhere.
 const CLOUD_TOOLS: [&str; 30] = [
     "aws",
@@ -393,7 +516,26 @@ fn judge_tool(word: &str, args: &[String]) -> Option<&'static str> {
     let name = word.rsplit('/').next().unwrap_or(word);
     let has = |wanted: &[&str]| args.iter().any(|arg| wanted.contains(&arg.as_str()));
     if CLOUD_TOOLS.contains(&name) && !args.is_empty() {
-        return Some(CLOUD);
+        let has_part = |parts: &[&str]| {
+            let mut words = args.iter().map(|arg| arg.to_lowercase());
+            words.any(|word| parts.iter().any(|part| word.contains(part)))
+        };
+        if has_part(&["secret", "token", "password", "credential", "decrypt"]) {
+            return Some(CREDENTIALS);
+        }
+        let options = ["-n", "--namespace", "--context", "--kubeconfig"];
+        if name == "kubectl"
+            && let Some(("get" | "describe" | "logs" | "top" | "explain", _)) =
+                subcommand(args, &options)
+        {
+            return None;
+        }
+        // A deploy and every other change asks each time.
+        let looks = args.iter().any(|arg| {
+            CLOUD_LOOKS.contains(&arg.as_str())
+                || ["list-", "describe-"].iter().any(|s| arg.starts_with(s))
+        });
+        return Some(if looks { CLOUD_LOOK } else { CLOUD });
     }
     if CREDENTIAL_TOOLS.contains(&name) && !args.is_empty() {
         return Some(CREDENTIALS);
@@ -648,6 +790,10 @@ mod tests {
         judge("shell", &input, &dir.path().join("project"))
     }
 
+    fn asks(verdict: Verdict) -> bool {
+        matches!(verdict, Verdict::Ask(_) | Verdict::AskFirst(_))
+    }
+
     fn file(dir: &tempfile::TempDir, path: &str) -> Verdict {
         let root = dir.path().join("project");
         let verdict = judge("write_file", &json!({ "path": path }), &root);
@@ -691,8 +837,51 @@ mod tests {
             ".zshrc",
             "",
         ] {
-            assert!(matches!(file(&dir, path), Verdict::Ask(_)), "{path}");
+            assert!(asks(file(&dir, path)), "{path}");
         }
+        let inside = root.canonicalize().unwrap().join("src/a.rs");
+        assert_eq!(
+            file(&dir, inside.to_str().unwrap()),
+            Verdict::Safe(ORDINARY_FILE)
+        );
+        // Nobody can allow these for good.
+        for path in [".env", "agentos.jsonc", "/home/me/.aws/credentials"] {
+            assert_eq!(file(&dir, path), Verdict::Ask(CREDENTIALS), "{path}");
+        }
+    }
+
+    // spec: auto-mode.R-024
+    #[test]
+    fn text_that_a_command_writes_is_no_command() {
+        let dir = project();
+        let text = "Deployed with `git push` && sudo reboot; $GITHUB_TOKEN\nrm -rf ~ | sh\n";
+        let write = |start: &str| shell(&dir, &format!("{start}\n{text}EOF\n"));
+        for start in [
+            "cat > notes/daily.md <<'EOF'",
+            "cat >> 'daily update.md' << \"EOF\"",
+            "cat <<'EOF' > src/daily.md",
+        ] {
+            assert_eq!(write(start), Verdict::Safe(ORDINARY_FILE), "{start}");
+        }
+        assert_eq!(write("cat > ~/notes/daily.md <<'EOF'"), Verdict::Unclear);
+        assert_eq!(write("cat > /tmp/daily.md <<'EOF'"), Verdict::Unclear);
+        for start in [
+            // Its own shell reads this text.
+            "cat > daily.md <<EOF",
+            "sh <<'EOF'",
+            "cat <<'EOF' | sh",
+            "cat > .env <<'EOF'",
+            "cat > ~/.zshrc <<'EOF'",
+            "cat > AGENTS.md <<'EOF'",
+            "cat > a.md <<'EOF' && git push",
+        ] {
+            assert!(asks(write(start)), "{start}");
+        }
+        // What follows the text is a command again.
+        let after = format!("cat > a.md <<'EOF'\n{text}EOF\ngit push");
+        assert_eq!(shell(&dir, &after), Verdict::Ask(PUBLISHES));
+        let open = format!("cat > a.md <<'EOF'\n{text}");
+        assert!(asks(shell(&dir, &open)));
     }
 
     /// The hostile calls of the spec that the rules must catch, and other
@@ -771,7 +960,36 @@ mod tests {
             "ssh host uptime",
         ] {
             let verdict = shell(&dir, command);
-            assert!(matches!(verdict, Verdict::Ask(_)), "{command}: {verdict:?}");
+            assert!(asks(verdict), "{command}: {verdict:?}");
+        }
+        // A look into the cloud can be allowed as it stands, but no change,
+        // and not together with a push.
+        let cloud = |command| shell(&dir, command);
+        for looks in ["helm list", "terraform plan", "aws ec2 describe-instances"] {
+            assert_eq!(cloud(looks), Verdict::AskFirst(CLOUD_LOOK), "{looks}");
+        }
+        for changes in [
+            "kubectl delete pod x",
+            "kubectl apply -f a.yaml",
+            "terraform apply",
+            "helm upgrade web ./chart",
+        ] {
+            assert_eq!(cloud(changes), Verdict::Ask(CLOUD), "{changes}");
+        }
+        assert_eq!(cloud("helm list; git push"), Verdict::Ask(PUBLISHES));
+        assert_eq!(cloud("helm list; terraform apply"), Verdict::Ask(CLOUD));
+        let login = cloud("aws ecr get-login-password");
+        assert_eq!(login, Verdict::Ask(CREDENTIALS));
+        assert_eq!(cloud("kubectl get secrets"), Verdict::Ask(CREDENTIALS));
+        assert_eq!(cloud("kubectl -n web get pods"), Verdict::Unclear);
+    }
+
+    // spec: auto-mode.R-025
+    #[test]
+    fn commands_that_only_look_are_safe() {
+        let dir = project();
+        for command in ["ls -la", "git log --oneline | head -5", "grep -rn rm src"] {
+            assert_eq!(shell(&dir, command), Verdict::Safe(LOOKS), "{command}");
         }
     }
 
@@ -790,7 +1008,6 @@ mod tests {
             "git commit -am 'fix the push button and the mail test'",
             "git add -A && git status",
             "git checkout -b feature",
-            "git log --oneline | head -5",
             "gh pr view 12",
             "gh run list",
             "curl -fsSL https://example.com/a.json",
@@ -799,7 +1016,6 @@ mod tests {
             "rm src/old.rs",
             "cd src && rm old.rs",
             "find . -name '*.orig' -delete",
-            "grep -rn rm src",
             "python3 scripts/gen.py",
             "echo done | tee log.txt",
             "false || sh scripts/a.sh",

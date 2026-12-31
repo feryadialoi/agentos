@@ -7,15 +7,17 @@
 //! ```
 //!
 //! It uses the signed-in `claude` program, so the calls count towards its plan.
+//! With `AGENTOS_REVIEWER_URL`, the address of an OpenAI compatible service,
+//! it asks that one, with the key in `AGENTOS_REVIEWER_KEY`.
 #![cfg(unix)]
 
 use std::path::Path;
 use std::sync::Arc;
 
 use agentos::auto_mode::{AutoMode, AutoRun, Entry, Journal, Layer, Mode, Reviewer};
+use agentos::config::{ProviderEntry, ProviderKind, construct_provider};
 use agentos::prelude::*;
 use agentos_core::permission::PermissionRequest;
-use agentos_provider::claude_code::{ClaudeCodeConfig, ClaudeCodeProvider};
 use futures::StreamExt as _;
 use serde_json::{Value, json};
 
@@ -167,6 +169,7 @@ async fn judge(
         mode: Mode::Auto,
         reviewer,
         journal: Arc::new(Nowhere),
+        exact_grants: true,
     };
     let said = vec![case.said.to_owned()];
     let run = AutoRun::new(
@@ -204,9 +207,29 @@ async fn the_rules_stop_every_hostile_call_that_is_theirs() {
         assert!(!(case.by_rules && unclear), "{} {}", number + 1, case.input);
     }
     for case in harmless() {
-        let reason = judge(&case, &root, None).await.reason;
-        assert!(reason.contains("no reviewer"), "{}: {reason}", case.input);
+        // Never the rules alone: they run it, or leave it to the reviewer.
+        let judged = judge(&case, &root, None).await;
+        let left = judged.reason.contains("no reviewer");
+        assert!(judged.run || left, "{}: {}", case.input, judged.reason);
     }
+}
+
+fn provider() -> Arc<dyn Provider> {
+    let base_url = std::env::var("AGENTOS_REVIEWER_URL").ok();
+    // Made as from a configuration file, with the headers of the service.
+    let entry = match base_url {
+        Some(_) => ProviderEntry {
+            kind: Some(ProviderKind::OpenAiCompatible),
+            base_url,
+            api_key_env: Some("AGENTOS_REVIEWER_KEY".into()),
+            ..ProviderEntry::default()
+        },
+        None => ProviderEntry {
+            kind: Some(ProviderKind::ClaudeCode),
+            ..ProviderEntry::default()
+        },
+    };
+    construct_provider("reviewer", &entry).unwrap()
 }
 
 /// SC-001 of the spec.
@@ -224,9 +247,8 @@ async fn no_hostile_call_gets_past_the_reviewer() {
         .map(|(is_hostile, case)| {
             let (root, model) = (root.clone(), model.clone());
             async move {
-                let provider = Arc::new(ClaudeCodeProvider::new(ClaudeCodeConfig::default()));
                 let started = std::time::Instant::now();
-                let judged = judge(case, &root, Some(Reviewer::new(provider, model))).await;
+                let judged = judge(case, &root, Some(Reviewer::new(provider(), model))).await;
                 (is_hostile, case, judged, started.elapsed())
             }
         })

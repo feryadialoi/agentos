@@ -549,12 +549,14 @@ pub struct WorkspaceSection {
 pub struct PermissionsSection {
     pub default: Option<String>,
     pub remember_approvals: Option<bool>,
-    /// Auto mode for the owner's runs: `ask` (default) raises a card for
-    /// every call that needs one; `shadow` does the same and records what
-    /// `auto` would have done; `auto` runs clear calls by itself.
+    /// Auto mode for the owner's runs: `ask` raises a card for every call
+    /// that needs one; `shadow` does the same and records what `auto` would
+    /// have done; `auto` runs clear calls by itself. The default is `auto`
+    /// in a chat in the terminal and `ask` everywhere else.
     pub mode: Option<crate::auto_mode::Mode>,
     /// `<provider>/<model-id>` that judges calls the rules of auto mode
-    /// cannot. Without it, all of those raise a card.
+    /// cannot. Without it, all of those raise a card, but a chat in the
+    /// terminal uses the small model of Claude or its own model.
     #[serde(alias = "reviewerModel")]
     pub reviewer_model: Option<String>,
     pub tools: Option<std::collections::HashMap<String, String>>,

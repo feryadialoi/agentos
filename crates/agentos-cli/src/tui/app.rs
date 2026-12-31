@@ -76,6 +76,9 @@ pub enum Effect {
     Server(String, bool),
     /// List the hooks.
     Hooks,
+    /// List what is always allowed in this project, after taking this one
+    /// back.
+    Allowed(Option<String>),
     /// Read the settings of `/config`.
     Settings,
     /// Write one of them; nothing takes it out.
@@ -139,6 +142,8 @@ pub struct PendingApproval {
     /// What "always" covers, such as "`cargo test`" or "file edits". `None`
     /// for a call that only a person can allow, each time.
     pub always: Option<String>,
+    /// That covers this call alone, and auto-approve does not take it.
+    pub exact: bool,
     /// What the call changes in a file.
     pub change: Option<Change>,
     /// Set when there are several ways to go on, as after a plan, instead
@@ -225,6 +230,8 @@ pub enum PickerKind {
     Setting,
     Skills,
     Hooks,
+    /// What is always allowed in this project.
+    Allowed,
     Servers,
     /// One MCP server, `App::server`: what can be done with it, its tools.
     Server,
@@ -250,7 +257,7 @@ pub struct Choice {
 }
 
 /// The rows of `/config`.
-pub const SETTINGS: [(Setting, &str, &str); 7] = [
+pub const SETTINGS: [(Setting, &str, &str); 8] = [
     (
         Setting::UserNickname,
         "user nickname",
@@ -273,6 +280,11 @@ pub const SETTINGS: [(Setting, &str, &str); 7] = [
         "how much of each one shows",
     ),
     (
+        Setting::Permissions,
+        "permissions",
+        "who decides whether a tool runs",
+    ),
+    (
         Setting::PermissionCards,
         "permission cards",
         "how you answer before a tool runs",
@@ -290,6 +302,10 @@ fn listed(setting: Setting) -> Vec<(&'static str, &'static str)> {
         Setting::ToolCalls => ToolCallView::ALL
             .map(|view| (view.as_str(), Fold::from(view).words()))
             .to_vec(),
+        Setting::Permissions => vec![
+            ("auto", "safe calls run by themselves, you decide the rest"),
+            ("ask", "you decide every call that is not only reading"),
+        ],
         Setting::PermissionCards => PermissionCards::ALL
             .map(|cards| {
                 let what = match cards {
@@ -407,6 +423,10 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "/auto",
         help: "turn auto-approve of tool calls on or off",
+    },
+    Command {
+        name: "/allowed",
+        help: "show what is always allowed here and take it back",
     },
     Command {
         name: "/tools",
@@ -555,6 +575,8 @@ pub struct App {
     /// How a card about a tool call is answered.
     pub cards: PermissionCards,
     /// The color the dragon has, see `shown_mascot`.
+    /// Auto mode decides here; an agent that has modes says so itself.
+    pub auto_mode: bool,
     pub mascot_color: MascotColor,
     pub queue: Vec<Queued>,
     /// Images to send with the next message.
@@ -662,6 +684,7 @@ impl App {
             server: String::new(),
             approvals: VecDeque::new(),
             cards: PermissionCards::default(),
+            auto_mode: false,
             mascot_color: MascotColor::default(),
             queue: Vec::new(),
             dragon: Dragon::default(),
@@ -1244,6 +1267,7 @@ impl App {
             "/mcp" => self.open_picker(PickerKind::Servers),
             "/skills" => self.open_picker(PickerKind::Skills),
             "/hooks" => self.open_picker(PickerKind::Hooks),
+            "/allowed" => self.open_picker(PickerKind::Allowed),
             "/memory" => {
                 self.memory = match self.memory {
                     Some(_) => None,
@@ -1341,10 +1365,11 @@ impl App {
         if self.auto_approve {
             // Waiting cards are answered too, but for the risky ones.
             self.approvals.retain(|a| {
-                if a.always.is_some() {
+                let asks = a.always.is_none() || a.exact;
+                if !asks {
                     effects.push(Effect::Answer(a.id, Answer::Allow));
                 }
-                a.always.is_none()
+                asks
             });
         }
         effects
@@ -1398,6 +1423,7 @@ impl App {
                 return Vec::new();
             }
             PickerKind::Hooks => Effect::Hooks,
+            PickerKind::Allowed => Effect::Allowed(None),
             PickerKind::Models => Effect::LoadModels,
             PickerKind::Choice(option) => Effect::LoadChoices(option),
             PickerKind::Config => {
@@ -1861,6 +1887,10 @@ impl App {
                 self.transcript.fold_all(view.into());
                 Some(view.as_str().to_owned())
             }
+            Setting::Permissions => match chosen {
+                Some(mode) => Some(mode),
+                None => return Vec::new(),
+            },
             Setting::PermissionCards => {
                 let all = PermissionCards::ALL.into_iter();
                 let mut chosen = all.filter(|cards| Some(cards.as_str()) == chosen.as_deref());
@@ -1948,6 +1978,23 @@ impl App {
             });
             p.items = items.collect();
             p.loading = false;
+        }
+    }
+
+    /// What is always allowed in this project, by its keys.
+    pub fn set_allowed(&mut self, keys: impl IntoIterator<Item = String>) {
+        let Some(Overlay::Picker(p)) = &mut self.overlay else {
+            return;
+        };
+        if p.kind == PickerKind::Allowed {
+            let items = keys.into_iter().map(|key| PickItem {
+                label: crate::allowed::words(&key).replace('\n', " "),
+                detail: String::new(),
+                value: key,
+            });
+            p.items = items.collect();
+            p.loading = false;
+            p.selected = p.selected.min(p.visible().len().saturating_sub(1));
         }
     }
 
@@ -2130,6 +2177,13 @@ impl App {
         if matches!(kind, PickerKind::Config | PickerKind::Setting) {
             return self.pick_setting(chosen, typed);
         }
+        if kind == PickerKind::Allowed {
+            // The list stays, without the one that is taken back.
+            return chosen
+                .map(|key| Effect::Allowed(Some(key)))
+                .into_iter()
+                .collect();
+        }
         self.overlay = None;
         match kind {
             PickerKind::Config | PickerKind::Setting => Vec::new(),
@@ -2149,7 +2203,9 @@ impl App {
                 effect.into_iter().collect()
             }
             // The list of hooks is only to look at.
-            PickerKind::Servers | PickerKind::Server | PickerKind::Hooks => Vec::new(),
+            PickerKind::Servers | PickerKind::Server | PickerKind::Hooks | PickerKind::Allowed => {
+                Vec::new()
+            }
             PickerKind::Skills => {
                 if let Some(name) = chosen {
                     self.composer.set(&format!("{name} "));
@@ -2631,7 +2687,7 @@ impl App {
     }
 
     pub fn approval_requested(&mut self, approval: PendingApproval) -> Vec<Effect> {
-        if self.auto_approve && approval.always.is_some() {
+        if self.auto_approve && approval.always.is_some() && !approval.exact {
             return vec![Effect::Answer(approval.id, Answer::Allow)];
         }
         self.approvals.push_back(approval);
@@ -2651,7 +2707,9 @@ impl App {
                     self.scroll = 0;
                 }
                 if let (Answer::Always, Some(covers)) = (&answer, &a.always) {
-                    self.toast(format!("always allowed until you quit: {covers}"));
+                    self.toast(format!(
+                        "always allowed in this project: {covers} · /allowed takes it back"
+                    ));
                 }
                 match answer {
                     // The words first, so that the turn has them when it
@@ -3557,6 +3615,7 @@ mod tests {
             always: Some("`ls`".into()),
             change: None,
             question: None,
+            exact: false,
             draft: Draft::default(),
         }
     }

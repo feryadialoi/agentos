@@ -338,6 +338,8 @@ impl ServerState {
                 mode: auto_mode,
                 reviewer,
                 journal: auto_log.clone(),
+                // Its grants cover every call of a command.
+                exact_grants: false,
             };
             let _ = supervisor.auto.set((Arc::new(auto), auto_log.clone()));
         }

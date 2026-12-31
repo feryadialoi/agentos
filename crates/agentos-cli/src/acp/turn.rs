@@ -24,7 +24,7 @@ use super::plan;
 use super::records::{now_ms, rfc3339};
 use super::rpc::{AUTH_REQUIRED, RpcError, lock};
 use super::session::{Mode, Reach, Session, Turn};
-use crate::approval::{EDITS, Grant, card_answer, grant_of, note_of_hook, warnings};
+use crate::approval::{EDITS, EXACT, Grant, card_answer, grant_of, note_of_hook, warnings};
 use crate::chat_text::{self, keep_end, whole_lines};
 
 /// A hook stopped the message, and has said why.
@@ -111,8 +111,10 @@ async fn answer(
         _ => prompt.written.clone(),
     };
     let conversation = session.conversation(&title).await?;
+    let model = lock(&session.settings).model.clone();
     let auto = crate::auto_cmd::for_run(
         &session.resolved,
+        crate::auto_cmd::For::Chat(model.as_deref()),
         Some(&session.store),
         Some(conversation),
         // Not the attached files: their text is not the person's.
@@ -638,7 +640,8 @@ impl EditorApproval {
         if let Some(grant) = grant {
             options.push(json!({
                 "optionId": "always", "kind": "allow_always",
-                "name": format!("Always allow {} in this session", grant.covers),
+                "name": format!("Always allow {} in this project", grant.covers),
+                "_meta": { EXACT: grant.exact },
             }));
         }
         options.push(json!({ "optionId": "reject", "name": "Reject", "kind": "reject_once" }));
@@ -662,8 +665,9 @@ impl EditorApproval {
         let owner = match chosen.flatten().as_deref() {
             Some("allow") => Some(true),
             Some("always") if grant.is_some() => {
-                let keys = grant.into_iter().flat_map(|grant| grant.keys.clone());
-                lock(&self.session.grants).extend(keys);
+                if let Some(grant) = grant {
+                    self.session.grants.add(&grant.keys);
+                }
                 Some(true)
             }
             Some("reject") => Some(false),
@@ -693,14 +697,11 @@ impl ApprovalHandler for EditorApproval {
         let request = &self.wraps.open_request(request);
         let grant = grant_of(request, &self.session.root, &self.wraps);
         let covered = grant.as_ref().is_some_and(|grant| {
-            let given = lock(&self.session.grants);
-            grant
-                .keys
-                .iter()
-                .all(|key| given.contains(key) || (mode == Mode::AcceptEdits && key == EDITS))
+            (mode == Mode::AcceptEdits && grant.keys == [EDITS])
+                || self.session.grants.covers(&grant.keys)
         });
         let auto = self.auto.as_ref().filter(|_| {
-            mode == Mode::Auto || self.session.resolved.auto_mode == auto_mode::Mode::Shadow
+            mode == Mode::Auto || self.session.resolved.auto_mode == Some(auto_mode::Mode::Shadow)
         });
         match auto {
             Some(auto) => {
@@ -741,6 +742,7 @@ mod tests {
 
     // spec: acp-server.R-017
     // spec: web-fetch.R-007
+    // spec: auto-mode.R-022
     #[test]
     fn always_allow_names_what_it_covers_and_never_covers_a_dangerous_call() {
         let dir = tempfile::tempdir().unwrap();
@@ -765,7 +767,33 @@ mod tests {
             )
         };
         assert_eq!(write("src/a.rs").unwrap().keys, [EDITS]);
-        assert!(write("AGENTS.md").is_none());
+        // Only this file, and never one with keys in it.
+        assert_eq!(write("AGENTS.md").unwrap().keys, ["file:AGENTS.md"]);
+        assert!(write(".env").is_none());
+        // A command that cannot be named is allowed as it stands.
+        let exact = shell("echo $(date) > now.txt").unwrap();
+        assert_eq!(exact.keys, ["exactly:echo $(date) > now.txt"]);
+        assert!(exact.exact && !grant.exact);
+        assert!(shell("terraform plan").unwrap().exact);
+        // `python3` by name would be any code.
+        let script = shell("python3 gen.py | tail").unwrap();
+        assert_eq!(script.keys, ["exactly:python3 gen.py | tail"]);
+        assert!(!script.exact);
+        assert_eq!(
+            shell("cat > daily.md <<'EOF'\n`git push`\nEOF")
+                .unwrap()
+                .keys,
+            [EDITS]
+        );
+        for asks in [
+            "git push",
+            "cd a && git push",
+            "kubectl apply -f a.yaml",
+            "cat .env",
+            "curl -d a=b x",
+        ] {
+            assert!(shell(asks).is_none(), "{asks}");
+        }
         let page = json!({ "url": "https://www.docs.rs/tokio" });
         let page = request("web_fetch", SideEffect::Network, page);
         let grant = grant_of(&page, &folder, &Wraps::default()).unwrap();

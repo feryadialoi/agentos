@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use agentos::Config;
+use agentos::auto_mode::Mode;
 use agentos::config::{MascotColor, PermissionCards, ToolCallView};
 use anyhow::{Context as _, Result, anyhow};
 use jsonc_parser::ParseOptions;
@@ -24,6 +25,8 @@ pub enum Setting {
     Theme,
     /// How much of each tool call shows there.
     ToolCalls,
+    /// Whether auto mode decides in a chat, or the person does.
+    Permissions,
     /// How it asks there before a tool runs.
     PermissionCards,
     /// The color of the dragon there.
@@ -40,7 +43,7 @@ impl Setting {
     pub fn is_listed(self) -> bool {
         matches!(
             self,
-            Self::ToolCalls | Self::PermissionCards | Self::MascotColor
+            Self::ToolCalls | Self::Permissions | Self::PermissionCards | Self::MascotColor
         )
     }
 }
@@ -54,6 +57,7 @@ pub struct Settings {
     pub model: Option<String>,
     pub theme: Option<String>,
     pub tool_calls: ToolCallView,
+    pub permissions: Mode,
     pub permission_cards: PermissionCards,
     pub mascot_color: MascotColor,
     /// The file they are saved in, as it is shown.
@@ -66,6 +70,7 @@ impl Settings {
         let resolved = ResolvedConfig::resolve(folder, None, None, false, false)
             .map_err(|error| anyhow!(error))?;
         Ok(Self {
+            permissions: resolved.chat_mode(),
             user_nickname: resolved.user_nickname,
             agent_nickname: Some(resolved.agent_name),
             model: resolved.model,
@@ -84,6 +89,7 @@ impl Settings {
             Setting::Model => self.model.as_deref(),
             Setting::Theme => self.theme.as_deref(),
             Setting::ToolCalls => Some(self.tool_calls.as_str()),
+            Setting::Permissions => Some(self.permissions.as_str()),
             Setting::PermissionCards => Some(self.permission_cards.as_str()),
             Setting::MascotColor => Some(self.mascot_color.as_str()),
         }
@@ -124,7 +130,7 @@ fn save_in(file: &Path, setting: Setting, value: Option<&str>) -> Result<()> {
     written.with_context(|| format!("writing {}", file.display()))
 }
 
-fn write_private(file: &Path, text: &str) -> std::io::Result<()> {
+pub fn write_private(file: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -148,6 +154,7 @@ fn changed(text: &str, setting: Setting, value: Option<&str>) -> Result<String> 
         Setting::AgentNickname => put(&section(&top, "agent")?, "nickname", value),
         Setting::Theme => put(&top, "theme", value),
         Setting::ToolCalls => put(&top, "toolCalls", value),
+        Setting::Permissions => put(&section(&top, "permissions")?, "mode", value),
         Setting::PermissionCards => put(&top, "permissionCards", value),
         Setting::MascotColor => put(&top, "mascotColor", value),
         // It can be a section of its own too.
@@ -200,6 +207,7 @@ mod tests {
         let named = changed(&named, Setting::Model, Some("c/d")).unwrap();
         let named = changed(&named, Setting::ToolCalls, Some("collapsed")).unwrap();
         let named = changed(&named, Setting::PermissionCards, Some("letters")).unwrap();
+        let named = changed(&named, Setting::Permissions, Some("ask")).unwrap();
         // Every name in the list is one that loads.
         for color in MascotColor::ALL {
             let named = changed(&named, Setting::MascotColor, Some(color.as_str())).unwrap();
@@ -218,6 +226,7 @@ mod tests {
         assert_eq!(config.model_name().as_deref(), Some("c/d"));
         assert_eq!(config.tool_calls, Some(ToolCallView::Collapsed));
         assert_eq!(config.permission_cards, Some(PermissionCards::Letters));
+        assert_eq!(config.permissions.unwrap().mode, Some(Mode::Ask));
         assert_eq!(config.user.unwrap().nickname.unwrap(), "Aloi \"A\"");
         assert_eq!(config.agent.unwrap().nickname.unwrap(), "智能");
 

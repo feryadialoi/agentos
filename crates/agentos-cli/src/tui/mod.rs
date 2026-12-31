@@ -49,7 +49,7 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agentos::auto_mode::{AutoRun, CardAnswer, CardNote};
+use agentos::auto_mode::{AutoRun, CardAnswer, CardNote, Mode};
 use agentos::session::memory::MemoryStore;
 use agentos::session::{SessionStore, SessionSummary};
 use agentos::wraps::Wraps;
@@ -79,6 +79,7 @@ use crate::acp::content::Prompt;
 use crate::acp::mail::Letter;
 use crate::acp::records::Records;
 use crate::acp::stop_servers;
+use crate::allowed::Allowed;
 use crate::approval::{Grant, card_answer, grant_of, note_of_hook, warnings};
 use crate::chat_text;
 use crate::config_resolve::ResolvedConfig;
@@ -106,7 +107,7 @@ enum Msg {
     Models(Vec<String>),
     Servers(Vec<chat_text::Server>),
     Hooks(Vec<agentos::hooks::HookInfo>),
-    Approval(PendingApproval, oneshot::Sender<Answer>),
+    Approval(Box<PendingApproval>, oneshot::Sender<Answer>),
     /// A command printed this while it runs.
     Printed(String, Vec<u8>),
     /// The command of the person ended: its row, what it printed and how.
@@ -164,8 +165,8 @@ pub enum Behind {
 struct TuiApproval {
     tx: mpsc::UnboundedSender<Msg>,
     next_id: Mutex<u64>,
-    /// Keys of the grants given with "always allow".
-    always: Mutex<HashSet<String>>,
+    /// What the person always allows in this project.
+    always: Allowed,
     /// Auto-approve is on. A call that only a person can allow still asks.
     auto: std::sync::atomic::AtomicBool,
     folder: std::path::PathBuf,
@@ -226,9 +227,8 @@ impl TuiApproval {
     /// Nothing needs to be asked: "always allow" or auto-approve covers it.
     fn covered(&self, grant: Option<&Grant>) -> bool {
         grant.is_some_and(|grant| {
-            let always = self.always.lock().expect("always set");
-            self.auto.load(std::sync::atomic::Ordering::Relaxed)
-                || grant.keys.iter().all(|key| always.contains(key))
+            (!grant.exact && self.auto.load(std::sync::atomic::Ordering::Relaxed))
+                || self.always.covers(&grant.keys)
         })
     }
 
@@ -255,18 +255,18 @@ impl TuiApproval {
             risk: risk(request.side_effect).to_owned(),
             warnings: warnings(request, note.as_ref()),
             always: grant.map(|grant| grant.covers.clone()),
+            exact: grant.is_some_and(|grant| grant.exact),
             change: diff::Change::of_call(&request.tool, &request.input),
             question: None,
             draft: Default::default(),
         };
         // A dropped reply (TUI closed, run stopped) is no answer.
-        let answer = match self.tx.send(Msg::Approval(pending, reply)) {
+        let answer = match self.tx.send(Msg::Approval(Box::new(pending), reply)) {
             Ok(()) => answer.await.ok(),
             Err(_) => None,
         };
         if let (Some(Answer::Always), Some(grant)) = (&answer, grant) {
-            let mut always = self.always.lock().expect("always set");
-            always.extend(grant.keys.iter().cloned());
+            self.always.add(&grant.keys);
         }
         card_answer(answer.map(|answer| answer != Answer::Deny))
     }
@@ -854,7 +854,7 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
     let approval = Arc::new(TuiApproval {
         tx: tx.clone(),
         next_id: Mutex::new(0),
-        always: Mutex::new(HashSet::new()),
+        always: Allowed::of(&resolved.workspace),
         auto: std::sync::atomic::AtomicBool::new(false),
         folder: resolved
             .workspace
@@ -895,6 +895,7 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
             Some(client::start(agent, model, session, folder, caps.kitty, tx))
         }
         Behind::Here => {
+            app.auto_mode = resolved.chat_mode() == Mode::Auto;
             app.can_steer = true;
             app.has_shell = true;
             skills = chat_text::skills(&resolved);
@@ -1237,6 +1238,7 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
                                     .changes(&chat_text::Loaded::new(&now, &now_skills));
                                 (resolved, skills) = (now, now_skills);
                                 app.set_skills(skills.clone());
+                                app.auto_mode = resolved.chat_mode() == Mode::Auto;
                                 *approval.wraps.lock().expect("wraps") =
                                     resolved.extensions.wraps();
                                 let id = app.session.as_ref().map(|s| s.id.to_string());
@@ -1323,6 +1325,17 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
                         }
                     },
                     Effect::Hooks => app.set_hooks(resolved.hooks.list()),
+                    Effect::Allowed(back) => {
+                        // An agent behind ACP reads the same file.
+                        let always = &approval.always;
+                        if let Some(key) = back {
+                            app.toast(match always.forget(&key) {
+                                Ok(()) => format!("asks again: {}", crate::allowed::words(&key)),
+                                Err(error) => format!("not taken back: {error:#}"),
+                            });
+                        }
+                        app.set_allowed(always.keys());
+                    }
                     Effect::Fleet(follow) => {
                         if let Some(post) = &mut st.post {
                             post.look(follow, st.agent.as_ref(), &resolved, &tx);
@@ -1391,11 +1404,21 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
                             Ok(now) => {
                                 let counts =
                                     value.is_none() || now.get(setting) == value.as_deref();
+                                if client.is_none() && setting == Setting::Permissions {
+                                    resolved.auto_mode = Some(now.permissions);
+                                    app.auto_mode = now.permissions == Mode::Auto;
+                                }
                                 app.toast(match (counts, setting) {
                                     (false, _) => {
                                         "saved, but this project or the environment sets another one"
                                     }
                                     (true, Setting::Theme) => "saved",
+                                    (true, Setting::Permissions) if client.is_some() => {
+                                        "saved, for new sessions; shift+tab changes this one"
+                                    }
+                                    (true, Setting::Permissions) => {
+                                        "saved, from your next message on"
+                                    }
                                     (true, setting) if setting.is_listed() => "saved",
                                     (true, Setting::Model) => "saved, for new sessions",
                                     (true, _) => "saved, from your next message on",
@@ -1679,7 +1702,7 @@ fn handle_msg(
         }
         Msg::Approval(pending, reply) => {
             st.replies.insert(pending.id, reply);
-            app.approval_requested(pending)
+            app.approval_requested(*pending)
         }
         Msg::Printed(id, bytes) => {
             app.tool_printed(&id, &bytes);
@@ -1839,8 +1862,14 @@ fn start_run(
             }
             (None, None) => None,
         };
-        let auto =
-            crate::auto_cmd::for_run(&resolved, store.as_ref(), session, &prompt, Some(heard));
+        let auto = crate::auto_cmd::for_run(
+            &resolved,
+            crate::auto_cmd::For::Chat(resolved.model.as_deref()),
+            store.as_ref(),
+            session,
+            &prompt,
+            Some(heard),
+        );
         let auto = auto.await;
         let auto = match auto {
             Ok(auto) => auto,

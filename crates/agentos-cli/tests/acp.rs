@@ -302,7 +302,7 @@ async fn an_edit_shows_its_change_and_waits_for_the_person() {
 // spec: acp-server.R-012
 // spec: acp-server.R-017
 #[tokio::test]
-async fn a_command_shows_its_output_while_it_runs_and_can_be_allowed_for_the_session() {
+async fn a_command_shows_its_output_while_it_runs_and_can_be_allowed_for_good() {
     let run = |command: &str| call("shell", json!({ "command": command }));
     let home = Home::new([
         run("mkdir a; echo first; sleep 2; echo second"),
@@ -329,7 +329,7 @@ async fn a_command_shows_its_output_while_it_runs_and_can_be_allowed_for_the_ses
     assert_eq!(asked.len(), 2, "{asked:#?}");
     let always = asked[0]["options"][1]["name"].as_str().unwrap();
     assert!(
-        always.contains("`mkdir`") && always.contains("session"),
+        always.contains("`mkdir`") && always.contains("project"),
         "{always}"
     );
     assert!(!asked[1]["options"].to_string().contains("allow_always"));
@@ -654,6 +654,28 @@ async fn auto_mode_is_offered_when_it_is_configured() {
     assert!(!home.project().join("two.txt").exists());
 }
 
+// spec: auto-mode.R-020
+#[tokio::test]
+async fn only_our_own_chat_starts_in_auto_mode_by_itself() {
+    let home = Home::new([]).await;
+    let mut chat = abilities();
+    chat["_meta"] = json!({ "agentos": { "terminal": true } });
+    for (client, set, starts_in) in [
+        (chat.clone(), json!({}), "auto"),
+        (abilities(), json!({}), "default"),
+        (chat, json!({ "permissions": { "mode": "ask" } }), "default"),
+    ] {
+        home.configure(set.clone());
+        let mut editor = home.editor();
+        editor.hello(client).await;
+        let params = json!({ "cwd": home.project() });
+        let modes = editor.request("session/options", params).await["modes"].take();
+        assert_eq!(modes["currentModeId"], starts_in);
+        let is_offered = modes.to_string().contains("\"id\":\"auto\"");
+        assert_eq!(is_offered, set == json!({}));
+    }
+}
+
 // spec: acp-server.R-020
 #[tokio::test]
 async fn the_model_can_be_changed() {
@@ -931,7 +953,9 @@ async fn an_always_allow_through_a_gateway_covers_one_tool() {
     let (add, delete) = ("notion: add (gate)", "notion: delete (gate)");
     assert_eq!(titles, [add, delete, "gate.script", "gate.script"]);
     let first = asked[0].to_string();
-    assert!(first.contains("Always allow notion: add (gate) in this session"));
+    assert!(first.contains("Always allow notion: add (gate) in this project"));
+    // Deleting elsewhere asks each time.
+    assert!(!asked[1]["options"].to_string().contains("allow_always"));
     // What the person sees is the input of the real tool.
     assert_eq!(asked[0]["toolCall"]["rawInput"], json!({ "title": "milk" }));
     assert!(!asked[2]["options"].to_string().contains("allow_always"));
@@ -953,8 +977,10 @@ async fn an_always_allow_on_a_script_covers_the_tools_it_names() {
         script(json!(["notion__find"])),
         run("call", json!({ "name": "notion__add", "arguments": {} })),
         // A new one, a denied one, and none named.
-        script(json!(["notion__find", "notion__delete"])),
+        script(json!(["notion__find", "notion__edit"])),
         script(json!(["notion__find", "notion__drop"])),
+        // One that deletes elsewhere asks each time.
+        script(json!(["notion__find", "notion__delete"])),
         run("program", json!({ "code": "1" })),
         say("done"),
     ])
@@ -986,9 +1012,9 @@ async fn an_always_allow_on_a_script_covers_the_tools_it_names() {
         .iter()
         .map(|a| a["options"][1]["name"].as_str().unwrap())
         .collect();
-    let both = "Always allow notion: add (gate), notion: find (gate) in this session";
-    let new = "Always allow notion: delete (gate), notion: find (gate) in this session";
-    assert_eq!(always, [both, new, "Reject"]);
+    let both = "Always allow notion: add (gate), notion: find (gate) in this project";
+    let new = "Always allow notion: edit (gate), notion: find (gate) in this project";
+    assert_eq!(always, [both, new, "Reject", "Reject"]);
     // The card has the names and the script.
     let input = json!({ "tools": ["notion__add", "notion__find"], "code": "1" });
     assert_eq!(asked[0]["toolCall"]["rawInput"], input);

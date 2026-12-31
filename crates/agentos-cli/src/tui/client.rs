@@ -318,7 +318,9 @@ impl Inner {
                 "terminal": false,
                 "session": { "notices": {} },
                 "elicitation": { "form": {} },
-                "_meta": { "agentos": { "mail": true, "peers": true, "terminal": true } },
+                "_meta": { "agentos": {
+                    "mail": true, "peers": true, "terminal": true, "usage": true,
+                } },
             },
         });
         let answer = self.request("initialize", hello).await?;
@@ -529,6 +531,11 @@ impl Inner {
                         names.collect()
                     };
                     self.news(News::Agents(names("joined"), names("left")));
+                }
+            }
+            ("_agentos/plan_limits", None) => {
+                if let Ok(limits) = serde_json::from_value(params.clone()) {
+                    let _ = self.tx.send(Msg::Plan(limits));
                 }
             }
             ("_agentos/terminal", None) => {
@@ -1274,6 +1281,11 @@ fn show_update(app: &mut App, update: &Value, cwd: &std::path::Path) {
         "usage_update" => {
             if let Some(used) = update["used"].as_u64() {
                 app.used(used, update["size"].as_u64());
+            }
+            // Other agents do not say what came from the cache.
+            let parts = update["_meta"]["agentos.dev/usage"].clone();
+            if let Ok(usage) = serde_json::from_value(parts) {
+                app.since_open.add_call(&usage);
             }
         }
         "notice" => {

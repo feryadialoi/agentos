@@ -30,6 +30,10 @@ use super::{dragon, fleet, links, theme, themes};
 use crate::acp::records::ms_of;
 use crate::approval::shown_tool;
 use crate::settings::Setting;
+use crate::usage;
+
+/// Models that `/usage` lists, the most used first.
+const MODELS_SHOWN: usize = 5;
 
 /// What the event loop needs from the last frame for mouse handling.
 pub struct FrameInfo {
@@ -1398,14 +1402,43 @@ fn info_line(app: &App, cols: usize) -> Line<'static> {
         }
     }
     let wide = |spans: &[Span]| spans.iter().map(|s| width(&s.content)).sum::<usize>();
-    // Narrow: the model matters more.
+    // Narrow: the model matters more, and then the context.
     if wide(&left) + wide(&right) + 1 > cols {
         right.clear();
+    }
+    let mut plan = plan_note(app);
+    if !plan.is_empty() && !right.is_empty() {
+        plan.push(Span::raw("   "));
+    }
+    if wide(&left) + wide(&plan) + wide(&right) + 2 <= cols {
+        plan.append(&mut right);
+        right = plan;
     }
     let pad = cols.saturating_sub(wide(&left) + wide(&right));
     left.push(Span::raw(" ".repeat(pad)));
     left.extend(right);
     Line::from(left)
+}
+
+/// `5h 3% · week 43%`, for a model of the Claude plan. A window that is
+/// nearly used up stands out.
+fn plan_note(app: &App) -> Vec<Span<'static>> {
+    let now = now_ms();
+    let windows = app.plan_in_use().into_iter().flat_map(|p| &p.windows);
+    let known = windows.filter_map(|w| Some((usage::window_name(w), usage::percent(w, now)?)));
+    let mut note = Vec::new();
+    for (name, used) in known {
+        if !note.is_empty() {
+            note.push(Span::styled(" · ", theme::faint()));
+        }
+        let style = match used {
+            95.. => Style::default().fg(theme::ERR),
+            80.. => Style::default().fg(theme::WARN),
+            _ => theme::dim(),
+        };
+        note.push(Span::styled(format!("{name} {used}%"), style));
+    }
+    note
 }
 
 /// A bar of `cells` cells that goes from teal to red as it fills.
@@ -1661,21 +1694,105 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: usize) -> usize {
     first
 }
 
-/// Draws the tokens of the session and returns where the chart belongs.
-fn draw_usage(f: &mut Frame, app: &App, area: Rect) -> Option<Rect> {
-    let rows = if app.calls.is_empty() { 1 } else { 13 };
-    let inner = draw_sheet(f, area, "tokens of this session", rows).intersection(area);
-    if app.calls.is_empty() {
-        let text = Span::styled("nothing used yet: send a message first", theme::dim());
-        f.render_widget(Paragraph::new(text), inner);
-        return None;
+/// The Claude plan with a bar per window, then the tokens of this session
+/// and the last days as a table.
+fn usage_lines(app: &App, cols: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let now = now_ms();
+    if let Some(plan) = &app.plan {
+        let head = vec![Span::styled("Claude plan", theme::bold())];
+        let age = Span::styled(usage::age(plan, now), theme::faint());
+        lines.push(Line::from(apart(head, vec![age], cols)));
+        for window in &plan.windows {
+            let percent = usage::percent(window, now);
+            let mut line = vec![Span::raw(format!("{:<11}", usage::window_name(window)))];
+            line.extend(meter(
+                percent.unwrap_or_default(),
+                100,
+                (cols / 3).clamp(1, 30),
+            ));
+            let used = percent.map_or("   ?".into(), |used| format!("{used:>4}%"));
+            line.push(Span::styled(used, theme::bold()));
+            let resets = format!("  {}", usage::resets(window, now));
+            line.push(Span::styled(resets, theme::dim()));
+            lines.push(Line::from(line));
+        }
+        lines.push(Line::default());
     }
-    let [top, plot, bottom] = Layout::vertical([
-        Constraint::Length(2),
-        Constraint::Min(0),
-        Constraint::Length(1),
+
+    let history = match &app.history {
+        Some(Ok(history)) => Some(history),
+        _ => None,
+    };
+    // The names give way in a narrow window.
+    let name_cols = cols.saturating_sub(38).clamp(8, 34);
+    let row = |name: &str, total: &usage::Total, style: Style| {
+        let name = truncate(name, name_cols);
+        let pad = " ".repeat(name_cols.saturating_sub(width(&name)));
+        let numbers = format!(
+            "{:>9}{:>12}{:>9}{:>7}",
+            tokens(total.input_tokens),
+            usage::cache(total),
+            tokens(total.output_tokens),
+            total.count
+        );
+        Line::from(vec![
+            Span::styled(format!("{name}{pad}"), style),
+            Span::raw(numbers),
+        ])
+    };
+    let head = |last: &str| {
+        let words = format!("{:>9}{:>12}{:>9}{last:>7}", "input", "from cache", "output");
+        Line::styled(format!("{}{words}", " ".repeat(name_cols)), theme::dim())
+    };
+    if app.since_open.count > 0 {
+        lines.push(head("calls"));
+        lines.push(row("this session", &app.since_open, theme::bold()));
+        lines.push(Line::default());
+    }
+    if let Some(history) = history {
+        lines.push(head("runs"));
+        lines.push(row("today", &history.today, theme::bold()));
+        lines.push(row("last 7 days", &history.week, theme::bold()));
+        for (model, total) in history.models.iter().take(MODELS_SHOWN) {
+            lines.push(row(&format!("  {model}"), total, theme::dim()));
+        }
+        let hidden = history.models.len().saturating_sub(MODELS_SHOWN);
+        let more = match hidden {
+            0 => String::new(),
+            n => format!(" · {n} more models in `agentos usage`"),
+        };
+        let covers = format!("AgentOS in {}{more}", history.covers);
+        lines.push(Line::styled(truncate(&covers, cols), theme::faint()));
+    } else {
+        let text = match &app.history {
+            Some(Err(why)) => truncate(why, cols),
+            _ => "reading the last days…".into(),
+        };
+        lines.push(Line::styled(text, theme::dim()));
+    }
+    lines
+}
+
+/// Draws what was used and returns where the chart belongs.
+fn draw_usage(f: &mut Frame, app: &App, area: Rect) -> Option<Rect> {
+    let cols = area.width.saturating_sub(4) as usize;
+    let lines = usage_lines(app, cols);
+    let above = lines.len();
+    let chart = if app.calls.is_empty() { 0 } else { 11 };
+    let inner = draw_sheet(f, area, "usage", above + chart).intersection(area);
+    let [table, _, top, plot, bottom] = Layout::vertical([
+        Constraint::Length(above as u16),
+        Constraint::Length(u16::from(chart > 0)),
+        Constraint::Length(if chart > 0 { 2 } else { 0 }),
+        Constraint::Fill(1),
+        Constraint::Length(u16::from(chart > 0)),
     ])
     .areas(inner);
+    f.render_widget(Paragraph::new(lines), table);
+    if app.calls.is_empty() {
+        return None;
+    }
     // The chart is a picture.
     let plot = Rect {
         width: plot.width.min(super::graphics::MAX_COLS),
@@ -2229,6 +2346,67 @@ mod tests {
         assert_eq!(
             row.trim_end(),
             "⚠ This chat is not saved: PostgreSQL: 你好 is down."
+        );
+    }
+
+    // spec: usage.R-002, usage.R-003, usage.R-004, usage.R-005, usage.R-007
+    #[test]
+    fn the_plan_and_the_tokens_are_shown() {
+        use agentos_core::plan_limits::{PlanLimits, PlanWindow};
+        let window = |name: &str, used, hours: u64| PlanWindow {
+            name: name.into(),
+            used,
+            resets_at_ms: Some(now_ms() + hours * 3_600_000),
+        };
+        let mut app = sample();
+        app.set_plan(PlanLimits {
+            windows: vec![window("five_hour", 0.03, 2), window("seven_day", 0.97, 80)],
+            at_ms: now_ms() - 180_000,
+        });
+        // The model is not one of the plan.
+        app.on_plan = vec!["claude".into()];
+        let status = |s: &[String]| s.iter().any(|l| l.contains("5h 3% · week 97%"));
+        assert!(!status(&screen(&mut app, 130, 40)));
+        app.model = "claude/opus".into();
+        assert!(status(&screen(&mut app, 130, 40)));
+
+        app.since_open.add_call(&agentos_core::model::Usage {
+            input_tokens: 184_000,
+            output_tokens: 6_000,
+            cached_input_tokens: 167_000,
+        });
+        app.overlay = Some(Overlay::Usage);
+        let s = screen(&mut app, 100, 40);
+        let row = |s: &[String], word: &str| {
+            // The surface has a mark on its left.
+            let row = s
+                .iter()
+                .find(|l| l.trim_start_matches([' ', '▎']).starts_with(word));
+            row.unwrap_or_else(|| panic!("no {word}: {s:#?}")).clone()
+        };
+        assert!(row(&s, "Claude plan").ends_with("as of 3m ago"));
+        assert!(row(&s, "week").contains("97%  resets in 3d 8h"));
+        let session = row(&s, "this session");
+        for number in ["184.0k", "90%", "6.0k", "1"] {
+            assert!(session.contains(number), "{session}");
+        }
+        row(&s, "reading the last days");
+
+        let week = app.since_open;
+        app.history = Some(Ok(usage::History {
+            covers: "this folder".into(),
+            today: usage::Total::default(),
+            week,
+            models: (0..7).map(|n| (format!("claude/m{n}"), week)).collect(),
+            days: vec![0; usage::DAYS],
+        }));
+        let s = screen(&mut app, 100, 40);
+        assert!(row(&s, "today").contains('-'));
+        row(&s, "claude/m4");
+        assert!(!s.join("").contains("claude/m5"));
+        assert_eq!(
+            row(&s, "AgentOS in this folder").trim(),
+            "AgentOS in this folder · 2 more models in `agentos usage`"
         );
     }
 

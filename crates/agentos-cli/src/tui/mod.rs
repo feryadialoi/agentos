@@ -57,6 +57,7 @@ use agentos::{Agent, OutputView, RunOptions, RunToolPolicy, SessionId, SteerQueu
 use agentos_core::events::AgentEvent;
 use agentos_core::message::Message;
 use agentos_core::permission::{ApprovalHandler, ApprovalOutcome, PermissionRequest};
+use agentos_core::plan_limits::PlanLimits;
 use agentos_core::run_journal::{RunJournal, RunProgress};
 use agentos_core::tool::SideEffect;
 use agentos_mcp::client::Notice;
@@ -87,6 +88,7 @@ use crate::hooked::Hooked;
 use crate::last;
 use crate::mcp_sign_in;
 use crate::settings::{self, Setting, Settings};
+use crate::usage;
 use app::{Answer, App, Effect, PendingApproval};
 use post::{Listening, Post};
 use transcript::Entry;
@@ -124,6 +126,10 @@ enum Msg {
     Error(String),
     /// Stays on the screen, unlike an error.
     Warn(String),
+    /// How much of the Claude plan is used.
+    Plan(PlanLimits),
+    /// What the runs of the last days used.
+    Usage(Result<usage::History, String>),
     /// The configuration was read again, with this result.
     Reloaded(String),
     /// The system went from light to dark or back.
@@ -906,6 +912,10 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, open: Open) -> Resul
     app.transcript.fold = resolved.tool_calls.into();
     app.cards = resolved.permission_cards;
     app.mascot_color = resolved.mascot_color;
+    app.on_plan = on_plan(&resolved);
+    if let Some(limits) = usage::last_limits() {
+        app.set_plan(limits);
+    }
     let mut resolved = resolved;
     // Those of the agent here, to say what a reload changed.
     let mut skills = Vec::new();
@@ -922,6 +932,10 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, open: Open) -> Resul
             app.auto_mode = resolved.chat_mode() == Mode::Auto;
             app.can_steer = true;
             app.has_shell = true;
+            let told = tx.clone();
+            usage::follow_limits(move |limits| {
+                let _ = told.send(Msg::Plan(limits));
+            });
             skills = chat_text::skills(&resolved);
             app.set_skills(skills.clone());
             for problem in &resolved.hooks.warnings {
@@ -1265,6 +1279,7 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, open: Open) -> Resul
                                 let changes = chat_text::Loaded::new(&resolved, &skills)
                                     .changes(&chat_text::Loaded::new(&now, &now_skills));
                                 (resolved, skills) = (now, now_skills);
+                                app.on_plan = on_plan(&resolved);
                                 app.set_skills(skills.clone());
                                 app.auto_mode = resolved.chat_mode() == Mode::Auto;
                                 *approval.wraps.lock().expect("wraps") =
@@ -1373,6 +1388,27 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, open: Open) -> Resul
                         if let Some(post) = &st.post {
                             post.write((to, text), st.agent.clone(), tx.clone());
                         }
+                    }
+                    Effect::LoadUsage => {
+                        let (store, resolved) = (store.clone(), resolved.clone());
+                        let tx = tx.clone();
+                        tokio::spawn(async move {
+                            // Another AgentOS may have heard it since.
+                            if let Some(limits) = usage::last_limits() {
+                                let _ = tx.send(Msg::Plan(limits));
+                            }
+                            // The agent of `agentos code` keeps its sessions
+                            // where this configuration says.
+                            let store = match store {
+                                Some(store) => Ok(store),
+                                None => open_store(&resolved).await,
+                            };
+                            let history = match store {
+                                Ok(store) => usage::history(store.as_ref(), &resolved).await,
+                                Err(why) => Err(why),
+                            };
+                            let _ = tx.send(Msg::Usage(history));
+                        });
                     }
                     Effect::Gate(action) => {
                         let (resolved, tx) = (resolved.clone(), tx.clone());
@@ -1564,6 +1600,13 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, open: Open) -> Resul
     Ok(())
 }
 
+/// The names of the providers that answer from the Claude plan.
+fn on_plan(resolved: &ResolvedConfig) -> Vec<String> {
+    let kind = Some(agentos::config::ProviderKind::ClaudeCode);
+    let on_plan = resolved.providers.iter().filter(|(_, p)| p.kind == kind);
+    on_plan.map(|(name, _)| name.clone()).collect()
+}
+
 /// Keeps the open conversation as the last one of the folder: the person
 /// writes in it. One that is only in memory cannot be opened later.
 fn remember_last(app: &App, resolved: &ResolvedConfig) {
@@ -1682,6 +1725,14 @@ fn handle_msg(
             }
             app.session_created(s);
             remember_last(app, resolved);
+            Vec::new()
+        }
+        Msg::Plan(limits) => {
+            app.set_plan(limits);
+            Vec::new()
+        }
+        Msg::Usage(history) => {
+            app.history = Some(history);
             Vec::new()
         }
         Msg::Sessions(list) => {

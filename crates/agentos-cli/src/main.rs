@@ -22,6 +22,7 @@ mod skills_cmd;
 mod smoke_cmd;
 mod team_cmd;
 mod tui;
+mod usage;
 #[cfg(unix)]
 mod versus_cmd;
 mod worker;
@@ -163,6 +164,13 @@ enum Command {
     },
     /// Show the resolved configuration.
     Config,
+    /// What was used today and in the last 7 days, how much of it came from
+    /// the cache, and how much of the Claude plan is left.
+    Usage {
+        /// For a program: everything as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Session management.
     Session {
         #[command(subcommand)]
@@ -616,6 +624,10 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(Command::Undo { workspace }) => undo(workspace).await,
+        Some(Command::Usage { json }) => {
+            let (resolved, store) = stored_sessions().await?;
+            usage::run(&resolved, store.as_ref(), json).await
+        }
         Some(Command::Session { command }) => session_command(command).await,
         Some(Command::Mcp { command }) => {
             let resolved =
@@ -2108,6 +2120,12 @@ async fn agents_list() -> Result<()> {
 
 /// Transport construction shared by agent assembly and the `mcp` CLI.
 async fn session_command(command: SessionCommand) -> Result<()> {
+    let (resolved, store) = stored_sessions().await?;
+    show_sessions(command, &resolved, store.as_ref()).await
+}
+
+/// The configuration of this folder and its session store.
+async fn stored_sessions() -> Result<(ResolvedConfig, Arc<dyn SessionStore>)> {
     let resolved =
         ResolvedConfig::resolve(None, None, None, false, false).map_err(|e| anyhow::anyhow!(e))?;
     if !resolved.sessions_enabled {
@@ -2116,7 +2134,14 @@ async fn session_command(command: SessionCommand) -> Result<()> {
     let store = open_session_store(&resolved)
         .await
         .context("opening configured session store")?;
+    Ok((resolved, store))
+}
 
+async fn show_sessions(
+    command: SessionCommand,
+    resolved: &ResolvedConfig,
+    store: &dyn SessionStore,
+) -> Result<()> {
     match command {
         SessionCommand::List => {
             let sessions = store.list_sessions().await.context("listing sessions")?;

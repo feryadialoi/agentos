@@ -58,7 +58,7 @@ pub mod session {
     pub use agentos_session::memory;
     pub use agentos_session::postgres;
     pub use agentos_session::sqlite;
-    pub use agentos_session::{RunSummary, SessionError, SessionStore, SessionSummary};
+    pub use agentos_session::{RunSummary, SessionError, SessionStore, SessionSummary, UsageSlice};
 }
 
 pub use crate::builder::{AgentBuilder, ModelFallback};

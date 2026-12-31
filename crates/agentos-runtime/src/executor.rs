@@ -26,7 +26,7 @@ use agentos_core::permission::{
 use agentos_core::provider::{Provider, ProviderError};
 use agentos_core::run_journal::{Resumption, RunJournal, RunProgress, SavedResult};
 use agentos_core::state::AgentState;
-use agentos_core::tool::{SideEffect, ToolContext, ToolError, ToolOutput};
+use agentos_core::tool::{SideEffect, ToolContext, ToolError, ToolOutput, without_about};
 
 use agentos_session::SessionStore;
 
@@ -372,7 +372,7 @@ impl RepeatTracker {
         };
         let key = (
             name.to_owned(),
-            input.to_string(),
+            without_about(name, input).to_string(),
             content.clone(),
             *is_error,
         );
@@ -676,7 +676,7 @@ impl RunSoFar {
             let tool = registry.get(name);
             if let Some(end) = saved.calls.get(id) {
                 // It started, so a person had allowed any earlier one.
-                so_far.uncertain.retain(|(n, i)| (n, i) != (name, input));
+                so_far.is_certain(name, input);
                 if end.is_none() && !tool.as_ref().is_some_and(|tool| tool.repeatable()) {
                     so_far.uncertain.push((name.clone(), input.clone()));
                 }
@@ -725,7 +725,14 @@ impl RunSoFar {
     }
 
     fn is_uncertain(&self, name: &str, input: &serde_json::Value) -> bool {
-        self.uncertain.iter().any(|(n, i)| n == name && i == input)
+        let mut calls = self.uncertain.iter();
+        calls.any(|(n, i)| n == name && without_about(n, i) == without_about(name, input))
+    }
+
+    /// The call is not one of those any more: a person has allowed it.
+    fn is_certain(&mut self, name: &str, input: &serde_json::Value) {
+        self.uncertain
+            .retain(|(n, i)| n != name || without_about(n, i) != without_about(name, input));
     }
 }
 
@@ -2424,7 +2431,7 @@ impl Executor {
                     .await;
                     match resolved {
                         Some(Some(ApprovalOutcome::Approved)) => {
-                            so_far.uncertain.retain(|(n, i)| (n, i) != (name, asked));
+                            so_far.is_certain(name, asked);
                             Clearance::Run
                         }
                         Some(Some(ApprovalOutcome::Denied)) => {

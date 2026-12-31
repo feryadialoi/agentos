@@ -597,6 +597,9 @@ pub struct App {
     /// the entry it belongs to and which row of it. Another width breaks
     /// lines elsewhere, and the view stays at that entry.
     pub reading: (u16, Option<(usize, usize)>),
+    /// How many rows there were from that one on. Steps fold away above and
+    /// below it, and it must not move for that.
+    pub rows_below: usize,
     /// Keep this first visible row at the next frame (after a click
     /// expands or collapses a tool, so the clicked row does not move).
     pub hold_top: Option<usize>,
@@ -706,6 +709,7 @@ impl App {
             scroll: 0,
             last_total: 0,
             reading: (0, None),
+            rows_below: 0,
             hold_top: None,
             composer_drag: false,
             last_click: None,
@@ -2346,10 +2350,9 @@ impl App {
                     ToolStatus::Requested,
                 ));
             }
-            AgentEvent::ToolApprovalRequested { call } => {
-                self.transcript
-                    .update_tool(&call.id, |t| t.status = ToolStatus::Approval);
-            }
+            // Auto mode may answer it: only a card is for the person. That
+            // can come before this event or after it.
+            AgentEvent::ToolApprovalRequested { .. } => self.mark_what_waits(),
             AgentEvent::ToolCallResolved { call_id, approved } if !approved => {
                 self.transcript
                     .update_tool(&call_id, |t| t.status = ToolStatus::Denied);
@@ -2726,8 +2729,28 @@ impl App {
             return vec![Effect::Answer(approval.id, Answer::Allow)];
         }
         self.approvals.push_back(approval);
+        self.mark_what_waits();
         self.scroll = 0;
         Vec::new()
+    }
+
+    /// Shows which calls wait for the person: those with a card.
+    fn mark_what_waits(&mut self) {
+        let has_card = |t: &Tool| {
+            let mut cards = self.approvals.iter();
+            cards.any(|card| card.tool == t.name && card.input == t.input)
+        };
+        let waits = |entry: &Entry| match entry {
+            Entry::Tool(t) if t.status == ToolStatus::Requested && has_card(t) => {
+                Some(t.id.clone())
+            }
+            _ => None,
+        };
+        let ids: Vec<String> = self.transcript.entries().filter_map(waits).collect();
+        for id in ids {
+            self.transcript
+                .update_tool(&id, |t| t.status = ToolStatus::Approval);
+        }
     }
 
     fn answer(&mut self, answer: Answer) -> Vec<Effect> {
@@ -3655,6 +3678,31 @@ mod tests {
             exact: false,
             draft: Draft::default(),
         }
+    }
+
+    #[test]
+    fn only_a_call_with_a_card_waits_for_the_person() {
+        let mut app = ready();
+        for (id, command) in [("a", "ls"), ("b", "make")] {
+            app.add_tool(Tool::new(
+                id.into(),
+                "shell".into(),
+                json!({ "command": command }),
+                ToolStatus::Requested,
+            ));
+        }
+        let status = |app: &App| -> Vec<ToolStatus> {
+            let tools = app.transcript.entries().filter_map(|entry| match entry {
+                Entry::Tool(t) => Some(t.status),
+                _ => None,
+            });
+            tools.collect()
+        };
+        app.mark_what_waits();
+        assert_eq!(status(&app), [ToolStatus::Requested; 2]);
+        app.approval_requested(approval(1));
+        let expected = [ToolStatus::Approval, ToolStatus::Requested];
+        assert_eq!(status(&app), expected);
     }
 
     // spec: agentos-code.R-021

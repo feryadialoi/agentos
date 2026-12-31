@@ -45,15 +45,22 @@ flowchart LR
   reads the message first and calls again what is still right. Auto mode counts these messages as the person's words.
   Esc stops the turn and puts unread messages back into the input; what a stopped command had printed stays in its
   details.
-- **Tool calls** are one row each; a click or Ctrl+O shows input and result. A running command shows its last 4
+- **Tool calls** are one row each; a click or Ctrl+O shows input and result. A command or a script shows what it is
+  for, in the words of the model (`about`), and the command itself once it is open. A running command shows its last 4
   lines, whole lines only, known secrets masked, without color codes. A task list is shown as a list, the newest
-  one open.
+  one open. A call that waits longer than a second for its turn or for the check of auto mode says "checking 3.2s".
+- **Steps fold together** (`Transcript::groups`). While the agent works, the newest 3 finished steps keep a row and the
+  ones before stand in one: "✓ 5 steps  Read the logs · Match the accounts". Once it writes its answer or goes on to
+  another kind of step, two or more go into that row, with the thinking between them. A click opens it. A step that
+  failed, changed a file, found a problem or was opened by the person keeps its own row. With `expanded` nothing folds.
 - **How much of a call shows** is the setting `toolCalls`: `collapsed`, `preview` or `expanded`. `/config` changes it
   for good, Ctrl+O and `/tools` until the chat ends.
 - **Cards.** Asked when the rules of the configuration say so. One answer per row: arrows and enter, a number, or a
   click; esc denies. In the last row the person writes what to do instead: the call is denied and the words go into
   the running turn (`App::tell`). With `permissionCards: "letters"` the answers are in one row, for the keys `y`, `a`
-  and `n`. Cut-off text is announced ("… 2 more lines"), and a risky call says why it is risky. "Always" covers
+  and `n`. The input of an MCP tool stands there as lines without the marks of JSON, and what it saves to a memory comes
+  first. A command is always shown itself, not only what the model says about it.
+  Cut-off text is announced ("… 2 more lines"), and a risky call says why it is risky. "Always" covers
   what the card names, in this project, until `/allowed` takes it back. It is kept in
   `~/.config/agentos/always-allowed.json` (`allowed.rs`). A call that always asks has no "always"
   ([Auto mode](auto-mode.md)).

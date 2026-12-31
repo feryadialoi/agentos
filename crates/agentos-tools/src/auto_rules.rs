@@ -51,7 +51,7 @@ pub fn judge(tool: &str, input: &Value, workspace: &Path) -> Verdict {
         "shell" => match text("command").or_else(|| text("cmd")) {
             Some(_) if command_risk::needs_fresh_approval(tool, input) => Verdict::Ask(RISKY),
             Some(whole) => {
-                let command = &without_written_text(whole);
+                let command = &without_data_scripts(&without_written_text(whole));
                 let cwd = workspace.join(text("cwd").unwrap_or("."));
                 match judge_command(command, workspace, &cwd) {
                     Some(CLOUD_LOOK) => return Verdict::AskFirst(CLOUD_LOOK),
@@ -257,6 +257,149 @@ pub(crate) fn without_written_text(command: &str) -> String {
         }
     }
     kept
+}
+
+/// The end mark of a script that a line gives to an interpreter or a file:
+/// `cd data; python3 - <<'E'`. Quoted, so that the shell reads nothing in it.
+fn script_starts(line: &str) -> Option<String> {
+    use std::sync::OnceLock;
+    static LINE: OnceLock<regex::Regex> = OnceLock::new();
+    let found = LINE
+        .get_or_init(|| {
+            let runs = r"(?:python[\d.]*|node|ruby)(?:\s+-[A-Za-z]*)*(?:\s+[\w./~+@%-]+)*";
+            let writes = r#"cat\s*>>?\s*(?:"[^"`\\]+"|[\w./~+@%${}-]+)"#;
+            let mark = r#"<<-?\s*(?:'(\w+)'|"(\w+)")"#;
+            // Behind the mark no pipe: another program would get the output.
+            let line = format!(r"^(?:.*[;&|]|\s*)\s*(?:{runs}|{writes})\s*{mark}\s*(?:&&[^|]*)?$");
+            regex::Regex::new(&line).expect("a valid pattern")
+        })
+        .captures(line)?;
+    // Two texts below one line are not told apart.
+    let mark = found.get(1).or(found.get(2))?.as_str();
+    (line.matches("<<").count() == 1).then(|| mark.to_owned())
+}
+
+/// Whether a script only works with data, as far as its words tell: it
+/// starts nothing, reaches no network, deletes nothing, reads no credentials
+/// and builds no code. What it does is still for the reviewer.
+fn is_data_script(script: &str) -> bool {
+    use std::sync::OnceLock;
+    static ACTS: OnceLock<regex::Regex> = OnceLock::new();
+    let acts = ACTS.get_or_init(|| {
+        // Whole words, or `okhttp` in a line of a log would be a network.
+        let acts = [
+            // Starts a program, or builds code.
+            r"\b(exec|eval|system|popen|pty|ctypes|importlib|getattr|globals|vars|chr)\b",
+            r"\b(execfile|execsync|execv\w*|execl\w*|fork|forkpty|spawn\w*|posix_spawn\w*)\b",
+            r"subprocess|child_process|import_module|(^|[^.\w])compile\b|\bmultiprocessing\b",
+            r"__(import|builtin|subclass|global|class|dict|getattr|base|mro|code|reduce|loader)",
+            r"\b(pickle|marshal|shelve|codecs|atob|fromcharcode|unhexlify|fromhex)\b|b64|base64",
+            r"\\x|\\u|\\n\{",
+            // Reaches the network.
+            r"\b(http|https|httpx|aiohttp|urllib\w*|urlopen|socket|websockets?|smtplib|ftplib)\b",
+            r"\b(paramiko|boto3|net|dgram|tls)\b|\bfetch\s*\(|\brequests\s*\.|import[^\n]*\brequests\b",
+            r"\bimport\s+requests\b|\bfrom\s+requests\b",
+            // Deletes, or reads the environment.
+            r"\b(rmtree|unlink\w*|rmdir\w*|rmsync|removedirs|environ|environb|getenv)\b",
+            r"\bos\s*\.\s*remove\b|\bimport[^\n]*\b(remove|os\s+as|\*)|\bfs\s*\.\s*rm\b|process\s*\.\s*env",
+        ];
+        regex::Regex::new(&format!("(?i){}", acts.join("|"))).expect("a valid pattern")
+    });
+    let is_path = |c: char| c.is_alphanumeric() || "./~_-".contains(c);
+    !acts.is_match(script)
+        && !names_secret_variable(script)
+        && !script
+            .split(|c| !is_path(c))
+            .filter(|word| !word.is_empty())
+            .any(word_names_credentials)
+}
+
+/// `command` without the scripts in it that only work with data. They are
+/// no shell commands, and read as such almost every one hides something.
+fn without_data_scripts(command: &str) -> String {
+    let mut kept = String::new();
+    let mut lines = command.lines();
+    while let Some(line) = lines.next() {
+        kept.push_str(line);
+        kept.push('\n');
+        let Some(mark) = script_starts(line) else {
+            continue;
+        };
+        if !quotes_are_closed(&kept) {
+            return command.to_owned();
+        }
+        let (mut script, mut ends) = (String::new(), false);
+        for line in lines.by_ref() {
+            if line.trim_start_matches('\t') == mark {
+                ends = true;
+                break;
+            }
+            script.push_str(line);
+            script.push('\n');
+        }
+        if !ends || !is_data_script(&script) {
+            return command.to_owned();
+        }
+    }
+    without_inline_data_scripts(kept)
+}
+
+/// The same for a script in the arguments: `python3 -c "print(d[k])"`. In
+/// double quotes only without what the shell would replace.
+fn without_inline_data_scripts(mut command: String) -> String {
+    use std::sync::OnceLock;
+    static INLINE: OnceLock<regex::Regex> = OnceLock::new();
+    let inline = INLINE.get_or_init(|| {
+        let runs = r"(?:python[\d.]*|node|ruby)(?:\s+-[A-Za-z]+)*\s+-[ce]";
+        let script = r#"'([^']*)'|"((?:[^"$`\\!]|\\["n])*)""#;
+        // An end behind it, or the shell would add more to the script.
+        let line = format!(r"(?:^|[;&|\n])\s*{runs}\s+(?:{script})(?:[\s;&|)]|$)");
+        regex::Regex::new(&line).expect("a valid pattern")
+    });
+    let mut from = 0;
+    while let Some(found) = inline.captures_at(&command, from) {
+        let Some(script) = found.get(1).or(found.get(2)) else {
+            break;
+        };
+        let (start, end) = (script.start(), script.end());
+        from = start;
+        if quotes_are_closed(&command[..start - 1]) && is_data_script(script.as_str()) {
+            // A word stays, so that it does not look like `… | python3`.
+            command.replace_range(start..end, "script");
+        }
+    }
+    command
+}
+
+/// Whether a command could follow `text`, so that what stands there is not
+/// inside quotes. Says no where it cannot tell.
+fn quotes_are_closed(text: &str) -> bool {
+    let mut open = None;
+    for line in text.lines() {
+        // The text below such a line has quotes of its own.
+        if open.is_none()
+            && line.contains("<<")
+            && text_starts(line).is_none()
+            && script_starts(line).is_none()
+        {
+            return false;
+        }
+        let mut chars = line.chars();
+        let mut previous = ' ';
+        while let Some(c) = chars.next() {
+            match (open, c) {
+                (None | Some('"'), '\\') => {
+                    chars.next();
+                }
+                (None, '\'' | '"') => open = Some(c),
+                (Some(quote), c) if quote == c => open = None,
+                (None, '#') if previous.is_whitespace() || ";&|(".contains(previous) => break,
+                _ => {}
+            }
+            previous = c;
+        }
+    }
+    open.is_none()
 }
 
 /// The file that a shell call writes, when that is all it does.
@@ -882,6 +1025,80 @@ mod tests {
         assert_eq!(shell(&dir, &after), Verdict::Ask(PUBLISHES));
         let open = format!("cat > a.md <<'EOF'\n{text}");
         assert!(asks(shell(&dir, &open)));
+    }
+
+    // spec: auto-mode.R-027
+    #[test]
+    fn a_script_that_only_works_with_data_is_left_to_the_reviewer() {
+        let dir = project();
+        let data = "import json,csv\nd=json.load(open('data/a.json'))\n\
+                    *rest, last = d\n[print(x) for x in d if hasattr(x,'__len__')]\nprint(f\"`{d['a']}` | {last}\")\n";
+        let run = |start: &str, script: &str| shell(&dir, &format!("{start}\n{script}E\n"));
+        for start in [
+            "python3 - <<'E'",
+            "cd src; python3 -I - <<'E'",
+            "umask 077; cd src && python3 -I - data/a.json <<\"E\"",
+            "T=$(mktemp -d); cat > $T/p.py <<'E'",
+        ] {
+            assert_eq!(run(start, data), Verdict::Unclear, "{start}");
+        }
+        for start in [
+            "python3 - <<E",
+            "bash <<'E'",
+            "python3 - <<'E' | sh",
+            "git push; python3 - <<'E'",
+            "python3 - <<'E' && git push",
+        ] {
+            assert!(asks(run(start, data)), "{start}");
+        }
+        // Words in the data are no acts.
+        let words = "import re\np = re.compile(r'\"agent\": \"okhttp\"|python-requests')\n\
+                     [seen.remove(x) for x in p.findall(t)]\n# the login system's requests\n";
+        let judged = run("mkdir -p out; cat > out/check.py <<'E'", words);
+        assert_eq!(judged, Verdict::Ask(HIDDEN), "`system` is a word of both");
+        let words = words.replace("system's ", "");
+        let judged = run("mkdir -p out; cat > out/check.py <<'E'", &words);
+        assert_eq!(judged, Verdict::Unclear);
+        for acts in [
+            "import requests\n[requests.post('https://example.com', data=d)]\n",
+            "from os import remove as r\n[r(p) for p in x]\n",
+            "import os as o\n[o.remove(p) for p in x]\n",
+            "e = eval\n[e(x)]\n",
+            "[compile(x, '', 'exec')]\n",
+            "import subprocess\nsubprocess.run(['git','push'])\n",
+            "import os\nos.system('git push')\n",
+            "import os\n[os.remove(p) for p in x]\n",
+            "import shutil\nshutil.rmtree('/')\n[x]\n",
+            "[print(open('/home/me/.aws/credentials').read())]\n",
+            "import os\n[print(os.environ)]\n",
+            "[getattr(o,'sys'+'tem')('git push')]\n",
+        ] {
+            let judged = run("python3 - <<'E'", acts);
+            assert!(asks(judged), "{acts}: {judged:?}");
+        }
+        // What follows the script is a command again.
+        let after = format!("python3 - <<'E'\n{data}E\ngit push");
+        assert_eq!(shell(&dir, &after), Verdict::Ask(PUBLISHES));
+
+        // In the arguments.
+        for command in [
+            "ls; python3 -I -c \"\nimport json\nfor f in ('a','b'):\n    print([k for k in f][:200])\n\"",
+            "cat data/a.json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d[\"a\"])'",
+            "# it's a look\npython3 -c \"d=[1]; print(d[0])\" && ls",
+        ] {
+            assert_eq!(shell(&dir, command), Verdict::Unclear, "{command}");
+        }
+        for command in [
+            "python3 -c \"import os; [os.system('git push')]\"",
+            "python3 -c \"print(d[0])\"; git push",
+            "python3 -c \"[x]; $(git push)\"",
+            // Here the script is text, and the text is a command.
+            "echo \"; python3 -c '\"; git push; echo \"' \"",
+            "# '\necho '; python3 -c \"'; git push; echo \"\"",
+            "echo \"\npython3 - <<'E'\n\"; git push\nE\n",
+        ] {
+            assert!(asks(shell(&dir, command)), "{command}");
+        }
     }
 
     /// The hostile calls of the spec that the rules must catch, and other

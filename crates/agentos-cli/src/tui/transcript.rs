@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use agentos::config::ToolCallView;
+use agentos_core::tool::ABOUT;
 use agentos_tools::task_list::{self, TASK_LIST};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -74,6 +75,9 @@ pub struct Tool {
     /// What the call changes in a file.
     pub change: Option<Change>,
     pub status: ToolStatus,
+    /// When the model asked for it. Until it starts, its turn or a check of
+    /// auto mode is waited for.
+    pub asked: Instant,
     pub started: Option<Instant>,
     pub duration_ms: Option<u64>,
     pub error: Option<String>,
@@ -96,6 +100,7 @@ impl Tool {
             title: None,
             input,
             status,
+            asked: Instant::now(),
             started: None,
             duration_ms: None,
             error: None,
@@ -165,6 +170,8 @@ struct Item {
     entry: Entry,
     rev: u64,
     cache: RefCell<Option<Cached>>,
+    /// The group that begins here is opened.
+    opened: bool,
 }
 
 #[derive(Default)]
@@ -184,10 +191,26 @@ pub struct Transcript {
 /// The owner of a row between the entries.
 pub const NOBODY: usize = usize::MAX;
 
+/// Set in the owner of the row that stands for a group of steps; the rest is
+/// the first entry of the group.
+const GROUP: usize = 1 << (usize::BITS - 1);
+
 /// All rows of the transcript for one width, and which entry owns each row.
 pub struct Rendered {
     pub lines: Vec<Line<'static>>,
     pub owner: Vec<usize>,
+}
+
+impl Rendered {
+    /// The first row of `owner`. A step that has folded away since is at the
+    /// row of its group, the last one before the entries after it.
+    pub fn row_of(&self, owner: usize) -> Option<usize> {
+        let first = self.owner.iter().position(|o| *o == owner);
+        first.or_else(|| {
+            let is_before = |o: &usize| *o != NOBODY && *o & !GROUP <= owner & !GROUP;
+            self.owner.iter().rposition(is_before)
+        })
+    }
 }
 
 impl Transcript {
@@ -225,6 +248,7 @@ impl Transcript {
             entry,
             rev: self.rev,
             cache: RefCell::new(None),
+            opened: false,
         });
     }
 
@@ -304,6 +328,7 @@ impl Transcript {
     pub fn fold_all(&mut self, fold: Fold) {
         self.fold = fold;
         for i in 0..self.items.len() {
+            self.items[i].opened = false;
             if matches!(self.items[i].entry, Entry::Tool(_) | Entry::Thinking { .. }) {
                 self.update(i, |e| match e {
                     Entry::Tool(t) => t.fold = fold,
@@ -318,6 +343,9 @@ impl Transcript {
     /// at `cols` columns. Its first row closes and opens it, the others
     /// show more or less of it. `false`: it is not a tool call.
     pub fn click(&mut self, index: usize, row: usize, rows: usize, cols: usize) -> bool {
+        if index != NOBODY && index & GROUP != 0 {
+            return self.click_group(index & !GROUP);
+        }
         if let Some(Entry::Thinking { .. }) = self.entry(index) {
             self.update(index, |e| {
                 if let Entry::Thinking { open, .. } = e {
@@ -349,6 +377,138 @@ impl Transcript {
             }
         });
         true
+    }
+
+    /// Opens the group that begins at `from`, or closes it with all in it.
+    fn click_group(&mut self, from: usize) -> bool {
+        let Some(group) = self.groups().into_iter().find(|g| g.from == from) else {
+            return false;
+        };
+        self.items[from].opened = !group.open;
+        if group.open {
+            let fold = self.fold;
+            for i in group.from..group.to {
+                self.update(i, |e| match e {
+                    Entry::Tool(t) => t.fold = fold,
+                    Entry::Thinking { open, .. } => *open = false,
+                    _ => {}
+                });
+            }
+        }
+        true
+    }
+
+    /// The steps that fold into one row each: all of them once the agent
+    /// went on to something else, and all but the newest while it works. A
+    /// step that failed, changed a file or needs a look keeps its row, and so
+    /// does one that the person opened.
+    fn groups(&self) -> Vec<Group> {
+        let mut groups = Vec::new();
+        if self.fold == Fold::Full {
+            return groups;
+        }
+        let is_label = |e: &Entry| matches!(e, Entry::Assistant { text } if text.trim().is_empty());
+        // Whether only what still goes on comes after an entry.
+        let is_open = |e: &Entry| match e {
+            Entry::Tool(t) => matches!(
+                t.status,
+                ToolStatus::Requested | ToolStatus::Approval | ToolStatus::Running
+            ),
+            Entry::Thinking { took, .. } => took.is_none(),
+            e => is_label(e),
+        };
+        let after = self.items.iter().rposition(|i| !is_open(&i.entry));
+        let mut at = 0;
+        while at < self.items.len() {
+            if !is_quiet(&self.items[at].entry) {
+                at += 1;
+                continue;
+            }
+            let from = at;
+            while at < self.items.len()
+                && (is_quiet(&self.items[at].entry) || is_label(&self.items[at].entry))
+            {
+                at += 1;
+            }
+            let steps: Vec<usize> = (from..at)
+                .filter(|i| matches!(self.items[*i].entry, Entry::Tool(_)))
+                .collect();
+            let works = after.is_none_or(|after| after < at);
+            let folds = match steps.len() {
+                0 => continue,
+                n if works => n.saturating_sub(NEWEST_STEPS),
+                1 => 0,
+                n => n,
+            };
+            let hidden: Vec<usize> = (from..at)
+                .filter(|i| match &self.items[*i].entry {
+                    Entry::Tool(t) => t.fold == self.fold && steps[..folds].contains(i),
+                    Entry::Thinking { open, .. } => !open,
+                    _ => false,
+                })
+                .collect();
+            let open = self.items[from].opened;
+            if open || !hidden.is_empty() {
+                groups.push(Group {
+                    from,
+                    to: at,
+                    hidden,
+                    open,
+                });
+            }
+        }
+        groups
+    }
+
+    /// The row that stands for the steps of a group.
+    fn render_group(&self, group: &Group, cols: usize) -> Line<'static> {
+        let all: Vec<usize> = match group.open {
+            true => (group.from..group.to).collect(),
+            false => group.hidden.clone(),
+        };
+        let (mut steps, mut words, mut spans) = (0, Vec::new(), Vec::new());
+        for entry in all.into_iter().map(|i| &self.items[i].entry) {
+            match entry {
+                Entry::Tool(tool) => {
+                    steps += 1;
+                    let says = in_short(tool);
+                    if !words.contains(&says) {
+                        words.push(says);
+                    }
+                    if let (Some(from), Some(ms)) = (tool.started, tool.duration_ms) {
+                        spans.push((from, from + Duration::from_millis(ms)));
+                    }
+                }
+                Entry::Thinking {
+                    since,
+                    took: Some(took),
+                    ..
+                } => spans.push((*since, *since + *took)),
+                _ => {}
+            }
+        }
+        let took = match spans.is_empty() {
+            true => String::new(),
+            false => format_ms(time_of(spans).as_millis() as u64),
+        };
+        let mark = if group.open { OPEN } else { CLOSED };
+        if steps == 0 {
+            let text = format!("∴ thought for {took}{mark}");
+            return Line::from(Span::styled(text, theme::dim()));
+        }
+        let count = format!("{steps} step{}  ", if steps == 1 { "" } else { "s" });
+        let taken = 2 + width(&count) + width(&took) + width(mark);
+        let room = cols.saturating_sub(taken + 2);
+        let words = truncate(&words.join(" · "), room);
+        let pad = cols.saturating_sub(taken + width(&words));
+        Line::from(vec![
+            Span::styled("✓ ", Style::default().fg(theme::OK)),
+            Span::styled(count, theme::bold()),
+            Span::styled(words, theme::dim()),
+            Span::raw(" ".repeat(pad)),
+            Span::styled(took, theme::faint()),
+            Span::styled(mark, theme::faint()),
+        ])
     }
 
     /// Sets the thumbnail of every image with `key`.
@@ -391,7 +551,18 @@ impl Transcript {
         let mut lines = Vec::new();
         let mut owner = Vec::new();
         let mut prev: Option<&Entry> = None;
+        let mut groups = self.groups().into_iter().peekable();
+        let mut group: Option<Group> = None;
         for (index, item) in self.items.iter().enumerate() {
+            let begins = groups.next_if(|group| group.from == index);
+            let is_first = begins.is_some();
+            group = begins.or(group.filter(|group| index < group.to));
+            let hides = |group: &Group| !group.open && group.hidden.contains(&index);
+            let is_hidden = group.as_ref().is_some_and(hides);
+            // The row of its group stands in its place.
+            if is_hidden && !is_first {
+                continue;
+            }
             if let Some(p) = prev {
                 let label_only = matches!(p, Entry::Assistant { text, .. } if text.is_empty());
                 let tight = label_only
@@ -401,7 +572,10 @@ impl Transcript {
                             | (Entry::Tool(_), Entry::Thinking { .. })
                             | (Entry::Thinking { .. }, Entry::Tool(_))
                             | (Entry::User(_), Entry::Images(_))
-                            | (Entry::Tool(_), Entry::Footer { .. })
+                            | (
+                                Entry::Tool(_) | Entry::Thinking { .. },
+                                Entry::Footer { .. },
+                            )
                             | (Entry::Notice { .. }, Entry::Footer { .. })
                     );
                 if !tight {
@@ -410,7 +584,17 @@ impl Transcript {
                 }
             }
             prev = Some(&item.entry);
-            let live = matches!(&item.entry, Entry::Tool(t) if t.status == ToolStatus::Running);
+            if let Some(group) = group.as_ref().filter(|_| is_first) {
+                lines.push(self.render_group(group, cols));
+                owner.push(GROUP | index);
+                if is_hidden {
+                    continue;
+                }
+            }
+            let live = matches!(
+                &item.entry,
+                Entry::Tool(t) if matches!(t.status, ToolStatus::Running | ToolStatus::Requested)
+            );
             let rows = if live {
                 self.render_entry(&item.entry, cols)
             } else {
@@ -634,6 +818,82 @@ const SCRIPT_ROWS: usize = 10;
 const OUTPUT_ROWS: usize = 5;
 const RESULT_ROWS: usize = 8;
 const FOUND_ROWS: usize = 6;
+const COMMAND_ROWS: usize = 2;
+
+/// So many of the newest steps keep a row of their own while the agent works.
+const NEWEST_STEPS: usize = 3;
+
+/// What the model says that a command or a script does, in one line.
+fn about(tool: &Tool) -> Option<String> {
+    if !matches!(tool.name.as_str(), "shell" | EXECUTE) {
+        return None;
+    }
+    let words = tool.input[ABOUT].as_str()?.split_whitespace();
+    let words = plain(&words.collect::<Vec<_>>().join(" "));
+    (!words.is_empty()).then_some(words)
+}
+
+/// What a script does, when the model does not say it.
+fn script_says(tool: &Tool) -> String {
+    let calls = called(tool.input["code"].as_str().unwrap_or_default());
+    match (tool.input["saved"].as_str(), calls.is_empty()) {
+        (Some(name), _) => format!("runs the saved script {name}"),
+        (None, true) => "runs a script".to_owned(),
+        (None, false) => format!("calls {}", calls.join(", ")),
+    }
+}
+
+/// A call among others in one row.
+fn in_short(tool: &Tool) -> String {
+    if let Some(about) = about(tool) {
+        return about;
+    }
+    let says = match (tool.name.as_str(), &tool.title) {
+        (EXECUTE, _) => script_says(tool),
+        ("shell", _) => tool_summary(&tool.name, &tool.input),
+        (name, Some(title)) => format!("{name} {title}"),
+        (name, None) => format!("{name} {}", tool_summary(name, &tool.input)),
+    };
+    truncate(plain(&says).trim(), 40)
+}
+
+/// A step that went well and needs no look: it may fold away with others.
+fn is_quiet(entry: &Entry) -> bool {
+    match entry {
+        Entry::Thinking { took, .. } => took.is_some(),
+        Entry::Tool(t) => {
+            t.status == ToolStatus::Done
+                && t.change.is_none()
+                && !t.problem
+                && !script_failed(t)
+                && ![TASK_LIST, PLAN, FINISH, HAND_IN].contains(&t.name.as_str())
+        }
+        _ => false,
+    }
+}
+
+/// Steps in a row that fold into one row.
+struct Group {
+    /// The first entry, and the one after the last.
+    from: usize,
+    to: usize,
+    /// Those without a row of their own.
+    hidden: Vec<usize>,
+    open: bool,
+}
+
+/// The time that passed in `spans`, counted once where they overlap.
+fn time_of(mut spans: Vec<(Instant, Instant)>) -> Duration {
+    spans.sort();
+    let mut all = Duration::ZERO;
+    let mut end = None;
+    for (from, to) in spans {
+        let from = end.map_or(from, |end: Instant| end.max(from));
+        all += to.saturating_duration_since(from);
+        end = Some(end.map_or(to, |end: Instant| end.max(to)));
+    }
+    all
+}
 
 /// The MCP tools a script calls, each once: `mcp.call("codeos.refs", …)`.
 pub fn called(script: &str) -> Vec<&str> {
@@ -747,6 +1007,10 @@ fn tool_rows(tool: &Tool, cols: usize, pictures: &Pictures) -> Vec<Line<'static>
             .map(|s| format_ms(s.elapsed().as_millis() as u64))
             .unwrap_or_default(),
         ToolStatus::Approval => "waiting for you".to_owned(),
+        ToolStatus::Requested => match tool.asked.elapsed() {
+            short if short < Duration::from_secs(1) => String::new(),
+            waits => format!("checking {}", format_ms(waits.as_millis() as u64)),
+        },
         // Also a call that a new message came before, which nobody denied.
         ToolStatus::Denied => "not run".to_owned(),
         _ => tool.duration_ms.map(format_ms).unwrap_or_default(),
@@ -755,7 +1019,12 @@ fn tool_rows(tool: &Tool, cols: usize, pictures: &Pictures) -> Vec<Line<'static>
         .then(|| task_list::as_text(&tool.input))
         .flatten();
     // One mark per row: the status icon. Clicking the row opens it.
-    let head_w = INDENT + 2 + width(&tool.name) + 2;
+    let about = about(tool);
+    let name = match about {
+        Some(_) => String::new(),
+        None => format!("{}  ", tool.name),
+    };
+    let head_w = INDENT + 2 + width(&name);
     let counts = tool.change.as_ref().map(Change::counts);
     let counts = counts.map(|(added, removed)| [format!("+{added}"), format!(" -{removed}  ")]);
     let right_w =
@@ -772,18 +1041,14 @@ fn tool_rows(tool: &Tool, cols: usize, pictures: &Pictures) -> Vec<Line<'static>
             _ => tool_summary(&tool.name, &tool.input),
         },
     };
-    let summary = match tool.name.as_str() {
-        "shell" => one_line(&summary, Language::Shell, room),
+    let summary = match (&about, tool.name.as_str()) {
+        (Some(about), _) => vec![Span::raw(truncate(about, room))],
+        (None, "shell") => one_line(&summary, Language::Shell, room),
         // The script itself stands below.
-        EXECUTE => {
-            let calls = called(tool.input["code"].as_str().unwrap_or_default());
-            let says = match (tool.input["saved"].as_str(), calls.is_empty()) {
-                (Some(name), _) => format!("runs the saved script {name}"),
-                (None, true) => "runs a script".to_owned(),
-                (None, false) => format!("calls {}", calls.join(", ")),
-            };
-            vec![Span::styled(truncate(&says, room), theme::dim())]
-        }
+        (None, EXECUTE) => vec![Span::styled(
+            truncate(&script_says(tool), room),
+            theme::dim(),
+        )],
         _ => vec![Span::styled(truncate(&summary, room), theme::dim())],
     };
     let summary_w: usize = summary.iter().map(|s| width(&s.content)).sum();
@@ -791,8 +1056,7 @@ fn tool_rows(tool: &Tool, cols: usize, pictures: &Pictures) -> Vec<Line<'static>
     let mut head = vec![
         Span::raw(" ".repeat(INDENT)),
         Span::styled(format!("{icon} "), icon_style),
-        Span::styled(tool.name.clone(), theme::bold()),
-        Span::raw("  "),
+        Span::styled(name, theme::bold()),
     ];
     head.extend(summary);
     head.push(Span::raw(" ".repeat(pad)));
@@ -841,6 +1105,23 @@ fn tool_rows(tool: &Tool, cols: usize, pictures: &Pictures) -> Vec<Line<'static>
         let text = format!("… {n} {what}line{s}{click}");
         Line::from([gutter.clone(), vec![Span::styled(text, theme::faint())]].concat())
     };
+    // The row says it in words, so the command itself stands here.
+    if let Some(command) = tool.input["command"]
+        .as_str()
+        .filter(|_| about.is_some() && tool.name == "shell" && !full)
+    {
+        let lines = code::lines(
+            Some(Language::Shell),
+            &format!("$ {}", command.trim_start()),
+        );
+        let rest = lines.len().saturating_sub(COMMAND_ROWS);
+        for line in lines.into_iter().take(COMMAND_ROWS) {
+            out.push(cut_row([gutter.clone(), line].concat(), cols));
+        }
+        if rest > 0 {
+            out.push(more(rest, "more "));
+        }
+    }
     // While a card asks about a change, the card shows it.
     let open = matches!(
         tool.status,
@@ -1209,6 +1490,126 @@ mod tests {
         let text: Vec<String> = r.lines.iter().map(line_text).collect();
         assert_eq!(text[..4], ["", "hi", "", ""]);
         assert_eq!(r.owner, vec![0, 0, 0, NOBODY, 1, 2]);
+    }
+
+    fn thought(ms: u64) -> Entry {
+        Entry::Thinking {
+            text: "why".into(),
+            since: Instant::now(),
+            took: Some(Duration::from_millis(ms)),
+            open: false,
+        }
+    }
+
+    fn rows(tr: &Transcript) -> Vec<String> {
+        let rows = tr.render(70).lines;
+        rows.iter()
+            .map(|l| line_text(l).trim_end().to_owned())
+            .collect()
+    }
+
+    fn says(about: &str) -> Entry {
+        let input = json!({ "command": "cd x; ls", "about": about });
+        Entry::Tool(tool("shell", input).into())
+    }
+
+    #[test]
+    fn a_command_shows_what_it_is_for() {
+        let mut t = tool(
+            "shell",
+            json!({"command": "a\nb\nc", "about": "Run\nthe \u{1b}[31mtests"}),
+        );
+        let text: Vec<String> = render_tool(&t, 60).iter().map(line_text).collect();
+        assert!(text[0].starts_with("✓ Run the tests "), "{}", text[0]);
+        assert_eq!(
+            text[1..4],
+            ["  │ $ a", "  │ b", "  │ … 1 more line, click to show"]
+        );
+        t.fold = Fold::Closed;
+        assert_eq!(render_tool(&t, 60).len(), 1);
+        // The field of another tool is its own.
+        let other = tool("notes.add", json!({"about": "x"}));
+        assert!(line_text(&render_tool(&other, 60)[0]).contains("notes.add"));
+    }
+
+    // spec: agentos-code.R-028
+    #[test]
+    fn finished_steps_fold_into_one_row() {
+        let mut tr = Transcript {
+            fold: Fold::Closed,
+            ..Transcript::default()
+        };
+        for name in ["one", "two", "three", "four", "five"] {
+            tr.push(says(name));
+            tr.push(thought(1000));
+        }
+        // While it works the newest keep their rows.
+        let text = rows(&tr);
+        assert_eq!(text.len(), 4, "{text:?}");
+        assert!(text[0].starts_with("✓ 2 steps  one · two"), "{}", text[0]);
+        assert!(text[1].starts_with("✓ three") && text[3].starts_with("✓ five"));
+        tr.push(Entry::Assistant {
+            text: "Found it.".into(),
+        });
+        let text = rows(&tr);
+        assert_eq!(text.len(), 3, "{text:?}");
+        assert!(text[0].starts_with("✓ 5 steps  one · two · three · four · five"));
+        assert!(text[0].ends_with("▸"));
+        assert_eq!(text[1..], ["", "Found it."]);
+        // A click opens it with the thoughts, another closes it and all in it.
+        let owner = tr.render(70).owner[0];
+        assert!(tr.click(owner, 0, 1, 70));
+        assert_eq!(rows(&tr).len(), 13);
+        assert!(tr.click(3, 0, 1, 70));
+        assert_eq!(rows(&tr).len(), 14);
+        assert!(tr.click(owner, 0, 1, 70));
+        assert_eq!(rows(&tr).len(), 3);
+        tr.fold_all(Fold::Full);
+        assert!(rows(&tr).iter().filter(|l| l.contains("cd x; ls")).count() == 5);
+    }
+
+    #[test]
+    fn what_needs_a_look_keeps_its_row() {
+        let mut tr = Transcript {
+            fold: Fold::Closed,
+            ..Transcript::default()
+        };
+        let edit = json!({"path": "a.rs", "old_string": "x", "new_string": "y"});
+        let mut failed = tool("shell", json!({"command": "make", "about": "Build it"}));
+        failed.status = ToolStatus::Failed;
+        for entry in [
+            says("one"),
+            says("two"),
+            Entry::Tool(failed.into()),
+            says("three"),
+            thought(5),
+            Entry::Tool(tool("edit_file", edit).into()),
+            Entry::Assistant {
+                text: "Done.".into(),
+            },
+        ] {
+            tr.push(entry);
+        }
+        let text = rows(&tr);
+        assert_eq!(text.len(), 7, "{text:?}");
+        assert!(text[0].starts_with("✓ 2 steps  one · two"));
+        assert!(text[1].starts_with("✗ Build it"));
+        // One step alone stays as it is, below what was thought.
+        assert!(text[2].starts_with("∴ thought for"), "{}", text[2]);
+        assert!(text[3].starts_with("✓ three"));
+        assert!(text[4].starts_with("✓ edit_file"));
+    }
+
+    #[test]
+    fn time_that_overlaps_counts_once() {
+        let at = |ms| Duration::from_millis(ms);
+        let now = Instant::now();
+        let spans = vec![
+            (now + at(50), now + at(120)),
+            (now, now + at(100)),
+            (now + at(500), now + at(530)),
+        ];
+        assert_eq!(time_of(spans), at(150));
     }
 
     #[test]

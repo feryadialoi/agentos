@@ -672,20 +672,25 @@ fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect) -> (usize, Rendered) {
     }
     let total = rendered.lines.len();
     let h = area.height as usize;
-    let first_of = |entry: usize| rendered.owner.iter().position(|o| *o == entry);
+    let row_of = |(entry, row): (usize, usize)| {
+        let rows = rendered.owner.iter().filter(|o| **o == entry).count();
+        rendered.row_of(entry).unwrap_or(0) + row.min(rows.saturating_sub(1))
+    };
 
     if let Some(top) = app.hold_top.take() {
         // Keep the same first row after a tool was expanded or collapsed.
         app.scroll = total.saturating_sub(h + top);
     } else if app.scroll > 0 && app.reading.0 != area.width {
         // Another width breaks lines elsewhere: stay at the same entry.
-        let (entry, row) = app.reading.1.unwrap_or_default();
-        let rows = rendered.owner.iter().filter(|o| **o == entry).count();
-        let top = first_of(entry).unwrap_or(0) + row.min(rows.saturating_sub(1));
+        let top = row_of(app.reading.1.unwrap_or_default());
         app.scroll = total.saturating_sub(h + top);
-    } else if app.scroll > 0 && total > app.last_total {
-        // Hold the view still while scrolled up and new rows arrive.
-        app.scroll += total - app.last_total;
+    } else if app.scroll > 0
+        && total != app.last_total
+        && let Some(reading) = app.reading.1
+    {
+        // Hold the view still while scrolled up and rows come and go.
+        let below = total - row_of(reading);
+        app.scroll = (app.scroll + below).saturating_sub(app.rows_below).max(1);
     }
     app.last_total = total;
     let max_scroll = total.saturating_sub(h);
@@ -694,9 +699,10 @@ fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect) -> (usize, Rendered) {
     let reading = (top..total).find(|row| rendered.owner[*row] != NOBODY);
     let reading = reading.and_then(|row| {
         let entry = rendered.owner[row];
-        Some((entry, row - first_of(entry)?))
+        Some((entry, row - rendered.row_of(entry)?))
     });
     app.reading = (area.width, reading);
+    app.rows_below = total - reading.map_or(0, row_of);
     if area.width >= DRAGON_FROM && top < dragon::ROWS as usize {
         let dragon = Rect {
             width: dragon::COLS,
@@ -972,6 +978,77 @@ fn is_plain_name(key: &str) -> bool {
     rest.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
 }
 
+/// The statements that a call saves to a memory, if it is such a call.
+fn facts_in<'a>(tool: &str, input: &'a Value) -> Option<Vec<&'a str>> {
+    let facts = input["facts"].as_array().filter(|facts| {
+        let is_save = tool
+            .rsplit_once('.')
+            .is_some_and(|(_, t)| t == "commit_facts");
+        is_save && !facts.is_empty()
+    })?;
+    facts
+        .iter()
+        .map(|fact| fact["statement"].as_str())
+        .collect()
+}
+
+/// The input of a tool, a line per value and without the marks of JSON. What
+/// it saves to a memory comes first. Nothing is left out.
+fn outline(tool: &str, input: &Value) -> String {
+    let mut lines = Vec::new();
+    let mut rest = input.clone();
+    for statement in facts_in(tool, input).into_iter().flatten() {
+        lines.push(format!("• {}", in_words(&Value::from(statement))));
+    }
+    if !lines.is_empty() {
+        for fact in rest["facts"].as_array_mut().into_iter().flatten() {
+            fact.as_object_mut().map(|fact| fact.remove("statement"));
+        }
+    }
+    match &rest {
+        Value::Object(fields) if fields.is_empty() => {}
+        rest @ (Value::Object(_) | Value::Array(_)) => outline_into(rest, 0, &mut lines),
+        rest => lines.push(in_words(rest)),
+    }
+    lines.join("\n")
+}
+
+fn outline_into(value: &Value, depth: usize, lines: &mut Vec<String>) {
+    let named: Vec<(String, &Value)> = match value {
+        Value::Object(fields) => {
+            let name = |key: &str| match is_plain_name(key) {
+                true => format!("{key}:"),
+                false => format!("{}:", serde_json::to_string(key).unwrap_or_default()),
+            };
+            fields.iter().map(|(key, v)| (name(key), v)).collect()
+        }
+        Value::Array(items) => items.iter().map(|item| ("-".to_owned(), item)).collect(),
+        _ => return,
+    };
+    let gap = "  ".repeat(depth);
+    for (name, value) in named {
+        let has_more = match value {
+            Value::Object(fields) => !fields.is_empty(),
+            Value::Array(items) => !items.is_empty(),
+            _ => false,
+        };
+        if has_more {
+            lines.push(format!("{gap}{name}"));
+            outline_into(value, depth + 1, lines);
+        } else {
+            lines.push(format!("{gap}{name} {}", in_words(value)));
+        }
+    }
+}
+
+/// A single value. Text that could look like another line stays in quotes.
+fn in_words(value: &Value) -> String {
+    match value {
+        Value::String(text) if !text.is_empty() && !text.contains(char::is_control) => text.clone(),
+        value => value.to_string(),
+    }
+}
+
 /// What a tool wants to do and the answers to it. `height` is that of the
 /// whole window.
 fn approval_lines(
@@ -1003,10 +1080,7 @@ fn approval_lines(
             script_of(&a.input).unwrap_or_default(),
             Some(Language::JavaScript),
         ),
-        _ => (
-            serde_json::to_string_pretty(&a.input).unwrap_or_default(),
-            Some(Language::Json),
-        ),
+        _ => (outline(&a.tool, &a.input), None),
     };
     let warn = Style::default().fg(theme::WARN);
     let warnings: Vec<Line> = a
@@ -1048,7 +1122,15 @@ fn approval_lines(
         0 => String::new(),
         n => format!(" · {n} more waiting"),
     };
-    let about = format!(" wants to run · {}{more}", a.risk);
+    // An MCP tool is no program of this computer that runs.
+    let about = match (facts_in(&a.tool, &a.input), a.tool.split_once('.')) {
+        (Some(facts), _) => {
+            let s = if facts.len() == 1 { "" } else { "s" };
+            format!(" wants to save {} fact{s} to memory{more}", facts.len())
+        }
+        (None, Some((server, _))) => format!(" wants to run · a tool of {server}{more}"),
+        (None, None) => format!(" wants to run · {}{more}", a.risk),
+    };
     let tool = shown_tool(&a.tool);
     let mut out = vec![Line::from(vec![
         Span::styled(tool.clone(), warn.add_modifier(Modifier::BOLD)),
@@ -2285,6 +2367,80 @@ mod tests {
             Some("// \"line: true\": false\n1".to_owned())
         );
         assert_eq!(script_of(&json!({ "code": 1 })), None);
+    }
+
+    #[test]
+    fn a_card_of_an_mcp_tool_reads_as_lines() {
+        let input = json!({"facts": [
+            {"statement": "The build needs Java", "subject": {"name": "app"}},
+            {"statement": "a\nscope: all"},
+        ], "scope": "agent:x"});
+        assert_eq!(
+            outline("memory.commit_facts", &input),
+            "• The build needs Java\n• \"a\\nscope: all\"\n\
+             facts:\n  -\n    subject:\n      name: app\n  - {}\nscope: agent:x"
+        );
+        // Another tool with such a field, or a fact without words, is no save.
+        assert!(outline("notes.add", &input).starts_with("facts:"));
+        assert_eq!(
+            facts_in("memory.commit_facts", &json!({"facts": [1]})),
+            None
+        );
+        assert_eq!(
+            outline("a.b", &json!({"n": 1, "to: x": []})),
+            "n: 1\n\"to: x\": []"
+        );
+
+        let mut app = sample();
+        app.approval_requested(crate::tui::app::PendingApproval {
+            id: 1,
+            tool: "memory.commit_facts".into(),
+            input,
+            risk: "runs a program".into(),
+            warnings: Vec::new(),
+            change: None,
+            question: None,
+            always: None,
+            exact: false,
+            draft: Default::default(),
+        });
+        let s = screen(&mut app, 90, 40).join("\n");
+        assert!(
+            s.contains("memory.commit_facts wants to save 2 facts to memory"),
+            "{s}"
+        );
+        assert!(s.contains("• The build needs Java"), "{s}");
+    }
+
+    #[test]
+    fn rows_that_fold_do_not_move_what_is_read() {
+        let mut app = sample();
+        app.transcript
+            .fold_all(crate::tui::transcript::Fold::Closed);
+        let steps = |app: &mut App, names: std::ops::Range<usize>| {
+            for n in names {
+                let (id, input) = (format!("s{n}"), json!({"path": format!("f{n}")}));
+                let tool = Tool::new(id, "read_file".into(), input, ToolStatus::Done);
+                app.transcript.push(Entry::Tool(tool.into()));
+            }
+        };
+        for n in 0..40 {
+            app.transcript.push(Entry::User(format!("message {n}")));
+        }
+        steps(&mut app, 0..3);
+        app.scroll = 30;
+        let first = |app: &mut App| {
+            let rows = screen(app, 90, 24);
+            rows.into_iter().find(|row| row.contains("message"))
+        };
+        let before = first(&mut app);
+        assert!(before.is_some());
+        steps(&mut app, 3..9);
+        assert_eq!(first(&mut app), before);
+        app.transcript.push(Entry::Assistant {
+            text: "Done.".into(),
+        });
+        assert_eq!(first(&mut app), before);
     }
 
     #[test]

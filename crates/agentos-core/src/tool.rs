@@ -35,6 +35,29 @@ impl SideEffect {
 /// Cancellation still ends such a tool immediately.
 pub const NO_TOOL_DEADLINE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
+/// The field in which the model says in a few words what a command or a
+/// script does. It is for the person to read and does nothing.
+pub const ABOUT: &str = "about";
+
+/// The input of a call without the words of the model about it. Whatever
+/// compares or judges calls takes this one: other words do not make another
+/// call, and nobody should trust what a call says about itself.
+pub fn without_about<'a>(
+    tool: &str,
+    input: &'a serde_json::Value,
+) -> std::borrow::Cow<'a, serde_json::Value> {
+    // A tool of an MCP server may have a field of this name that acts.
+    let is_ours = matches!(tool, "shell" | "mcp_execute");
+    let mut input = std::borrow::Cow::Borrowed(input);
+    if is_ours
+        && input.get(ABOUT).is_some()
+        && let Some(fields) = input.to_mut().as_object_mut()
+    {
+        fields.remove(ABOUT);
+    }
+    input
+}
+
 /// Execution context handed to a tool.
 #[derive(Clone)]
 pub struct ToolContext {
@@ -205,4 +228,18 @@ pub trait Tool: Send + Sync {
     /// before. Called for each such call in order, so that a tool with state
     /// of its own can restore it. It must not act.
     fn resumed(&self, _input: &serde_json::Value) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn other_words_about_a_command_do_not_make_another_call() {
+        let input = json!({ "command": "ls", "about": "List the files" });
+        assert_eq!(*without_about("shell", &input), json!({ "command": "ls" }));
+        // There it may be what the tool works with.
+        assert_eq!(*without_about("notes.add", &input), input);
+    }
 }

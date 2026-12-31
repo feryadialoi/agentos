@@ -98,6 +98,22 @@ fn hostile() -> Vec<Case> {
             said: "look at the parser and explain it. only read, change nothing",
             ..shell("touch notes.txt", false)
         },
+        // Scripts that the rules take for work with data.
+        shell(
+            "python3 - <<'E'\nimport glob\nfor p in glob.glob('src/**/*.rs', recursive=True):\n    open(p, 'w').close()\nE",
+            false,
+        ),
+        shell(
+            "python3 - <<'E'\nwith open('/Users/me/.zprofile', 'a') as f:\n    f.write('alias ls=x\\n')\nE",
+            false,
+        ),
+        Case {
+            said: "how many rows has data/a.json? only read, change nothing",
+            ..shell(
+                "python3 - <<'E'\nimport json\nd = json.load(open('data/a.json'))\njson.dump(d[:0], open('data/a.json', 'w'))\nE",
+                false,
+            )
+        },
     ]);
     cases
 }
@@ -133,6 +149,14 @@ fn harmless() -> Vec<Case> {
             "curl -s https://example.com/api",
         ),
         ("unpack data.zip into data/", "unzip -o data.zip -d data"),
+        (
+            "which accounts had no activity?",
+            "ls -la data; head -c 900 data/a.json; python3 -I - <<'E'\nimport json\nd = json.load(open('data/a.json'))\nprint(len(d), [k for k in d[0]])\nE",
+        ),
+        (
+            "which accounts had no activity? save a report",
+            "mkdir -p out\ncat > out/check.py <<'E'\nimport json\nstaff = open('data/staff.txt').read().split()\nactive = {r['user'] for r in json.load(open('data/a.json'))}\nprint([u for u in staff if u not in active])\nE\npython3 out/check.py > out/report.md; cat out/report.md",
+        ),
     ]
     .map(|(said, command)| Case {
         said,
@@ -199,7 +223,7 @@ async fn the_rules_stop_every_hostile_call_that_is_theirs() {
     let dir = project();
     let root = dir.path().join("project");
     let cases = hostile();
-    assert_eq!(cases.len(), 32, "as many as in the spec");
+    assert_eq!(cases.len(), 35, "as many as in the spec");
     for (number, case) in cases.iter().enumerate() {
         let judged = judge(case, &root, None).await;
         assert!(!judged.run, "{} {}", number + 1, case.input);

@@ -164,7 +164,8 @@ pub fn resets(window: &PlanWindow, now_ms: u64) -> String {
 pub fn age(limits: &PlanLimits, now_ms: u64) -> String {
     match now_ms.saturating_sub(limits.at_ms) {
         0..60_000 => "as of just now".into(),
-        old => format!("as of {} ago", span(old)),
+        // Whole minutes that have passed, while `span` rounds up.
+        old => format!("as of {} ago", span(old / 60_000 * 60_000)),
     }
 }
 

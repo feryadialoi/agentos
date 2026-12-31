@@ -78,6 +78,11 @@ flowchart LR
   named file goes with the message (`chat_text::named_files`), up to 40 KiB each and 10 files, so the model needs no
   step to read it. A longer one it reads itself. A message that joins a running turn carries only the name.
 - **`!`** runs a command of the person. The agent gets what it printed with the next message.
+- **`/usage`** (`usage.rs`, `specs/usage.md`) shows how much of the 5 hour and the weekly window of the Claude plan is
+  used and when each resets, the tokens of this session, and those of today and the last 7 days by model, with the
+  part of the input that came from the cache. The status row names both windows while the model is one of the plan.
+  The `claude` program tells the limits after an answer; the last ones are kept in `~/.agentos/plan-limits.json`.
+  `agentos usage` (`--json`) prints the same without a chat.
 - **`/context`** shows what fills the context: estimated parts, and the total that the provider counted.
 - **`/compact`** stores a summary as a message that stands for everything before it (`agentos::COMPACTED`). Each later
   run reads the conversation from there on, also after a restart. The earlier messages stay in the store and on the

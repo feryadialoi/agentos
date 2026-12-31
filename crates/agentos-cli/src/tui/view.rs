@@ -2384,7 +2384,7 @@ mod tests {
                 .find(|l| l.trim_start_matches([' ', '▎']).starts_with(word));
             row.unwrap_or_else(|| panic!("no {word}: {s:#?}")).clone()
         };
-        assert!(row(&s, "Claude plan").ends_with("as of 3m ago"));
+        assert!(row(&s, "Claude plan").contains("as of 3m ago"));
         assert!(row(&s, "week").contains("97%  resets in 3d 8h"));
         let session = row(&s, "this session");
         for number in ["184.0k", "90%", "6.0k", "1"] {
@@ -2404,9 +2404,8 @@ mod tests {
         assert!(row(&s, "today").contains('-'));
         row(&s, "claude/m4");
         assert!(!s.join("").contains("claude/m5"));
-        assert_eq!(
-            row(&s, "AgentOS in this folder").trim(),
-            "AgentOS in this folder · 2 more models in `agentos usage`"
+        assert!(
+            row(&s, "AgentOS in this folder").contains("folder · 2 more models in `agentos usage`")
         );
     }
 

@@ -66,11 +66,8 @@ impl Records {
 
     /// Where the approved plan of a folder is kept.
     pub fn plan(&self, folder: &Path) -> Option<PathBuf> {
-        use sha2::Digest as _;
-        let name = sha2::Sha256::digest(folder.as_os_str().as_encoded_bytes());
-        let name: String = name[..16].iter().map(|b| format!("{b:02x}")).collect();
         let plans = self.0.as_ref()?.with_file_name("plans");
-        Some(plans.join(format!("{name}.json")))
+        Some(plans.join(format!("{}.json", name_of_folder(folder))))
     }
 
     pub fn remove(&self, id: &str) {
@@ -113,6 +110,13 @@ impl Records {
         }
         Ok(out)
     }
+}
+
+/// A file name for what is kept about `folder`.
+pub fn name_of_folder(folder: &Path) -> String {
+    use sha2::Digest as _;
+    let name = sha2::Sha256::digest(folder.as_os_str().as_encoded_bytes());
+    name[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Writes the whole file or nothing, for its owner only.

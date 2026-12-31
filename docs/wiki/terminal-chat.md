@@ -10,8 +10,8 @@ sources: [ADR 0056, docs/wiki/acp-server.md]
 
 `agentos` without a command (also `agentos chat`) opens a full-screen chat for the folder it is started in. It is
 the agent of `agentos run`, with the same rules and tools, for people who work in a terminal and want to see and
-allow what the agent does. Conversations are in the session store of the folder; the chat itself keeps only the
-messages of other agents that the conversation does not have yet.
+allow what the agent does. Conversations are in the session store of the folder. Of its own the chat keeps which one
+was the last in each folder, and the messages of other agents that the conversation does not have yet.
 
 ## How it works
 
@@ -68,6 +68,11 @@ flowchart LR
   does what "always" allows only as this one command or file.
 - **Auto mode** is on unless `permissions.mode` or "permissions" in `/config` says `ask`. The line under the input says
   "Auto". Rules and a small model decide the clear calls, and the rest shows these cards.
+- **`--continue`** (`-c`) opens the last conversation of the folder. A session store does not know folders, and one
+  Postgres holds those of all projects and bots, so `last.rs` keeps one small file per folder in
+  `~/.agentos/chat/last`, written at each message in the chat and after `agentos run` (not with
+  `--output-format json`). In `agentos code` it is the newest session of `session/list`. Conversations from before
+  this existed (v0.1.53 and older) are not known by folder: `/sessions` opens them.
 - **`/undo`** takes back the file changes of the last run that made any. **`/mcp`** shows the MCP servers.
 - **`@`** lists the files of the folder that git does not ignore; they are read again at each `@`. The text of a
   named file goes with the message (`chat_text::named_files`), up to 40 KiB each and 10 files, so the model needs no

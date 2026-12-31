@@ -13,6 +13,7 @@ mod gate;
 mod hooked;
 mod install_cmd;
 mod knowledge_cmd;
+mod last;
 mod mcp_cmd;
 mod mcp_sign_in;
 mod protect;
@@ -48,10 +49,39 @@ const VERSION: &str = agentos_server::VERSION;
 
 /// Inspect this repository, invoke tools, and produce a grounded answer.
 #[derive(Parser)]
-#[command(name = "agentos", version = VERSION, about = "Rust-native coding agent")]
+#[command(
+    name = "agentos",
+    version = VERSION,
+    about = "Rust-native coding agent",
+    args_conflicts_with_subcommands = true
+)]
 struct Cli {
+    /// Open the chat with the last conversation of this folder.
+    #[arg(short = 'c', long = "continue")]
+    last: bool,
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+/// Which conversation to go on with; a new one without these.
+#[derive(clap::Args)]
+struct Earlier {
+    /// Go on with the last conversation of this folder.
+    #[arg(short = 'c', long = "continue", conflicts_with = "session")]
+    last: bool,
+    /// Go on with this session.
+    #[arg(long)]
+    session: Option<String>,
+}
+
+impl Earlier {
+    fn open(self) -> tui::Open {
+        match self.session {
+            Some(id) => tui::Open::Session(id),
+            None if self.last => tui::Open::Last,
+            None => tui::Open::New,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -69,9 +99,8 @@ enum Command {
         model: Option<String>,
         #[arg(long)]
         workspace: Option<PathBuf>,
-        /// Go on with this session.
-        #[arg(long)]
-        session: Option<String>,
+        #[command(flatten)]
+        earlier: Earlier,
     },
     /// Open the full-screen coding TUI in front of an ACP agent.
     Code {
@@ -83,9 +112,8 @@ enum Command {
         model: Option<String>,
         #[arg(long)]
         workspace: Option<PathBuf>,
-        /// Go on with this session.
-        #[arg(long)]
-        session: Option<String>,
+        #[command(flatten)]
+        earlier: Earlier,
     },
     /// Run a single prompt through the agent.
     Run {
@@ -101,9 +129,8 @@ enum Command {
         /// Remember approved tool calls for the rest of the session.
         #[arg(long)]
         remember: bool,
-        /// Continue this session.
-        #[arg(long)]
-        session: Option<String>,
+        #[command(flatten)]
+        earlier: Earlier,
         #[arg(long)]
         max_turns: Option<u32>,
         /// `text` for a person, or `json` for a program: one event per line,
@@ -463,7 +490,7 @@ async fn main() -> Result<()> {
             workspace,
             auto_approve,
             remember,
-            session,
+            earlier,
             max_turns,
             output_format,
         }) => {
@@ -472,9 +499,17 @@ async fn main() -> Result<()> {
                     .map_err(|e| anyhow::anyhow!(e))?
                     .with_extensions();
             let store = open_session_store(&resolved).await;
-            let session_id = match session.as_deref() {
-                Some(text) => Some(parse_session_id(text)?),
-                None => None,
+            let session_id = match (earlier.open(), &store) {
+                (tui::Open::New, _) => None,
+                (tui::Open::Session(text), _) => Some(parse_session_id(&text)?),
+                (tui::Open::Last, None) => {
+                    anyhow::bail!("sessions are disabled; cannot continue a session")
+                }
+                (tui::Open::Last, Some(store)) => {
+                    let last = last::of(&resolved.workspace, store.as_ref()).await;
+                    let last = last.context("looking for the last conversation")?;
+                    Some(last.context(last::NONE_HERE)?)
+                }
             };
             let how = crate::auto_cmd::For::Command;
             let auto =
@@ -493,7 +528,13 @@ async fn main() -> Result<()> {
             if let Some(auto) = auto {
                 auto.settle().await;
             }
-            done
+            // Where another program reads the answer, it keeps the id itself
+            // and the last conversation of the person stays theirs.
+            let ran = done?;
+            if let (OutputFormat::Text, Some(id)) = (output_format, ran) {
+                last::remember(&resolved.workspace, id);
+            }
+            Ok(())
         }
         Some(Command::Auto { command }) => crate::auto_cmd::run(command).await,
         Some(Command::Tools) => {
@@ -626,23 +667,27 @@ async fn main() -> Result<()> {
         Some(Command::Chat {
             model,
             workspace,
-            session,
-        }) => open_chat(workspace, model, session).await,
+            earlier,
+        }) => open_chat(workspace, model, earlier.open()).await,
         Some(Command::Code {
             agent,
             model,
             workspace,
-            session,
+            earlier,
         }) => {
             let resolved = ResolvedConfig::resolve(workspace, None, None, false, false)
                 .map_err(|e| anyhow::anyhow!(e))?;
-            tui::run(resolved, tui::Behind::Acp { agent, model }, session).await
+            tui::run(resolved, tui::Behind::Acp { agent, model }, earlier.open()).await
         }
         None => {
             // No subcommand: the chat in a terminal, the usage otherwise.
             use std::io::IsTerminal;
             if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-                open_chat(None, None, None).await
+                let open = match cli.last {
+                    true => tui::Open::Last,
+                    false => tui::Open::New,
+                };
+                open_chat(None, None, open).await
             } else {
                 Cli::command().print_help().ok();
                 Ok(())
@@ -654,12 +699,12 @@ async fn main() -> Result<()> {
 async fn open_chat(
     workspace: Option<PathBuf>,
     model: Option<String>,
-    session: Option<String>,
+    open: tui::Open,
 ) -> Result<()> {
     let resolved = ResolvedConfig::resolve(workspace, model, None, false, false)
         .map_err(|e| anyhow::anyhow!(e))?
         .with_extensions();
-    tui::run(resolved, tui::Behind::Here, session).await
+    tui::run(resolved, tui::Behind::Here, open).await
 }
 
 fn parse_session_id(text: &str) -> Result<SessionId> {
@@ -1314,14 +1359,15 @@ async fn undo(workspace: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// `agentos run`: one message, between the hooks of the person.
+/// `agentos run`: one message, between the hooks of the person. Returns its
+/// session.
 async fn run_hooked(
     agent: &Agent,
     resolved: &ResolvedConfig,
     session: Option<SessionId>,
     prompt: String,
     format: OutputFormat,
-) -> Result<()> {
+) -> Result<Option<SessionId>> {
     let id = session.map_or_else(|| Uuid::new_v4().to_string(), |id| id.to_string());
     let mode = match resolved.auto_mode {
         Some(agentos::auto_mode::Mode::Auto) => "auto",
@@ -1366,7 +1412,7 @@ async fn run_streaming(
     prompt: &str,
     format: OutputFormat,
     hooks: Option<Arc<dyn agentos_core::hooks::Hooks>>,
-) -> Result<()> {
+) -> Result<Option<SessionId>> {
     let options = agentos::RunOptions {
         tool_policy: agentos::RunToolPolicy {
             hooks,
@@ -1380,7 +1426,7 @@ async fn run_streaming(
     print_run(stream, format).await
 }
 
-async fn print_run(stream: EventStream, format: OutputFormat) -> Result<()> {
+async fn print_run(stream: EventStream, format: OutputFormat) -> Result<Option<SessionId>> {
     match format {
         OutputFormat::Text => print_event_stream(stream).await,
         OutputFormat::Json => print_json_events(stream).await,
@@ -1391,7 +1437,7 @@ async fn print_run(stream: EventStream, format: OutputFormat) -> Result<()> {
 /// answer, the session and what it used, or with the error and its kind:
 /// `account` (login, plan limit), `service` (another try can go well) or
 /// `run`.
-async fn print_json_events(mut stream: EventStream) -> Result<()> {
+async fn print_json_events(mut stream: EventStream) -> Result<Option<SessionId>> {
     let mut out = std::io::stdout();
     let mut used = agentos::Usage::default();
     while let Some(event) = stream.next().await {
@@ -1420,7 +1466,8 @@ async fn print_json_events(mut stream: EventStream) -> Result<()> {
     };
     writeln!(out, "{line}")?;
     out.flush()?;
-    result.map(drop).context("agent run failed")
+    let done = result.context("agent run failed")?;
+    Ok(done.session_id)
 }
 
 fn error_kind(error: &agentos::AgentError) -> &'static str {
@@ -1434,7 +1481,7 @@ fn error_kind(error: &agentos::AgentError) -> &'static str {
     }
 }
 
-async fn print_event_stream(mut stream: EventStream) -> Result<()> {
+async fn print_event_stream(mut stream: EventStream) -> Result<Option<SessionId>> {
     let mut out = std::io::stdout();
     while let Some(event) = stream.next().await {
         match event {
@@ -1490,7 +1537,8 @@ async fn print_event_stream(mut stream: EventStream) -> Result<()> {
             _ => {}
         }
     }
-    Ok(())
+    // An error was printed as an event.
+    Ok(stream.result().await.ok().and_then(|done| done.session_id))
 }
 
 async fn serve(
@@ -2480,6 +2528,28 @@ async fn provider_test(name: String, model_flag: Option<String>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: agentos-code.R-027
+    #[test]
+    fn the_last_conversation_is_asked_for_in_every_way_to_start() {
+        let read = |line: &str| Cli::try_parse_from(line.split(' '));
+        for line in ["agentos -c", "agentos --continue"] {
+            let cli = read(line).unwrap_or_else(|e| panic!("{line}: {e}"));
+            assert!(cli.last && cli.command.is_none());
+        }
+        for line in ["chat -c", "code --continue", "run -c hello"] {
+            let cli = read(&format!("agentos {line}")).unwrap_or_else(|e| panic!("{line}: {e}"));
+            let (Some(Command::Chat { earlier, .. })
+            | Some(Command::Code { earlier, .. })
+            | Some(Command::Run { earlier, .. })) = cli.command
+            else {
+                panic!("{line}")
+            };
+            assert!(matches!(earlier.open(), tui::Open::Last), "{line}");
+        }
+        assert!(read("agentos chat -c --session x").is_err());
+        assert!(read("agentos -c doctor").is_err());
+    }
 
     // spec: claude-subscription.R-002
     #[test]

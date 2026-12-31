@@ -84,6 +84,7 @@ use crate::approval::{Grant, card_answer, grant_of, note_of_hook, warnings};
 use crate::chat_text;
 use crate::config_resolve::ResolvedConfig;
 use crate::hooked::Hooked;
+use crate::last;
 use crate::mcp_sign_in;
 use crate::settings::{self, Setting, Settings};
 use app::{Answer, App, Effect, PendingApproval};
@@ -804,18 +805,32 @@ fn farewell(title: &str, command: &[&str]) -> String {
     format!("Session: {title}\nGo on:   {command}\n")
 }
 
-/// Opens the chat, with this stored session when one is given.
-pub async fn run(resolved: ResolvedConfig, behind: Behind, session: Option<String>) -> Result<()> {
+/// The conversation that a chat begins with.
+pub enum Open {
+    New,
+    /// The last one of the folder.
+    Last,
+    /// The stored session with this id.
+    Session(String),
+}
+
+/// What the person reads when they wanted to go on and could not.
+fn new_instead(why: &str) -> String {
+    format!("{why}. This is a new session; /sessions lists the others")
+}
+
+/// Opens the chat.
+pub async fn run(resolved: ResolvedConfig, behind: Behind, open: Open) -> Result<()> {
     let runtime = tokio::runtime::Handle::current();
     tokio::task::block_in_place(|| {
-        appearance::beside(|| runtime.block_on(run_here(resolved, behind, session)))
+        appearance::beside(|| runtime.block_on(run_here(resolved, behind, open)))
     })
 }
 
-async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<String>) -> Result<()> {
+async fn run_here(resolved: ResolvedConfig, behind: Behind, open: Open) -> Result<()> {
     // Before the screen changes: a wrong id is an error of the command.
-    let stored = match (&behind, &session) {
-        (Behind::Here, Some(id)) => Some(crate::parse_session_id(id)?),
+    let mut stored = match (&behind, &open) {
+        (Behind::Here, Open::Session(id)) => Some(crate::parse_session_id(id)?),
         _ => None,
     };
     let mut command = match &behind {
@@ -850,6 +865,15 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
             }
         },
     };
+    // Why the last conversation does not open.
+    let mut not_opened = None;
+    if let (Open::Last, Some(store), None) = (&open, &store, &sessions_off) {
+        match last::of(&resolved.workspace, store.as_ref()).await {
+            Ok(Some(id)) => stored = Some(id),
+            Ok(None) => not_opened = Some(last::NONE_HERE.to_owned()),
+            Err(e) => not_opened = Some(format!("could not open the last conversation: {e}")),
+        }
+    }
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let approval = Arc::new(TuiApproval {
         tx: tx.clone(),
@@ -892,7 +916,7 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
             app.has_shell = true;
             let folder = approval.folder.clone();
             let (agent, tx) = (agent.as_deref(), tx.clone());
-            Some(client::start(agent, model, session, folder, caps.kitty, tx))
+            Some(client::start(agent, model, open, folder, caps.kitty, tx))
         }
         Behind::Here => {
             app.auto_mode = resolved.chat_mode() == Mode::Auto;
@@ -909,6 +933,9 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
             post.go_to(stored);
             let listening = post.listening(true);
             st.post = Some(post);
+            if let Some(why) = not_opened {
+                app.notice(transcript::Level::Warn, new_instead(&why));
+            }
             match (stored, store.clone()) {
                 (Some(id), Some(store)) => {
                     approval.open_hooks(&resolved, id.to_string(), "resume", "other");
@@ -1122,6 +1149,7 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
                     Effect::Send(prompt, attachments) => match st.agent.clone() {
                         Some(a) => {
                             let letters = st.take_mail(true);
+                            remember_last(&app, &resolved);
                             st.run = Some(start_run(
                                 a,
                                 Some(prompt),
@@ -1536,6 +1564,14 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, session: Option<Stri
     Ok(())
 }
 
+/// Keeps the open conversation as the last one of the folder: the person
+/// writes in it. One that is only in memory cannot be opened later.
+fn remember_last(app: &App, resolved: &ResolvedConfig) {
+    if let (Some(session), None) = (&app.session, &app.sessions_off) {
+        last::remember(&resolved.workspace, session.id);
+    }
+}
+
 /// The text inside a selection, rows joined with newlines and trailing
 /// spaces trimmed.
 fn selected_text(lines: &[ratatui::text::Line<'static>], sel: app::Selection) -> String {
@@ -1645,6 +1681,7 @@ fn handle_msg(
                 post.go_to(Some(s.id));
             }
             app.session_created(s);
+            remember_last(app, resolved);
             Vec::new()
         }
         Msg::Sessions(list) => {

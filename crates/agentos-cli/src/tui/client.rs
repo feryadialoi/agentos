@@ -30,11 +30,12 @@ use super::diff::Change;
 use super::fleet::Mail;
 use super::images::Attachment;
 use super::transcript::{Entry, Level, Tool, ToolStatus};
-use super::{Msg, NOT_RELOADED};
+use super::{Msg, NOT_RELOADED, Open, new_instead};
 use crate::acp::plan::{PLAN, SWITCH_MODE};
 use crate::acp::records::Records;
 use crate::acp::rpc::lock;
 use crate::approval::EXACT;
+use crate::last;
 
 /// What the agent process has to say.
 pub enum News {
@@ -159,11 +160,11 @@ pub struct Client {
 }
 
 /// Starts the agent (`None`: this program as `agentos acp`) and opens
-/// `session` or else a new one in `cwd`, with `model` when one is given.
+/// `open` in `cwd`, with `model` when one is given.
 pub fn start(
     agent: Option<&str>,
     model: Option<String>,
-    session: Option<String>,
+    open: Open,
     cwd: PathBuf,
     draws: bool,
     tx: mpsc::UnboundedSender<Msg>,
@@ -178,7 +179,7 @@ pub fn start(
         cwd,
         draws,
     });
-    let child = spawn(agent, model, session, &inner, lines);
+    let child = spawn(agent, model, open, &inner, lines);
     if let Err(why) = &child {
         let _ = inner.tx.send(Msg::Acp(News::Gone(why.clone())));
     }
@@ -191,7 +192,7 @@ pub fn start(
 fn spawn(
     agent: Option<&str>,
     model: Option<String>,
-    session: Option<String>,
+    open: Open,
     inner: &Arc<Inner>,
     mut lines: mpsc::UnboundedReceiver<String>,
 ) -> Result<Child, String> {
@@ -254,9 +255,10 @@ fn spawn(
     tokio::spawn(async move {
         let opened = async {
             opener.greet().await?;
-            match session {
-                Some(id) => opener.open_first(id).await,
-                None => opener.new_session().await,
+            match open {
+                Open::New => opener.new_session().await,
+                Open::Last => opener.open_first(None).await,
+                Open::Session(id) => opener.open_first(Some(id)).await,
             }
         };
         if let Err(why) = opened.await {
@@ -343,22 +345,39 @@ impl Inner {
         Ok(())
     }
 
-    /// Opens the session that was asked for at the start, or a new one when
-    /// it cannot be opened, which the person then reads.
-    async fn open_first(&self, id: String) -> Result<(), String> {
+    /// The session that this folder used last.
+    async fn last_session(&self) -> Result<String, String> {
+        if !lock(&self.state).can_list {
+            return Err("this agent cannot list earlier sessions".into());
+        }
+        let answer = self.request("session/list", json!({ "cwd": self.cwd }));
+        let answer = answer.await?;
+        newest(&answer).ok_or_else(|| last::NONE_HERE.to_owned())
+    }
+
+    /// Opens the session that was asked for at the start (`None`: the last
+    /// one of the folder), or a new one when it cannot be opened, which the
+    /// person then reads.
+    async fn open_first(&self, id: Option<String>) -> Result<(), String> {
         let can_load = lock(&self.state).can_load;
-        let opened = match can_load {
-            true => self.load_session(id, None).await,
-            false => Err("this agent cannot open earlier sessions".into()),
+        let opened = async {
+            if !can_load {
+                return Err("this agent cannot open earlier sessions".into());
+            }
+            let id = match id {
+                Some(id) => id,
+                None => self.last_session().await?,
+            };
+            self.load_session(id, None).await
         };
+        let opened = opened.await;
         let Err(why) = opened else {
             // For its name on the screen.
             let _ = self.list_sessions().await;
             return Ok(());
         };
         self.new_session().await?;
-        let why = format!("{why}. This is a new session; /sessions lists the others");
-        let _ = self.tx.send(Msg::Warn(why));
+        let _ = self.tx.send(Msg::Warn(new_instead(&why)));
         Ok(())
     }
 
@@ -1146,6 +1165,20 @@ enum Reopen {
     Option(&'static str, String),
 }
 
+/// The id of the newest session in an answer to `session/list`. The protocol
+/// sets no order and lets an agent leave the time out.
+fn newest(answer: &Value) -> Option<String> {
+    let listed = answer["sessions"].as_array()?.iter();
+    let newest = listed
+        .filter_map(|session| {
+            let at = millis(session["updatedAt"].as_str().unwrap_or_default());
+            Some((at, session["sessionId"].as_str()?))
+        })
+        // The first of equals.
+        .reduce(|best, other| if other.0 > best.0 { other } else { best });
+    newest.map(|(_, id)| id.to_owned())
+}
+
 fn options(answer: &Value) -> Option<Vec<Value>> {
     answer["configOptions"].as_array().cloned()
 }
@@ -1429,6 +1462,22 @@ mod tests {
             Some(Entry::Tool(tool)) => Tool::clone(tool),
             other => panic!("{other:?}"),
         }
+    }
+
+    // spec: agentos-code.R-027
+    #[test]
+    fn the_last_session_is_the_newest_in_whatever_order_they_come() {
+        let of = |sessions: Value| newest(&json!({ "sessions": sessions }));
+        let old = json!({ "sessionId": "old", "updatedAt": "2026-12-30T08:00:00Z" });
+        let new = json!({ "sessionId": "new", "updatedAt": "2026-12-31T08:00:00Z" });
+        let untimed = json!({ "sessionId": "untimed" });
+        assert_eq!(of(json!([old, new, untimed])).as_deref(), Some("new"));
+        assert_eq!(of(json!([new, old])).as_deref(), Some("new"));
+        // Without times the first one, which most agents mean as the newest.
+        let other = json!({ "sessionId": "other" });
+        assert_eq!(of(json!([untimed, other])).as_deref(), Some("untimed"));
+        assert_eq!(of(json!([])), None);
+        assert_eq!(newest(&Value::Null), None);
     }
 
     // spec: agentos-code.R-022

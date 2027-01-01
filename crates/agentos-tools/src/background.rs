@@ -129,11 +129,11 @@ impl Jobs {
                 "{running} background commands are running already; stop one first"
             )));
         }
-        let mut child = command
+        command
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .process_group(0)
+            .stderr(std::process::Stdio::null());
+        let mut child = crate::shell::in_own_session(&mut command)
             .spawn()
             .map_err(|e| ToolError::Execution(format!("failed to spawn command: {e}")))?;
         let (Some(stdout), Some(group)) = (child.stdout.take(), child.id()) else {

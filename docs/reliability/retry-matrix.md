@@ -34,6 +34,7 @@ From `routes.rs::execution_error_payload`:
 |---|---|---|
 | `provider` (protocol error) | `provider.protocol_error` | true |
 | `max_turns` | `execution.max_turns_exceeded` | true |
+| `stuck` (the same call again and again) | `execution.stuck` | false |
 | `max_output_tokens` | `execution.max_output_tokens` | true |
 | `internal` | `service.internal_error` | true |
 | `interrupted_by_restart` | `service.interrupted_by_restart` | true |

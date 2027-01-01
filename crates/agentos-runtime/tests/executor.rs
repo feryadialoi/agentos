@@ -189,6 +189,52 @@ async fn semantic_preflight_errors_do_not_request_permission() {
     assert_eq!(approval.0.load(Ordering::SeqCst), 0);
 }
 
+/// Without an end the chat shows such a call as checked for ever.
+#[tokio::test]
+async fn a_refused_call_ends_for_whoever_watches() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut registry = ToolRegistry::new();
+    registry
+        .register(Arc::new(PreflightRejectingTool))
+        .expect("register");
+    registry
+        .register(Arc::new(ReadFileTool::new(dir.path()).expect("read tool")))
+        .expect("register read");
+    let executor = executor_with(
+        Arc::new(MockProvider::new(vec![
+            MockTurn::ToolUses(vec![
+                ("preflight_reject".into(), serde_json::json!({})),
+                ("no_such_tool".into(), serde_json::json!({})),
+                ("read_file".into(), serde_json::json!({ "path": "a" })),
+            ]),
+            MockTurn::Text("recovered".into()),
+        ])),
+        Arc::new(registry),
+        Arc::new(FixedPolicy(Decision::Deny)),
+        Arc::new(FixedApproval(true)),
+        dir.path(),
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentEvent>(64);
+    executor
+        .run("test", CancellationToken::new(), Some(tx))
+        .await
+        .expect("run");
+
+    let (mut asked, mut ended) = (Vec::new(), Vec::new());
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            AgentEvent::ToolCallRequested { call } => asked.push(call.id),
+            AgentEvent::ToolExecutionFailed { call_id, error } => {
+                assert!(!error.is_empty());
+                ended.push(call_id);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(asked.len(), 3);
+    assert_eq!(asked, ended);
+}
+
 #[tokio::test]
 async fn a_skill_body_loads_at_most_once_per_execution() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -609,7 +655,7 @@ async fn root_and_dangerous_shell_commands_ask_even_when_the_policy_allows() {
     assert_eq!(cards_raised_for_shell("echo hello").await, 0);
     assert_eq!(cards_raised_for_shell("sudo -n true").await, 1);
     assert_eq!(
-        cards_raised_for_shell("echo x | sudo tee /dev/null").await,
+        cards_raised_for_shell("echo x | sudo -n tee /dev/null").await,
         1
     );
     // A pattern that matches but touches nothing: the approval handler says yes.
@@ -3338,7 +3384,7 @@ async fn identical_repeated_tool_calls_are_noted_then_stopped() {
         .await
         .expect_err("a stuck loop stops the run");
     assert!(
-        matches!(&err, AgentError::Internal(m) if m.contains("stopped as stuck")),
+        matches!(&err, AgentError::Stuck(m) if m.contains("stopped as stuck")),
         "{err:?}"
     );
     assert_eq!(counting.executions.load(Ordering::SeqCst), 5);

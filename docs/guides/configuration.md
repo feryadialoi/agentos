@@ -62,8 +62,9 @@ agentos --nickname Naga --mascot obsidian      # also with `agentos chat` and `a
 
 ## Long turns
 
-A turn in the terminal chat or an editor goes on until it is done or you press esc. `agentos run` and servers stop
-after 32 model requests. `agent.max_turns` sets a limit for all of them, `--max-turns` for one `agentos run`.
+A turn goes on until it is done or you stop it, in the chat, with `agentos run` and on a server. A run that repeats
+the same call with the same result more than 25 times in a row stops by itself. `agent.max_turns` sets a limit of model requests for all of them,
+`--max-turns` for one `agentos run`.
 
 ## Theme
 

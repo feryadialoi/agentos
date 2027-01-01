@@ -107,7 +107,8 @@ it to `failed(interrupted_by_restart)`.
 - Counter: `agentos_provider_errors_total`.
 - Typed failure classes surface on the execution record and map to API codes
   (`routes.rs::execution_error_payload`): `provider.protocol_error` (unusable
-  gateway/response; retryable), `execution.max_turns_exceeded`,
+  gateway/response; retryable), `execution.max_turns_exceeded` (only with a configured
+  `agent.max_turns`), `execution.stuck` (the same call with the same result 26 times in a row),
   `execution.context_overflow` (not retryable — shorten input),
   `execution.max_output_tokens`, `service.internal_error`, and
   `service.interrupted_by_restart`. The raw diagnostic is preserved as `detail`;

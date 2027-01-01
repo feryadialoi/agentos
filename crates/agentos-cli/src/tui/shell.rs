@@ -55,8 +55,8 @@ pub fn run(
         // It cannot ask anything: the keyboard belongs to agentos.
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
+    agentos_tools::shell::in_own_session(&mut program);
     let stop = CancellationToken::new();
     let stopped = stop.clone();
     tokio::spawn(async move {

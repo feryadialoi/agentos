@@ -810,7 +810,6 @@ impl Session {
             model,
             agent_name: built_with.agent_name.clone(),
             user_nickname: built_with.user_nickname.clone(),
-            is_chat: true,
             ..self.resolved.clone()
         };
         let mut host = self.host.clone();

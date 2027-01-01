@@ -652,10 +652,7 @@ async fn main() -> Result<()> {
             println!("workspace:       {}", resolved.workspace.display());
             match resolved.max_turns {
                 Some(turns) => println!("max-turns:       {turns}"),
-                None => println!(
-                    "max-turns:       no limit in a chat, {} elsewhere",
-                    resolved.turn_limit()
-                ),
+                None => println!("max-turns:       no limit"),
             }
             println!(
                 "permissions:     default={:?}, overrides={:?}",
@@ -1009,9 +1006,10 @@ async fn build_agent_builder(
     }
     builder = builder.model_fallback(model_fallback.clone());
     builder = builder.workspace(&resolved.workspace);
-    builder = builder
-        .with_default_tools()
-        .max_turns(resolved.turn_limit());
+    builder = builder.with_default_tools();
+    if let Some(turns) = resolved.max_turns {
+        builder = builder.max_turns(turns);
+    }
     if resolved.agent_profile == agentos::config::AgentProfile::Coding {
         // Not for the assistant: several people talk to it, and one who gets it
         // to write an AGENTS.md would then give it standing orders for everyone.
@@ -1217,9 +1215,7 @@ async fn build_agent_builder(
             if let Some(system) = &entry.system {
                 spec = spec.system(system.clone());
             }
-            // In a chat they stop when the person stops the agent.
-            let endless = resolved.is_chat.then_some(u32::MAX);
-            if let Some(turns) = entry.max_turns.or(endless) {
+            if let Some(turns) = entry.max_turns {
                 spec = spec.max_turns(turns);
             }
             if entry.isolation.as_deref() == Some("git_worktree") {

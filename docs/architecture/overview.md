@@ -93,8 +93,8 @@ Key semantics:
   a child token; the run-level loop re-checks the token between turns.
 - **Backpressure**: events flow over a bounded mpsc channel; a slow consumer
   slows the run, a dropped consumer never stops it (silently unobserved).
-- **Turn limits** enforce progress guarantees; a run that keeps calling
-  tools fails with `MaxTurns` rather than running forever.
+- **Runs have no turn limit** unless `max_turns` sets one (`MaxTurns`). A run that
+  repeats the same call with the same result fails with `Stuck` at the 26th in a row.
 - **Failures of tools** reach the model as `is_error` results — never
   silently converted into successes.
 

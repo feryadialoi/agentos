@@ -34,8 +34,9 @@ flowchart LR
   and shows each one on it while the person moves through the list. A dark color has an eye that glows.
 - **Options of one chat.** `--mascot <color>` and `--nickname <name>` are not saved. `agentos code` hands the name to
   its agent (`agentos acp --nickname`). `/reload` keeps both; a nickname chosen in `/config` later goes before it.
-- **Long turns.** A chat has no limit of model requests unless `agent.max_turns` sets one
-  (`ResolvedConfig::turn_limit`), and neither have its subagents. The guard for repeated equal calls still counts.
+- **Long turns.** A turn has no limit of model requests unless `agent.max_turns` sets one, here as everywhere, and
+  neither have subagents. After 25 equal calls in a row with equal results the model is told, and one more stops the
+  turn (`AgentBuilder::stuck_call_threshold`).
 - **Conversation.** Rows are cached per entry and width. Only a running tool is drawn anew each time.
 - **Messages while the agent works** go into the running turn with enter, through the run's `SteerQueue`: the model
   reads them together with the next tool results. The row above the input says "at the next step" until then.
@@ -53,6 +54,7 @@ flowchart LR
   for, in the words of the model (`about`), and the command itself once it is open. A running command shows its last 4
   lines, whole lines only, known secrets masked, without color codes. A task list is shown as a list, the newest
   one open. A call that waits longer than a second for its turn or for the check of auto mode says "checking 3.2s".
+  A call that is refused before that (wrong input, a rule, a hook) fails at once and shows why.
 - **Steps fold together** (`Transcript::groups`). While the agent works, the newest 3 finished steps keep a row and the
   ones before stand in one: "✓ 5 steps  Read the logs · Match the accounts". Once it writes its answer or goes on to
   another kind of step, two or more go into that row, with the thinking between them. A click opens it. A step that

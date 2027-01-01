@@ -37,10 +37,8 @@ pub struct ResolvedConfig {
     /// `fallback_cooldown_seconds`; `None` keeps the builder default.
     pub fallback_cooldown: Option<std::time::Duration>,
     pub workspace: PathBuf,
-    /// `--max-turns` or `agent.max_turns` ([`Self::turn_limit`]).
+    /// `--max-turns` or `agent.max_turns`; `None` is no limit.
     pub max_turns: Option<u32>,
-    /// A person is there, reads along and can stop the agent.
-    pub is_chat: bool,
     /// `--nickname`: the name of the agent in this chat only.
     pub nickname: Option<String>,
     /// The options for the look of this chat, for the command that opens it
@@ -107,13 +105,6 @@ impl ResolvedConfig {
     /// The mode of a chat with the person at this computer.
     pub fn chat_mode(&self) -> agentos::auto_mode::Mode {
         self.auto_mode.unwrap_or(agentos::auto_mode::Mode::Auto)
-    }
-
-    /// How many model requests a run may make. A chat has no limit of its
-    /// own: long work is normal there, and the person stops what goes wrong.
-    pub fn turn_limit(&self) -> u32 {
-        let usual = if self.is_chat { u32::MAX } else { 32 };
-        self.max_turns.unwrap_or(usual)
     }
 
     /// Resolves from `workspace` (config source) and CLI overrides.
@@ -225,7 +216,6 @@ impl ResolvedConfig {
                 .map(std::time::Duration::from_secs),
             workspace,
             max_turns,
-            is_chat: false,
             nickname: None,
             started_with: Vec::new(),
             permission_default,

@@ -318,8 +318,9 @@ impl RunToolPolicy {
 /// Tunables of the execution loop.
 #[derive(Debug, Clone)]
 pub struct ExecutionConfig {
-    /// Maximum model turns (a turn = one model request). Guards against
-    /// tool-call loops.
+    /// Maximum model turns (a turn = one model request). No limit by
+    /// default: long work is normal, and a run that repeats the same call
+    /// stops by itself.
     pub max_turns: u32,
     /// Maximum tool calls executed concurrently within one turn.
     pub tool_concurrency: usize,
@@ -362,7 +363,7 @@ pub struct ExecutionConfig {
 impl Default for ExecutionConfig {
     fn default() -> Self {
         Self {
-            max_turns: 32,
+            max_turns: u32::MAX,
             tool_concurrency: 8,
             max_output_tokens: 8192,
             temperature: None,
@@ -2187,7 +2188,7 @@ impl Executor {
             // Stopped only after the results are stored, so the history
             // stays paired and resumable.
             if let Some(reason) = stuck_stop {
-                return Err(AgentError::Internal(reason));
+                return Err(AgentError::Stuck(reason));
             }
             emit(
                 events,

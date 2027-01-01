@@ -551,7 +551,6 @@ fn spawn_build(
         let fallback = crate::model_fallback_of(&resolved);
         let name = resolved.nickname.clone();
         let resolved = ResolvedConfig {
-            is_chat: true,
             agent_name: name.unwrap_or_else(|| resolved.agent_name.clone()),
             ..resolved
         };

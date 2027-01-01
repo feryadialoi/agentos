@@ -655,7 +655,7 @@ async fn root_and_dangerous_shell_commands_ask_even_when_the_policy_allows() {
     assert_eq!(cards_raised_for_shell("echo hello").await, 0);
     assert_eq!(cards_raised_for_shell("sudo -n true").await, 1);
     assert_eq!(
-        cards_raised_for_shell("echo x | sudo tee /dev/null").await,
+        cards_raised_for_shell("echo x | sudo -n tee /dev/null").await,
         1
     );
     // A pattern that matches but touches nothing: the approval handler says yes.
@@ -3384,7 +3384,7 @@ async fn identical_repeated_tool_calls_are_noted_then_stopped() {
         .await
         .expect_err("a stuck loop stops the run");
     assert!(
-        matches!(&err, AgentError::Internal(m) if m.contains("stopped as stuck")),
+        matches!(&err, AgentError::Stuck(m) if m.contains("stopped as stuck")),
         "{err:?}"
     );
     assert_eq!(counting.executions.load(Ordering::SeqCst), 5);

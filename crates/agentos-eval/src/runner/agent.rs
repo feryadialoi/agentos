@@ -539,6 +539,7 @@ fn classify_failure(error: &agentos::AgentError) -> (Reliability, String) {
         // Max-turns exhaustion means the agent never converged on the
         // task: a reliability-classified incomplete run.
         AgentError::MaxTurns(_)
+        | AgentError::Stuck(_)
         | AgentError::MaxOutputTokens
         | AgentError::TokenBudget { .. }
         | AgentError::ContextOverflow { .. }

@@ -239,8 +239,7 @@ pub struct AgentBuilder {
     compaction_threshold: Option<u64>,
     midstream_retry_attempts: u32,
     /// Stuck-loop guard threshold (`ExecutionConfig::stuck_call_threshold`).
-    /// Off here until the server maps the stuck stop to its own error
-    /// class; today it would surface as a retryable internal error.
+    /// High enough for an agent that looks at a slow build again and again.
     stuck_call_threshold: u32,
     /// v0.7: byte-exact unchanged-read elision for the default `read_file`
     /// tool. Off by default (Jev-consulted); see ADR 0026.
@@ -273,7 +272,7 @@ impl Default for AgentBuilder {
             permission_overrides: HashMap::new(),
             system: None,
             persona: None,
-            max_turns: 32,
+            max_turns: u32::MAX,
             max_output_tokens: 8192,
             temperature: None,
             tool_concurrency: 8,
@@ -284,7 +283,7 @@ impl Default for AgentBuilder {
             compaction: None,
             compaction_threshold: None,
             midstream_retry_attempts: 4,
-            stuck_call_threshold: 0,
+            stuck_call_threshold: 25,
             read_file_elide_unchanged: false,
             shell_block_internal_hosts: false,
             mcp_hub: None,
@@ -489,7 +488,7 @@ impl AgentBuilder {
         self
     }
 
-    /// Maximum model turns per run.
+    /// Maximum model turns per run. Without it there is no limit.
     pub fn max_turns(mut self, max: u32) -> Self {
         self.max_turns = max;
         self
@@ -533,9 +532,9 @@ impl AgentBuilder {
         self
     }
 
-    /// Turns on the stuck-loop guard: after `calls` consecutive identical
-    /// tool calls with identical results the model gets a note, and one
-    /// more stops the run. `0` (the builder default) disables it.
+    /// The stuck-loop guard: after `calls` consecutive identical tool calls
+    /// with identical results the model gets a note, and one more stops the
+    /// run. 25 by default; `0` disables it.
     pub fn stuck_call_threshold(mut self, calls: u32) -> Self {
         self.stuck_call_threshold = calls;
         self

@@ -303,6 +303,7 @@ pub fn error_class(error: &agentos::AgentError) -> &'static str {
     match error {
         E::Provider(_) => "provider",
         E::MaxTurns(_) => "max_turns",
+        E::Stuck(_) => "stuck",
         E::ContextOverflow { .. } => "context_overflow",
         E::MaxOutputTokens => "max_output_tokens",
         E::TokenBudget { .. } => crate::budgets::TOKEN_CAP_REASON,

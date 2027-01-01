@@ -34,8 +34,9 @@ flowchart LR
   and shows each one on it while the person moves through the list. A dark color has an eye that glows.
 - **Options of one chat.** `--mascot <color>` and `--nickname <name>` are not saved. `agentos code` hands the name to
   its agent (`agentos acp --nickname`). `/reload` keeps both; a nickname chosen in `/config` later goes before it.
-- **Long turns.** A chat has no limit of model requests unless `agent.max_turns` sets one
-  (`ResolvedConfig::turn_limit`), and neither have its subagents. The guard for repeated equal calls still counts.
+- **Long turns.** A turn has no limit of model requests unless `agent.max_turns` sets one, here as everywhere, and
+  neither have subagents. After 25 equal calls in a row with equal results the model is told, and one more stops the
+  turn (`AgentBuilder::stuck_call_threshold`).
 - **Conversation.** Rows are cached per entry and width. Only a running tool is drawn anew each time.
 - **Messages while the agent works** go into the running turn with enter, through the run's `SteerQueue`: the model
   reads them together with the next tool results. The row above the input says "at the next step" until then.

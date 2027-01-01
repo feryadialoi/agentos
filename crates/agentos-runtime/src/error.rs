@@ -9,6 +9,10 @@ pub enum AgentError {
     Provider(#[from] ProviderError),
     #[error("max turns ({0}) reached without completing the task")]
     MaxTurns(u32),
+    /// The model repeated one call that brought nothing new
+    /// (`ExecutionConfig::stuck_call_threshold`).
+    #[error("{0}")]
+    Stuck(String),
     #[error("estimated context size {estimate} tokens exceeds budget {limit}")]
     ContextOverflow { estimate: u64, limit: u64 },
     #[error("model hit its output token limit")]

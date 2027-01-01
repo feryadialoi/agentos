@@ -586,6 +586,11 @@ fn execution_error_payload(
             "the run hit its turn limit before finishing",
             true,
         ),
+        "stuck" => (
+            "execution.stuck",
+            "the run repeated the same call without progress and was stopped",
+            false,
+        ),
         "context_overflow" => (
             "execution.context_overflow",
             "the conversation exceeded the model's context budget; shorten the input",

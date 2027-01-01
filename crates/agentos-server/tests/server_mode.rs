@@ -552,14 +552,35 @@ async fn execution_completes_with_usage_and_history() {
 }
 
 #[tokio::test]
+async fn an_endless_loop_is_stopped_as_stuck() {
+    let (_dir, root) = workspace();
+    let agent = scripted_agent(&root, vec![], true).await;
+    assert_loop_fails_with(agent, &root, "execution.stuck", false).await;
+}
+
+#[tokio::test]
 async fn execution_fails_on_turn_budget_with_classification() {
     let (_dir, root) = workspace();
-    let (base, _state) = spawn(
-        default_settings(),
-        scripted_agent(&root, vec![], true).await,
-        &root,
-    )
-    .await;
+    let looping = MockProvider::looping(MockTurn::ToolUses(vec![(
+        "read_file".into(),
+        serde_json::json!({"path": "README.md"}),
+    )]));
+    let agent = Agent::builder()
+        .name("server-agent")
+        .workspace(&root)
+        .model("mock/server")
+        .with_default_tools()
+        .with_policy(Arc::new(agentos::policies::SideEffectPolicy))
+        .with_session_store(store_for(&root).await)
+        .with_provider(Arc::new(looping))
+        .max_turns(3)
+        .build()
+        .expect("agent");
+    assert_loop_fails_with(agent, &root, "execution.max_turns_exceeded", true).await;
+}
+
+async fn assert_loop_fails_with(agent: Agent, root: &Path, code: &str, retryable: bool) {
+    let (base, _state) = spawn(default_settings(), agent, root).await;
     let client = reqwest::Client::new();
     let session = create_session(&client, &base, serde_json::json!({})).await;
 
@@ -575,11 +596,8 @@ async fn execution_fails_on_turn_budget_with_classification() {
     let id = body["executionId"].as_str().unwrap().to_owned();
     let final_body = await_terminal(&client, &base, &id).await;
     assert_eq!(final_body["status"], "failed");
-    assert_eq!(
-        final_body["error"]["code"], "execution.max_turns_exceeded",
-        "{final_body}"
-    );
-    assert_eq!(final_body["error"]["retryable"], true, "{final_body}");
+    assert_eq!(final_body["error"]["code"], code, "{final_body}");
+    assert_eq!(final_body["error"]["retryable"], retryable, "{final_body}");
     assert!(final_body["error"]["detail"].is_string(), "{final_body}");
 }
 

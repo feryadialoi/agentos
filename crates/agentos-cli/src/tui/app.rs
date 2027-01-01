@@ -13,6 +13,7 @@ use agentos_core::hooks::HookNoteKind;
 use agentos_core::message::{ContentBlock, Message, Role};
 use agentos_core::model::Usage;
 use agentos_core::plan_limits::PlanLimits;
+use agentos_provider::claude_code::ClaudeCodeNames;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use serde_json::Value;
@@ -645,8 +646,8 @@ pub struct App {
     pub plan: Option<PlanLimits>,
     /// The providers that answer from that plan.
     pub on_plan: Vec<String>,
-    /// What the plan of each of them is called, such as `Claude Max`.
-    pub plan_names: HashMap<String, String>,
+    /// What the plan and the models of each of them are called.
+    pub claude_names: HashMap<String, ClaudeCodeNames>,
     /// What an agent behind ACP calls the open conversation.
     pub named: Option<String>,
     /// What the run has used up to its last model call.
@@ -739,7 +740,7 @@ impl App {
             history: None,
             plan: None,
             on_plan: Vec::new(),
-            plan_names: HashMap::new(),
+            claude_names: HashMap::new(),
             named: None,
             run_usage: Usage::default(),
             run_from: 0,
@@ -835,10 +836,19 @@ impl App {
         self.plan.as_ref().filter(|_| is_used)
     }
 
-    /// The name of the plan that the model answers from.
-    pub fn plan_name(&self) -> Option<&str> {
-        let provider = self.model.split_once('/')?.0;
-        self.plan_names.get(provider).map(String::as_str)
+    /// The model as Claude Code names it, with the plan it answers from:
+    /// `Opus 5.6 · Claude Max`. What has no such name shows as configured.
+    pub fn model_and_plan(&self) -> String {
+        let named = self.model.split_once('/').and_then(|(provider, model)| {
+            let names = self.claude_names.get(provider)?;
+            Some((names.models.get(model), names.plan.as_ref()))
+        });
+        let (model, plan) = named.unwrap_or_default();
+        let model = model.unwrap_or(&self.model);
+        match plan {
+            Some(plan) => format!("{model} · {plan}"),
+            None => model.clone(),
+        }
     }
 
     /// The name of the open conversation, once it has one.

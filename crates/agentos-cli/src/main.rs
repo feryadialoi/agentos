@@ -2602,23 +2602,6 @@ mod tests {
         let (ok, detail) = check(r#"{"loggedIn":false,"authMethod":"none"}"#);
         assert!(!ok);
         assert!(detail.contains("signed out; run"), "{detail}");
-
-        // spec: usage.R-009
-        let plan = |status: &str| {
-            check(status);
-            agentos_provider::claude_code::plan_name(&command)
-        };
-        let max = plan(r#"{"loggedIn":true,"subscriptionType":"max"}"#);
-        assert_eq!(max.as_deref(), Some("Claude Max"));
-        for none in [
-            r#"{"loggedIn":true,"authMethod":"oauth_token"}"#,
-            r#"{"loggedIn":true,"subscriptionType":null}"#,
-            r#"{"loggedIn":true,"subscriptionType":""}"#,
-            r#"{"loggedIn":false,"subscriptionType":"max"}"#,
-            "not json",
-        ] {
-            assert_eq!(plan(none), None, "{none}");
-        }
         assert!(!dir.path().join("claude.asked").exists());
 
         let (ok, detail) = claude_code_check("/nonexistent/claude");

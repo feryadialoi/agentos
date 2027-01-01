@@ -124,9 +124,10 @@ flowchart LR
   has a name, cut after 60 characters. Without it the terminal keeps the title of the shell or names the tab after a
   running program. A title that a hook writes stays until the conversation changes. At the end the title from before comes back where the terminal
   kept it; else it is empty and the terminal names the tab itself.
-- **The plan** stands in the header beside the model (`claude/opus · Claude Max`) while the model is one of the Claude
-  plan. `claude auth status` tells its name at the start and at `/reload`, in the background and without a model
-  request. A login by token may name no plan; then only the model shows.
+- **Model and plan** stand in the header by the names of Claude Code (`Opus 5.6 · Claude Max` for `claude/opus`)
+  while the model is one of the Claude plan. At the start and at `/reload` the chat asks the `claude` program for them
+  (`claude_code::names`, the `initialize` request of its stream), in the background and without a model request. A
+  model it does not list shows as configured, and without a named plan only the model shows.
 - **Images** are pasted or dropped. A thumbnail needs a terminal with kitty graphics; else a caption shows.
 - **Links.** A click opens a web or mail address (underlined) in the browser of the computer the chat runs on, also
   one that is broken over rows or cut. `links.rs` marks them in the style of the text and takes the marks off the

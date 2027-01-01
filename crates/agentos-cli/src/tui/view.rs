@@ -1457,13 +1457,17 @@ fn info_line(app: &App, cols: usize) -> Line<'static> {
         left.push(Span::styled(mode, theme::key()));
         left.push(Span::styled(" · ", theme::faint()));
     }
-    let model = short_model(&app.model);
-    let provider = app.model.strip_suffix(&model).unwrap_or_default();
-    left.push(Span::raw(model));
-    left.push(Span::styled(
-        format!(" {}", provider.trim_end_matches('/')),
-        theme::dim(),
-    ));
+    if let Some(name) = app.model_name() {
+        left.push(Span::raw(name.to_owned()));
+    } else {
+        let model = short_model(&app.model);
+        let provider = app.model.strip_suffix(&model).unwrap_or_default();
+        left.push(Span::raw(model));
+        left.push(Span::styled(
+            format!(" {}", provider.trim_end_matches('/')),
+            theme::dim(),
+        ));
+    }
     // The model decides by itself unless the person chose.
     if let Some(effort) = app.effort.as_ref().filter(|t| *t != "Automatic") {
         left.push(Span::styled(" · ", theme::faint()));
@@ -2259,8 +2263,15 @@ mod tests {
             plan: Some("Claude Max".into()),
             models: [("opus".to_owned(), "Opus 5.6".to_owned())].into(),
         };
+        let info = |app: &App| -> String {
+            let line = super::info_line(app, 100);
+            line.spans.iter().map(|s| s.content.as_ref()).collect()
+        };
+        assert!(info(&app).starts_with("opus claude "), "{}", info(&app));
         app.claude_names.insert("claude".into(), names.clone());
         assert!(row(&mut app).ends_with("  Opus 5.6 · Claude Max"));
+        // The line under the input names it the same way.
+        assert!(info(&app).starts_with("Opus 5.6  "), "{}", info(&app));
         // A model that the program does not list keeps its own name.
         app.model = "claude/claude-opus-9".into();
         assert!(row(&mut app).ends_with("  claude/claude-opus-9 · Claude Max"));

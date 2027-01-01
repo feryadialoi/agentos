@@ -79,6 +79,10 @@ sequenceDiagram
   the model, effort, system prompt, tools and earlier messages are the same. Otherwise a new child
   starts.
   Why: a new child has to start and read the whole conversation again before each answer.
+- R-032: A next message of any length reaches the child.
+  Why: up to 0.1.66 one of more than about 8 KB (a paste, a file, recalled memories) was never answered and the run
+  waited for good. On macOS `claude` stops reading a named pipe once it was full, so it gets an ordinary one. Found
+  on 2027-01-01.
 
 ### Limits and failures
 
@@ -130,4 +134,3 @@ sequenceDiagram
 ## Not included
 
 - Calling the Claude API with the subscription login.
-- Keeping a child alive between runs. Each run sends the conversation again as text.

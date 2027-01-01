@@ -1,4 +1,5 @@
-//! Messages of other agents in the plain chat, typed and read in a terminal.
+//! The plain chat in a terminal: messages of other agents, and a program that
+//! answers its cards.
 
 #[allow(dead_code)]
 #[path = "acp/editor.rs"]
@@ -7,6 +8,7 @@ mod editor;
 mod fleet;
 
 use std::path::Path;
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -170,4 +172,87 @@ async fn the_plain_chat_reads_messages_of_other_agents() {
     let names = names(&home);
     assert!(names[0].starts_with("fresh."));
     assert!(names.iter().all(|name| *name == names[0]), "{names:?}");
+}
+
+// spec: hooks.R-007
+// spec: hooks.R-027
+// spec: hooks.R-028
+#[tokio::test]
+async fn whoever_opens_the_chat_can_answer_its_cards() {
+    let shell = |command: &str| Step::Calls(vec![("shell".into(), json!({ "command": command }))]);
+    let long = format!("touch allowed # {}", "x".repeat(400));
+    let home = Home::new([
+        shell(&long),
+        shell("touch refused"),
+        shell("touch by-person"),
+        Step::Text("all done".into()),
+    ])
+    .await;
+    add_fleet(&home);
+    // The third card is the person's: its hook waits until it is stopped.
+    let log = home.folder("log");
+    let hook = home.folder("bin").join("decide");
+    let script = format!(
+        "#!/bin/sh\nread -r call; echo \"$call\" >> {log}/calls\n\
+         say() {{ echo \"{{\\\"hookSpecificOutput\\\":{{\\\"hookEventName\\\":\\\"PermissionRequest\\\",\\\"decision\\\":$1}}}}\"; }}\n\
+         case \"$call\" in\n\
+         *'touch allowed'*) say '{{\"behavior\":\"allow\"}}';;\n\
+         *'touch refused'*) say '{{\"behavior\":\"deny\",\"message\":\"the boss said no\"}}';;\n\
+         *) echo $$ > {log}/waits; sleep 60;;\nesac\n",
+        log = log.display()
+    );
+    std::fs::write(&hook, script).unwrap();
+    let all = [("SessionStart", "sessions"), ("Stop", "stops")].map(|(event, file)| {
+        let command = format!("cat >> {0}/{file}; echo >> {0}/{file}", log.display());
+        let hooks = json!([{ "hooks": [{ "type": "command", "command": command }] }]);
+        (event.to_owned(), hooks)
+    });
+    let mut hooks: serde_json::Map<_, _> = all.into_iter().collect();
+    let command = format!("sh {}", hook.display());
+    hooks.insert(
+        "PermissionRequest".into(),
+        json!([{ "matcher": "*", "hooks": [{ "type": "command", "command": command, "timeout": 86400 }] }]),
+    );
+    // Its own server in place of that of the extension, so no channel.
+    let settings = home.project().join("../settings.json");
+    let given = json!({
+        "hooks": hooks,
+        "permissions": { "mode": "ask" },
+        "mcpServers": { "fleetos": { "command": "/usr/bin/false" } },
+    });
+    std::fs::write(&settings, given.to_string()).unwrap();
+
+    let chat = Chat::open(&home, &format!("--settings '{}'", settings.display()));
+    chat.until("idle", |all| all.contains("state=idle")).await;
+    chat.press("go to work\r").await;
+    let made = |name: &str| home.project().join(name).exists();
+    chat.until("the card of the person", |_| log.join("waits").exists())
+        .await;
+    assert!(made("allowed") && !made("refused") && !made("by-person"));
+    assert!(home.model.all_requests().contains("the boss said no"));
+    chat.press("\r").await;
+    chat.until("the end", |_| log.join("stops").exists()).await;
+    assert!(made("by-person"));
+    let waits = std::fs::read_to_string(log.join("waits")).unwrap();
+    let gone = || {
+        let mut asks = std::process::Command::new("kill");
+        asks.args(["-0", waits.trim()]).stderr(Stdio::null());
+        !asks.status().unwrap().success()
+    };
+    chat.until("the hook stopped", |_| gone()).await;
+    assert!(names(&home).is_empty(), "{:?}", names(&home));
+
+    let read = |file: &str| std::fs::read_to_string(log.join(file)).unwrap();
+    let heard = |file: &str| -> serde_json::Value {
+        serde_json::from_str(read(file).lines().next().unwrap()).unwrap()
+    };
+    let call = heard("calls");
+    assert_eq!(call["tool_name"], "Bash");
+    assert_eq!(call["tool_input"]["command"], long.as_str());
+    let said = chat.quit().await;
+    let (_, id) = said.rsplit_once("--session ").unwrap();
+    // The id that opens the conversation again, not a passing one.
+    let id = id.split_whitespace().next().unwrap();
+    assert_eq!(heard("stops")["session_id"], id);
+    assert_eq!(call["session_id"], id);
 }

@@ -44,7 +44,7 @@ use agentos::session::SessionStore;
 use agentos::{Agent, SessionId};
 
 use crate::approval::InteractiveApproval;
-use crate::config_resolve::ResolvedConfig;
+use crate::config_resolve::{Given, ResolvedConfig};
 
 /// The release version CI stamps in through `AGENTOS_VERSION`, else the crate's.
 const VERSION: &str = agentos_server::VERSION;
@@ -142,6 +142,10 @@ enum Command {
         model: Option<String>,
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// Hooks, `mcpServers` and `permissions.mode` for this chat only, in
+        /// the form of the configuration file: a file, or the JSON itself.
+        #[arg(long, value_name = "FILE-OR-JSON", value_parser = Given::read)]
+        settings: Option<Given>,
         #[command(flatten)]
         earlier: Earlier,
         #[command(flatten)]
@@ -732,9 +736,13 @@ async fn main() -> Result<()> {
         Some(Command::Chat {
             model,
             workspace,
+            settings,
             earlier,
             look,
-        }) => open_chat(workspace, model, earlier.open(), look).await,
+        }) => {
+            let given = settings.unwrap_or_default();
+            open_chat(workspace, model, given, earlier.open(), look).await
+        }
         Some(Command::Code {
             agent,
             model,
@@ -755,7 +763,7 @@ async fn main() -> Result<()> {
                     true => tui::Open::Last,
                     false => tui::Open::New,
                 };
-                open_chat(None, None, open, cli.look).await
+                open_chat(None, None, Given::default(), open, cli.look).await
             } else {
                 Cli::command().print_help().ok();
                 Ok(())
@@ -767,11 +775,13 @@ async fn main() -> Result<()> {
 async fn open_chat(
     workspace: Option<PathBuf>,
     model: Option<String>,
+    given: Given,
     open: tui::Open,
     look: Look,
 ) -> Result<()> {
     let mut resolved = ResolvedConfig::resolve(workspace, model, None, false, false)
         .map_err(|e| anyhow::anyhow!(e))?
+        .with_settings(Arc::new(given))
         .with_extensions();
     look.apply(&mut resolved);
     tui::run(resolved, tui::Behind::Here, open).await
@@ -1151,18 +1161,20 @@ async fn build_agent_builder(
             otherwise: gate,
         });
     }
-    let listening = listener.map(|listener| agentos::mcp_registration::HostServers {
+    let given = &resolved.given.mcp_servers;
+    let brings = listener.is_some() || !given.is_empty();
+    let of_chat = brings.then(|| agentos::mcp_registration::HostServers {
+        servers: given.clone(),
         // Where they start without a host, too.
         folder: std::env::current_dir().unwrap_or_else(|_| resolved.workspace.clone()),
-        listener: Some(listener),
-        ..Default::default()
+        listener,
     });
     let (mut builder, loaded) = agentos::mcp_registration::register_with(
         builder,
         &resolved.workspace,
         gate,
         None,
-        host.map(|host| &host.servers).or(listening.as_ref()),
+        host.map(|host| &host.servers).or(of_chat.as_ref()),
         &resolved.extensions,
     )
     .await
@@ -2643,6 +2655,19 @@ mod tests {
             assert_eq!(look.mascot, Some(MascotColor::Obsidian), "{line}");
             assert_eq!(look.nickname.as_deref(), Some("Naga"), "{line}");
         }
+        // spec: hooks.R-028
+        let given = |json: &str| {
+            let words = ["agentos", "chat", "--settings", json];
+            Cli::try_parse_from(words).map(|cli| cli.command)
+        };
+        let asks = given(r#"{"permissions":{"mode":"ask"}}"#).expect("settings");
+        assert!(
+            matches!(asks, Some(Command::Chat { settings: Some(given), .. })
+            if given.permissions.mode == Some(agentos::auto_mode::Mode::Ask))
+        );
+        // A word it does not know would otherwise be lost without a sign.
+        assert!(given(r#"{"permission":{}}"#).is_err());
+        assert!(given("/no/such/file").is_err());
         assert!(read("agentos --mascot brown").is_err());
         assert!(read("agentos code --agent x --nickname y").is_err());
         assert!(read("agentos chat -c --session x").is_err());

@@ -2809,28 +2809,40 @@ impl App {
             return Vec::new();
         }
         match self.approvals.pop_front() {
-            Some(a) => {
-                // The plan was read further up; what follows is at the end.
-                if a.question.is_some() {
-                    self.scroll = 0;
-                }
-                if let (Answer::Always, Some(covers)) = (&answer, &a.always) {
-                    self.toast(format!(
-                        "always allowed in this project: {covers} · /allowed takes it back"
-                    ));
-                }
-                match answer {
-                    // The words first, so that the turn has them when it
-                    // goes on.
-                    Answer::Say(text) if a.question.is_none() => {
-                        let mut effects = self.tell(text);
-                        effects.push(Effect::Answer(a.id, Answer::Deny));
-                        effects
-                    }
-                    answer => vec![Effect::Answer(a.id, answer)],
-                }
-            }
+            Some(a) => self.settle(a, answer),
             None => Vec::new(),
+        }
+    }
+
+    /// A hook answered this card, which may not be the one that shows. Nothing
+    /// happens when the person was first.
+    pub fn decided(&mut self, id: u64, answer: Answer) -> Vec<Effect> {
+        let at = self.approvals.iter().position(|a| a.id == id);
+        match at.and_then(|at| self.approvals.remove(at)) {
+            Some(a) => self.settle(a, answer),
+            None => Vec::new(),
+        }
+    }
+
+    /// Answers a card that is gone from the screen.
+    fn settle(&mut self, a: PendingApproval, answer: Answer) -> Vec<Effect> {
+        // The plan was read further up; what follows is at the end.
+        if a.question.is_some() {
+            self.scroll = 0;
+        }
+        if let (Answer::Always, Some(covers)) = (&answer, &a.always) {
+            self.toast(format!(
+                "always allowed in this project: {covers} · /allowed takes it back"
+            ));
+        }
+        match answer {
+            // The words first, so that the turn has them when it goes on.
+            Answer::Say(text) if a.question.is_none() => {
+                let mut effects = self.tell(text);
+                effects.push(Effect::Answer(a.id, Answer::Deny));
+                effects
+            }
+            answer => vec![Effect::Answer(a.id, answer)],
         }
     }
 
@@ -3929,6 +3941,24 @@ mod tests {
         assert_eq!(app.approvals.len(), 1);
         let allowed = app.answer(Answer::Allow);
         assert_eq!(allowed, [Effect::Answer(1, Answer::Allow)]);
+    }
+
+    // spec: hooks.R-027
+    #[test]
+    fn a_hook_answers_its_own_card_and_only_before_the_person() {
+        let mut app = ready();
+        app.approval_requested(approval(1));
+        app.approval_requested(approval(2));
+        let allowed = app.decided(2, Answer::Allow);
+        assert_eq!(allowed, [Effect::Answer(2, Answer::Allow)]);
+        assert_eq!(app.approvals.len(), 1);
+        app.answer(Answer::Deny);
+        assert!(app.decided(1, Answer::Allow).is_empty());
+
+        app.approval_requested(approval(3));
+        let refused = app.decided(3, Answer::Say("not today".into()));
+        assert!(matches!(&refused[0], Effect::SendNow(said) if said[0].0 == "not today"));
+        assert_eq!(refused[1], Effect::Answer(3, Answer::Deny));
     }
 
     #[test]

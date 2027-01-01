@@ -99,15 +99,19 @@ pub(super) fn child_env(
 /// process group: SIGTERM, and SIGKILL 2 s later. The
 /// shell itself outlives SIGTERM (`trap :`) so that it ends after the
 /// program and not before.
+///
+/// The program reads from a pipe of the shell, never from a named one. On
+/// macOS `claude` (2.1.358) stops reading a named pipe for good once it was
+/// full, so a later message of more than 8 KiB was never answered. The
+/// watcher is in the background of its side of the pipe, so that the shell
+/// waits for the program only.
 const RUN_WITH_LIFELINE: &str = r#"
 dir=$1; shift
 trap : TERM
-mkfifo -m 600 "$dir/input" || exit 1
 exec 3<&0
-( trap '' TERM; cat "$dir/first.json" - <&3 >"$dir/input"
-  kill -TERM 0; rm -rf "$dir"; sleep 2; kill -KILL 0 ) >/dev/null 2>&1 &
-exec 3<&-
-"$@" <"$dir/input"
+{ ( trap '' TERM; cat "$dir/first.json" - <&3; exec >/dev/null
+    kill -TERM 0; rm -rf "$dir"; sleep 2; kill -KILL 0 ) 2>/dev/null & } |
+  "$@" 3<&-
 "#;
 
 /// Where the program is. Looked up here because the shell that starts it

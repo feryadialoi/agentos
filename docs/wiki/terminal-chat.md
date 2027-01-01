@@ -122,7 +122,11 @@ flowchart LR
   message instead of failing again. For another model, `/reload` or a new nickname the old connection is closed before
   the new one is made, because FleetOS gives a name to one connection at a time.
 - **Hooks.** `/hooks` lists the commands of the person that run at fixed moments. One that stops something, fails or
-  has a message shows in the conversation; one that only works does not.
+  has a message shows in the conversation; one that only works does not. A `PermissionRequest` hook can answer a card
+  of the plain chat (`TuiApproval::card`): the first answer counts, and the hook is stopped when the person is first.
+- **`--settings`** of `agentos chat` (`config_resolve::Given`) gives one chat hooks, MCP servers and a permission mode,
+  so that a program such as FleetOS can open the chat as its worker and answer the cards. `/reload` keeps them. When
+  they bring the server of a channel, the chat does not listen to that channel: the program brings the messages.
 - **Program status.** The chat tells the terminal what it does with OSC 7501, which Rex shows in its tabs: `idle`,
   `working` with the message, `blocked` with the call that needs an answer, `done` with the answer or `error` until
   the person comes back. It is taken back at the end. Other terminals ignore it, and tmux may not pass it on.

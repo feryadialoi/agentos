@@ -5,9 +5,9 @@ mod filter;
 mod names;
 mod run;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use agentos_core::hooks::{HookEvent, HookNoteKind, HookOutcome, HookedCall, Hooks};
@@ -15,23 +15,27 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::process::Command;
 
-use crate::config::{Config, HookEntry};
+use crate::config::{Config, HookEntry, HookGroup};
 use filter::{Condition, Matcher};
 use run::Speaker;
 
 pub use run::is_allowed as is_terminal_sequence;
 pub use run::{Ran, run as run_program};
 
-const EVENTS: [&str; 8] = [
+const EVENTS: [&str; 9] = [
     "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
+    "PermissionRequest",
     "PostToolUse",
     "PostToolUseFailure",
     "Stop",
     "Notification",
     "SessionEnd",
 ];
+
+/// Hooks as they are written, by event.
+pub type HookGroups = BTreeMap<String, Vec<HookGroup>>;
 
 const PROJECT_DIR: &str = "${CLAUDE_PROJECT_DIR}";
 
@@ -47,6 +51,8 @@ struct Hook {
     timeout: Option<Duration>,
     background: bool,
     block_on_failure: bool,
+    /// Where it is written.
+    from: String,
 }
 
 /// A hook as the person sees it in a list.
@@ -56,7 +62,7 @@ pub struct HookInfo {
     /// Empty: for all.
     pub matcher: String,
     pub command: String,
-    /// The file it comes from.
+    /// The file it comes from, or `--settings`.
     pub from: String,
 }
 
@@ -64,7 +70,6 @@ pub struct HookInfo {
 #[derive(Debug, Clone, Default)]
 pub struct HookSet {
     hooks: Vec<Hook>,
-    from: PathBuf,
     /// Variables with keys of AgentOS, which no hook gets.
     hidden: Vec<String>,
     /// What does not run, and why.
@@ -80,7 +85,10 @@ impl HookSet {
         let config = user.as_deref().map(Config::read_jsonc);
         let config = config.and_then(Result::ok).unwrap_or_default();
         let mut set = Self::read(&config);
-        set.from = user.clone().unwrap_or_default();
+        let from = user.as_ref().map(|file| file.display().to_string());
+        for hook in &mut set.hooks {
+            hook.from = from.clone().unwrap_or_default();
+        }
         let project = Config::project_config_path(folder).filter(|path| {
             let same = |user: &PathBuf| user.canonicalize().ok() == path.canonicalize().ok();
             !user.as_ref().is_some_and(same)
@@ -128,10 +136,34 @@ impl HookSet {
                 }
             }
         }
-        // In the order in which they happen, as the list shows them.
-        set.hooks
-            .sort_by_key(|hook| EVENTS.iter().position(|event| *event == hook.event));
+        set.sort();
         set
+    }
+
+    /// In the order in which they happen, as the list shows them.
+    fn sort(&mut self) {
+        self.hooks
+            .sort_by_key(|hook| EVENTS.iter().position(|event| *event == hook.event));
+    }
+
+    /// Adds `groups`, which whoever started this session gave it, for it
+    /// alone. They run also when those of the file are switched off.
+    pub fn add(&mut self, groups: HookGroups, from: &str) {
+        let given = Self::read(&Config {
+            hooks: Some(groups),
+            ..Config::default()
+        });
+        self.warnings.extend(given.warnings);
+        self.hooks.extend(given.hooks.into_iter().map(|hook| Hook {
+            from: from.to_owned(),
+            ..hook
+        }));
+        for name in given.hidden {
+            if !self.hidden.contains(&name) {
+                self.hidden.push(name);
+            }
+        }
+        self.sort();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -143,7 +175,7 @@ impl HookSet {
             event: hook.event.to_owned(),
             matcher: hook.matcher.clone(),
             command: hook.shown(),
-            from: self.from.display().to_string(),
+            from: hook.from.clone(),
         };
         self.hooks.iter().map(info).collect()
     }
@@ -172,7 +204,7 @@ impl Hook {
         if command.trim().is_empty() {
             return Err("it has no `command`".into());
         }
-        let is_tool = event.contains("ToolUse");
+        let is_tool = event.contains("ToolUse") || event == "PermissionRequest";
         let condition = entry.condition.as_deref();
         if condition.is_some() && !is_tool {
             return Err("`if` is only for tool calls".into());
@@ -190,6 +222,7 @@ impl Hook {
             timeout: timeout.map_err(|_| "its `timeout` is not a time".to_owned())?,
             background: entry.background,
             block_on_failure: entry.on_failure.as_deref() == Some("block"),
+            from: String::new(),
         })
     }
 
@@ -241,6 +274,8 @@ pub struct Session {
 pub struct OfSession {
     set: Arc<HookSet>,
     session: Session,
+    /// The id under which a new conversation was stored since it opened.
+    stored_as: OnceLock<String>,
     /// Where SessionStart leaves variables for the commands of the agent.
     env_file: Option<tempfile::NamedTempFile>,
     /// What hooks in the background said, for the next moment.
@@ -250,7 +285,7 @@ pub struct OfSession {
 impl std::fmt::Debug for OfSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OfSession")
-            .field("id", &self.session.id)
+            .field("id", &self.id())
             .field("hooks", &self.set.hooks.len())
             .finish_non_exhaustive()
     }
@@ -269,6 +304,7 @@ fn describe(
             ("UserPromptSubmit", vec![], json!({ "prompt": prompt }))
         }
         HookEvent::PreToolUse(call) => ("PreToolUse", vec![], named(call)),
+        HookEvent::PermissionRequest(call) => ("PermissionRequest", vec![], named(call)),
         HookEvent::PostToolUse {
             call,
             result,
@@ -309,6 +345,7 @@ fn describe(
 fn call_of(event: &HookEvent) -> Option<&HookedCall> {
     match event {
         HookEvent::PreToolUse(call)
+        | HookEvent::PermissionRequest(call)
         | HookEvent::PostToolUse { call, .. }
         | HookEvent::PostToolUseFailure { call, .. } => Some(call),
         _ => None,
@@ -333,9 +370,20 @@ impl OfSession {
         Some(Arc::new(Self {
             set,
             session,
+            stored_as: OnceLock::new(),
             env_file,
             late: Arc::default(),
         }))
+    }
+
+    fn id(&self) -> &str {
+        self.stored_as.get().unwrap_or(&self.session.id)
+    }
+
+    /// The conversation, new until now, is stored under `id`: from here on
+    /// hooks get that one, which opens it again.
+    pub fn is_stored_as(&self, id: String) {
+        let _ = self.stored_as.set(id);
     }
 
     /// Keeps `texts` for the model until the next message or call.
@@ -349,7 +397,7 @@ impl OfSession {
     /// The same moment for hooks: what they get on standard input.
     fn input(&self, name: &str, fields: Value) -> Value {
         let mut input = json!({
-            "session_id": self.session.id,
+            "session_id": self.id(),
             "cwd": self.session.folder,
             "hook_event_name": name,
         });

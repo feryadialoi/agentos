@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use agentos::hooks::{OfSession, Session};
-use agentos_core::hooks::{HookEvent, HookNote, HookNoteKind, HookOutcome, Hooks, for_model};
+use agentos_core::hooks::{
+    HookEvent, HookNote, HookNoteKind, HookOutcome, HookedCall, Hooks, for_model,
+};
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, Shared};
 use tokio::task::AbortHandle;
@@ -134,6 +136,22 @@ impl Hooked {
         });
     }
 
+    /// What the hooks answer for the person about `call`, which has a card:
+    /// allowed, or not and why. Never ready when they leave it to the person.
+    pub async fn decides(&self, call: HookedCall) -> Result<(), String> {
+        let outcome = self.at(HookEvent::PermissionRequest(call)).await;
+        match (outcome.block, outcome.allow) {
+            (Some(why), _) => Err(why),
+            (None, true) => Ok(()),
+            (None, false) => std::future::pending().await,
+        }
+    }
+
+    /// The new conversation is stored under `id`.
+    pub fn is_stored_as(&self, id: String) {
+        self.hooks.is_stored_as(id);
+    }
+
     fn works(&self) {
         if let Some(waiting) = lock(&self.waiting).take() {
             waiting.abort();
@@ -176,7 +194,7 @@ pub fn words(note: &HookNote) -> (String, bool) {
     };
     let what = match (note.kind, note.event.as_str()) {
         (HookNoteKind::Blocked, "UserPromptSubmit") => "stopped your message",
-        (HookNoteKind::Blocked, "PreToolUse") => "stopped the call",
+        (HookNoteKind::Blocked, "PreToolUse" | "PermissionRequest") => "stopped the call",
         (HookNoteKind::Blocked, "Stop") => "wants the agent to go on",
         (HookNoteKind::Blocked, _) => "objects",
         (HookNoteKind::Ended, _) => "ended the turn",

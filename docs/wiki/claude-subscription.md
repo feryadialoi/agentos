@@ -1,6 +1,6 @@
 ---
 title: Claude subscription
-last_synthesized: 2026-12-30
+last_synthesized: 2027-01-01
 sources: [ADR 0052, ADR 0046, specs/claude-subscription.md]
 ---
 
@@ -71,6 +71,9 @@ AgentOS process. `agentos doctor` shows the version and the login.
 - **No fallback model, and someone else asks:** the turn fails with a message that the
   model is reserved for the owner.
 - **`ANTHROPIC_API_KEY` is set:** it is not passed on, so the API is never billed.
+- **A long next message (fixed after 0.1.66):** one of more than about 8 KB was never answered on macOS, and the child
+  stayed behind when AgentOS ended. `claude` stops reading a named pipe once it was full, so it now reads from an
+  ordinary one (`RUN_WITH_LIFELINE`).
 - **Memory:** about 230 MB per child, also for the 2 that may wait for a next message.
 - **Not verified:** real Discord turns, the VPS, an approval that waits for hours, a plan
   limit that is really reached.

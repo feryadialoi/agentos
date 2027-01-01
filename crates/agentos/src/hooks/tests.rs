@@ -73,6 +73,31 @@ fn what_agentos_does_not_have_is_named_and_does_not_run() {
     assert!(set(json!({ "hooks": config, "disableAllHooks": true })).is_empty());
 }
 
+// spec: hooks.R-027
+// spec: hooks.R-028
+#[test]
+fn hooks_of_the_session_run_beside_those_of_the_file_and_without_them() {
+    let given = || {
+        let groups = json!({
+            "PermissionRequest": [{ "hooks": [{ "type": "command", "command": "ask-boss" }] }],
+            "Elicitation": [{ "hooks": [{ "type": "command", "command": "x" }] }],
+        });
+        serde_json::from_value(groups).expect("groups")
+    };
+    let mut both = hooks("Stop", "", &["beep"]);
+    both.add(given(), "--settings");
+    let list = both.list();
+    assert_eq!(list[0].command, "ask-boss");
+    assert_eq!(list[0].from, "--settings");
+    assert_eq!(list[1].command, "beep");
+    assert!(both.warnings[0].contains("Elicitation"));
+
+    let mut alone = set(json!({ "disableAllHooks": true }));
+    alone.add(given(), "--settings");
+    assert_eq!(alone.list().len(), 1);
+    assert!(!alone.hidden.is_empty(), "no hook gets a key");
+}
+
 // spec: hooks.R-006
 // spec: hooks.R-007
 // spec: hooks.R-008

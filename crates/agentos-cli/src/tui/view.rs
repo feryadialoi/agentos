@@ -765,10 +765,7 @@ fn header_lines(app: &App, cols: usize) -> Vec<Line<'static>> {
     };
     let room = cols.saturating_sub(beside);
     let place = short_place(&app.workspace, app.branch.as_deref(), room);
-    let model = match app.plan_name() {
-        Some(plan) => format!("{} · {plan}", app.model),
-        None => app.model.clone(),
-    };
+    let model = app.model_and_plan();
     let mut text = vec![
         vec![
             Span::styled("AgentOS", theme::bold()),
@@ -2254,12 +2251,23 @@ mod tests {
 
     // spec: usage.R-009
     #[test]
-    fn the_header_names_the_plan_of_the_model() {
+    fn the_header_names_the_model_and_its_plan() {
         let mut app = App::new("~/p".into(), None, "claude/opus".into(), None);
         let row = |app: &mut App| screen(app, 100, 20)[2].trim_end().to_owned();
-        assert!(row(&mut app).ends_with("claude/opus"));
-        app.plan_names = [("claude".to_owned(), "Claude Max".to_owned())].into();
-        assert!(row(&mut app).ends_with("claude/opus · Claude Max"));
+        assert!(row(&mut app).ends_with("  claude/opus"));
+        let mut names = agentos_provider::claude_code::ClaudeCodeNames {
+            plan: Some("Claude Max".into()),
+            models: [("opus".to_owned(), "Opus 5.6".to_owned())].into(),
+        };
+        app.claude_names.insert("claude".into(), names.clone());
+        assert!(row(&mut app).ends_with("  Opus 5.6 · Claude Max"));
+        // A model that the program does not list keeps its own name.
+        app.model = "claude/claude-opus-9".into();
+        assert!(row(&mut app).ends_with("  claude/claude-opus-9 · Claude Max"));
+        names.plan = None;
+        app.claude_names.insert("claude".into(), names);
+        app.model = "claude/opus".into();
+        assert!(row(&mut app).ends_with("  Opus 5.6"));
         // A model of another provider is not on the plan.
         app.model = "opencode/glm-5.3".into();
         assert!(row(&mut app).ends_with("opencode/glm-5.3"));

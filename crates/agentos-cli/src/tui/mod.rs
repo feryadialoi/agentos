@@ -61,6 +61,7 @@ use agentos_core::plan_limits::PlanLimits;
 use agentos_core::run_journal::{RunJournal, RunProgress};
 use agentos_core::tool::SideEffect;
 use agentos_mcp::client::Notice;
+use agentos_provider::claude_code::ClaudeCodeNames;
 use anyhow::Result;
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
@@ -128,8 +129,8 @@ enum Msg {
     Warn(String),
     /// How much of the Claude plan is used.
     Plan(PlanLimits),
-    /// What the Claude plan of each provider is called.
-    PlanNames(HashMap<String, String>),
+    /// What the plan and the models of this provider are called.
+    ClaudeNames(String, ClaudeCodeNames),
     /// What the runs of the last days used.
     Usage(Result<usage::History, String>),
     /// The configuration was read again, with this result.
@@ -915,7 +916,7 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, open: Open) -> Resul
     app.cards = resolved.permission_cards;
     app.mascot_color = resolved.mascot_color;
     app.on_plan = on_plan(&resolved);
-    ask_plan_names(&resolved, &tx);
+    ask_claude_names(&resolved, &tx);
     if let Some(limits) = usage::last_limits() {
         app.set_plan(limits);
     }
@@ -1284,7 +1285,7 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, open: Open) -> Resul
                                     .changes(&chat_text::Loaded::new(&now, &now_skills));
                                 (resolved, skills) = (now, now_skills);
                                 app.on_plan = on_plan(&resolved);
-                                ask_plan_names(&resolved, &tx);
+                                ask_claude_names(&resolved, &tx);
                                 app.set_skills(skills.clone());
                                 app.auto_mode = resolved.chat_mode() == Mode::Auto;
                                 *approval.wraps.lock().expect("wraps") =
@@ -1612,27 +1613,17 @@ fn on_plan(resolved: &ResolvedConfig) -> Vec<String> {
     on_plan.map(|(name, _)| name.clone()).collect()
 }
 
-/// Asks the `claude` program of each of them what its plan is called. The
-/// chat does not wait for that.
-fn ask_plan_names(resolved: &ResolvedConfig, tx: &mpsc::UnboundedSender<Msg>) {
-    let commands: Vec<_> = on_plan(resolved)
-        .into_iter()
-        .map(|name| {
-            let command = resolved.providers[&name].claude_command().to_owned();
-            (name, command)
-        })
-        .collect();
-    if commands.is_empty() {
-        return;
-    }
-    let tx = tx.clone();
-    tokio::task::spawn_blocking(move || {
-        let names = commands.into_iter().filter_map(|(name, command)| {
-            let plan = agentos_provider::claude_code::plan_name(&command)?;
-            Some((name, plan))
+/// Asks the `claude` program of each of them what its plan and its models are
+/// called. The chat does not wait for that.
+fn ask_claude_names(resolved: &ResolvedConfig, tx: &mpsc::UnboundedSender<Msg>) {
+    for provider in on_plan(resolved) {
+        let command = resolved.providers[&provider].claude_command().to_owned();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let names = agentos_provider::claude_code::names(&command).await;
+            let _ = tx.send(Msg::ClaudeNames(provider, names.unwrap_or_default()));
         });
-        let _ = tx.send(Msg::PlanNames(names.collect()));
-    });
+    }
 }
 
 /// Keeps the open conversation as the last one of the folder: the person
@@ -1759,8 +1750,8 @@ fn handle_msg(
             app.set_plan(limits);
             Vec::new()
         }
-        Msg::PlanNames(names) => {
-            app.plan_names = names;
+        Msg::ClaudeNames(provider, names) => {
+            app.claude_names.insert(provider, names);
             Vec::new()
         }
         Msg::Usage(history) => {

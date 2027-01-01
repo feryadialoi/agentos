@@ -1,5 +1,6 @@
 //! Starting, reading and ending the `claude` program.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -26,6 +27,9 @@ pub(super) const TOOL_PREFIX: &str = "mcp__agentos__";
 /// Time a child gets to end after SIGTERM, before SIGKILL. Under the 5 s in
 /// which nothing of a run may be left.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
+
+/// Longest time to wait for the names of the plan and the models.
+const NAMES_WITHIN: Duration = Duration::from_secs(10);
 
 /// Bytes of the child's error output kept for error messages.
 const STDERR_TAIL: u64 = 4 * 1024;
@@ -411,16 +415,74 @@ pub fn status(command: &str) -> Result<ClaudeCodeStatus, String> {
     Ok(ClaudeCodeStatus { version, login })
 }
 
-/// The plan of the login as a person knows it, such as `Claude Max`. `None`
-/// when the program is missing or signed out, or names no plan. Sends no
-/// model request.
-pub fn plan_name(command: &str) -> Option<String> {
-    let answer = sign_in(command).ok()?;
-    let plan = answer["subscriptionType"].as_str()?;
-    let mut letters = plan.chars();
-    let first = letters.next().filter(|_| answer["loggedIn"] == true)?;
-    let first = first.to_uppercase();
-    Some(format!("Claude {first}{}", letters.as_str()))
+/// Names as the program itself shows them to a person.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClaudeCodeNames {
+    /// The plan of the login, such as `Claude Max`.
+    pub plan: Option<String>,
+    /// By the name a model is chosen with: `opus` is `Opus 5.6`.
+    pub models: HashMap<String, String>,
+}
+
+/// Starts the program to ask for those names, and ends it. Sends no model
+/// request. `None` when it is missing or does not answer.
+pub async fn names(command: &str) -> Option<ClaudeCodeNames> {
+    let asking = async {
+        // A folder of its own: no project is read for this.
+        let folder = tempfile::tempdir().ok()?;
+        let mut child = Command::new(find_program(command).ok()?)
+            .args(["-p", "--verbose", "--setting-sources", ""])
+            .args(["--strict-mcp-config", "--no-session-persistence"])
+            .args(["--input-format", "stream-json"])
+            .args(["--output-format", "stream-json"])
+            .current_dir(folder.path())
+            .env_clear()
+            .envs(child_env(std::env::vars_os()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        let question = json!({
+            "type": "control_request",
+            "request_id": "names",
+            "request": { "subtype": "initialize" },
+        });
+        // Open until the answer is there: its end would end the program.
+        let mut input = child.stdin.take()?;
+        input
+            .write_all(format!("{question}\n").as_bytes())
+            .await
+            .ok()?;
+        input.flush().await.ok()?;
+        let mut lines = BufReader::new(child.stdout.take()?).lines();
+        while let Some(line) = lines.next_line().await.ok()? {
+            let Ok(line) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if line["type"] == "control_response" {
+                let _ = child.kill().await;
+                return Some(names_in(&line["response"]["response"]));
+            }
+        }
+        None
+    };
+    tokio::time::timeout(NAMES_WITHIN, asking).await.ok()?
+}
+
+fn names_in(answer: &Value) -> ClaudeCodeNames {
+    let text = |value: &Value| {
+        let text = value.as_str().map(str::trim);
+        text.filter(|text| !text.is_empty()).map(str::to_owned)
+    };
+    let models = answer["models"].as_array().into_iter().flatten();
+    ClaudeCodeNames {
+        plan: text(&answer["account"]["subscriptionType"]),
+        models: models
+            .filter_map(|model| Some((text(&model["value"])?, text(&model["displayName"])?)))
+            .collect(),
+    }
 }
 
 /// What the program says about its login.
@@ -444,6 +506,44 @@ fn ask(command: &str, args: &[&str]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: usage.R-009
+    #[tokio::test]
+    async fn the_program_names_its_plan_and_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("claude");
+        let command = program.display().to_string();
+        // It answers only after the question, and then goes on running.
+        let play = |answer: &str| {
+            let script = format!(
+                "#!/bin/sh\nread -r line\ncase \"$line\" in *initialize*) ;; *) exit 1;; esac\n\
+                 echo 'not json'\necho '{answer}'\nexec sleep 60\n"
+            );
+            std::fs::write(&program, script).unwrap();
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&program, mode).unwrap();
+        };
+        let answer = |inner: Value| {
+            json!({ "type": "control_response", "response": { "response": inner } }).to_string()
+        };
+        play(&answer(json!({
+            "account": { "subscriptionType": "Claude Max" },
+            "models": [
+                { "value": "opus", "displayName": "Opus 5.6" },
+                { "value": "nameless" },
+            ],
+        })));
+        let named = names(&command).await.unwrap();
+        assert_eq!(named.plan.as_deref(), Some("Claude Max"));
+        assert_eq!(
+            named.models,
+            HashMap::from([("opus".to_owned(), "Opus 5.6".to_owned())])
+        );
+        // One that knows no names, and none at all.
+        play(&answer(json!({ "account": { "subscriptionType": "" } })));
+        assert_eq!(names(&command).await, Some(ClaudeCodeNames::default()));
+        assert_eq!(names("/nonexistent/claude").await, None);
+    }
 
     // spec: claude-subscription.R-003
     #[test]

@@ -12,7 +12,7 @@ use agentos::extensions::Channel;
 use agentos::mcp_registration::Listener;
 use agentos::policies::ApprovalChoice;
 use agentos::session::SessionStore;
-use agentos::{Agent, SessionId, SteerQueue};
+use agentos::{Agent, SessionId, SteerQueue, Steered};
 use agentos_core::hooks::{HookNote, HookNoteKind};
 use agentos_core::model::Effort;
 use agentos_mcp::client::NoticeSender;
@@ -20,13 +20,14 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use super::content::Prompt;
 use super::fleet;
 use super::host::HostSession;
 use super::mail::{Letter, Mailbox};
 use super::records::{Record, Records, now_ms, rfc3339};
 use super::rpc::{Client, RpcError, lock};
 use crate::allowed::Allowed;
-use crate::chat_text::Loaded;
+use crate::chat_text::{Loaded, for_running_turn};
 use crate::config_resolve::ResolvedConfig;
 use crate::hooked::{self, Hooked};
 
@@ -493,7 +494,7 @@ impl Session {
             let mut mail = lock(&self.mail);
             // In the file first: the channel does not send it again.
             mail.arrived(letter);
-            if !mail.is_held() && self.steer(&text) {
+            if !mail.is_held() && self.steer(text.as_str()) {
                 mail.given(1);
                 return;
             }
@@ -792,9 +793,12 @@ impl Session {
         let folder = Some(self.resolved.workspace.clone());
         let now = ResolvedConfig::resolve(folder, None, None, false, false);
         let now = now.as_ref().unwrap_or(&self.resolved);
+        // The name of the start, until `/config` gives another one.
+        let started_as = self.resolved.nickname.as_ref();
+        let started_as = started_as.filter(|_| now.agent_name == self.resolved.agent_name);
         let built_with = BuiltWith {
             model: model.clone(),
-            agent_name: now.agent_name.clone(),
+            agent_name: started_as.unwrap_or(&now.agent_name).clone(),
             user_nickname: now.user_nickname.clone(),
         };
         if let Some((with, agent)) = &*held {
@@ -806,6 +810,7 @@ impl Session {
             model,
             agent_name: built_with.agent_name.clone(),
             user_nickname: built_with.user_nickname.clone(),
+            is_chat: true,
             ..self.resolved.clone()
         };
         let mut host = self.host.clone();
@@ -948,19 +953,25 @@ impl Session {
     }
 
     /// Gives a message to the running turn. `false`: none reads it any more.
-    pub fn steer(&self, text: &str) -> bool {
+    pub fn steer(&self, message: impl Into<Steered>) -> bool {
         let turn = lock(&self.turn);
         turn.as_ref()
-            .is_some_and(|(_, reach)| reach.steer.push(text))
+            .is_some_and(|(_, reach)| reach.steer.push(message))
     }
 
-    /// [`Session::steer`] with what the person wrote, once their hooks have
-    /// seen it.
-    pub async fn steer_checked(&self, text: &str) -> bool {
-        match &self.hooks {
-            Some(hooks) => hooks.steered(text).await && self.steer(text),
-            None => self.steer(text),
+    /// [`Session::steer`] with what the person wrote.
+    pub fn steer_said(&self, said: Prompt) -> bool {
+        self.steer(for_running_turn(said.written, said.images, &self.skills))
+    }
+
+    /// The same, once their hooks have seen it.
+    pub async fn steer_checked(&self, said: Prompt) -> bool {
+        if let Some(hooks) = &self.hooks {
+            if !hooks.steered(&said.written).await {
+                return false;
+            }
         }
+        self.steer_said(said)
     }
 
     /// Moves the running commands to the background.

@@ -47,6 +47,8 @@ const LAST_WAIT: Duration = Duration::from_secs(4);
 
 struct Server {
     client: Client,
+    /// The name of the agent that it was started with.
+    nickname: Option<String>,
     /// `None` before `initialize`.
     abilities: Mutex<Option<Abilities>>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
@@ -59,12 +61,14 @@ struct Server {
     open: Mutex<HashMap<String, CancellationToken>>,
 }
 
-/// Serves the editor until it closes the connection.
-pub async fn serve() -> anyhow::Result<()> {
+/// Serves the editor until it closes the connection. `nickname` names the
+/// agent instead of the configuration.
+pub async fn serve(nickname: Option<String>) -> anyhow::Result<()> {
     let (client, mut incoming) = Client::connect()?;
     agentos_core::secrets::register_process_env();
     let server = Arc::new(Server {
         client: client.clone(),
+        nickname,
         abilities: Mutex::default(),
         sessions: Mutex::default(),
         records: Records::open(),
@@ -203,8 +207,8 @@ impl Server {
                 lock(&session.mail).go_on();
                 // Hooks take time, so that goes on in a task.
                 if session.hooks.is_none() {
-                    let said = text(&params, "text");
-                    let taken = said.map(|said| json!({ "taken": session.steer(said) }));
+                    let said = said_meanwhile(&params, &session.cwd);
+                    let taken = said.map(|said| json!({ "taken": session.steer_said(said) }));
                     return Done::Now(taken);
                 }
             }
@@ -345,8 +349,9 @@ impl Server {
             }
             "auth/status" => Ok(sign_in().await.status()),
             "_agentos/steer" => {
-                let said = text(params, "text")?;
-                let taken = self.live_of(params)?.steer_checked(said).await;
+                let session = self.live_of(params)?;
+                let said = said_meanwhile(params, &session.cwd)?;
+                let taken = session.steer_checked(said).await;
                 Ok(json!({ "taken": taken }))
             }
             "_agentos/hooks" => Ok(json!({ "hooks": self.live_of(params)?.resolved.hooks.list() })),
@@ -450,7 +455,8 @@ impl Server {
         if !params["mcpServers"].is_array() {
             return Err(RpcError::invalid("mcpServers is not a list"));
         }
-        let (cwd, resolved) = resolve(params)?;
+        let (cwd, mut resolved) = resolve(params)?;
+        resolved.nickname = self.nickname.clone();
         let models = self.models(&resolved).await;
         let mut settings = Settings::new(&resolved, models.unwrap_or_default(), abilities);
         first_options(&mut settings, params, &resolved)?;
@@ -488,7 +494,8 @@ impl Server {
         if show && !params["mcpServers"].is_array() {
             return Err(RpcError::invalid("mcpServers is not a list"));
         }
-        let (cwd, resolved) = resolve(params)?;
+        let (cwd, mut resolved) = resolve(params)?;
+        resolved.nickname = self.nickname.clone();
         let live = self.live(id);
         let record = self.records.read(id);
         if live.is_none() && record.is_none() {
@@ -846,6 +853,14 @@ fn folder(params: &Value) -> Result<(PathBuf, ResolvedConfig), RpcError> {
         agentos_core::secrets::register_credential(&value);
     }
     Ok((cwd, resolved))
+}
+
+/// What the person wrote while a turn runs: `text`, and `images` as content
+/// blocks.
+fn said_meanwhile(params: &Value, cwd: &Path) -> Result<Prompt, RpcError> {
+    let mut blocks = vec![content::text_block(text(params, "text")?)];
+    blocks.extend(params["images"].as_array().into_iter().flatten().cloned());
+    Prompt::read(&blocks, cwd)
 }
 
 /// Applies the `configOptions` of a request. One that does not exist (any

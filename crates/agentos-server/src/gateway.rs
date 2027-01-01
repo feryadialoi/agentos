@@ -7876,7 +7876,7 @@ mod tests {
             steer_durably(&state, "steer-shared", TURN_AUTHOR, "a1", "{}", "a1", "a1").await,
             "the author still steers their own turn"
         );
-        assert_eq!(queue.drain(), ["a1"]);
+        assert_eq!(queue.drain(), ["a1".into()]);
         close_steer(&state, "steer-shared", true).await;
         assert!(
             queued_ids(&state.executions, "steer-shared")

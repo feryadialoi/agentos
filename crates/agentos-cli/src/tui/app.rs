@@ -48,7 +48,7 @@ pub enum Effect {
     PasteImage,
     Cancel,
     /// Give these messages to the running turn.
-    SendNow(Vec<String>),
+    SendNow(Vec<(String, Vec<Attachment>)>),
     /// Let the running commands go on in the background.
     Background,
     Answer(u64, Answer),
@@ -843,6 +843,12 @@ impl App {
         models.get(model).map(String::as_str)
     }
 
+    /// That name, or the configured one without its provider.
+    fn shown_model(&self) -> String {
+        let name = self.model_name().map(str::to_owned);
+        name.unwrap_or_else(|| short_model(&self.model))
+    }
+
     /// The same with the plan it answers from: `Opus 5.6 · Claude Max`. What
     /// has no such name shows as configured.
     pub fn model_and_plan(&self) -> String {
@@ -988,7 +994,7 @@ impl App {
             "/new" => "ctrl+n".into(),
             "/sessions" => "ctrl+p".into(),
             "/tools" => "ctrl+o".into(),
-            "/model" => short_model(&self.model),
+            "/model" => self.shown_model(),
             "/mode" => self.mode.clone().unwrap_or_default(),
             "/effort" => self.effort.clone().unwrap_or_default(),
             "/auto" if self.auto_approve => "on".into(),
@@ -1080,7 +1086,7 @@ impl App {
         if effects.is_empty() && self.queue.iter().any(|q| !q.now) {
             self.toast(match self.runs_shell() {
                 true => "messages wait until your command ends",
-                false => "commands, skills and messages with an image wait until the answer ends",
+                false => "your command waits until the answer ends",
             });
         }
         effects
@@ -1092,26 +1098,28 @@ impl App {
         if self.runs_shell() {
             return Vec::new();
         }
-        let mut texts = Vec::new();
-        for at in 0..self.queue.len() {
-            if !self.queue[at].now && self.is_plain(&self.queue[at]) {
-                self.queue[at].now = true;
-                texts.push(self.queue[at].text.clone());
+        let has_shell = self.has_shell;
+        let mut messages = Vec::new();
+        for q in &mut self.queue {
+            // The person's own command is not for the agent to read.
+            let is_command = has_shell && q.text.starts_with('!');
+            if !q.now && !is_command {
+                q.now = true;
+                messages.push((q.text.clone(), q.attachments.clone()));
             }
         }
-        match texts.is_empty() {
+        match messages.is_empty() {
             true => Vec::new(),
-            false => vec![Effect::SendNow(texts)],
+            false => vec![Effect::SendNow(messages)],
         }
     }
 
-    /// Whether it is only words. An image, a command of the person and a
-    /// skill need a turn of their own.
+    /// Whether it can be one message with others. A command of the person
+    /// and a skill have to stand at the start of their own.
     fn is_plain(&self, q: &Queued) -> bool {
         let first = q.text.split_whitespace().next().unwrap_or_default();
-        q.attachments.is_empty()
-            && !(self.has_shell && first.starts_with('!'))
-            && !self.is_skill(first)
+        let is_command = self.has_shell && first.starts_with('!');
+        !is_command && !self.is_skill(first)
     }
 
     /// Takes the next waiting message for a new turn, with the plain ones
@@ -1122,8 +1130,10 @@ impl App {
         }
         let mut next = self.queue.remove(0);
         while self.is_plain(&next) && self.queue.first().is_some_and(|q| self.is_plain(q)) {
+            let more = self.queue.remove(0);
             next.text.push_str("\n\n");
-            next.text.push_str(&self.queue.remove(0).text);
+            next.text.push_str(&more.text);
+            next.attachments.extend(more.attachments);
         }
         Some(next)
     }
@@ -1131,9 +1141,28 @@ impl App {
     /// The running turn has read this message.
     pub fn joined(&mut self, text: &str) {
         if let Some(at) = self.queue.iter().position(|q| q.now && q.text == text) {
-            self.queue.remove(at);
-            self.transcript.push(Entry::User(text.to_owned()));
+            let read = self.queue.remove(at);
+            self.show_message(read.text, &read.attachments);
         }
+    }
+
+    /// Shows what the person wrote, with its images.
+    fn show_message(&mut self, text: String, attachments: &[Attachment]) {
+        self.transcript.push(Entry::User(text));
+        if attachments.is_empty() {
+            return;
+        }
+        let refs = attachments
+            .iter()
+            .map(|a| ImageRef {
+                key: a.key,
+                label: a.label.clone(),
+                dims: a.dims,
+                bytes: a.data.len(),
+                thumb: self.thumbs.get(&a.key).copied(),
+            })
+            .collect();
+        self.transcript.push(Entry::Images(refs));
     }
 
     /// Whether the person's own command runs.
@@ -1212,20 +1241,7 @@ impl App {
             self.attachments.splice(0..0, attachments);
             return self.run_shell(command.to_owned());
         }
-        self.transcript.push(Entry::User(text.clone()));
-        if !attachments.is_empty() {
-            let refs = attachments
-                .iter()
-                .map(|a| ImageRef {
-                    key: a.key,
-                    label: a.label.clone(),
-                    dims: a.dims,
-                    bytes: a.data.len(),
-                    thumb: self.thumbs.get(&a.key).copied(),
-                })
-                .collect();
-            self.transcript.push(Entry::Images(refs));
-        }
+        self.show_message(text.clone(), &attachments);
         self.transcript.push(Entry::Assistant {
             text: String::new(),
         });
@@ -2519,7 +2535,7 @@ impl App {
             0 => String::new(),
             n => format!(" · {} tokens", tokens(n)),
         };
-        let mut who = vec![short_model(&self.model), secs];
+        let mut who = vec![self.shown_model(), secs];
         who.splice(0..0, self.transcript.agent.clone());
         who.retain(|word| !word.is_empty());
         let said = self.transcript.entries().rev().find_map(|e| match e {
@@ -2901,7 +2917,7 @@ impl App {
             attachments: Vec::new(),
             now: true,
         });
-        vec![Effect::SendNow(vec![text])]
+        vec![Effect::SendNow(vec![(text, Vec::new())])]
     }
 
     // ----- keys -----
@@ -3783,7 +3799,7 @@ mod tests {
         assert_eq!(
             app.on_key(key(KeyCode::Enter)),
             [
-                Effect::SendNow(vec![said.into()]),
+                Effect::SendNow(vec![(said.into(), vec![])]),
                 Effect::Answer(1, Answer::Deny)
             ]
         );
@@ -4029,16 +4045,16 @@ mod tests {
         app.can_steer = true;
         app.skills = vec![("/review".into(), "Reviews".into())];
         enter(&mut app, "one");
-        let given = |text: &str| vec![Effect::SendNow(vec![text.into()])];
-        assert_eq!(enter(&mut app, "two"), given("two"));
-        assert_eq!(enter(&mut app, "three"), given("three"));
-        // A skill needs a turn of its own.
-        assert!(enter(&mut app, "/review the branch").is_empty());
-        assert_eq!(
-            enter(&mut app, "/tmp/a is the file"),
-            given("/tmp/a is the file")
-        );
-        assert_eq!(enter(&mut app, "five"), given("five"));
+        let given = |text: &str| vec![Effect::SendNow(vec![(text.into(), vec![])])];
+        for text in [
+            "two",
+            "three",
+            "/review the branch",
+            "/tmp/a is the file",
+            "five",
+        ] {
+            assert_eq!(enter(&mut app, text), given(text));
+        }
         app.joined("two");
         assert_eq!(app.queue.len(), 4);
 
@@ -4056,6 +4072,41 @@ mod tests {
         assert!(app.queue.is_empty());
     }
 
+    // spec: agentos-code.R-008
+    #[test]
+    fn the_running_turn_gets_a_message_with_its_images() {
+        let mut app = ready();
+        app.can_steer = true;
+        app.has_shell = true;
+        let say = |app: &mut App, text: &str, image: Option<&str>| {
+            if let Some(name) = image {
+                app.attach(name.into(), "image/png".into(), vec![1], (4, 2));
+            }
+            let images = app.attachments.clone();
+            typed(app, text);
+            (app.on_key(key(KeyCode::Enter)), images)
+        };
+        say(&mut app, "one", None);
+        let (sent, a) = say(&mut app, "two", Some("a.png"));
+        assert_eq!(a.len(), 1);
+        assert_eq!(sent, [Effect::SendNow(vec![("two".into(), a)])]);
+        assert!(app.queue[0].now && app.attachments.is_empty());
+        // Only the person's own command waits.
+        let (sent, _) = say(&mut app, "! ls", None);
+        assert!(sent.is_empty() && !app.queue[1].now);
+        let (_, b) = say(&mut app, "three", Some("b.png"));
+        let (_, c) = say(&mut app, "four", Some("c.png"));
+
+        app.joined("two");
+        let shown = app.transcript.last();
+        assert!(matches!(shown, Some(Entry::Images(v)) if v[0].label == "a.png"));
+        app.queue.remove(0);
+        // What the turn did not read keeps its images too.
+        let next = app.run_ended(None);
+        let images = [b, c].concat();
+        assert_eq!(next, [Effect::Send("three\n\nfour".into(), images)]);
+    }
+
     #[test]
     fn ctrl_enter_sends_into_the_running_turn() {
         let now = KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL);
@@ -4066,7 +4117,8 @@ mod tests {
         typed(&mut app, "two");
         app.on_key(key(KeyCode::Enter));
         typed(&mut app, "three");
-        let sent = vec![Effect::SendNow(vec!["two".into(), "three".into()])];
+        let both = ["two", "three"].map(|text| (text.to_owned(), vec![]));
+        let sent = vec![Effect::SendNow(both.into())];
         assert_eq!(app.on_key(now), sent);
         // Each is given once.
         assert!(app.on_key(now).is_empty());

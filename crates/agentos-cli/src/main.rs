@@ -37,6 +37,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use futures::StreamExt;
 use uuid::Uuid;
 
+use agentos::config::MascotColor;
 use agentos::policies::Decision;
 use agentos::prelude::*;
 use agentos::session::SessionStore;
@@ -60,8 +61,49 @@ struct Cli {
     /// Open the chat with the last conversation of this folder.
     #[arg(short = 'c', long = "continue")]
     last: bool,
+    #[command(flatten)]
+    look: Look,
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+/// How the agent looks and is called in this chat; nothing of it is saved.
+#[derive(Default, clap::Args)]
+struct Look {
+    /// Color of the dragon, for this chat only.
+    #[arg(long, value_name = "COLOR", value_parser = mascot_colors())]
+    mascot: Option<MascotColor>,
+    /// What the agent is called, for this chat only.
+    #[arg(long, value_name = "NAME", value_parser = nickname)]
+    nickname: Option<String>,
+}
+
+fn mascot_colors() -> impl clap::builder::TypedValueParser<Value = MascotColor> {
+    use clap::builder::{PossibleValuesParser, TypedValueParser as _};
+    PossibleValuesParser::new(MascotColor::ALL.map(MascotColor::as_str))
+        .map(|name| MascotColor::named(&name).expect("only these names are possible"))
+}
+
+fn nickname(name: &str) -> Result<String, String> {
+    match name.trim() {
+        "" => Err("the name is empty".into()),
+        name if name.starts_with('-') => Err("a name does not begin with a dash".into()),
+        name => Ok(name.to_owned()),
+    }
+}
+
+impl Look {
+    fn apply(self, resolved: &mut ResolvedConfig) {
+        if let Some(color) = self.mascot {
+            resolved.mascot_color = color;
+            resolved.started_with = vec!["--mascot".into(), color.as_str().into()];
+        }
+        if let Some(name) = &self.nickname {
+            let words = ["--nickname".to_owned(), name.clone()];
+            resolved.started_with.extend(words);
+        }
+        resolved.nickname = self.nickname;
+    }
 }
 
 /// Which conversation to go on with; a new one without these.
@@ -102,11 +144,14 @@ enum Command {
         workspace: Option<PathBuf>,
         #[command(flatten)]
         earlier: Earlier,
+        #[command(flatten)]
+        look: Look,
     },
     /// Open the full-screen coding TUI in front of an ACP agent.
     Code {
         /// Command of another agent that speaks ACP, such as `opencode acp`.
-        #[arg(long)]
+        // Another agent has a name of its own.
+        #[arg(long, conflicts_with = "nickname")]
         agent: Option<String>,
         /// Model, as the agent names it.
         #[arg(long)]
@@ -115,6 +160,8 @@ enum Command {
         workspace: Option<PathBuf>,
         #[command(flatten)]
         earlier: Earlier,
+        #[command(flatten)]
+        look: Look,
     },
     /// Run a single prompt through the agent.
     Run {
@@ -208,6 +255,9 @@ enum Command {
         /// Choose a model provider with a few questions, then exit.
         #[arg(long)]
         setup: bool,
+        /// What the agent is called, instead of the configured name.
+        #[arg(long, value_name = "NAME", value_parser = nickname)]
+        nickname: Option<String>,
     },
     /// Serve the HTTP control API.
     Serve {
@@ -600,7 +650,13 @@ async fn main() -> Result<()> {
                 }
             );
             println!("workspace:       {}", resolved.workspace.display());
-            println!("max-turns:       {}", resolved.max_turns);
+            match resolved.max_turns {
+                Some(turns) => println!("max-turns:       {turns}"),
+                None => println!(
+                    "max-turns:       no limit in a chat, {} elsewhere",
+                    resolved.turn_limit()
+                ),
+            }
             println!(
                 "permissions:     default={:?}, overrides={:?}",
                 resolved.permission_default, resolved.tool_permissions
@@ -654,8 +710,8 @@ async fn main() -> Result<()> {
         Some(Command::Team { command }) => crate::team_cmd::run(command).await,
         Some(Command::AgentsList) => agents_list().await,
         Some(Command::Worker(args)) => crate::worker::run(args).await,
-        Some(Command::Acp { setup: true }) => crate::acp::setup().await,
-        Some(Command::Acp { setup: false }) => crate::acp::serve().await,
+        Some(Command::Acp { setup: true, .. }) => crate::acp::setup().await,
+        Some(Command::Acp { nickname, .. }) => crate::acp::serve(nickname).await,
         Some(Command::Serve {
             host,
             port,
@@ -680,15 +736,18 @@ async fn main() -> Result<()> {
             model,
             workspace,
             earlier,
-        }) => open_chat(workspace, model, earlier.open()).await,
+            look,
+        }) => open_chat(workspace, model, earlier.open(), look).await,
         Some(Command::Code {
             agent,
             model,
             workspace,
             earlier,
+            look,
         }) => {
-            let resolved = ResolvedConfig::resolve(workspace, None, None, false, false)
+            let mut resolved = ResolvedConfig::resolve(workspace, None, None, false, false)
                 .map_err(|e| anyhow::anyhow!(e))?;
+            look.apply(&mut resolved);
             tui::run(resolved, tui::Behind::Acp { agent, model }, earlier.open()).await
         }
         None => {
@@ -699,7 +758,7 @@ async fn main() -> Result<()> {
                     true => tui::Open::Last,
                     false => tui::Open::New,
                 };
-                open_chat(None, None, open).await
+                open_chat(None, None, open, cli.look).await
             } else {
                 Cli::command().print_help().ok();
                 Ok(())
@@ -712,10 +771,12 @@ async fn open_chat(
     workspace: Option<PathBuf>,
     model: Option<String>,
     open: tui::Open,
+    look: Look,
 ) -> Result<()> {
-    let resolved = ResolvedConfig::resolve(workspace, model, None, false, false)
+    let mut resolved = ResolvedConfig::resolve(workspace, model, None, false, false)
         .map_err(|e| anyhow::anyhow!(e))?
         .with_extensions();
+    look.apply(&mut resolved);
     tui::run(resolved, tui::Behind::Here, open).await
 }
 
@@ -948,7 +1009,9 @@ async fn build_agent_builder(
     }
     builder = builder.model_fallback(model_fallback.clone());
     builder = builder.workspace(&resolved.workspace);
-    builder = builder.with_default_tools().max_turns(resolved.max_turns);
+    builder = builder
+        .with_default_tools()
+        .max_turns(resolved.turn_limit());
     if resolved.agent_profile == agentos::config::AgentProfile::Coding {
         // Not for the assistant: several people talk to it, and one who gets it
         // to write an AGENTS.md would then give it standing orders for everyone.
@@ -1154,7 +1217,9 @@ async fn build_agent_builder(
             if let Some(system) = &entry.system {
                 spec = spec.system(system.clone());
             }
-            if let Some(turns) = entry.max_turns {
+            // In a chat they stop when the person stops the agent.
+            let endless = resolved.is_chat.then_some(u32::MAX);
+            if let Some(turns) = entry.max_turns.or(endless) {
                 spec = spec.max_turns(turns);
             }
             if entry.isolation.as_deref() == Some("git_worktree") {
@@ -2572,6 +2637,18 @@ mod tests {
             };
             assert!(matches!(earlier.open(), tui::Open::Last), "{line}");
         }
+        for line in ["", " chat", " code"] {
+            let line = format!("agentos{line} --mascot obsidian --nickname Naga");
+            let cli = read(&line).unwrap_or_else(|e| panic!("{line}: {e}"));
+            let look = match cli.command {
+                Some(Command::Chat { look, .. } | Command::Code { look, .. }) => look,
+                _ => cli.look,
+            };
+            assert_eq!(look.mascot, Some(MascotColor::Obsidian), "{line}");
+            assert_eq!(look.nickname.as_deref(), Some("Naga"), "{line}");
+        }
+        assert!(read("agentos --mascot brown").is_err());
+        assert!(read("agentos code --agent x --nickname y").is_err());
         assert!(read("agentos chat -c --session x").is_err());
         assert!(read("agentos -c doctor").is_err());
     }

@@ -83,10 +83,13 @@ The screen. The panel is only there when it was opened:
 ### Input
 
 - R-008: A message written while the agent works is given to the running turn with enter, and the model reads it at its
-  next step. What the turn did not read starts the next one, plain messages together. A message with an image, a skill
-  and a command of the person wait for the end of the turn. An agent that cannot read while it works gets all of them
+  next step. What the turn did not read starts the next one, plain messages together. A message with images
+  and a skill are given too, with the images. Only a command of the person (`!`) waits for the end of the turn. An agent that cannot read while it works gets all of them
   after the turn; there ctrl+enter stops the turn first. ctrl+b moves a running command to the background. Asked on
-  2026-12-30, after three messages had waited 7 minutes.
+  2026-12-30, after three messages had waited 7 minutes, and for images on 2027-01-01.
+- R-030: A turn in a chat has no limit of model requests, and neither have its subagents, unless one is configured
+  (`agent.max_turns`, `agents.list.<name>.max_turns`). `agentos run` and servers stop after 32. Asked by 兴来大人 on
+  2027-01-01, when a long turn ended with "max turns (32) reached".
 - R-009: `! command` runs a command of the person. The agent reads its result with the next message.
 - R-024: `@` lists the files of the folder that git does not ignore. Enter, tab or a click writes the chosen one out.
   The text of a named file goes with the message, up to 40 KiB each and 10 files, so the agent needs no step to read
@@ -151,6 +154,10 @@ flowchart LR
 - R-029: The tab or window is titled `AgentOS`, and `<conversation> · AgentOS` once the conversation has a name. It
   follows `/new` and `/sessions`. The title from before comes back at the end. No name can steer the terminal, and
   known secrets in it are masked. Asked by 兴来大人 on 2027-01-01, when Rex named the tab `fleetos`.
+
+- R-031: `--mascot <color>` and `--nickname <name>` (with `agentos`, `chat` and `code`) set the color of the dragon and
+  the name of the agent for one chat. Nothing is saved, `/reload` keeps them, and a later choice in `/config` goes
+  before them. Asked by 兴来大人 on 2027-01-01.
 
 ## Success criteria
 

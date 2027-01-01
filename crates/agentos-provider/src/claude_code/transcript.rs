@@ -50,7 +50,7 @@ fn text_block(text: String) -> Value {
     json!({ "type": "text", "text": text })
 }
 
-fn newest_block(block: &ContentBlock) -> Option<Value> {
+pub(super) fn newest_block(block: &ContentBlock) -> Option<Value> {
     match block {
         ContentBlock::Text { text } if text.is_empty() => None,
         ContentBlock::Text { text } => Some(text_block(text.clone())),

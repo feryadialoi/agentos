@@ -5,12 +5,14 @@ use std::path::Path;
 
 use agentos::config::McpServerEntry;
 use agentos::mcp_hub::{HubSource, ServerHealth};
-use agentos::{Agent, SessionId};
+use agentos::{Agent, SessionId, Steered};
 use agentos_codemode::McpCapabilitySource;
 use agentos_core::events::AutomaticOutcome;
+use agentos_core::message::ContentBlock;
 use agentos_core::secrets::{redact, redact_owned};
 use agentos_core::tool::ToolContext;
 
+use crate::acp::content::Prompt;
 use crate::config_resolve::ResolvedConfig;
 
 /// How much of a running command's output is shown: its end.
@@ -121,6 +123,49 @@ pub fn skill_note(text: &str, skills: &[(String, String)]) -> Option<String> {
              load_skill and follow it; the text after the command says what for."
         )
     })
+}
+
+/// A message of the person for the turn that runs. One that begins with the
+/// command of a skill brings its note along.
+pub fn for_running_turn(
+    text: String,
+    images: Vec<ContentBlock>,
+    skills: &[(String, String)],
+) -> Steered {
+    let for_model = skill_note(&text, skills).map(|note| {
+        let prompt = Prompt {
+            written: text.clone(),
+            attached: vec![note],
+            ..Prompt::default()
+        };
+        prompt.message()
+    });
+    Steered {
+        text,
+        for_model,
+        images,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_skill_reaches_the_running_turn_with_its_note() {
+    use crate::acp::content::persons_text;
+
+    let skills = [("review".to_owned(), String::new())];
+    let plain = for_running_turn("go on".into(), Vec::new(), &skills);
+    assert_eq!(plain, "go on".into());
+    let skill = for_running_turn("/review the branch".into(), Vec::new(), &skills);
+    assert_eq!(skill.text, "/review the branch");
+    let read = skill.for_model.expect("a note");
+    assert!(read.contains("load_skill"), "{read}");
+    // The stored conversation shows only what the person wrote.
+    let stored = format!(
+        "{}{read}{}",
+        agentos::STEERED_PREFIX,
+        agentos_core::message::STEERED_SUFFIX
+    );
+    assert_eq!(persons_text(&stored, true), Some("/review the branch"));
 }
 
 /// So many files of one message go with it, and none that is longer.

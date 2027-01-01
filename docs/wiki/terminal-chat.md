@@ -32,11 +32,15 @@ flowchart LR
 - **Size.** The chat fills the window from edge to edge at every width, and the status is its last row.
 - **The dragon** in the header (`dragon.rs`) flaps while the agent works. `/config` changes its color (`mascotColor`)
   and shows each one on it while the person moves through the list. A dark color has an eye that glows.
+- **Options of one chat.** `--mascot <color>` and `--nickname <name>` are not saved. `agentos code` hands the name to
+  its agent (`agentos acp --nickname`). `/reload` keeps both; a nickname chosen in `/config` later goes before it.
+- **Long turns.** A chat has no limit of model requests unless `agent.max_turns` sets one
+  (`ResolvedConfig::turn_limit`), and neither have its subagents. The guard for repeated equal calls still counts.
 - **Conversation.** Rows are cached per entry and width. Only a running tool is drawn anew each time.
 - **Messages while the agent works** go into the running turn with enter, through the run's `SteerQueue`: the model
-  reads them together with the next tool results. The row above the input says "at the next step" until then. A
-  message with an image, a skill and a `!` command wait for the end of the turn ("after this answer"), and so does
-  everything for an agent that cannot read while it works. What a turn did not read starts the next one, plain
+  reads them together with the next tool results. The row above the input says "at the next step" until then.
+  Images and the note of a skill go along (`agentos::Steered`). Only a `!` command waits for the end of the turn
+  ("after this answer"), and so does everything for an agent that cannot read while it works. What a turn did not read starts the next one, plain
   messages together (`App::next_waiting`). A message that waits when a call needs a card ends the wait for that card:
   the model reads the message first. It also ends the wait for a background command, and a shell command that runs
   longer than 2 seconds goes to the background for it. Any other call (MCP, a script, a subagent) goes on beside the

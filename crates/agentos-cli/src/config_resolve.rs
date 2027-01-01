@@ -37,7 +37,15 @@ pub struct ResolvedConfig {
     /// `fallback_cooldown_seconds`; `None` keeps the builder default.
     pub fallback_cooldown: Option<std::time::Duration>,
     pub workspace: PathBuf,
-    pub max_turns: u32,
+    /// `--max-turns` or `agent.max_turns` ([`Self::turn_limit`]).
+    pub max_turns: Option<u32>,
+    /// A person is there, reads along and can stop the agent.
+    pub is_chat: bool,
+    /// `--nickname`: the name of the agent in this chat only.
+    pub nickname: Option<String>,
+    /// The options for the look of this chat, for the command that opens it
+    /// again.
+    pub started_with: Vec<String>,
     pub permission_default: Decision,
     pub tool_permissions: HashMap<String, Decision>,
     /// `[permissions.mcp]` rules resolved for the Code Mode gate
@@ -101,6 +109,13 @@ impl ResolvedConfig {
         self.auto_mode.unwrap_or(agentos::auto_mode::Mode::Auto)
     }
 
+    /// How many model requests a run may make. A chat has no limit of its
+    /// own: long work is normal there, and the person stops what goes wrong.
+    pub fn turn_limit(&self) -> u32 {
+        let usual = if self.is_chat { u32::MAX } else { 32 };
+        self.max_turns.unwrap_or(usual)
+    }
+
     /// Resolves from `workspace` (config source) and CLI overrides.
     pub fn resolve(
         workspace: Option<PathBuf>,
@@ -125,9 +140,8 @@ impl ResolvedConfig {
             .and_then(|a| a.nickname.clone().or_else(|| a.name.clone()))
             .unwrap_or_else(|| "AgentOS".into());
 
-        let max_turns = max_turns_flag
-            .or_else(|| config.agent.as_ref().and_then(|a| a.max_turns))
-            .unwrap_or(32);
+        let configured = config.agent.as_ref().and_then(|a| a.max_turns);
+        let max_turns = max_turns_flag.or(configured);
 
         let permission_default = match config.base_decision().transpose() {
             Ok(d) => d.unwrap_or(Decision::Ask),
@@ -211,6 +225,9 @@ impl ResolvedConfig {
                 .map(std::time::Duration::from_secs),
             workspace,
             max_turns,
+            is_chat: false,
+            nickname: None,
+            started_with: Vec::new(),
             permission_default,
             tool_permissions,
             mcp_rules,

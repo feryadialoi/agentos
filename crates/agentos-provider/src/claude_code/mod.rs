@@ -346,7 +346,8 @@ impl Live {
         let mut answers = Vec::new();
         let mut notes = Vec::new();
         let mut is_said = false;
-        for block in &results.content {
+        let mut blocks = results.content.iter().peekable();
+        while let Some(block) = blocks.next() {
             match block {
                 ContentBlock::ToolResult {
                     tool_use_id,
@@ -357,7 +358,13 @@ impl Live {
                     let written = text.strip_prefix(STEERED_PREFIX);
                     let written = written.and_then(|text| text.strip_suffix(STEERED_SUFFIX));
                     if let Some(written) = written {
-                        let content = [json!({ "type": "text", "text": written })];
+                        let mut content = vec![json!({ "type": "text", "text": written })];
+                        // The images right after the words belong to them.
+                        while let Some(image) =
+                            blocks.next_if(|next| matches!(next, ContentBlock::Image { .. }))
+                        {
+                            content.extend(transcript::newest_block(image));
+                        }
                         if self.process.say(&content).await.is_ok() {
                             self.unread += 1;
                             is_said = true;

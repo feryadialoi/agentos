@@ -419,7 +419,8 @@ async fn a_running_turn_takes_messages_and_leaves_its_command_behind() {
     let session = editor.new_session(&home.project()).await;
     let running = editor.start_prompt(&session, "work").await;
     editor.until(|u| u.to_string().contains("begun\\n")).await;
-    let message = json!({ "sessionId": session, "text": "use tabs" });
+    let image = json!({ "type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo=" });
+    let message = json!({ "sessionId": session, "text": "use tabs", "images": [image] });
     let taken = editor.try_request("_agentos/steer", message.clone()).await;
     assert_eq!(taken.unwrap()["taken"], true);
     let here = json!({ "sessionId": session });
@@ -435,9 +436,28 @@ async fn a_running_turn_takes_messages_and_leaves_its_command_behind() {
     let ended = ended.iter().find(|u| u["status"] == "completed").unwrap();
     assert!(ended.to_string().contains("background as b1"), "{ended}");
     assert_eq!(text_of(&updates, "user_message_chunk"), "use tabs");
+    let asked = home.model.last_request();
+    assert!(asked.contains("use tabs") && asked.contains("data:image/png;base64,iVBOR"));
     // Nothing runs: the client keeps the message.
     let taken = editor.try_request("_agentos/steer", message).await;
     assert_eq!(taken.unwrap()["taken"], false);
+}
+
+// spec: agentos-code.R-030
+#[tokio::test]
+async fn long_work_in_a_chat_is_not_cut_off() {
+    let steps = (0..40).map(|n| call("shell", json!({ "command": format!("echo {n}") })));
+    let home = Home::new(steps.chain([say("all 40 done")]).collect::<Vec<_>>()).await;
+    let mut editor = home.editor();
+    editor.hello(abilities()).await;
+    editor.answers = Box::new(|_, _| Some(Ok(chosen("allow"))));
+    let session = editor.new_session(&home.project()).await;
+    let answer = editor.prompt(&session, "work").await;
+    assert_eq!(answer["stopReason"], "end_turn");
+    assert_eq!(
+        text_of(&editor.take(), "agent_message_chunk"),
+        "all 40 done"
+    );
 }
 
 /// Another agent writes this to the session.

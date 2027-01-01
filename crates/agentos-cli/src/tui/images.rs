@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use agentos_core::message::ContentBlock;
 use image::GenericImageView;
 
 /// An image waiting to be sent with the next message.
@@ -14,6 +15,16 @@ pub struct Attachment {
     pub media_type: String,
     pub data: Arc<Vec<u8>>,
     pub dims: (u32, u32),
+}
+
+impl Attachment {
+    /// The image as the model gets it.
+    pub fn block(&self) -> ContentBlock {
+        ContentBlock::Image {
+            media_type: self.media_type.clone(),
+            data: (*self.data).clone(),
+        }
+    }
 }
 
 /// An uploaded thumbnail: its kitty image id and size in cells.

@@ -106,13 +106,48 @@ pub trait OutputView: Send + Sync + std::fmt::Debug {
     }
 }
 
+/// A message for a running turn.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Steered {
+    /// What the person wrote.
+    pub text: String,
+    /// What the model reads instead, when something goes with the words.
+    pub for_model: Option<String>,
+    /// The images of the message.
+    pub images: Vec<ContentBlock>,
+}
+
+impl From<String> for Steered {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            ..Self::default()
+        }
+    }
+}
+
+impl From<&str> for Steered {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+impl Steered {
+    /// The message as the model gets it: the marked words, then its images.
+    fn into_blocks(self) -> impl Iterator<Item = ContentBlock> {
+        let text = self.for_model.unwrap_or(self.text);
+        let text = format!("{STEERED_PREFIX}{text}{STEERED_SUFFIX}");
+        std::iter::once(ContentBlock::Text { text }).chain(self.images)
+    }
+}
+
 /// Messages waiting to join a running turn ("steer"). Once the run has
 /// ended the queue is closed: `push` refuses, and whatever arrived after
 /// the last model request is handed back by `close` for the caller to
 /// run as a normal follow-up.
 #[derive(Debug, Default)]
 pub struct SteerQueue {
-    inner: std::sync::Mutex<(bool, Vec<String>)>,
+    inner: std::sync::Mutex<(bool, Vec<Steered>)>,
     /// Messages the run has read.
     read: std::sync::Mutex<Vec<String>>,
     /// Wakes a run waiting on a permission card or a command when a message
@@ -126,6 +161,7 @@ impl SteerQueue {
     /// The queue of a run that goes on after a restart: `read` are the
     /// messages it had read, `waiting` the ones it had not.
     pub fn going_on(read: Vec<String>, waiting: Vec<String>) -> Self {
+        let waiting = waiting.into_iter().map(Steered::from).collect();
         Self {
             inner: std::sync::Mutex::new((false, waiting)),
             read: std::sync::Mutex::new(read),
@@ -134,13 +170,13 @@ impl SteerQueue {
     }
 
     /// Adds a message; `false` when the run already ended.
-    pub fn push(&self, text: impl Into<String>) -> bool {
+    pub fn push(&self, message: impl Into<Steered>) -> bool {
         {
             let mut inner = self.inner.lock().expect("steer queue");
             if inner.0 {
                 return false;
             }
-            inner.1.push(text.into());
+            inner.1.push(message.into());
         }
         self.arrived.notify_waiters();
         true
@@ -168,24 +204,25 @@ impl SteerQueue {
     }
 
     /// Takes the waiting messages (none once closed).
-    pub fn drain(&self) -> Vec<String> {
+    pub fn drain(&self) -> Vec<Steered> {
         let mut inner = self.inner.lock().expect("steer queue");
         if inner.0 {
             return Vec::new();
         }
         let waiting = std::mem::take(&mut inner.1);
         let mut read = self.read.lock().expect("steer queue");
-        read.extend(waiting.iter().cloned());
+        read.extend(waiting.iter().map(|message| message.text.clone()));
         waiting
     }
 
-    /// Every message the run has read so far, oldest first.
+    /// What the person wrote in every message the run has read so far,
+    /// oldest first.
     pub fn read_so_far(&self) -> Vec<String> {
         self.read.lock().expect("steer queue").clone()
     }
 
     /// Closes the queue and returns messages no model request has seen.
-    pub fn close(&self) -> Vec<String> {
+    pub fn close(&self) -> Vec<Steered> {
         let mut inner = self.inner.lock().expect("steer queue");
         inner.0 = true;
         std::mem::take(&mut inner.1)
@@ -1910,15 +1947,13 @@ impl Executor {
                     };
                     let ended = first.into_iter().chain(so_far.aside.ended()).collect();
                     let (hooks, journal) = (so_far.hooks.as_ref(), tool_policy.journal.as_deref());
-                    let mut texts = aside::results(ended, hooks, events, journal).await;
+                    let texts = aside::results(ended, hooks, events, journal).await;
                     let written = tool_policy.steer.iter().flat_map(|steer| steer.drain());
-                    texts.extend(
-                        written.map(|text| format!("{STEERED_PREFIX}{text}{STEERED_SUFFIX}")),
-                    );
                     let mut message = Message::user_text("");
                     message.content = texts
                         .into_iter()
                         .map(|text| ContentBlock::Text { text })
+                        .chain(written.flat_map(Steered::into_blocks))
                         .collect();
                     if let Some(handle) = session {
                         handle.persist(&message).await;
@@ -2132,11 +2167,9 @@ impl Executor {
             // Steer: messages the person sent meanwhile ride along with the
             // tool results, so the next request already sees them.
             if let Some(steer) = &tool_policy.steer {
-                for text in steer.drain() {
-                    results_message.content.push(ContentBlock::Text {
-                        text: format!("{STEERED_PREFIX}{text}{STEERED_SUFFIX}"),
-                    });
-                }
+                let written = steer.drain().into_iter();
+                let blocks = written.flat_map(Steered::into_blocks);
+                results_message.content.extend(blocks);
             }
             if let Some(handle) = session {
                 handle.persist_required(&results_message).await?;

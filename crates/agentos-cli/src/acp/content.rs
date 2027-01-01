@@ -308,7 +308,7 @@ pub fn is_of_runtime(text: &str) -> bool {
 pub fn persons_text(text: &str, beside_results: bool) -> Option<&str> {
     if let Some(steered) = text.strip_prefix(agentos::STEERED_PREFIX) {
         let steered = steered.trim_end_matches("\n</message-while-working>");
-        return letters(text).is_empty().then_some(steered);
+        return letters(text).is_empty().then(|| written(steered));
     }
     if beside_results || is_of_runtime(text) {
         return None;

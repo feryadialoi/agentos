@@ -54,6 +54,17 @@ Deterministic rules:
 
 A server (`agentos serve`) does not use `user.nickname`: its bots talk with many people.
 
+For one chat only, start it with `--nickname` and `--mascot` (the color of the dragon, see below). Nothing is saved:
+
+```sh
+agentos --nickname Naga --mascot obsidian      # also with `agentos chat` and `agentos code`
+```
+
+## Long turns
+
+A turn in the terminal chat or an editor goes on until it is done or you press esc. `agentos run` and servers stop
+after 32 model requests. `agent.max_turns` sets a limit for all of them, `--max-turns` for one `agentos run`.
+
 ## Theme
 
 ```jsonc

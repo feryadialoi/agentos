@@ -537,6 +537,10 @@ async fn tool_calls_run_in_agentos_and_the_same_program_goes_on() {
     ] {
         results.push(ContentBlock::Text { text: text.into() });
     }
+    results.push(ContentBlock::Image {
+        media_type: "image/png".into(),
+        data: vec![1, 2, 3],
+    });
     messages.push(Message::tool_results(results));
     let answer = ask(&provider, &request(messages), origin).await.unwrap();
     assert_eq!(answer.text(), "both read");
@@ -559,7 +563,11 @@ async fn tool_calls_run_in_agentos_and_the_same_program_goes_on() {
     assert_eq!(second, "denied by user\n\na note of AgentOS");
     // The person's words come as theirs, not as the result of a tool.
     let heard = stand_in.logged("heard").await;
-    assert_eq!(heard, json!([{ "type": "text", "text": "hurry" }]));
+    let source = json!({ "type": "base64", "media_type": "image/png", "data": "AQID" });
+    assert_eq!(
+        heard,
+        json!([{ "type": "text", "text": "hurry" }, { "type": "image", "source": source }])
+    );
 }
 
 // spec: claude-subscription.R-031, claude-subscription.R-016

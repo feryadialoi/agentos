@@ -91,6 +91,7 @@ use crate::mcp_sign_in;
 use crate::settings::{self, Setting, Settings};
 use crate::usage;
 use app::{Answer, App, Effect, PendingApproval};
+use images::Attachment;
 use post::{Listening, Post};
 use transcript::Entry;
 
@@ -548,6 +549,12 @@ fn spawn_build(
             stop_servers(&old).await;
         }
         let fallback = crate::model_fallback_of(&resolved);
+        let name = resolved.nickname.clone();
+        let resolved = ResolvedConfig {
+            is_chat: true,
+            agent_name: name.unwrap_or_else(|| resolved.agent_name.clone()),
+            ..resolved
+        };
         let result = async {
             let listener = listening.as_ref().map(|to| to.listener.clone());
             let builder = crate::build_agent_builder(
@@ -851,6 +858,7 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, open: Open) -> Resul
             .map(str::to_owned)
             .into(),
     };
+    command.extend(resolved.started_with.iter().cloned());
     // From here on logs go to the log file, so the store's own error lands
     // there too.
     let guard = TerminalGuard::enter()?;
@@ -929,7 +937,11 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, open: Open) -> Resul
             app.model = model.clone().unwrap_or_else(|| "connecting…".into());
             app.has_shell = true;
             let folder = approval.folder.clone();
-            let (agent, tx) = (agent.as_deref(), tx.clone());
+            let tx = tx.clone();
+            let agent = match (agent, resolved.nickname.clone()) {
+                (Some(command), _) => client::Program::Other(command),
+                (None, nickname) => client::Program::AgentOs { nickname },
+            };
             Some(client::start(agent, model, open, folder, caps.kitty, tx))
         }
         Behind::Here => {
@@ -1232,9 +1244,13 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, open: Open) -> Resul
                         }
                     }
                     // One that the run does not read stays in the queue.
-                    Effect::SendNow(texts) => {
+                    Effect::SendNow(messages) => {
                         if let Some(r) = &st.run {
-                            give(r.steer.clone(), approval.hooks(), texts);
+                            let messages = messages.into_iter().map(|(text, images)| {
+                                let images = images.iter().map(Attachment::block).collect();
+                                chat_text::for_running_turn(text, images, &skills)
+                            });
+                            give(r.steer.clone(), approval.hooks(), messages.collect());
                         }
                         if let Some(post) = &mut st.post {
                             post.go_on();
@@ -1279,7 +1295,8 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, open: Open) -> Resul
                             Err(why) => app
                                 .notice(transcript::Level::Warn, format!("{NOT_RELOADED}: {why}")),
                             Ok(now) => {
-                                let now = now.with_extensions();
+                                let mut now = now.with_extensions();
+                                now.nickname = resolved.nickname.take();
                                 let now_skills = chat_text::skills(&now);
                                 let changes = chat_text::Loaded::new(&resolved, &skills)
                                     .changes(&chat_text::Loaded::new(&now, &now_skills));
@@ -1498,6 +1515,10 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, open: Open) -> Resul
                                     setting,
                                     Setting::UserNickname | Setting::AgentNickname
                                 );
+                                if setting == Setting::AgentNickname {
+                                    // The newer choice of the person.
+                                    resolved.nickname = None;
+                                }
                                 if client.is_none() && is_name {
                                     resolved.user_nickname = now.user_nickname.clone();
                                     resolved.agent_name =
@@ -1878,7 +1899,7 @@ fn start_run(
     written: Option<String>,
     // The images, the commands of the person with what they printed, and the
     // messages of other agents.
-    (attachments, notes, letters): (Vec<images::Attachment>, Vec<(String, String)>, Vec<Letter>),
+    (attachments, notes, letters): (Vec<Attachment>, Vec<(String, String)>, Vec<Letter>),
     session: Option<SessionId>,
     store: Option<Arc<dyn SessionStore>>,
     resolved: ResolvedConfig,
@@ -1909,13 +1930,7 @@ fn start_run(
             hooks: hooks.as_ref().map(|hooks| hooks.of_turn()),
             ..RunToolPolicy::default()
         },
-        images: attachments
-            .into_iter()
-            .map(|a| agentos_core::message::ContentBlock::Image {
-                media_type: a.media_type,
-                data: (*a.data).clone(),
-            })
-            .collect(),
+        images: attachments.iter().map(Attachment::block).collect(),
         ..RunOptions::default()
     };
     tokio::spawn(async move {
@@ -2079,17 +2094,21 @@ fn conversation_command(
 
 /// Gives what the person wrote to the running turn, once their hooks have
 /// seen it.
-fn give(steer: Arc<SteerQueue>, hooks: Option<Arc<crate::hooked::Hooked>>, texts: Vec<String>) {
+fn give(
+    steer: Arc<SteerQueue>,
+    hooks: Option<Arc<crate::hooked::Hooked>>,
+    messages: Vec<agentos::Steered>,
+) {
     let Some(hooks) = hooks else {
-        for text in texts {
-            steer.push(text);
+        for message in messages {
+            steer.push(message);
         }
         return;
     };
     tokio::spawn(async move {
-        for text in texts {
-            if hooks.steered(&text).await {
-                steer.push(text);
+        for message in messages {
+            if hooks.steered(&message.text).await {
+                steer.push(message);
             }
         }
     });

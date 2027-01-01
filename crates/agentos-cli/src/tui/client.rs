@@ -159,10 +159,18 @@ pub struct Client {
     child: Option<Child>,
 }
 
-/// Starts the agent (`None`: this program as `agentos acp`) and opens
-/// `open` in `cwd`, with `model` when one is given.
+/// The program of the agent.
+pub enum Program {
+    /// This one, as `agentos acp`.
+    AgentOs { nickname: Option<String> },
+    /// This command.
+    Other(String),
+}
+
+/// Starts the agent and opens `open` in `cwd`, with `model` when one is
+/// given.
 pub fn start(
-    agent: Option<&str>,
+    agent: Program,
     model: Option<String>,
     open: Open,
     cwd: PathBuf,
@@ -190,22 +198,24 @@ pub fn start(
 }
 
 fn spawn(
-    agent: Option<&str>,
+    agent: Program,
     model: Option<String>,
     open: Open,
     inner: &Arc<Inner>,
     mut lines: mpsc::UnboundedReceiver<String>,
 ) -> Result<Child, String> {
     let mut command = match agent {
-        Some(agent) => {
+        Program::Other(agent) => {
             let mut command = Command::new("sh");
             command.arg("-c").arg(format!("exec {agent}"));
             command
         }
-        None => {
+        Program::AgentOs { nickname } => {
             let program = std::env::current_exe().map_err(|error| error.to_string())?;
             let mut command = Command::new(program);
             command.arg("acp");
+            // In one word, so that a dash at its start is no option.
+            command.args(nickname.map(|name| format!("--nickname={name}")));
             command
         }
     };
@@ -712,10 +722,7 @@ impl Inner {
         // not the words of the person.
         let at = if can_attach { 1 } else { 0 };
         blocks.splice(at..at, notes);
-        let encode = |data: &[u8]| base64::engine::general_purpose::STANDARD.encode(data);
-        blocks.extend(images.iter().map(|image| {
-            json!({ "type": "image", "mimeType": image.media_type, "data": encode(&image.data) })
-        }));
+        blocks.extend(image_blocks(&images));
         let params = json!({ "sessionId": session, "prompt": blocks });
         let answer = self.request("session/prompt", params).await;
         let ended = answer.map(|a| match a["_meta"]["agentos.dev/blocked"] == true {
@@ -744,6 +751,15 @@ impl Inner {
         }
         Ok(())
     }
+}
+
+/// Images as the content blocks of a prompt.
+fn image_blocks(images: &[Attachment]) -> Vec<Value> {
+    let block = |image: &Attachment| {
+        let data = base64::engine::general_purpose::STANDARD.encode(&*image.data);
+        json!({ "type": "image", "mimeType": image.media_type, "data": data })
+    };
+    images.iter().map(block).collect()
 }
 
 impl Client {
@@ -793,20 +809,25 @@ impl Client {
                 // The loop drops the replies of the open cards.
                 return Some(Effect::Cancel);
             }
-            Effect::SendNow(texts) => {
-                let (session, can_steer) = {
+            Effect::SendNow(messages) => {
+                let (session, can_steer, can_see) = {
                     let state = lock(&inner.state);
-                    (state.session.clone(), state.can_steer)
+                    (state.session.clone(), state.can_steer, state.can_see)
                 };
                 if !can_steer {
                     // It hears nothing while it works: it stops, and what
                     // waits is sent at once.
                     return self.handle(app, Effect::Cancel);
                 }
+                if !can_see && messages.iter().any(|(_, images)| !images.is_empty()) {
+                    app.toast("this agent cannot see images");
+                }
                 // One that the turn does not read stays in the queue.
                 tokio::spawn(async move {
-                    for text in texts {
-                        let params = json!({ "sessionId": session, "text": text });
+                    for (text, images) in messages {
+                        let images = image_blocks(&images);
+                        let params =
+                            json!({ "sessionId": session, "text": text, "images": images });
                         if let Err(why) = inner.request("_agentos/steer", params).await {
                             let _ = inner.tx.send(Msg::Error(why));
                         }

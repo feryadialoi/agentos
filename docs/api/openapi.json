@@ -841,6 +841,30 @@
         }
       }
     },
+    "/api/v1/mascot": {
+      "get": {
+        "summary": "Color of the operator's dragon (read-only)",
+        "description": "`mascotColor` of the configuration, read each time. Agent Studio shows the logo in it.",
+        "responses": {
+          "200": {
+            "description": "The color",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "color": {
+                      "type": ["string", "null"],
+                      "description": "For example `obsidian`. Null when none is chosen."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/identity": {
       "get": {
         "summary": "Active identity metadata (read-only)",

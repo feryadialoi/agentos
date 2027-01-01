@@ -193,6 +193,7 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/v1/audit", get(crate::gateway_admin::list_audit))
         .route("/api/v1/identity", get(crate::identity::get_identity))
         .route("/api/v1/identity/avatar", get(crate::identity::get_avatar))
+        .route("/api/v1/mascot", get(crate::mascot::get_mascot))
         .route("/api/v1/openapi.json", get(openapi))
         .layer(auth.clone());
 

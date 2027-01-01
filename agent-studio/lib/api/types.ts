@@ -144,6 +144,9 @@ export const identitySchema = z.object({
 });
 export type Identity = z.infer<typeof identitySchema>;
 
+/** `mascotColor` of the configuration; null when none is chosen. */
+export const mascotSchema = z.object({ color: z.string().nullable() });
+
 // ---------------------------------------------------------------- workflows
 
 export const workflowSummarySchema = z.object({

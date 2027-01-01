@@ -6,7 +6,6 @@ import { useTheme } from "next-themes";
 import {
   Activity,
   Bot,
-  Boxes,
   CheckCircle2,
   FileDiff,
   FlaskConical,
@@ -24,6 +23,7 @@ import {
 import { cn } from "@/lib/utils";
 import { connectionLabel, useConnection } from "@/lib/api/health";
 import { useMounted } from "@/lib/hooks/use-mounted";
+import { Logo, TabIcon } from "@/components/brand/logo";
 import { IdentityChip } from "@/components/identity/identity-chip";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -83,7 +83,8 @@ export function Sidebar() {
   return (
     <aside className="flex h-full w-56 shrink-0 flex-col border-r bg-sidebar text-sidebar-foreground">
       <div className="flex h-12 items-center gap-2 border-b px-4">
-        <Boxes className="size-4 text-primary" />
+        <TabIcon />
+        <Logo className="size-5 shrink-0" />
         <Link href="/" className="text-[13px] font-semibold tracking-tight">
           AgentOS <span className="font-mono text-[11px] font-normal text-muted-foreground">/ studio</span>
         </Link>

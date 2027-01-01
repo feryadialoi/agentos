@@ -1919,6 +1919,7 @@ async fn serve(
             .with_skill_roots(skill_roots_for_server(&resolved))
             .with_workflow_providers(construct_provider_instances(&resolved)?)
             .with_model_fallback(model_fallback.clone())
+            .with_config_root(resolved.workspace.clone())
             .with_identity_package(
                 resolved
                     .identity_package

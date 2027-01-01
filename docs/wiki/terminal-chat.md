@@ -127,7 +127,8 @@ flowchart LR
 - **Model and plan** stand in the header by the names of Claude Code (`Opus 5.6 · Claude Max` for `claude/opus`)
   while the model is one of the Claude plan. At the start and at `/reload` the chat asks the `claude` program for them
   (`claude_code::names`, the `initialize` request of its stream), in the background and without a model request. A
-  model it does not list shows as configured, and without a named plan only the model shows.
+  model it does not list shows as configured, and without a named plan only the model shows. The line under the input
+  shows the same name of the model.
 - **Images** are pasted or dropped. A thumbnail needs a terminal with kitty graphics; else a caption shows.
 - **Links.** A click opens a web or mail address (underlined) in the browser of the computer the chat runs on, also
   one that is broken over rows or cut. `links.rs` marks them in the style of the text and takes the marks off the

@@ -836,18 +836,22 @@ impl App {
         self.plan.as_ref().filter(|_| is_used)
     }
 
-    /// The model as Claude Code names it, with the plan it answers from:
-    /// `Opus 5.6 · Claude Max`. What has no such name shows as configured.
+    /// The model as Claude Code names it, such as `Opus 5.6`.
+    pub fn model_name(&self) -> Option<&str> {
+        let (provider, model) = self.model.split_once('/')?;
+        let models = &self.claude_names.get(provider)?.models;
+        models.get(model).map(String::as_str)
+    }
+
+    /// The same with the plan it answers from: `Opus 5.6 · Claude Max`. What
+    /// has no such name shows as configured.
     pub fn model_and_plan(&self) -> String {
-        let named = self.model.split_once('/').and_then(|(provider, model)| {
-            let names = self.claude_names.get(provider)?;
-            Some((names.models.get(model), names.plan.as_ref()))
-        });
-        let (model, plan) = named.unwrap_or_default();
-        let model = model.unwrap_or(&self.model);
-        match plan {
+        let model = self.model_name().unwrap_or(&self.model);
+        let provider = self.model.split_once('/').map(|(provider, _)| provider);
+        let names = provider.and_then(|provider| self.claude_names.get(provider));
+        match names.and_then(|names| names.plan.as_ref()) {
             Some(plan) => format!("{model} · {plan}"),
-            None => model.clone(),
+            None => model.to_owned(),
         }
     }
 

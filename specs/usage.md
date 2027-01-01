@@ -28,8 +28,8 @@ flowchart LR
 - R-003: The status row of the chat names both windows while the model is one of the Claude plan.
 - R-009: While the model is one of the Claude plan, the header of the chat shows the model and the plan by the names
   that Claude Code shows, as in `Opus 5.6 · Claude Max` for `claude/opus`. The `claude` program tells both without a
-  model request. The chat does not wait for it, and what it does not name shows as configured. Asked by 兴来大人 on
-  2027-01-01.
+  model request. The chat does not wait for it, and what it does not name shows as configured. The line under the
+  input names the model the same way, without the plan. Asked by 兴来大人 on 2027-01-01.
 
 ### Tokens and cache
 

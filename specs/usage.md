@@ -26,6 +26,9 @@ flowchart LR
 - R-002: The last known numbers show at the next start too, with their age. A window that has reset since then does
   not show its old number.
 - R-003: The status row of the chat names both windows while the model is one of the Claude plan.
+- R-009: The header of the chat names the plan beside the model, as in `claude/opus · Claude Max`, while the model is
+  one of the plan. The name comes from `claude auth status`, which needs no model request. The chat does not wait for
+  it, and without an answer only the model shows. Asked by 兴来大人 on 2027-01-01.
 
 ### Tokens and cache
 

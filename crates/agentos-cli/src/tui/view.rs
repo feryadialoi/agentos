@@ -751,7 +751,7 @@ fn draw_transcript(f: &mut Frame, app: &mut App, r: Rect) -> (usize, Rendered) {
 }
 
 /// The header at the top of every conversation: the dragon, then the name
-/// and version, the model and the folder. It scrolls up with the messages.
+/// and version, the model with its plan and the folder. It scrolls up with the messages.
 /// A blank row follows it. A narrow window has no room for the dragon.
 fn header_lines(app: &App, cols: usize) -> Vec<Line<'static>> {
     let dragon = match cols < DRAGON_FROM as usize {
@@ -765,12 +765,16 @@ fn header_lines(app: &App, cols: usize) -> Vec<Line<'static>> {
     };
     let room = cols.saturating_sub(beside);
     let place = short_place(&app.workspace, app.branch.as_deref(), room);
+    let model = match app.plan_name() {
+        Some(plan) => format!("{} · {plan}", app.model),
+        None => app.model.clone(),
+    };
     let mut text = vec![
         vec![
             Span::styled("AgentOS", theme::bold()),
             Span::styled(format!(" {}", crate::VERSION), theme::dim()),
         ],
-        vec![Span::styled(truncate(&app.model, room), theme::dim())],
+        vec![Span::styled(truncate(&model, room), theme::dim())],
         vec![Span::styled(place, theme::dim())],
     ];
     if !dragon.is_empty() {
@@ -2246,6 +2250,19 @@ mod tests {
         assert!(s.iter().any(|l| l.contains("ctrl+p     open")));
         let s = screen(&mut app, 40, 20);
         assert!(s[0].starts_with("  AgentOS"), "{}", s[0]);
+    }
+
+    // spec: usage.R-009
+    #[test]
+    fn the_header_names_the_plan_of_the_model() {
+        let mut app = App::new("~/p".into(), None, "claude/opus".into(), None);
+        let row = |app: &mut App| screen(app, 100, 20)[2].trim_end().to_owned();
+        assert!(row(&mut app).ends_with("claude/opus"));
+        app.plan_names = [("claude".to_owned(), "Claude Max".to_owned())].into();
+        assert!(row(&mut app).ends_with("claude/opus · Claude Max"));
+        // A model of another provider is not on the plan.
+        app.model = "opencode/glm-5.3".into();
+        assert!(row(&mut app).ends_with("opencode/glm-5.3"));
     }
 
     #[test]

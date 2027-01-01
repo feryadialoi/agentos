@@ -397,21 +397,10 @@ pub struct ClaudeCodeStatus {
 /// Looks the program up and asks whether it is signed in. Sends no model
 /// request. The error says what to do.
 pub fn status(command: &str) -> Result<ClaudeCodeStatus, String> {
-    let ask = |args: &[&str]| {
-        std::process::Command::new(command)
-            .args(args)
-            .env_clear()
-            .envs(child_env(std::env::vars_os()))
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| start_error(command, &error).to_string())
-    };
-    let version = String::from_utf8_lossy(&ask(&["--version"])?.stdout)
+    let version = String::from_utf8_lossy(&ask(command, &["--version"])?)
         .trim()
         .to_owned();
-    let answer = ask(&["auth", "status"])?;
-    let answer: Value = serde_json::from_slice(&answer.stdout)
-        .map_err(|_| format!("`{command} auth status` gave no usable answer"))?;
+    let answer = sign_in(command)?;
     let login = (answer["loggedIn"] == true).then(|| {
         ["subscriptionType", "authMethod"]
             .iter()
@@ -420,6 +409,36 @@ pub fn status(command: &str) -> Result<ClaudeCodeStatus, String> {
             .to_owned()
     });
     Ok(ClaudeCodeStatus { version, login })
+}
+
+/// The plan of the login as a person knows it, such as `Claude Max`. `None`
+/// when the program is missing or signed out, or names no plan. Sends no
+/// model request.
+pub fn plan_name(command: &str) -> Option<String> {
+    let answer = sign_in(command).ok()?;
+    let plan = answer["subscriptionType"].as_str()?;
+    let mut letters = plan.chars();
+    let first = letters.next().filter(|_| answer["loggedIn"] == true)?;
+    let first = first.to_uppercase();
+    Some(format!("Claude {first}{}", letters.as_str()))
+}
+
+/// What the program says about its login.
+fn sign_in(command: &str) -> Result<Value, String> {
+    serde_json::from_slice(&ask(command, &["auth", "status"])?)
+        .map_err(|_| format!("`{command} auth status` gave no usable answer"))
+}
+
+/// Runs the program once and returns what it printed.
+fn ask(command: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+    std::process::Command::new(command)
+        .args(args)
+        .env_clear()
+        .envs(child_env(std::env::vars_os()))
+        .stdin(Stdio::null())
+        .output()
+        .map(|output| output.stdout)
+        .map_err(|error| start_error(command, &error).to_string())
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 ---
 title: Chat in the terminal
-last_synthesized: 2026-12-31
+last_synthesized: 2027-01-01
 sources: [ADR 0056, docs/wiki/acp-server.md]
 ---
 
@@ -120,6 +120,13 @@ flowchart LR
 - **Program status.** The chat tells the terminal what it does with OSC 7501, which Rex shows in its tabs: `idle`,
   `working` with the message, `blocked` with the call that needs an answer, `done` with the answer or `error` until
   the person comes back. It is taken back at the end. Other terminals ignore it, and tmux may not pass it on.
+- **Title of the tab** (OSC 0, `status::Told::name`): `AgentOS`, and `<conversation> · AgentOS` once the conversation
+  has a name, cut after 60 characters. Without it the terminal keeps the title of the shell or names the tab after a
+  running program. A title that a hook writes stays until the conversation changes. At the end the title from before comes back where the terminal
+  kept it; else it is empty and the terminal names the tab itself.
+- **The plan** stands in the header beside the model (`claude/opus · Claude Max`) while the model is one of the Claude
+  plan. `claude auth status` tells its name at the start and at `/reload`, in the background and without a model
+  request. A login by token may name no plan; then only the model shows.
 - **Images** are pasted or dropped. A thumbnail needs a terminal with kitty graphics; else a caption shows.
 - **Links.** A click opens a web or mail address (underlined) in the browser of the computer the chat runs on, also
   one that is broken over rows or cut. `links.rs` marks them in the style of the text and takes the marks off the
@@ -156,7 +163,7 @@ Not there: skills as commands (the model loads them itself), and answering while
 - `crates/agentos-cli/src/tui/transcript.rs`: `Transcript`, `render_tool`; `markdown.rs`, `wrap.rs`, `composer.rs`
 - `crates/agentos-cli/src/tui/memory.rs`, `fleet.rs`: the panels; drawn by `draw_side` in `view.rs`
 - `crates/agentos-cli/src/tui/post.rs`: `Post`, messages of other agents in the plain chat; `tests/chat_mail.rs`
-- `crates/agentos-cli/src/tui/status.rs`: `Status`, the program status; `crates/agentos-cli/src/hooked.rs`: `Hooked`
+- `crates/agentos-cli/src/tui/status.rs`: `Status`, the program status, and the title; `crates/agentos-cli/src/hooked.rs`: `Hooked`
 - `crates/agentos-cli/src/approval.rs`: `grant_of`, `warnings`, shared with the editor server
 - `crates/agentos-cli/src/chat_text.rs`: live output, `/undo`, `/mcp`, `/context`, `/compact` and named files,
   shared with the editor server; `crates/agentos-cli/src/tui/files.rs`: the list of `@`

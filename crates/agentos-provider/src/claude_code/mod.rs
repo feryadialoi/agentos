@@ -34,7 +34,7 @@ use crate::anthropic::{ResponseAccumulator, handle_sse_event};
 use crate::mcp_bridge::{BridgeOptions, McpBridge};
 use crate::sse::SseEvent;
 
-pub use process::{ClaudeCodeStatus, PASSED_ENV, status};
+pub use process::{ClaudeCodeStatus, PASSED_ENV, plan_name, status};
 use process::{Launch, Process, TOOL_PREFIX};
 
 /// The program looked up on `PATH` when the configuration names none.

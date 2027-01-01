@@ -61,24 +61,61 @@ fn one_line(text: &str) -> String {
     plain
 }
 
+/// Longest part of a title that names the conversation, in characters.
+const MOST_OF_TITLE: usize = 60;
+
+/// The title of the tab or window. The conversation comes first, because a
+/// narrow tab cuts the end.
+fn title(conversation: Option<&str>) -> String {
+    let mut name = one_line(conversation.unwrap_or_default());
+    if name.is_empty() {
+        return "AgentOS".to_owned();
+    }
+    if let Some((end, _)) = name.char_indices().nth(MOST_OF_TITLE) {
+        name.truncate(end);
+        name.truncate(name.trim_end().len());
+        name.push('…');
+    }
+    format!("{name} · AgentOS")
+}
+
 /// What the terminal was told last.
 #[derive(Default)]
-pub struct Told(Option<Status>);
+pub struct Told {
+    status: Option<Status>,
+    /// The conversation that the title names, once there is a title.
+    title: Option<Option<String>>,
+}
 
 impl Told {
     /// Tells it when it is something new.
     pub fn tell(&mut self, now: Status) {
-        if self.0.as_ref() == Some(&now) {
+        if self.status.as_ref() == Some(&now) {
             return;
         }
         write(&now.sequence());
-        self.0 = Some(now);
+        self.status = Some(now);
+    }
+
+    /// Names the tab after the open conversation. Only a new one changes the
+    /// title, so one that a hook wrote stays until then.
+    pub fn name(&mut self, conversation: Option<&str>) {
+        if self.title.as_ref().map(Option::as_deref) == Some(conversation) {
+            return;
+        }
+        if self.title.is_none() {
+            // The terminal keeps the title it had, for the end.
+            write("\x1b[22;0t");
+        }
+        write(&format!("\x1b]0;{}\x07", title(conversation)));
+        self.title = Some(conversation.map(str::to_owned));
     }
 }
 
-/// Takes back everything that was told: the chat is over.
+/// Takes back everything that was told: the chat is over. A terminal that
+/// kept no title is left without one and names the tab itself.
 pub fn clear() {
-    write("\x1b]7501;state=clear\x1b\\");
+    write("\x1b]7501;state=clear\x1b\\\x1b]0;\x07\x1b[23;0t");
 }
 
 /// Writes what a hook has for the terminal, if a hook may write that. It
@@ -122,5 +159,18 @@ mod tests {
     fn the_first_line_with_words_counts() {
         assert_eq!(one_line("\n\n## **Fixed** `a.rs`\nrest"), "Fixed a.rs");
         assert_eq!(one_line("  "), "");
+    }
+
+    // spec: agentos-code.R-029
+    #[test]
+    fn the_title_names_the_conversation_and_cannot_steer_the_terminal() {
+        assert_eq!(title(None), "AgentOS");
+        assert_eq!(title(Some(" ")), "AgentOS");
+        assert_eq!(title(Some("fix the login")), "fix the login · AgentOS");
+        let evil = title(Some("a\u{1b}]0;b\u{7}c\u{9c}d"));
+        assert!(!evil.chars().any(char::is_control), "{evil:?}");
+        let long = title(Some(&"word ".repeat(40)));
+        assert!(long.ends_with("word… · AgentOS"), "{long}");
+        assert!(long.chars().count() <= MOST_OF_TITLE + 11, "{long}");
     }
 }

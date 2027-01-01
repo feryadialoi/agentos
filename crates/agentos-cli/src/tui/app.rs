@@ -645,6 +645,10 @@ pub struct App {
     pub plan: Option<PlanLimits>,
     /// The providers that answer from that plan.
     pub on_plan: Vec<String>,
+    /// What the plan of each of them is called, such as `Claude Max`.
+    pub plan_names: HashMap<String, String>,
+    /// What an agent behind ACP calls the open conversation.
+    pub named: Option<String>,
     /// What the run has used up to its last model call.
     run_usage: Usage,
     /// `session_tokens` when the run began.
@@ -735,6 +739,8 @@ impl App {
             history: None,
             plan: None,
             on_plan: Vec::new(),
+            plan_names: HashMap::new(),
+            named: None,
             run_usage: Usage::default(),
             run_from: 0,
             is_command: false,
@@ -805,6 +811,7 @@ impl App {
         self.transcript.clear();
         (self.mail, self.mail_held) = (Vec::new(), false);
         self.session = session;
+        self.named = None;
         self.shell_notes.clear();
         self.context_tokens = 0;
         self.session_tokens = 0;
@@ -826,6 +833,19 @@ impl App {
         let provider = self.model.split_once('/')?.0;
         let is_used = self.on_plan.iter().any(|name| name == provider);
         self.plan.as_ref().filter(|_| is_used)
+    }
+
+    /// The name of the plan that the model answers from.
+    pub fn plan_name(&self) -> Option<&str> {
+        let provider = self.model.split_once('/')?.0;
+        self.plan_names.get(provider).map(String::as_str)
+    }
+
+    /// The name of the open conversation, once it has one.
+    pub fn conversation(&self) -> Option<&str> {
+        let stored = self.session.as_ref().map(|s| s.title.as_str());
+        let name = stored.or(self.named.as_deref())?;
+        Some(name).filter(|name| !name.trim().is_empty())
     }
 
     /// A model call used this many tokens, of `size` that fit.

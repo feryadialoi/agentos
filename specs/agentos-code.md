@@ -148,6 +148,9 @@ flowchart LR
 - R-014: The colors follow the light or dark background of the terminal, and `/theme` changes them.
 - R-015: The cursor stays in the input while the agent writes.
 - R-016: The terminal is told whether the agent is idle, works, is blocked or done (OSC 7501).
+- R-029: The tab or window is titled `AgentOS`, and `<conversation> · AgentOS` once the conversation has a name. It
+  follows `/new` and `/sessions`. The title from before comes back at the end. No name can steer the terminal, and
+  known secrets in it are masked. Asked by 兴来大人 on 2027-01-01, when Rex named the tab `fleetos`.
 
 ## Success criteria
 

@@ -1091,6 +1091,7 @@ impl Client {
         };
         app.mode = name(MODE);
         app.effort = name(EFFORT);
+        app.named = state.title.clone();
     }
 
     /// Ends the agent: it gets a moment to store what it has. Returns the

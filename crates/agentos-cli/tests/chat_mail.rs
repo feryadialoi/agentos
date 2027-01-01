@@ -208,6 +208,10 @@ async fn whoever_opens_the_chat_can_answer_its_cards() {
         (event.to_owned(), hooks)
     });
     let mut hooks: serde_json::Map<_, _> = all.into_iter().collect();
+    // The words of a denial pass this one and still arrive with the denial: one
+    // step later they would stop the third call before its card.
+    let slow = json!([{ "hooks": [{ "type": "command", "command": "sleep 0.3" }] }]);
+    hooks.insert("UserPromptSubmit".into(), slow);
     let command = format!("sh {}", hook.display());
     hooks.insert(
         "PermissionRequest".into(),

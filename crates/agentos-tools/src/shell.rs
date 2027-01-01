@@ -146,7 +146,7 @@ impl Tool for ShellTool {
     }
 
     fn description(&self) -> &str {
-        "Execute a shell command (`/bin/sh -c`) inside the workspace. Returns stdout, stderr and the exit code. Non-zero exits are reported as errors."
+        "Execute a shell command (`/bin/sh -c`) inside the workspace. Returns stdout, stderr and the exit code. Non-zero exits are reported as errors. There is no terminal: a command that asks for a password or a confirmation fails, so pass flags that avoid the question."
     }
 
     fn input_schema(&self) -> &Value {
@@ -253,10 +253,7 @@ impl Tool for ShellTool {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        // New process group so timeout/cancellation can kill the whole tree.
-        outer.process_group(0);
-
-        let mut child = outer
+        let mut child = in_own_session(&mut outer)
             .spawn()
             .map_err(|e| ToolError::Execution(format!("failed to spawn command: {e}")))?;
         let pid = child
@@ -583,6 +580,21 @@ fn names_private_state(word: &str) -> bool {
             let rest = parts[index..].join("/");
             crate::fs_safety::is_private_state(std::path::Path::new(&rest))
         })
+}
+
+/// Starts `command` in a session of its own. That makes it lead a process
+/// group, which can be killed as a whole, and takes the terminal of the chat
+/// from it: `sudo`, `ssh` or `git` would ask for a password there, which
+/// nobody is shown, and wait for it. Without a terminal they fail at once.
+pub fn in_own_session(command: &mut Command) -> &mut Command {
+    // SAFETY: between fork and exec only setsid runs, which is
+    // async-signal-safe and allocates nothing.
+    unsafe {
+        command.pre_exec(|| match libc::setsid() {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        })
+    }
 }
 
 /// Kills the command's process group when dropped while armed. The child

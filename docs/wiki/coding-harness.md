@@ -1,6 +1,6 @@
 ---
 title: Coding harness
-last_synthesized: 2026-12-29
+last_synthesized: 2027-01-01
 sources: [specs/coding-harness.md, ADR 0036, ADR 0052]
 ---
 
@@ -26,6 +26,10 @@ task list, background commands and undo.
 - **Command output.** The shell tool reads everything a command prints and keeps the
   first quarter and the last three quarters of 64 KiB per stream, with a line that says
   how much is left out. A command stopped by its time limit returns what it printed.
+- **No terminal.** Shell commands, hooks and the person's own `!` commands run in a session
+  of their own (`shell::in_own_session`). One that asks for a password (`sudo`, `ssh`, `git`)
+  fails at once. On the terminal of the chat it would wait for an answer that nobody knows of.
+  A password that `sudo` remembers for that terminal does not count here either.
 - **Trusted read-only tools.** With `trustReadOnly` on an MCP server, the tools it marks
   as read-only run without an approval. Rules in `permissions.mcp` still come first, and
   under a `deny` default nothing changes.

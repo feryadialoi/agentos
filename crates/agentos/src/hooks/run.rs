@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use agentos_core::hooks::{HookNote, HookNoteKind, HookOutcome};
 use agentos_core::secrets;
-use agentos_tools::shell::GroupGuard;
+use agentos_tools::shell::{GroupGuard, in_own_session};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Command;
@@ -36,9 +36,8 @@ pub async fn run(mut command: Command, input: Value, limit: Duration) -> Result<
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
-    let mut child = command
+        .stderr(Stdio::piped());
+    let mut child = in_own_session(&mut command)
         .spawn()
         .map_err(|error| format!("it did not start: {error}"))?;
     let mut group = child.id().map(GroupGuard::new);

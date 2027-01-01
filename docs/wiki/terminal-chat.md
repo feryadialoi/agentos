@@ -53,6 +53,7 @@ flowchart LR
   for, in the words of the model (`about`), and the command itself once it is open. A running command shows its last 4
   lines, whole lines only, known secrets masked, without color codes. A task list is shown as a list, the newest
   one open. A call that waits longer than a second for its turn or for the check of auto mode says "checking 3.2s".
+  A call that is refused before that (wrong input, a rule, a hook) fails at once and shows why.
 - **Steps fold together** (`Transcript::groups`). While the agent works, the newest 3 finished steps keep a row and the
   ones before stand in one: "✓ 5 steps  Read the logs · Match the accounts". Once it writes its answer or goes on to
   another kind of step, two or more go into that row, with the thinking between them. A click opens it. A step that

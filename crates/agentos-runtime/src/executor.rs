@@ -377,6 +377,15 @@ impl Default for ExecutionConfig {
     }
 }
 
+/// Tells whoever watches that a requested call ends without running.
+/// Without it the call would look as if it were still checked.
+fn refused(call_id: &ToolCallId, why: &str) -> AgentEvent {
+    AgentEvent::ToolExecutionFailed {
+        call_id: call_id.clone(),
+        error: agentos_core::secrets::redact(why).into_owned(),
+    }
+}
+
 /// Consecutive identical tool calls (same tool, byte-identical arguments,
 /// identical result) seen in one run.
 #[derive(Default)]
@@ -2325,9 +2334,9 @@ impl Executor {
             .await;
 
             if !tool_policy.allows(name) {
-                clearances.push(Clearance::Denied(format!(
-                    "tool `{name}` is not available for this run"
-                )));
+                let why = format!("tool `{name}` is not available for this run");
+                emit(events, refused(id, &why)).await;
+                clearances.push(Clearance::Denied(why));
                 continue;
             }
 
@@ -2339,11 +2348,15 @@ impl Executor {
                     .and_then(|_| tool.validate_input(input)),
             };
             if let Err(error) = preflight {
-                clearances.push(Clearance::Denied(error.to_string()));
+                let why = error.to_string();
+                emit(events, refused(id, &why)).await;
+                clearances.push(Clearance::Denied(why));
                 continue;
             }
             if let Some(why) = &hooked.block {
-                clearances.push(Clearance::Denied(format!("denied by a hook: {why}")));
+                let why = format!("denied by a hook: {why}");
+                emit(events, refused(id, &why)).await;
+                clearances.push(Clearance::Denied(why));
                 continue;
             }
 
@@ -2405,7 +2418,9 @@ impl Executor {
                 Some(Decision::Allow) => Clearance::Run,
                 Some(Decision::Deny) => {
                     metrics.denied();
-                    Clearance::Denied("denied by permission policy".into())
+                    let why = "denied by permission policy";
+                    emit(events, refused(id, why)).await;
+                    Clearance::Denied(why.into())
                 }
                 Some(Decision::Ask) => {
                     // Sequential approvals within one tool pass share a

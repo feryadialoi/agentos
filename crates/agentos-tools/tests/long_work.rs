@@ -49,6 +49,39 @@ async fn start(run: &ToolRegistry, command: &str) -> String {
     call(run, "shell", input).await.unwrap()
 }
 
+/// On the terminal of the chat a command such as `sudo` asks for a password
+/// that nobody is shown, and waits for it. In a session of its own it has no
+/// terminal and fails at once.
+#[tokio::test]
+async fn a_command_has_no_terminal_to_ask_on() {
+    for background in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let run = one_run(dir.path());
+        let command = "echo $$ > part; mv part pid; exec sleep 300";
+        let input = json!({ "command": command, "background": background });
+        let running = async {
+            call(&run, "shell", input).await.unwrap();
+            std::future::pending::<()>().await
+        };
+        let started = async {
+            loop {
+                if let Ok(pid) = std::fs::read_to_string(dir.path().join("pid")) {
+                    let pid = pid.trim().parse().unwrap();
+                    // SAFETY: getsid only reads the session of a process.
+                    return unsafe { (libc::getsid(pid), libc::getsid(0)) };
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let (session, own) = tokio::select! {
+            () = running => unreachable!(),
+            sessions = started => sessions,
+        };
+        assert!(session > 0);
+        assert_ne!(session, own, "background: {background}");
+    }
+}
+
 /// Waits for the end of `id` and returns all it printed since the last read.
 async fn until_the_end(run: &ToolRegistry, id: &str) -> String {
     let mut told = String::new();

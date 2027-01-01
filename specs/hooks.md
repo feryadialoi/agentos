@@ -126,7 +126,9 @@ In `~/.config/agentos/agentos.jsonc`, the same as `hooks` in a `settings.json` o
 - R-027: PermissionRequest runs when the plain chat shows a card for a call, with the whole call. `allow` or `deny` in
   `decision.behavior` answers the card in place of the person, also that of a dangerous command; a `deny` tells the model
   its `message`. A hook that says nothing or fails leaves the card. The first answer counts, and when it is the person's
-  the hook is stopped. `updatedInput` is refused, because the card showed another call.
+  the hook is stopped. `updatedInput` is refused, because the card showed another call. Words that come with a denial,
+  of the hook or of the person, are in the turn before it goes on, also when a UserPromptSubmit hook takes its time.
+  Why: one step later they stopped the next call, which then never got its card.
 
 ### What the person sees
 

@@ -1181,6 +1181,8 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, open: Open) -> Resul
         let mut quit = false;
         while !effects.is_empty() {
             let mut next = Vec::new();
+            // Words on their way to the running turn.
+            let mut words = None;
             for effect in effects {
                 let effect = match &client {
                     Some(client) => client.handle(&mut app, effect),
@@ -1278,7 +1280,7 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, open: Open) -> Resul
                                 let images = images.iter().map(Attachment::block).collect();
                                 chat_text::for_running_turn(text, images, &skills)
                             });
-                            give(r.steer.clone(), approval.hooks(), messages.collect());
+                            words = give(r.steer.clone(), approval.hooks(), messages.collect());
                         }
                         if let Some(post) = &mut st.post {
                             post.go_on();
@@ -1294,7 +1296,19 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, open: Open) -> Resul
                     }
                     Effect::Answer(id, answer) => {
                         if let Some(reply) = st.replies.remove(&id) {
-                            let _ = reply.send(answer);
+                            match words.take() {
+                                // The turn goes on with the answer, so what was said
+                                // with it has to be there first.
+                                Some(words) => {
+                                    tokio::spawn(async move {
+                                        let _ = words.await;
+                                        let _ = reply.send(answer);
+                                    });
+                                }
+                                None => {
+                                    let _ = reply.send(answer);
+                                }
+                            }
                         }
                     }
                     Effect::SetAutoApprove(on) => approval
@@ -2130,25 +2144,25 @@ fn conversation_command(
 }
 
 /// Gives what the person wrote to the running turn, once their hooks have
-/// seen it.
+/// seen it. What it returns ends when that is done; `None` when it is.
 fn give(
     steer: Arc<SteerQueue>,
     hooks: Option<Arc<crate::hooked::Hooked>>,
     messages: Vec<agentos::Steered>,
-) {
+) -> Option<tokio::task::JoinHandle<()>> {
     let Some(hooks) = hooks else {
         for message in messages {
             steer.push(message);
         }
-        return;
+        return None;
     };
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         for message in messages {
             if hooks.steered(&message.text).await {
                 steer.push(message);
             }
         }
-    });
+    }))
 }
 
 #[cfg(test)]

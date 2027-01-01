@@ -69,7 +69,6 @@ const MEMORY_COLS: u16 = 30;
 const MEMORY_ROWS: u16 = 18;
 /// A narrower conversation has no room for the dragon.
 const DRAGON_FROM: u16 = 46;
-const SHIFT_TAB: &str = "next mode, or auto-approve on and off";
 const SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
 
 fn spin(since: Instant) -> &'static str {
@@ -817,18 +816,7 @@ fn draw_welcome(f: &mut Frame, app: &App, r: Rect) {
         }
         _ => {}
     }
-    for (key, what) in [
-        ("/", "commands"),
-        ("ctrl+p", "open an earlier session"),
-        ("shift+tab", SHIFT_TAB),
-        ("/help", "every key"),
-    ] {
-        let name = Span::styled(format!("{key:<11}"), theme::key());
-        let what = Span::styled(what, theme::dim());
-        lines.extend(wrap(&[what], cols, &[name], &[Span::raw(" ".repeat(11))]));
-    }
     if let Some(why) = &app.sessions_off {
-        lines.push(Line::default());
         lines.extend(wrap(
             &[Span::styled(
                 format!("This chat is not saved: {why}."),
@@ -1734,7 +1722,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: usize) -> usize {
         ("shift+enter", "new line, also ctrl+j"),
         ("esc", "stop the running answer"),
         ("ctrl+b", "move the running command to the background"),
-        ("shift+tab", SHIFT_TAB),
+        ("shift+tab", "next mode, or auto-approve on and off"),
         ("ctrl+n", "new session"),
         ("ctrl+p", "open an earlier session"),
         ("ctrl+o", "show all, nothing or the start of tool calls"),
@@ -2243,12 +2231,14 @@ mod tests {
         assert!(s[3].contains("~/Project/app · main"), "{}", s[3]);
         assert!(s[8].contains("fix the failing test"), "{}", s[8]);
 
-        // A new chat: the same header above the key list. A narrow window
-        // keeps the words.
+        // A new chat: the same header and no list of keys; the input names
+        // the first ones. A narrow window keeps the words.
         let mut app = App::new("~/p".into(), None, "m/x".into(), None);
+        app.phase = Phase::Ready;
         let s = screen(&mut app, 100, 20);
         assert!(s[1].contains("AgentOS"), "{}", s[1]);
-        assert!(s.iter().any(|l| l.contains("ctrl+p     open")));
+        assert!(!s.iter().any(|l| l.contains("ctrl+p")), "{s:#?}");
+        assert!(s.iter().any(|l| l.contains("/ for commands")), "{s:#?}");
         let s = screen(&mut app, 40, 20);
         assert!(s[0].starts_with("  AgentOS"), "{}", s[0]);
     }

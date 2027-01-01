@@ -30,6 +30,8 @@ flowchart LR
 - **State and drawing.** `App` holds everything on screen and does no I/O; what must be done comes back as an
   `Effect`. The loop draws only after input, a message or, while something runs, a tick of 120 ms for the spinner.
 - **Size.** The chat fills the window from edge to edge at every width, and the status is its last row.
+- **A new chat** shows the header (name and version, model and plan, folder) and no list of keys. The empty input names
+  `/`, `@` and `!`, and `/help` has every key.
 - **The dragon** in the header (`dragon.rs`) flaps while the agent works. `/config` changes its color (`mascotColor`)
   and shows each one on it while the person moves through the list. A dark color has an eye that glows.
   The logo in Agent Studio has the same color (`GET /api/v1/mascot`), and the official gray when none is set.

@@ -26,6 +26,7 @@
 //! GET    /api/v1/tools                             — tool metadata
 //! GET    /api/v1/identity                          — active identity (read-only)
 //! GET    /api/v1/identity/avatar                   — active avatar (read-only)
+//! GET    /api/v1/mascot                            (color of the dragon, read-only)
 //! GET    /api/v1/openapi.json                      — API contract
 //! GET    /api/v1/ws                                — WebSocket (secondary)
 //! ```
@@ -55,6 +56,7 @@ pub mod events;
 pub mod gateway;
 pub mod gateway_admin;
 pub mod identity;
+pub mod mascot;
 pub mod mcp_status;
 pub mod outbox;
 pub mod persist;

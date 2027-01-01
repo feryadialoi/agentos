@@ -158,6 +158,11 @@ flowchart LR
 - R-031: `--mascot <color>` and `--nickname <name>` (with `agentos`, `chat` and `code`) set the color of the dragon and
   the name of the agent for one chat. Nothing is saved, `/reload` keeps them, and a later choice in `/config` goes
   before them. Asked by 兴来大人 on 2027-01-01.
+- R-032: The logo has the color of the dragon (`mascotColor`) where AgentOS shows it: in Agent Studio beside the name
+  and in the browser tab. Each of the 11 colors has a pair, and `onyx` is the official gray. Without a color it is
+  that gray, while the dragon itself is green. A color chosen in `/config` counts when the person comes back to the
+  window, without a restart of the server. The colors of `--mascot` do not count: they are for one chat. Asked by
+  兴来大人 on 2027-01-01.
 
 ## Success criteria
 

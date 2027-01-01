@@ -32,6 +32,7 @@ flowchart LR
 - **Size.** The chat fills the window from edge to edge at every width, and the status is its last row.
 - **The dragon** in the header (`dragon.rs`) flaps while the agent works. `/config` changes its color (`mascotColor`)
   and shows each one on it while the person moves through the list. A dark color has an eye that glows.
+  The logo in Agent Studio has the same color (`GET /api/v1/mascot`), and the official gray when none is set.
 - **Options of one chat.** `--mascot <color>` and `--nickname <name>` are not saved. `agentos code` hands the name to
   its agent (`agentos acp --nickname`). `/reload` keeps both; a nickname chosen in `/config` later goes before it.
 - **Long turns.** A turn has no limit of model requests unless `agent.max_turns` sets one, here as everywhere, and

@@ -17,6 +17,7 @@ import {
   gatewayHealthSchema,
   gatewaySettingsSchema,
   identitySchema,
+  mascotSchema,
   testMessageResponseSchema,
   messageSchema,
   modelRegistrySchema,
@@ -62,6 +63,7 @@ export const queryKeys = {
   skills: ["skills"] as const,
   skill: (name: string) => ["skills", name] as const,
   identity: ["identity"] as const,
+  mascot: ["mascot"] as const,
   gatewayDeliveries: (state: GatewayDeliveryState | "all") =>
     ["gateway", "deliveries", state] as const,
   gatewaySettings: ["gateway", "settings"] as const,
@@ -575,5 +577,17 @@ export function useIdentity() {
     queryFn: async () => identitySchema.parse(await api("/api/v1/identity")),
     staleTime: Infinity,
     retry: 1,
+  });
+}
+
+/**
+ * The color of the operator's dragon, for the logo. Asked again when the
+ * person comes back to this window: it is changed in the terminal chat.
+ */
+export function useMascot() {
+  return useQuery({
+    queryKey: queryKeys.mascot,
+    queryFn: async () => mascotSchema.parse(await api("/api/v1/mascot")),
+    refetchOnWindowFocus: true,
   });
 }

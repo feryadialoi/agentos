@@ -209,6 +209,8 @@ restart.
   the delivery id; 409 `notify_channel_missing` without a notify channel,
   404 `gateway_not_configured` without a gateway. Agent Studio shows all of
   this at `/gateway`.
+- `GET /api/v1/mascot` answers `{ "color": "obsidian" }`, the `mascotColor` of the configuration, or null when none is set.
+  Agent Studio shows the logo in it. It is read from the file each time.
 - Legacy `/v1` endpoints live for compatibility (old JSON field names); prefer
   `/api/v1`.
 

@@ -56,6 +56,9 @@ pub struct ServerConfig {
     /// Identity package directory (contains `SOUL.md` + avatar). `None`
     /// = the built-in neutral identity is used (spec §8).
     pub identity_package: Option<PathBuf>,
+    /// The folder whose configuration names the color of the dragon. `None`
+    /// = no color.
+    pub config_root: Option<PathBuf>,
     /// Conversational memory (`LocalMemory` or `MemoryOsMemory`). `None`
     /// = the deployment runs without memory.
     pub memory: Option<Arc<dyn agentos_memory::Memory>>,
@@ -95,6 +98,7 @@ impl ServerConfig {
             workflow_providers: Vec::new(),
             model_fallback: agentos::ModelFallback::default(),
             identity_package: None,
+            config_root: None,
             memory: None,
             reminders: None,
             coding: None,
@@ -178,6 +182,13 @@ impl ServerConfig {
         self.identity_package = Some(identity_package);
         self
     }
+
+    /// Sets the folder whose configuration is read for the color of the
+    /// dragon, each time Studio asks.
+    pub fn with_config_root(mut self, config_root: PathBuf) -> Self {
+        self.config_root = Some(config_root);
+        self
+    }
 }
 
 /// Assembled server state.
@@ -216,6 +227,8 @@ pub struct ServerState {
     /// Active companion identity (v0.12): parsed profile + content hash
     /// + avatar asset, ready for the read-only API and Agent Studio.
     pub identity: Arc<dyn agentos_identity::IdentityService>,
+    /// Where the color of the dragon is configured.
+    pub config_root: Option<PathBuf>,
     /// Message Gateway runtime (v0.13): set once during `start` when
     /// a provider adapter (Discord) is configured. `OnceLock` because
     /// other handles may already hold the state Arc by then.
@@ -444,6 +457,7 @@ impl ServerState {
             workflow_pool,
             skill_roots: config.skill_roots,
             identity,
+            config_root: config.config_root,
             gateway: Arc::new(std::sync::OnceLock::new()),
             questions: config.questions.clone(),
             gateway_bots: Arc::new(std::sync::OnceLock::new()),

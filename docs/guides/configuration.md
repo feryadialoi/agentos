@@ -97,6 +97,8 @@ In a `list` you choose with the arrows and enter, or by number. Esc denies, and 
 
 The colors are `green`, `cyan`, `blue`, `violet`, `pink`, `red` and `gold`. Four are dark, with an eye that glows: `onyx` (charcoal all over), `obsidian` (charcoal, crimson wings), `midnight` (navy, violet wings) and `shadow` (plum, teal wings). `/config` shows each one on the dragon while you move through the list; enter keeps it.
 
+Agent Studio shows the AgentOS logo in the same color, beside the name and in the browser tab. Without `mascotColor` the logo is gray.
+
 ## Changes while the chat is open
 
 After you add an MCP server, a skill or a hook, type `/reload` in the chat: it goes on in the same session with them.

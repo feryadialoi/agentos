@@ -55,6 +55,7 @@ use agentos::session::{SessionStore, SessionSummary};
 use agentos::wraps::Wraps;
 use agentos::{Agent, OutputView, RunOptions, RunToolPolicy, SessionId, SteerQueue};
 use agentos_core::events::AgentEvent;
+use agentos_core::hooks::HookedCall;
 use agentos_core::message::Message;
 use agentos_core::permission::{ApprovalHandler, ApprovalOutcome, PermissionRequest};
 use agentos_core::plan_limits::PlanLimits;
@@ -113,6 +114,8 @@ enum Msg {
     Servers(Vec<chat_text::Server>),
     Hooks(Vec<agentos::hooks::HookInfo>),
     Approval(Box<PendingApproval>, oneshot::Sender<Answer>),
+    /// A hook answered this card before the person did.
+    Decided(u64, Answer),
     /// A command printed this while it runs.
     Printed(String, Vec<u8>),
     /// The command of the person ended: its row, what it printed and how.
@@ -249,7 +252,8 @@ impl TuiApproval {
         grant: Option<&Grant>,
         note: Option<CardNote>,
     ) -> CardAnswer {
-        if let Some(hooks) = self.hooks() {
+        let hooks = self.hooks();
+        if let Some(hooks) = &hooks {
             hooks.asks(&request.tool);
         }
         let grant = grant.filter(|_| !note.as_ref().is_some_and(|note| note.once_only));
@@ -271,9 +275,34 @@ impl TuiApproval {
             question: None,
             draft: Default::default(),
         };
+        // The card answers in every case, so that it goes with its answer. When
+        // the person is first, the hooks are stopped.
+        let by_hook = async {
+            let Some(hooks) = hooks else { return };
+            let call = HookedCall {
+                id: request.call_id.clone().unwrap_or_default(),
+                tool: request.tool.clone(),
+                input: request.input.clone(),
+            };
+            let answer = match hooks.decides(call).await {
+                Ok(()) => Answer::Allow,
+                Err(why) => {
+                    let tool = &request.tool;
+                    Answer::Say(format!("A hook did not allow the call of `{tool}`: {why}"))
+                }
+            };
+            let _ = self.tx.send(Msg::Decided(id, answer));
+        };
         // A dropped reply (TUI closed, run stopped) is no answer.
         let answer = match self.tx.send(Msg::Approval(Box::new(pending), reply)) {
-            Ok(()) => answer.await.ok(),
+            Ok(()) => {
+                let mut answer = answer;
+                tokio::select! {
+                    biased;
+                    answer = &mut answer => answer.ok(),
+                    () = by_hook => answer.await.ok(),
+                }
+            }
             Err(_) => None,
         };
         if let (Some(Answer::Always), Some(grant)) = (&answer, grant) {
@@ -1294,7 +1323,8 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, open: Open) -> Resul
                             Err(why) => app
                                 .notice(transcript::Level::Warn, format!("{NOT_RELOADED}: {why}")),
                             Ok(now) => {
-                                let mut now = now.with_extensions();
+                                let given = resolved.given.clone();
+                                let mut now = now.with_settings(given).with_extensions();
                                 now.nickname = resolved.nickname.take();
                                 let now_skills = chat_text::skills(&now);
                                 let changes = chat_text::Loaded::new(&resolved, &skills)
@@ -1306,9 +1336,13 @@ async fn run_here(resolved: ResolvedConfig, behind: Behind, open: Open) -> Resul
                                 app.auto_mode = resolved.chat_mode() == Mode::Auto;
                                 *approval.wraps.lock().expect("wraps") =
                                     resolved.extensions.wraps();
-                                let id = app.session.as_ref().map(|s| s.id.to_string());
-                                let id = id.unwrap_or_else(new_id);
-                                approval.open_hooks(&resolved, id, "resume", "resume");
+                                // A new chat has nothing to resume yet, and no
+                                // lasting id.
+                                let (id, source) = match &app.session {
+                                    Some(open) => (open.id.to_string(), "resume"),
+                                    None => (new_id(), "startup"),
+                                };
+                                approval.open_hooks(&resolved, id, source, "resume");
                                 if let Some(post) = &mut st.post {
                                     post.reloaded(&resolved);
                                 }
@@ -1835,6 +1869,7 @@ fn handle_msg(
             st.replies.insert(pending.id, reply);
             app.approval_requested(*pending)
         }
+        Msg::Decided(id, answer) => app.decided(id, answer),
         Msg::Printed(id, bytes) => {
             app.tool_printed(&id, &bytes);
             Vec::new()
@@ -1971,6 +2006,9 @@ fn start_run(
                     .collect();
                 match store.create_session(&title).await {
                     Ok(id) => {
+                        if let Some(hooks) = &hooks {
+                            hooks.is_stored_as(id.to_string());
+                        }
                         if let Ok(summary) = store.get_session(id).await {
                             let _ = tx.send(Msg::SessionCreated(summary));
                         }

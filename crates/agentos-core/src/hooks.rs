@@ -33,6 +33,8 @@ pub enum HookEvent {
         prompt: String,
     },
     PreToolUse(HookedCall),
+    /// A card asks the person about this call. A hook may answer for them.
+    PermissionRequest(HookedCall),
     PostToolUse {
         call: HookedCall,
         result: String,

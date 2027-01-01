@@ -1147,6 +1147,7 @@ are read only from your own configuration file, never from one of a project.
 | `SessionStart` | a session opens | add to the first message, set variables through `CLAUDE_ENV_FILE` |
 | `UserPromptSubmit` | you send a message | stop it, add to it |
 | `PreToolUse` | before a call | stop it, ask you, allow it, change its input |
+| `PermissionRequest` | a card waits in the chat | allow or deny the call in your place |
 | `PostToolUse`, `PostToolUseFailure` | after a call | add to the result, or replace it |
 | `Stop` | the model is done | make it go on |
 | `Notification` | a card waits, or nothing was typed for 60 s | tell you, for example with a desktop notification |
@@ -1161,8 +1162,14 @@ are read only from your own configuration file, never from one of a project.
   `mcp__<server>__<tool>`.
 - `args` runs `command` as a program without a shell, `timeout` is in seconds,
   and `"async": true` does not wait for the hook.
-- A hook that allows a call saves you the question, but no rule that denies,
-  no plan mode and no card for a dangerous command.
+- A `PreToolUse` hook that allows a call saves you the question, but no rule
+  that denies, no plan mode and no card for a dangerous command.
+- A `PermissionRequest` hook answers any card, also that of a dangerous
+  command. The first answer counts, yours or that of the hook. One that prints
+  nothing leaves the card to you.
+- `agentos chat --settings <file or JSON>` gives one chat `hooks`, `mcpServers`
+  and `permissions.mode` of its own, for a program that opens the chat and
+  answers for you. Nothing is saved.
 - `/hooks` in the chat lists them. `"disableAllHooks": true` switches all off.
 - They run in the chat, in an editor and in `agentos run`, not in
   `agentos serve`. What is not there is listed in `specs/hooks.md`.

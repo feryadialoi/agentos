@@ -615,6 +615,36 @@ async fn the_next_message_goes_to_the_program_that_knows_the_conversation() {
     assert_gone_within_5s(&[pid(1), pid(2)]).await;
 }
 
+// spec: claude-subscription.R-032
+#[tokio::test]
+async fn a_long_next_message_arrives_and_not_through_a_named_pipe() {
+    let stand_in = StandIn::new("chat");
+    let provider = stand_in.provider();
+    let first = request(vec![Message::user_text("hello")]);
+    let answer = ask(&provider, &first, owner()).await.unwrap();
+    // The stand-in reads a named pipe to its end. `claude` on macOS does not,
+    // so this looks for one.
+    let args = stand_in.starts()[0]["args"].clone();
+    let args: Vec<PathBuf> = serde_json::from_value(args).unwrap();
+    let config = args.iter().find(|arg| arg.ends_with("mcp.json")).unwrap();
+    for file in std::fs::read_dir(config.parent().unwrap()).unwrap() {
+        let kind = file.unwrap().file_type().unwrap();
+        assert!(!std::os::unix::fs::FileTypeExt::is_fifo(&kind));
+    }
+
+    let long = "long ".repeat(60_000);
+    let next = request(vec![
+        Message::user_text("hello"),
+        Message::assistant(answer.content),
+        Message::user_text(&long),
+    ]);
+    let answer = ask(&provider, &next, owner()).await.unwrap();
+    assert_eq!(answer.text(), "answer 2");
+    assert_eq!(stand_in.starts().len(), 1);
+    let heard = stand_in.logged("heard").await;
+    assert_eq!(heard[0]["text"], long);
+}
+
 // spec: claude-subscription.R-016
 #[tokio::test]
 async fn a_changed_conversation_gets_a_new_program() {

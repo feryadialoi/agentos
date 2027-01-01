@@ -80,6 +80,35 @@ pub struct ResolvedConfig {
     /// Operator companion identity package (`[identity].package`),
     /// resolved against the config source root.
     pub identity_package: Option<PathBuf>,
+    /// `--settings`: what a program gave this chat.
+    pub given: Arc<Given>,
+}
+
+/// `--settings`: what the program that opens a chat gives it, for that chat
+/// only. In the form of the configuration file, which it does not change.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct Given {
+    pub hooks: agentos::hooks::HookGroups,
+    pub mcp_servers: std::collections::BTreeMap<String, agentos::config::McpServerEntry>,
+    pub permissions: GivenPermissions,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GivenPermissions {
+    pub mode: Option<agentos::auto_mode::Mode>,
+}
+
+impl Given {
+    /// Reads `text`, which is the settings or the path of a file with them.
+    pub fn read(text: &str) -> Result<Self, String> {
+        let text = match text.trim_start().starts_with('{') {
+            true => text.to_owned(),
+            false => std::fs::read_to_string(text).map_err(|e| format!("{text}: {e}"))?,
+        };
+        json5::from_str(&text).map_err(|e| e.to_string())
+    }
 }
 
 /// Runtime-level agent registry knobs pulled out of `[agents]`.
@@ -96,9 +125,29 @@ impl ResolvedConfig {
     /// where several people talk to the agent.
     #[must_use]
     pub fn with_extensions(mut self) -> Self {
-        self.hooks = Arc::new(agentos::hooks::HookSet::load(&self.workspace));
+        let mut hooks = agentos::hooks::HookSet::load(&self.workspace);
+        hooks.add(self.given.hooks.clone(), "--settings");
+        self.hooks = Arc::new(hooks);
         self.extensions = agentos::extensions::Extensions::load();
+        // Who gives the server of a channel brings the messages too. Through
+        // both, each would come twice.
+        for extension in &mut self.extensions.found {
+            let given = |channel: &agentos::extensions::Channel| {
+                self.given.mcp_servers.contains_key(&channel.server)
+            };
+            extension.channel = extension.channel.take().filter(|channel| !given(channel));
+        }
         self.extensions.add_servers(&mut self.mcp_servers);
+        self
+    }
+
+    /// With what `--settings` gives this chat. Before the extensions, whose
+    /// servers give way to these.
+    #[must_use]
+    pub fn with_settings(mut self, given: Arc<Given>) -> Self {
+        self.mcp_servers.extend(given.mcp_servers.clone());
+        self.auto_mode = given.permissions.mode.or(self.auto_mode);
+        self.given = given;
         self
     }
 
@@ -248,6 +297,7 @@ impl ResolvedConfig {
                 .unwrap_or_default(),
             extensions: agentos::extensions::Extensions::default(),
             hooks: Arc::default(),
+            given: Arc::default(),
             compaction: config.context.as_ref().and_then(|c| c.compaction.clone()),
             compaction_soft_tokens: config.context.as_ref().and_then(|c| c.soft_tokens),
             read_file_elide_unchanged: config

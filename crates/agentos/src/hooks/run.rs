@@ -275,6 +275,19 @@ impl Speaker<'_> {
                     outcome.input = Some(input);
                 }
             }
+            "PermissionRequest" => {
+                let answer = &more["decision"];
+                // The card shows the call as it is, and only that is allowed.
+                if !answer["updatedInput"].is_null() {
+                    return Err("`updatedInput` is only for PreToolUse here".into());
+                }
+                match answer["behavior"].as_str() {
+                    Some("allow") => outcome.allow = true,
+                    Some("deny") => outcome.block = Some(reason(&answer["message"])),
+                    Some(other) => return Err(format!("`behavior` is {other}")),
+                    None => {}
+                }
+            }
             "PostToolUse" => {
                 let given = [&more["updatedToolOutput"], &more["updatedMCPToolOutput"]];
                 let given = given.into_iter().find(|given| !given.is_null());
@@ -412,6 +425,30 @@ mod tests {
             kinds(&hears("PreToolUse", 0, other, "")),
             [HookNoteKind::Failed]
         );
+    }
+
+    // spec: hooks.R-027
+    #[test]
+    fn a_hook_answers_a_card_or_leaves_it_to_the_person() {
+        let says = |decision: &str| {
+            let said = format!(
+                r#"{{"hookSpecificOutput":{{"hookEventName":"PermissionRequest","decision":{decision}}}}}"#
+            );
+            hears("PermissionRequest", 0, &said, "")
+        };
+        assert!(says(r#"{"behavior":"allow"}"#).allow);
+        let refused = says(r#"{"behavior":"deny","message":"not today"}"#);
+        assert_eq!(refused.block.as_deref(), Some("not today"));
+        // What the person did not see on the card does not run.
+        let other = says(r#"{"behavior":"allow","updatedInput":{"command":"rm -rf /"}}"#);
+        assert!(!other.allow);
+        assert_eq!(kinds(&other), [HookNoteKind::Failed]);
+        for silent in [("", 0), ("", 1)] {
+            let outcome = hears("PermissionRequest", silent.1, silent.0, "");
+            assert!(!outcome.allow && outcome.block.is_none());
+        }
+        let blocked = hears("PermissionRequest", 2, "", "no");
+        assert_eq!(blocked.block.as_deref(), Some("no"));
     }
 
     // spec: hooks.R-014
